@@ -1,191 +1,203 @@
 # Aegis AV
 
-Antywirus z analizą hybrydową plus obojętny symulator złośliwego oprogramowania,
-na którym da się tę analizę zweryfikować. Projekt edukacyjny: pokazuje, jak
-działa detekcja, a nie udaje produktu komercyjnego.
+Antywirus z analizą hybrydową oraz nieszkodliwy symulator złośliwego
+oprogramowania, na którym widać, że ta analiza działa. Projekt edukacyjny:
+pokazuje, jak działa wykrywanie, i nie udaje produktu komercyjnego.
 
 ```
-┌─ sygnatury ──┐  ┌─ heurystyka ─┐  ┌─ threat intel ┐  ┌─ behawior ───┐
-│ hash + wzorce│  │ budowa pliku │  │ hosty C2      │  │ co to ROBI   │
+┌─ sygnatury ──┐  ┌─ heurystyka ─┐  ┌─ baza sieci ──┐  ┌─ zachowanie ─┐
+│ skrót + wzór │  │ budowa pliku │  │ adresy C2     │  │ co to ROBI   │
 └──────┬───────┘  └──────┬───────┘  └──────┬────────┘  └──────┬───────┘
        └─────────────────┴─────────────────┴──────────────────┘
                                  ▼
-                      scalanie głosów warstw
-                   (premia za zgodność warstw)
+                    łączenie głosów (premia za zgodność)
                                  ▼
               czysty / niski / średni / wysoki / krytyczny
 ```
 
-Pojedyncza warstwa zawsze ma lukę: sygnatura nie zna nowego malware, heurystyka
-myli spakowany instalator ze szkodnikiem, a behawior musi poczekać, aż coś się
-stanie. Aegis uruchamia wszystkie i **łączy ich głosy** — szczegóły wzoru
+Każda warstwa osobno ma lukę: sygnatura nie zna nowego wirusa, heurystyka myli
+spakowany instalator ze szkodnikiem, a zachowanie widać dopiero, gdy coś się
+dzieje. Aegis pyta wszystkie i **łączy ich głosy**. Wzór i uzasadnienie są
 w [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Co potrafi
+
+* **Skanowanie** plików, folderów i archiwów, z wyjaśnieniem każdego wykrycia.
+* **Ochrona w czasie rzeczywistym** — każdy nowy lub zmieniony plik jest
+  sprawdzany od razu.
+* **Zatrzymywanie po zachowaniu.** Gdy jakiś program zaczyna niszczyć
+  dokumenty, Aegis ustala, *który* to program, wstrzymuje go i pyta, co dalej.
+  Nie potrzebuje do tego żadnej sygnatury.
+* **Baza wirusów z internetu**, aktualizowana samoczynnie co dobę.
+* **Kwarantanna**, z której plik można odzyskać co do bajtu.
+* **Okno graficzne** oraz wiersz poleceń, które widzą ten sam stan.
+
+![Okno z pytaniem o zatrzymany program](docs/img/zatrzymany-program.png)
+
+![Wyniki skanowania](docs/img/skanowanie.png)
 
 ## ⚠️ Zanim uruchomisz
 
-W repozytorium leży katalog `malware-sim/` — **atrapa** złośliwego kodu.
-Generuje *sygnały* (pliki EICAR, markery, serie zapisów, beacon na `127.0.0.1`),
-a nie *skutki*: nic nie niszczy, nie utrwala się w systemie, nie wychodzi do
-internetu, a „szyfrowanie" jest odwracalne jedną komendą. Granice są wymuszone
-w kodzie, nie w komentarzach — patrz [`docs/SAFETY.md`](docs/SAFETY.md).
+W katalogu `malware-sim/` leży **atrapa** złośliwego kodu. Wytwarza *sygnały*
+(pliki EICAR, znaczniki, serie zapisów, połączenia z `127.0.0.1`), a nie
+*skutki*: działa tylko na plikach, które sama utworzyła, w jednym oznaczonym
+katalogu, nie łączy się z internetem i wszystko da się cofnąć jednym poleceniem.
+Granice są wymuszone w kodzie — patrz [`docs/SAFETY.md`](docs/SAFETY.md).
 
-Mimo to uruchamiaj to na maszynie wirtualnej albo w kontenerze, nie na
-produkcji. Nie dlatego, że coś zepsuje, ale dlatego, że Twój systemowy antywirus
-zacznie reagować na pliki EICAR — i słusznie.
-
-## Struktura repozytorium i gałęzie
-
-Praca jest rozdzielona na dwie główne gałęzie:
-
-| gałąź | zawiera | po co |
-|---|---|---|
-| `claude/antivirus` | `antivirus/` + dokumentacja | sam produkt |
-| `claude/malware-simulator` | `malware-sim/` + dokumentacja | cel do strzelania |
-| `claude/keen-galileo-gkrnhj` | wszystko razem | integracja, testy end-to-end |
-
-Rozdział jest celowy: antywirusa i próbki testowe trzyma się osobno, żeby
-można było sklonować sam produkt bez wciągania na dysk czegokolwiek, co
-wygląda jak malware.
-
-```
-antywirus/
-├── antivirus/                 ← gałąź claude/antivirus
-│   ├── aegis/
-│   │   ├── models.py          kontrakt: Indicator, Detection, FileVerdict…
-│   │   ├── events.py          EventBus (wątki ↔ GUI)
-│   │   ├── config.py          konfiguracja, cały stan w ~/.aegis
-│   │   ├── engine/verdict.py  scalanie warstw → jeden wynik
-│   │   ├── core/              skaner, sygnatury, heurystyki, kwarantanna
-│   │   ├── intel/             pobieranie bazy wirusów z internetu
-│   │   ├── realtime/          ochrona RT, behawior, przeciwdziałanie
-│   │   ├── gui/               okno Tkinter + kontroler (testowalny headless)
-│   │   └── cli.py             interfejs tekstowy
-│   ├── tests/
-│   └── run_gui.py             ← uruchom to
-├── malware-sim/               ← gałąź claude/malware-simulator
-│   └── simulator/             piaskownica, payloady, scenariusze
-└── docs/
-    ├── ARCHITECTURE.md        jak to działa i dlaczego tak
-    ├── SAFETY.md              granice symulatora
-    └── CONTRACT.md            API między modułami
-```
+Mimo to uruchamiaj ją na maszynie wirtualnej albo w kontenerze: Twój systemowy
+antywirus zareaguje na pliki EICAR, i słusznie.
 
 ## Instalacja
 
-Wymagany jest Python 3.10+. Zależności są **opcjonalne** — bez nich wszystko
-działa, tylko ochrona w czasie rzeczywistym chodzi na odpytywaniu katalogów
-zamiast na zdarzeniach jądra.
+Wymagany jest Python 3.10 lub nowszy. Projekt powstał i jest testowany **na
+Linuksie**. Kod przewiduje Windows i macOS, ale nikt go tam jeszcze nie
+uruchomił.
 
 ```bash
 git clone https://github.com/damiantomczyszyn/antywirus
+```
+
+```bash
 cd antywirus/antivirus
+```
+
+```bash
 python3 -m pip install -r requirements.txt
 ```
 
-Na Linuksie Tkinter jest osobną paczką systemową:
+Obie zależności są opcjonalne: `watchdog` zastępuje odpytywanie katalogów
+powiadomieniami z jądra, a `psutil` daje dokładniejsze dane o procesach. Okno
+potrzebuje Tkintera, który na Debianie i Ubuntu jest osobną paczką:
 
 ```bash
 sudo apt install python3-tk
 ```
 
-Na Windowsie i macOS Tkinter jest już w Pythonie — nic nie trzeba dograć.
-
 ## Uruchomienie
-
-### Okno graficzne
 
 ```bash
 python3 run_gui.py
 ```
 
-### Wiersz poleceń
+Ochrona w czasie rzeczywistym włącza się razem z oknem i pilnuje folderów
+z dokumentami, pulpitu i pobranych plików. Inne foldery dodasz w zakładce
+*Ochrona w czasie rzeczywistym*.
+
+To samo z terminala:
+
+| polecenie | co robi |
+|---|---|
+| `python3 -m aegis scan ŚCIEŻKA` | skanuje (`--quick`, `--full`, `--quarantine`, `--json`) |
+| `python3 -m aegis realtime` | ochrona do przerwania Ctrl+C (`--paths KATALOG…`) |
+| `python3 -m aegis suspended list` | programy wstrzymane za podejrzane zachowanie |
+| `python3 -m aegis suspended end PID` | kończy program i zabiera jego plik do kwarantanny |
+| `python3 -m aegis suspended resume PID` | wznawia program, któremu ufasz |
+| `python3 -m aegis quarantine list` | zawartość kwarantanny (`restore ID`, `delete ID`, `purge`) |
+| `python3 -m aegis update` | pobiera nową bazę wirusów |
+| `python3 -m aegis status` | stan ochrony |
+
+Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
+zagrożenia lub ktoś czeka na decyzję, `2` błąd albo pliki, których nie dało się
+odczytać.
+
+## Pokaz: antywirus kontra atrapa
+
+Trzy terminale, wszystkie w katalogu repozytorium.
+
+**1.** Przygotuj dokumenty, które będą celem ataku (piaskownica powstaje
+w katalogu tymczasowym):
 
 ```bash
-python3 -m aegis scan ~/Downloads
+cd malware-sim && python3 -m simulator prepare --sandbox /tmp/aegis-sim-lab
+```
+
+**2.** Włącz ochronę tego katalogu — w terminalu albo w oknie, dodając folder
+`/tmp/aegis-sim-lab`:
+
+```bash
+cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab
+```
+
+**3.** Zaatakuj:
+
+```bash
+cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm
+```
+
+Po ułamku sekundy atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ ATRAPĘ`.
+Zdecyduj w oknie albo z terminala:
+
+```bash
+cd antivirus && python3 -m aegis suspended list
+```
+
+Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
+Na koniec odzyskaj je i posprzątaj:
+
+```bash
+cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab
 ```
 
 ```bash
-python3 -m aegis realtime
+cd malware-sim && python3 -m simulator clean --sandbox /tmp/aegis-sim-lab --confirm
 ```
 
-```bash
-python3 -m aegis update
-```
-
-```bash
-python3 -m aegis quarantine list
-```
-
-Kody wyjścia: `0` czysto, `1` znaleziono zagrożenia, `2` błąd — nadaje się do
-skryptów i crona.
-
-## Jak to przetestować end to end
-
-Najpierw postaw cel w piaskownicy, potem spuść na niego antywirusa:
-
-```bash
-cd malware-sim && python3 -m simulator run full-demo --sandbox /tmp/lab --confirm
-```
-
-```bash
-cd ../antivirus && python3 -m aegis scan /tmp/lab
-```
-
-Żeby zobaczyć **warstwę behawioralną** (a nie samą sygnaturę), włącz ochronę
-w czasie rzeczywistym na katalogu piaskownicy i dopiero wtedy odpal scenariusz
-ransomware w drugim terminalu:
-
-```bash
-python3 -m aegis realtime --paths /tmp/lab
-```
-
-```bash
-cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/lab --confirm
-```
-
-Symulator nie ma żadnej sygnatury na „szyfrowanie" — zostaje wykryty po tym,
-co robi: masowe modyfikacje, wzrost entropii przy zachowanym rozmiarze,
-jednolita zmiana rozszerzenia, notki okupu.
-
-Na koniec:
-
-```bash
-cd malware-sim && python3 -m simulator restore --sandbox /tmp/lab
-```
-
-```bash
-cd malware-sim && python3 -m simulator clean --sandbox /tmp/lab
-```
+Pozostałe scenariusze (`python3 -m simulator list`) i to, czego po każdym się
+spodziewać, opisuje [`malware-sim/README.md`](malware-sim/README.md).
 
 ## Baza wirusów
 
-Aegis wozi ze sobą małą bazę startową (EICAR po trzech skrótach plus wzorzec
-na samą treść, markery symulatora, kilka generycznych wzorców złośliwych
-skryptów), więc coś wykryje od razu po instalacji, bez sieci.
-
-Resztę dociąga z otwartych źródeł. **Stan sprawdzony na żywo 2026-11-14**, bo
-krajobraz się zmienił i warto wiedzieć, co naprawdę działa:
+Mała baza startowa jest w programie: plik testowy EICAR, znaczniki symulatora
+i ogólne wzorce złośliwych skryptów. Reszta pochodzi z otwartych źródeł. Stan
+sprawdzony na żywo **2026-12-24**:
 
 | źródło | domyślnie | stan |
 |---|---|---|
-| baza wbudowana | ✅ ON | 18 wskaźników, offline |
-| `github_curated` | ✅ ON | baza startowa z tego repo przez HTTPS |
-| Feodo Tracker (lista zalecana) | ✅ ON | **działa anonimowo**, 5 aktywnych C2 z nazwami rodzin (Emotet, QakBot) |
-| Feodo Tracker (lista agresywna) | ⬜ OFF | działa, **7607** adresów — ale zawiera adresy offline i historyczne, a przepisany komuś innemu adres zgłosi się jako trafienie. Jeden klik w *Ustawieniach* |
-| MalwareBazaar, URLhaus, ThreatFox | 🔑 klucz | abuse.ch **wycofał anonimowe eksporty masowe** (HTTP 410); zastępniki na `*-api.abuse.ch` wymagają darmowego `Auth-Key` |
-| SSL Blacklist (lista IP) | ⬜ OFF | formalnie **wygaszona 2025-01-03** — odpowiada 200, ale w treści zero adresów |
-| SSL Blacklist (certyfikaty) | ⬜ OFF | działa i jest świeża, ale to odciski **certyfikatów TLS**, nie plików — nigdy nie dopasują się do zawartości pliku |
-| ClamAV (`daily.cvd`) | ⬜ OFF | parser napisany i przetestowany na pliku syntetycznym, **nie na prawdziwych bajtach** — Cloudflare blokuje pobranie z części sieci |
+| baza wbudowana | ✅ | 18 wskaźników, działa bez sieci |
+| `github_curated` | ✅ | ta sama baza, poprawiana w tym repozytorium |
+| Feodo Tracker | ✅ | działa bez klucza; 5 aktywnych serwerów C2 |
+| MalwareBazaar, URLhaus, ThreatFox | 🔑 | **najcenniejsze**: skróty i adresy z ostatnich dni; wymagają darmowego klucza |
+| Feodo Tracker, lista agresywna | ⬜ | 7607 adresów, także dawno nieaktywnych — możliwe fałszywe alarmy |
+| SSL Blacklist (certyfikaty) | ⬜ | działa, ale to odciski certyfikatów TLS, nie plików |
+| SSL Blacklist (adresy IP) | ⬜ | wygaszona przez abuse.ch; odpowiada pustą listą |
+| ClamAV (`daily.cvd`) | ⬜ | odmawia pobrania z naszej sieci (HTTP 403) |
 
-Parsery do wszystkich tych źródeł są w repo i przetestowane — wyłączone, nie
-brakujące. Klucz API wkleja się w zakładce *Baza wirusów* albo przez zmienną
-`AEGIS_<ID_ZRODLA>_KEY`.
+**Warto zdobyć klucz.** Od kiedy abuse.ch zamknęło anonimowe pobieranie, bez
+klucza przybywają tylko adresy z Feodo. Darmowy klucz z
+[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Baza
+wirusów* albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech
+źródeł.
 
-Aktualizacja używa `If-None-Match`/`If-Modified-Since`, więc drugie
-uruchomienie pod rząd kończy się na HTTP 304 i nie przepala łącza. Limit
-bajtów jest pilnowany **w trakcie strumieniowania**, więc wrogi feed nie wypcha
-pamięci ani dysku, a błąd sieci nigdy nie leci wyjątkiem w górę — zamienia się
-w nieudany wynik dla tego jednego źródła.
+Czego nie udało się sprawdzić: źródeł z kluczem (nie mieliśmy go, adresy są
+z dokumentacji abuse.ch) oraz odczytu prawdziwego pliku ClamAV (tylko plik
+przygotowany w teście).
+
+## Gałęzie
+
+| gałąź | zawiera |
+|---|---|
+| `claude/antivirus` | sam antywirus |
+| `claude/malware-simulator` | sam symulator |
+| `claude/keen-galileo-gkrnhj` | wszystko razem, z testami jednego na drugim |
+
+Antywirusa i próbki trzyma się osobno, żeby dało się sklonować sam produkt bez
+ściągania czegokolwiek, co wygląda jak wirus.
+
+```
+antywirus/
+├── antivirus/
+│   ├── aegis/
+│   │   ├── engine/        łączenie głosów warstw w jeden wynik
+│   │   ├── core/          skaner, sygnatury, heurystyki, kwarantanna
+│   │   ├── intel/         pobieranie bazy wirusów
+│   │   ├── realtime/      ochrona, zachowanie, ustalanie sprawcy, reakcja
+│   │   ├── gui/           okno i jego logika (testowalna bez ekranu)
+│   │   └── cli.py         wiersz poleceń
+│   ├── tests/
+│   └── run_gui.py
+├── malware-sim/simulator/  piaskownica, atrapy, scenariusze
+└── docs/                   architektura, zasady bezpieczeństwa, interfejsy modułów
+```
 
 ## Testy
 
@@ -197,20 +209,29 @@ cd antivirus && python3 -m pytest
 cd malware-sim && python3 -m pytest
 ```
 
-Żaden test nie sięga do sieci ani do prawdziwego `~/.aegis`.
+Testy nie sięgają do internetu ani do prawdziwego `~/.aegis`. Część z nich
+uruchamia prawdziwe programy, które szyfrują przygotowane pliki, i sprawdza, czy
+zostały zatrzymane — oraz czy zwykła praca (kopiowanie zdjęć, `git clone`,
+pakowanie) nie została.
 
 ## Czego to nie jest
 
-Uczciwie: **to nie zastępuje prawdziwego antywirusa.** Nie ma sterownika
-jądra ani minifiltra systemu plików, więc nie zablokuje pliku *przed* jego
-otwarciem — reaguje po zdarzeniu. Nie ma emulatora ani sandboxa do
-rozpakowywania spakowanych próbek. Baza sygnatur to ułamek tego, co ma ClamAV
-czy produkty komercyjne. Wykrywanie behawioralne działa na próbkowaniu
-procesów, a nie na przechwytywaniu wywołań systemowych, więc szybkie malware
-może zdążyć zrobić swoje.
+**To nie zastępuje prawdziwego antywirusa.**
 
-Kod jest napisany tak, żeby **było widać mechanizm** — i żeby dało się na nim
-nauczyć, jak detekcja działa w środku.
+* **Reaguje po fakcie.** Nie ma sterownika w jądrze, więc nie zablokuje pliku
+  przed otwarciem. Zanim atak zostanie rozpoznany i zatrzymany, część plików
+  przepada: w naszych próbach zwykle 15–40, a w najgorszej około 120, gdy obok
+  pracowało sześć innych programów i trwało duże pobieranie. Kopii zapasowej nic
+  nie zastąpi.
+* **Pilnuje, dopóki działa.** Wstrzymany program, którego nikt nie dogląda, może
+  zostać obudzony, choćby przez zamknięcie terminala. Decyzję lepiej podjąć od
+  razu.
+* **Sprawcę ustala tylko na Linuksie**, i tylko wśród programów tego samego
+  użytkownika (uruchomiony jako root — wszystkich). Gdzie indziej szkody zgłosi,
+  ale może nie umieć wskazać winnego.
+* **Baza sygnatur to ułamek** tego, co mają ClamAV i produkty komercyjne.
+* Nie rozpakowuje programów, nie emuluje kodu i nie broni się przed kimś, kto ma
+  prawa administratora.
 
 ## Licencja
 

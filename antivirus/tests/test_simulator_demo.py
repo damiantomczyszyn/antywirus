@@ -5,6 +5,7 @@ Skipped on the branch that holds only the antivirus.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -13,6 +14,12 @@ from pathlib import Path
 
 import pytest
 
+from aegis.core.heuristics import HEURISTIC_RULES
+from aegis.core.scanner import Scanner
+from aegis.core.signatures import SignatureDB
+from aegis.intel.baseline import ensure_baseline
+from aegis.models import ActionKind, Severity
+from aegis.realtime.behavior import BEHAVIOR_RULES
 from aegis.realtime.procmon import ProcessMonitor
 from test_realtime_attacks import Stack, contents
 
@@ -101,3 +108,72 @@ def test_beaconing_is_recognised(lab, config, bus):
         monitor.stop()
     alerts = [event for event in bus.history() if event.payload.get("rule") == "beacon_pattern"]
     assert alerts, "regularne połączenia nie zostały zauważone"
+
+
+# --------------------------------------------------------------------------
+# What the simulator says about this antivirus
+# --------------------------------------------------------------------------
+def promises() -> dict[str, set[str]]:
+    said = subprocess.run(
+        [sys.executable, "-c",
+         "import json; from simulator.payloads import PAYLOAD_IDS, spec_for\n"
+         "print(json.dumps({i: spec_for(i).targets for i in PAYLOAD_IDS}))"],
+        cwd=SIMULATOR, capture_output=True, text=True, check=True, timeout=30,
+    ).stdout
+    return {payload: set(rules) for payload, rules in json.loads(said).items()}
+
+
+BEHAVIOR = {rule["id"] for rule in BEHAVIOR_RULES}
+STATIC = {rule["id"] for rule in HEURISTIC_RULES} | {"hash_match", "pattern_match"}
+FOLDERS = {
+    "eicar_dropper": "podrzuty", "fake_ransomware": "dokumenty", "fake_beacon": "siec",
+    "fake_persistence": "fake-autostart", "fake_exfil": "staging", "fake_dropper": "rozsiew",
+    "heuristic_samples": "heurystyki", "benign_control": "czyste",
+}
+
+
+def test_what_is_announced_is_found_on_the_disk(config, bus, tmp_path, monkeypatch):
+    """The simulator used to announce rules that Aegis never had."""
+    promised = promises()
+    assert promised.keys() == FOLDERS.keys()
+    assert set().union(*promised.values()) <= BEHAVIOR | STATIC, "nie ma takich reguł"
+
+    monkeypatch.setenv("AEGIS_SIM_SANDBOX_ROOT", str(tmp_path / "lab"))
+    folder = tmp_path / "lab" / "sbx"
+    simulate("run", folder, "full-demo", "--confirm", "--count", "6", "--rate", "0", "--port", "18474")
+    db = SignatureDB(None)
+    ensure_baseline(db)
+    scanner = Scanner(db, config, bus)
+    for payload, name in FOLDERS.items():
+        verdicts = scanner.scan_paths([folder / name]).verdicts
+        assert verdicts, f"{payload} niczego nie zostawił w {name}"
+        fired = {d.rule for v in verdicts if v.is_threat for d in v.detections}
+        assert promised[payload] & STATIC <= fired, payload
+        if payload == "benign_control":
+            assert fired == set(), "grupa kontrolna ma być czysta"
+        if payload == "heuristic_samples":
+            harmless = {Path(v.path).name for v in verdicts if not v.is_threat}
+            assert harmless == {"entropia.bin", "kopie_w_tle.txt"}
+    db.close()
+
+
+@pytest.mark.parametrize("scenario, payload", [
+    ("persistence", "fake_persistence"), ("propagation", "fake_dropper"),
+    ("ransomware", "fake_ransomware"),
+])
+def test_what_is_announced_is_noticed_as_it_happens(lab, config, scenario, payload):
+    """With nobody stopping it, or the ransom notes would never get written."""
+    config.behavior_action = ActionKind.REPORT
+    simulate("run", lab.folder, scenario, "--confirm", "--rate", "40")
+    expected = promises()[payload] & BEHAVIOR
+    assert expected
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        found = {
+            d.rule for v in lab.behavior.verdicts(min_severity=Severity.CLEAN) for d in v.detections
+        }
+        if expected <= found:
+            break
+        time.sleep(0.1)
+    assert expected <= found
+    assert lab.ever_suspended == []

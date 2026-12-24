@@ -32,6 +32,7 @@ from ..models import (
 )
 
 __all__ = [
+    "count_pl",
     "LAYER_CAPS",
     "CORROBORATION_BONUS",
     "SECONDARY_WEIGHT",
@@ -60,6 +61,17 @@ SEVERITY_LABELS_PL: dict[Severity, str] = {
 }
 
 #: Highest score a single layer may contribute on its own.
+def count_pl(number: int, one: str, few: str, many: str) -> str:
+    """*number* with the right one of three Polish forms: 1 plik, 3 pliki, 12 plików."""
+    if number == 1:
+        form = one
+    elif number % 10 in (2, 3, 4) and number % 100 not in (12, 13, 14):
+        form = few
+    else:
+        form = many
+    return f"{number} {form}"
+
+
 LAYER_CAPS: dict[DetectionLayer, float] = {
     DetectionLayer.SIGNATURE: 100.0,
     DetectionLayer.INTEL: 80.0,

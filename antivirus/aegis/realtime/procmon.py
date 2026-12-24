@@ -151,6 +151,7 @@ class ProcessMonitor:
         self._table = "/proc/net/tcp" if os.path.isfile("/proc/net/tcp") else ""
         self._lookups = OWNERS_IN_A_ROW
         self._lookups_at = time.monotonic()
+        self._listening: dict[int, float] = {}     # port -> when last seen
         self._primed = False
         self._polls = 0
         self._events = 0
@@ -503,15 +504,20 @@ class ProcessMonitor:
             return self._outgoing(self._connections_psutil(snapshot), {})
         return {}
 
-    @staticmethod
     def _outgoing(
-        rows: list[_Row], owners: dict[str, int]
+        self, rows: list[_Row], owners: dict[str, int]
     ) -> dict[Connection, tuple[int | None, float]]:
-        listening = {row.local for row in rows if not row.port}
+        # What a server that has just been stopped leaves behind stays in the table
+        # for a minute, and must not turn from calls received into calls made.
+        now = time.monotonic()
+        self._listening = {
+            port: seen for port, seen in self._listening.items()
+            if now - seen < 2 * _TIME_WAIT_SEC
+        } | {row.local: now for row in rows if not row.port}
         out: dict[Connection, tuple[int | None, float]] = {}
         for row in rows:
             # Talking through a port we listen on means somebody called us.
-            if not row.port or not row.host or row.local in listening:
+            if not row.port or not row.host or row.local in self._listening:
                 continue
             key = (_plain_host(row.host), row.port, row.local)
             pid = row.pid if row.pid is not None else owners.get(row.inode)

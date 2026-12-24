@@ -133,7 +133,7 @@ class Trial:
             self._behavior.adopt(culprit)
         return [
             *self._responder.confirm(latest.pid),
-            *self._let_go(others, f"za niszczeniem plików stał {latest.name or latest.pid}"),
+            *self._let_go(others, f"za niszczeniem plików stał {latest.label}"),
         ]
 
     def close(self, now: float) -> list[ActionResult]:

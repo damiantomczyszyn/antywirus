@@ -118,6 +118,11 @@ class SuspendedProcess:
     woken: int = 0                   # how many times somebody else has woken it lately
     woken_at: float = 0.0
 
+    @property
+    def label(self) -> str:
+        """What to call it: a script by its own name, and not "python3"."""
+        return os.path.basename(self.program or "") or self.name or f"PID {self.pid}"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -463,7 +468,7 @@ class Responder:
         return self._bump(
             ActionResult(
                 kind=ActionKind.SUSPEND_PROCESS, target=target, ok=True,
-                detail=f"wstrzymano {record.name or 'proces'} (procesów: {len(tree)}) - "
+                detail=f"wstrzymano {record.label} (procesów: {len(tree)}) - "
                 + (
                     "wskazują na niego poszlaki, więc sprawdzam, czy to naprawdę on"
                     if record.presumed else "czeka na decyzję: zakończyć albo wznowić"
@@ -547,7 +552,7 @@ class Responder:
             record.since = time.time()
             if now - record.woken_at > _WOKEN_FORGET_SEC:
                 record.woken = 0
-                mention.append(record.name or str(pid))
+                mention.append(record.label)
             record.woken += 1
             record.woken_at = now
         self._save_suspended()
@@ -568,7 +573,7 @@ class Responder:
                 results += self.confirm(record.pid, ask=True)
                 continue
             self._say(
-                f"Ktoś uporczywie wznawia program {record.name or record.pid}, więc nie da się "
+                f"Ktoś uporczywie wznawia program {record.label}, więc nie da się "
                 "go utrzymać wstrzymanego. Kończę go.",
                 level="error",
             )
@@ -600,7 +605,7 @@ class Responder:
         result = self._bump(
             ActionResult(
                 kind=ActionKind.SUSPEND_PROCESS, target=f"pid:{pid}", ok=True,
-                detail=f"to {record.name or 'ten proces'}: odkąd stoi, pliki są bezpieczne - "
+                detail=f"to {record.label}: odkąd stoi, pliki są bezpieczne - "
                 "czeka na decyzję: zakończyć albo wznowić",
             )
         )
@@ -637,7 +642,7 @@ class Responder:
         result = self._bump(
             ActionResult(
                 kind=ActionKind.RESUME_PROCESS, target=target, ok=ok,
-                detail=f"wznowiono {record.name or 'proces'}: {why}",
+                detail=f"wznowiono {record.label}: {why}",
             )
         )
         self._publish(result, record.threat_name, pid=pid)

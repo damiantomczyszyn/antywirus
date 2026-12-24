@@ -1560,7 +1560,7 @@ class AegisController:
             {
                 "pid": record.pid,
                 "created": record.created,
-                "name": os.path.basename(record.program or "") or record.name or f"PID {record.pid}",
+                "name": record.label,
                 "process": record.name,
                 "program": record.program or "",
                 "cmdline": record.cmdline,

@@ -11,6 +11,7 @@ import socket
 import time
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -532,3 +533,30 @@ def test_ordinary_bulk_work_raises_no_alarm(config, bus):
         )
     assert {d.rule for d in engine.verdict_for(77).detections} == {"mass_file_modify"}
     assert not bus.history(types={EventType.BEHAVIOR_ALERT})
+
+
+@pytest.mark.skipif(not os.path.isfile("/proc/net/tcp"), reason="wymaga /proc/net/tcp")
+def test_stopping_a_server_does_not_turn_its_callers_into_calls(config, bus):
+    """What it leaves behind is listed for another minute.  ESP32 boards reporting in
+    every few seconds would have looked like a signal to a command server."""
+    monitor = ProcessMonitor(config, bus, RecordingEngine())
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    callers = []
+    try:
+        monitor.poll_once()
+        for _ in range(4):
+            caller = socket.create_connection(("127.0.0.1", port), timeout=5)
+            callers.append((caller, caller.getsockname()[1]))
+            accepted, _address = server.accept()
+            accepted.close()                 # whoever hangs up first is left with it
+            caller.recv(1)
+            caller.close()
+        monitor.poll_connections()
+    finally:
+        server.close()
+    left = Path("/proc/net/tcp").read_text().count(f":{port:04X} ")
+    assert left >= 4, "test miał zostawić zamknięte połączenia"
+    events = monitor.poll_connections() + monitor.poll_once()
+    ours = {local for _socket, local in callers}
+    assert not [event for event in events if event.remote_port in ours]

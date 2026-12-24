@@ -849,3 +849,31 @@ def test_guilt_is_not_inherited_with_the_number(config):
                       process="libreoffice", extra={"create_time": 1_101.0})
     )
     assert rules_fired(engine, 74) == set()
+
+
+@pytest.mark.parametrize(
+    "host, suspicious",
+    [
+        ("198.51.100.7", True), ("127.0.0.1", True), ("c2.example", True),
+        # Home Assistant polling an ESP32, a printer, a thermostat.
+        ("192.168.1.23", False), ("10.0.0.5", False), ("fe80::1", False), ("esp32.local", False),
+    ],
+)
+def test_devices_at_home_are_not_command_servers(config, host, suspicious):
+    engine = BehaviorEngine(config)
+    for i in range(8):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.NET_CONNECT, timestamp=1e6 + i * 10, pid=75,
+                          process="hass", remote_host=host, remote_port=6053)
+        )
+    assert (BEACON in rules_fired(engine, 75)) is suspicious
+
+
+def test_counts_are_in_proper_polish():
+    from aegis.engine.verdict import count_pl
+
+    forms = ("plik", "pliki", "plików")
+    assert [count_pl(n, *forms) for n in (0, 1, 2, 4, 5, 12, 14, 21, 22, 112, 124)] == [
+        "0 plików", "1 plik", "2 pliki", "4 pliki", "5 plików", "12 plików", "14 plików",
+        "21 plików", "22 pliki", "112 plików", "124 pliki",
+    ]

@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..config import Config
-from ..engine.verdict import apply_to_process_verdict
+from ..engine.verdict import apply_to_process_verdict, count_pl
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_BEHAVIOR_STRONG,
@@ -622,6 +622,26 @@ def _looks_like_ip(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+_HOME_NETWORKS = tuple(
+    ipaddress.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10",
+    )
+)
+
+
+def _in_home_network(host: str) -> bool:
+    """A device of one's own: a printer, a thermostat, the router.
+
+    Asking those how they are at regular intervals is what home automation does all
+    day, and hardly where anybody would put a command server.
+    """
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host.endswith((".local", ".lan", ".home.arpa"))
+    return any(address in network for network in _HOME_NETWORKS)
 
 
 def _size_is_stable(old: int, new: int) -> bool:
@@ -1202,8 +1222,10 @@ class BehaviorEngine:
                 now,
                 confidence=min(1.0, 0.6 + 0.12 * hits),
                 detail=(
-                    f"{hits} dokumentów zamienionych w szum (entropia powyżej "
-                    f"{self._config.behavior_entropy_threshold:.1f}/8.0)"
+                    count_pl(
+                        hits, "dokument zamieniony", "dokumenty zamienione", "dokumentów zamienionych"
+                    )
+                    + f" w szum (entropia powyżej {self._config.behavior_entropy_threshold:.1f}/8.0)"
                 ),
                 path=next(reversed(state.sealed or state.noise)),
             )
@@ -1219,8 +1241,8 @@ class BehaviorEngine:
                 # New names on files that are otherwise fine are odd at most.
                 confidence=0.9 if hits else 0.5,
                 detail=(
-                    f"{rename_count} dokumentów dostało nieznane rozszerzenie "
-                    f"{rename_ext} ({rename_share * 100:.0f}% takich zmian)"
+                    count_pl(rename_count, "dokument dostał", "dokumenty dostały", "dokumentów dostało")
+                    + f" nieznane rozszerzenie {rename_ext} ({rename_share * 100:.0f}% takich zmian)"
                 ),
                 path=event.path,
             )
@@ -1286,11 +1308,16 @@ class BehaviorEngine:
                 now,
                 confidence=self._scaled_confidence(state, RULE_MASS_FILE_MODIFY),
                 detail=(
-                    f"{len(state.writes)} zapisów/zmian nazw w ciągu "
-                    f"{self._config.behavior_window_sec:.0f} s (próg {threshold})"
+                    count_pl(
+                        len(state.writes), "zapis/zmiana nazwy", "zapisy/zmiany nazw",
+                        "zapisów/zmian nazw",
+                    )
+                    + f" w ciągu {self._config.behavior_window_sec:.0f} s (próg {threshold})"
                     if len(state.writes) > threshold
-                    else f"{hits} zaszyfrowanych plików w ciągu ostatnich "
-                    f"{EVIDENCE_TTL / 60:.0f} min"
+                    else count_pl(
+                        hits, "zaszyfrowany plik", "zaszyfrowane pliki", "zaszyfrowanych plików"
+                    )
+                    + f" w ciągu ostatnich {EVIDENCE_TTL / 60:.0f} min"
                 ),
                 path=event.path,
             )
@@ -1304,8 +1331,8 @@ class BehaviorEngine:
                 now,
                 confidence=self._scaled_confidence(state, RULE_MASS_DELETE),
                 detail=(
-                    f"{len(state.deletes)} usunięć w ciągu "
-                    f"{self._config.behavior_window_sec:.0f} s (próg {threshold})"
+                    count_pl(len(state.deletes), "usunięcie", "usunięcia", "usunięć")
+                    + f" w ciągu {self._config.behavior_window_sec:.0f} s (próg {threshold})"
                 ),
                 path=event.path,
             )
@@ -1514,6 +1541,8 @@ class BehaviorEngine:
         self, state: _ActorState, event: BehaviorEvent, now: float
     ) -> Detection | None:
         host = (event.remote_host or "").strip().lower()
+        if _in_home_network(host):
+            return None  # Home Assistant asking the thermostat how it is, again
         samples = state.connects.get(host)
         if not samples or len(samples) < BEACON_MIN_SAMPLES:
             return None
@@ -1534,7 +1563,8 @@ class BehaviorEngine:
             now,
             confidence=0.45,          # chat, mail and sync clients do the same
             detail=(
-                f"{len(stamps)} połączeń do {host} co ~{mean:.1f} s "
+                count_pl(len(stamps), "połączenie", "połączenia", "połączeń")
+                + f" do {host} co ~{mean:.1f} s "
                 f"(odchylenie {stdev:.2f} s, zmienność {cv * 100:.0f}%)"
             ),
             path=event.path,
