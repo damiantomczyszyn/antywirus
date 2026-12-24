@@ -960,9 +960,13 @@ class AegisApp:
         frame.pack(fill="both", expand=True)
         buttons = ttk.Frame(frame)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        # Not among the details, where it could be scrolled out of sight.
+        ttk.Label(
+            frame, text=self.controller.advise_suspended(row), wraplength=740, justify="left",
+        ).pack(side="bottom", fill="x", pady=(10, 0))
         box = self._text_box(frame, wrap="word", height=12)
         box.pack(fill="both", expand=True)
-        box.insert("1.0", self.controller.explain_suspended(row))
+        box.insert("1.0", self.controller.explain_suspended(row, advice=False))
         box.configure(state="disabled")
 
         def decide(action: Callable[[int], Any], label: str) -> None:
@@ -1636,7 +1640,8 @@ class AegisApp:
                 "Wstrzymane programy",
                 f"Na Twoją decyzję czeka: {names}.\n\n"
                 "Tak — zakończ teraz\n"
-                "Nie — zostaw wstrzymane; zapytam przy następnym uruchomieniu\n"
+                "Nie — zostaw wstrzymane; zapytam przy następnym uruchomieniu, ale do tego "
+                "czasu nikt nie dopilnuje, żeby się nie obudziły\n"
                 "Anuluj — wróć do okna",
             )
             if answer is None:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -486,6 +488,161 @@ def test_suspended_processes_survive_a_restart_of_the_product(config, bus, spawn
     assert [w.pid for w in later.suspended()] == [proc.pid]
     assert later.resume_process(proc.pid).ok
     assert Responder(config, bus, FakeQuarantine(config)).suspended() == []
+
+
+def settled(pid: int, wanted: str, timeout: float = 3.0) -> bool:
+    """Has the process reached one of the *wanted* states?"""
+    deadline = time.monotonic() + timeout
+    while state(pid) not in wanted and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return state(pid) in wanted
+
+
+@needs_proc
+def test_closing_the_terminal_does_not_let_a_suspended_program_go(config, bus):
+    """The kernel tells stopped jobs to go on when their terminal goes away.
+
+    130 documents were still there when a real test closed the terminal of a program
+    "that stands still and will do nothing more", and then none.
+    """
+    job = "import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); time.sleep(60)"
+    terminal = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys, time\n"
+         # As a shell does it: every job in a process group of its own.
+         f"job = subprocess.Popen([sys.executable, '-c', {job!r}], preexec_fn=__import__('os').setpgrp)\n"
+         "print(job.pid, flush=True); time.sleep(60)"],
+        stdout=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    pid = int(terminal.stdout.readline())
+    try:
+        time.sleep(0.3)                      # until it ignores the hang-up
+        responder = Responder(config, bus, FakeQuarantine(config))
+        assert responder.handle_process_threat(process_threat(pid))[0].ok
+        assert settled(pid, "T")
+        terminal.kill()
+        terminal.wait(5)
+        assert settled(pid, "SR"), "jądro miało go obudzić"
+
+        assert [w.pid for w in responder.suspended()] == [pid]
+        assert settled(pid, "T"), "miał zostać zatrzymany ponownie"
+        assert any("terminala" in event.message for event in bus.history())
+        # Said once, and not at every look.
+        said = len(bus.history())
+        assert responder.suspended() and len(bus.history()) == said
+    finally:
+        terminal.stdout.close()
+        os.kill(pid, signal.SIGKILL)
+
+
+@needs_proc
+def test_a_program_that_keeps_being_woken_up_is_ended(config, bus, spawn):
+    """Suspending does not hold it, and there is no time to wait for the user."""
+    proc = spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(proc.pid))
+    results: list[ActionResult] = []
+    for _ in range(4):
+        assert settled(proc.pid, "T")
+        os.kill(proc.pid, signal.SIGCONT)
+        results += responder.enforce()
+    assert results == [] and settled(proc.pid, "T"), "kilka razy to jeszcze nie upór"
+    os.kill(proc.pid, signal.SIGCONT)
+    results = responder.enforce()
+    assert [(r.kind, r.ok) for r in results] == [(ActionKind.KILL_PROCESS, True)]
+    assert responder.suspended() == []
+
+
+@needs_proc
+def test_nobody_is_ended_on_mere_suspicion(config, bus, spawn):
+    """Not even when woken up over and over; then the user is asked right away."""
+    proc = spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    verdict = process_threat(proc.pid)
+    verdict.circumstantial = True
+    responder.handle_process_threat(verdict)
+    assert responder.suspended()[0].presumed
+    for _ in range(5):
+        assert settled(proc.pid, "T")
+        os.kill(proc.pid, signal.SIGCONT)
+        responder.enforce()
+    assert settled(proc.pid, "T") and alive(proc.pid)
+    assert not responder.suspended()[0].presumed, "pytanie do użytkownika"
+
+
+@needs_proc
+def test_being_woken_up_does_not_look_like_innocence(config, bus, spawn):
+    """Files lost while a suspect was up and running again are no alibi for it."""
+    proc = spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(proc.pid))
+    first = responder.suspended()[0].since
+    assert settled(proc.pid, "T")
+    os.kill(proc.pid, signal.SIGCONT)
+    lost_at = time.time()
+    assert first <= lost_at <= responder.suspended()[0].since
+
+
+KEEPER = """
+import sys
+from aegis.config import Config
+from aegis.realtime.responder import Responder
+keeper = Responder(Config(data_dir=sys.argv[1]), None, None)
+print("ready", flush=True)
+while True:
+    keeper.suspended()
+"""
+
+
+@needs_proc
+def test_another_aegis_may_let_it_go(config, bus, spawn):
+    """The window resumes what the terminal is holding.  Whoever is slower to hear of
+    it must not stop the program again, least of all with nobody left who knows."""
+    window = Responder(config, bus, FakeQuarantine(config))
+    keeper = subprocess.Popen(
+        [sys.executable, "-c", KEEPER, str(config.data_dir)], stdout=subprocess.PIPE,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    )
+    try:
+        assert keeper.stdout.readline() == b"ready\n"
+        for _ in range(40):
+            proc = spawn()
+            assert window.handle_process_threat(process_threat(proc.pid))[0].ok
+            assert settled(proc.pid, "T")
+            time.sleep(0.005)                # for the other one to take notice
+            assert window.release(proc.pid, "test").ok
+            time.sleep(0.01)
+            assert state(proc.pid) != "T", "wstrzymany na zawsze i nikt o tym nie wie"
+        # The other one really is looking.
+        proc = spawn()
+        window.handle_process_threat(process_threat(proc.pid))
+        assert settled(proc.pid, "T")
+        time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGCONT)
+        assert settled(proc.pid, "T")
+    finally:
+        keeper.kill()
+        keeper.wait(5)
+        keeper.stdout.close()
+
+
+@needs_proc
+def test_a_stop_that_is_still_on_its_way_is_not_a_wake_up(monkeypatch, tmp_path):
+    """A program waiting for a slow disk stops only once it has got its data."""
+    import builtins
+
+    real = open
+    status = {"State": "D (disk sleep)", "SigPnd": "0", "ShdPnd": f"{1 << (signal.SIGSTOP - 1):016x}"}
+    fake = tmp_path / "status"
+
+    def opened(path, *args, **kwargs):
+        return real(fake if path == "/proc/4242/status" else path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", opened)
+    fake.write_text("".join(f"{k}:\t{v}\n" for k, v in status.items()))
+    assert Responder._is_stopped(4242)                               # noqa: SLF001
+    fake.write_text("".join(f"{k}:\t{v}\n" for k, v in {**status, "ShdPnd": "0"}.items()))
+    assert not Responder._is_stopped(4242)                           # noqa: SLF001
 
 
 @needs_proc

@@ -854,9 +854,10 @@ def _parse_clamav_cvd(
 ) -> list[Indicator]:
     """ClamAV CVD: 512-byte ASCII header, then a gzipped tar.
 
-    We only read the hash databases (``.hdb``/``.hsb``/``.mdb``/``.msb``) whose
-    lines are ``hash:size:name``; the regex/logical signature sections use
-    ClamAV's own bytecode format and are out of scope.
+    We only read the databases of whole-file hashes (``.hdb``/``.hsb``), whose lines
+    are ``hash:size:name``.  ``.mdb``/``.msb`` look alike but hold hashes of single
+    *sections* of a program, which would never match a file, and the rest uses
+    ClamAV's own signature language.
     """
     if raw[:10] != b"ClamAV-VDB":
         # Accept a bare gzipped tar too, so the parser is testable in isolation.
@@ -869,7 +870,7 @@ def _parse_clamav_cvd(
             for member in tar:
                 if not member.isfile():
                     continue
-                if not member.name.lower().endswith((".hdb", ".hsb", ".mdb", ".msb")):
+                if not member.name.lower().endswith((".hdb", ".hsb")):
                     continue
                 handle = tar.extractfile(member)
                 if handle is None:

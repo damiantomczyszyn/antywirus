@@ -434,6 +434,9 @@ def test_parse_clamav_cvd() -> None:
                 b"garbage-line\n"
             ),
             "daily.hdb": b"c" * 32 + b":512:Win.Ransomware.Lockbit-7\n",
+            # Hashes of sections of a program; the size comes first there.
+            "daily.mdb": b"2048:" + b"d" * 32 + b":Win.Trojan.Sekcja-1\n",
+            "daily.msb": b"2048:" + b"e" * 64 + b":Win.Trojan.Sekcja-2:73\n",
             "daily.ndb": b"ignored:this:section\n",
             "daily.info": b"metadata\n",
         }

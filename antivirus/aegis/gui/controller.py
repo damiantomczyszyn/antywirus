@@ -1576,7 +1576,20 @@ class AegisController:
             for record in records
         ]
 
-    def explain_suspended(self, row: dict[str, Any]) -> str:
+    @staticmethod
+    def advise_suspended(row: dict[str, Any]) -> str:
+        """What there is to decide about a stopped program."""
+        if row["on_trial"]:
+            return (
+                "Wskazują na niego poszlaki. Jeśli pliki będą niszczone dalej, choć ten program "
+                "stoi, zostanie wznowiony sam."
+            )
+        return (
+            "Program stoi i nic już nie zrobi. Jeśli go znasz i to Ty zleciłeś tę pracę, "
+            "wznów go. W przeciwnym razie zakończ go."
+        )
+
+    def explain_suspended(self, row: dict[str, Any], *, advice: bool = True) -> str:
         """Why a program was stopped, in words meant for the person deciding."""
         lines = [
             f"Program: {row['program'] or row['process'] or '?'}",
@@ -1595,17 +1608,9 @@ class AegisController:
             if len(lost) > 8:
                 lines.append(f"  • ...i jeszcze {len(lost) - 8} (pełna lista trafi do Dziennika)")
             lines.append("")
-        if row["on_trial"]:
-            lines.append(
-                "Wskazują na niego poszlaki. Jeśli pliki będą niszczone dalej, choć ten program "
-                "stoi, zostanie wznowiony sam."
-            )
-        else:
-            lines.append(
-                "Program stoi i nic już nie zrobi. Jeśli go znasz i to Ty zleciłeś tę pracę, "
-                "wznów go. W przeciwnym razie zakończ go."
-            )
-        return "\n".join(lines)
+        if advice:
+            lines.append(self.advise_suspended(row))
+        return "\n".join(lines).rstrip()
 
     def lost_files(self, pid: int) -> list[str]:
         """Documents this program has destroyed."""

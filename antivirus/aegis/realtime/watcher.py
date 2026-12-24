@@ -505,7 +505,9 @@ class RealtimeMonitor:
             except Exception as exc:  # noqa: BLE001 - the thread must survive anything
                 self._count("errors")
                 self._log(f"Błąd pętli ochrony: {exc}", level="error")
-            if self._rush.wait(interval):
+            held = self._responder is not None and self._responder.holding
+            # Somebody may wake up whoever is suspended, and every moment counts then.
+            if self._rush.wait(min(interval, 0.1) if held else interval):
                 self._rush.clear()
                 stop.wait(0.05)                      # let a few more arrive, not hundreds
 
@@ -990,6 +992,7 @@ class RealtimeMonitor:
         """Hand escalated behavioural verdicts to the responder, once each."""
         if self._behavior is None or self._responder is None:
             return
+        self._note_results(self._responder.enforce())
         now = time.time()
         if self._trial is not None:
             self._note_results(self._trial.review(now))

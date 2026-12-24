@@ -181,6 +181,68 @@ def test_ransomware_is_stopped_and_named(stack, tmp_path, body):
     assert not script.exists()
 
 
+def test_the_attack_does_not_go_on_when_its_terminal_is_closed(stack, tmp_path):
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(
+        "import signal; signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        + SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"])
+    )
+    stack.monitor.start([str(stack.folder)])
+    terminal = subprocess.Popen(
+        [sys.executable, "-c",
+         "import os, subprocess, sys, time\n"
+         "subprocess.Popen([sys.executable, *sys.argv[1:]], preexec_fn=os.setpgrp)\n"
+         "time.sleep(60)", str(script), str(stack.folder)],
+        start_new_session=True,
+    )
+    stack.started.append(terminal)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        waiting = stack.responder.suspended()
+        if waiting and not waiting[0].presumed:
+            break
+        time.sleep(0.02)
+    assert [record.program for record in waiting] == [str(script)]
+    try:
+        survived = len(contents(stack.folder).keys() & before.keys())
+        terminal.kill()
+        terminal.wait(5)
+        time.sleep(1.5)
+        assert [record.pid for record in stack.responder.suspended()] == [waiting[0].pid]
+        now = len(contents(stack.folder).keys() & before.keys())
+        assert now >= survived - 25, f"po zamknięciu terminala przepadło {survived - now} plików"
+    finally:
+        stack.responder.end_suspended(waiting[0].pid)
+
+
+#: Starts the attack and wakes it up 500 times a second, should anybody suspend it.
+HELPER = """
+import os, signal, subprocess, sys, time
+job = subprocess.Popen([sys.executable, *sys.argv[1:]])
+while job.poll() is None:
+    os.kill(job.pid, signal.SIGCONT)
+    time.sleep(0.002)
+"""
+
+
+def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path):
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    helper = subprocess.Popen([sys.executable, "-c", HELPER, str(script), str(stack.folder)])
+    stack.started.append(helper)
+    helper.wait(20)                          # until the attack is over, one way or the other
+    survived = len(contents(stack.folder).keys() & before.keys())
+    assert survived >= len(before) // 4, f"ocalało tylko {survived} z {len(before)}"
+    ended = [
+        event for event in stack.bus.history(types={EventType.ACTION_TAKEN})
+        if event.payload["action"] == ActionKind.KILL_PROCESS.value and event.payload["ok"]
+    ]
+    assert len(ended) == 1 and not script.exists()
+
+
 DOWNLOAD = """
 import os, sys, time
 with open(sys.argv[1] + '/film.mkv.part', 'wb') as f:

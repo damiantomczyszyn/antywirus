@@ -90,6 +90,14 @@ _PROTECTED_NAMES: frozenset[str] = frozenset(
 #: precision.
 _SAME_START = 1.5
 
+_HAVE_PROC = os.path.isfile("/proc/self/status")
+#: Where only the state can be seen, and not that a stop is on its way.
+_STOP_SHOWS_AFTER = 0.0 if _HAVE_PROC else 2.0
+#: Woken up this many times, each within a minute of the one before, a program
+#: cannot be held by suspending it.
+_WOKEN_TOO_OFTEN = 5
+_WOKEN_FORGET_SEC = 60.0
+
 
 @dataclass(slots=True)
 class SuspendedProcess:
@@ -107,6 +115,8 @@ class SuspendedProcess:
     since: float = field(default_factory=time.time)
     tree: list[int] = field(default_factory=list)
     presumed: bool = False           # suspended to find out whether it is the culprit
+    woken: int = 0                   # how many times somebody else has woken it lately
+    woken_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -479,21 +489,91 @@ class Responder:
         return frozen
 
     def suspended(self) -> list[SuspendedProcess]:
-        """Processes waiting for a decision; ones that are gone drop out."""
-        now = time.time()
+        """Processes waiting for a decision.
+
+        Ones that are gone drop out, and ones that were woken up are stopped again.
+        """
         with self._lock:
             self._read_decisions()
             gone = [
                 pid for pid, record in self._suspended.items()
                 if not self._process_exists(pid) or not self._is_same(pid, record.created)
-                # Woken up by somebody else.  A stop may take a moment to show.
-                or (now - record.since > 2.0 and not self._is_stopped(pid))
             ]
             for pid in gone:
                 del self._suspended[pid]
             if gone:
                 self._save_suspended()
-            return sorted(self._suspended.values(), key=lambda r: r.since)
+            woken = self._stop_again()
+            waiting = sorted(self._suspended.values(), key=lambda r: r.since)
+        for name in woken:
+            self._say(
+                f"Ktoś wznowił wstrzymany program {name} - dzieje się tak na przykład po "
+                "zamknięciu terminala, w którym działał. Zatrzymano go ponownie. Jeśli mu "
+                "ufasz, wznów go w Aegis.",
+                level="warning",
+            )
+        return waiting
+
+    @property
+    def holding(self) -> bool:
+        """Is anybody suspended?  A cheap question, for whoever asks often."""
+        return bool(self._suspended)
+
+    def _stop_again(self) -> list[str]:
+        """Stop programs that were woken up by somebody else; returns whom to mention.
+
+        It takes no ill will: when the terminal a program was started from is closed,
+        the system itself tells its stopped jobs to go on.  A program prepared for
+        being stopped could have a helper do the same.
+        """
+        def awake(record: SuspendedProcess) -> bool:
+            return any(not self._is_stopped(pid) for pid in record.tree or [record.pid])
+
+        now = time.time()
+        found = [
+            pid for pid, record in self._suspended.items()
+            if now - record.since > _STOP_SHOWS_AFTER and awake(record)
+        ]
+        if not found:
+            return []
+        self._read_decisions()               # another Aegis may have been told to let it go
+        mention = []
+        for pid in found:
+            record = self._suspended.get(pid)
+            if record is None:
+                continue
+            record.tree = self._freeze(pid) or record.tree
+            # What it did in the meantime is no proof of anybody else's guilt.
+            record.since = time.time()
+            if now - record.woken_at > _WOKEN_FORGET_SEC:
+                record.woken = 0
+                mention.append(record.name or str(pid))
+            record.woken += 1
+            record.woken_at = now
+        self._save_suspended()
+        return mention
+
+    def enforce(self) -> list[ActionResult]:
+        """Deal with programs that do not stay suspended because somebody keeps waking them.
+
+        With a proven culprit there is no point in waiting for the user, who would
+        have no documents left by then.  Anybody else is up to the user, right now.
+        """
+        results: list[ActionResult] = []
+        for record in self.suspended():
+            if record.woken < _WOKEN_TOO_OFTEN:
+                continue
+            record.woken = 0
+            if record.presumed:
+                results += self.confirm(record.pid, ask=True)
+                continue
+            self._say(
+                f"Ktoś uporczywie wznawia program {record.name or record.pid}, więc nie da się "
+                "go utrzymać wstrzymanego. Kończę go.",
+                level="error",
+            )
+            results += self.end_suspended(record.pid)
+        return results
 
     def is_let_go(self, pid: int, created: float) -> bool:
         """Has the user vouched for this process?"""
@@ -545,11 +625,15 @@ class Responder:
                 )
             if trusted:
                 self._cleared.add((pid, record.created))
+            # On record before anybody moves, or another Aegis would stop it again.
+            del self._suspended[pid]
+            self._save_suspended()
             # Children first: the parent may be waiting for them.
             tree = [p for p in reversed(record.tree) if p != pid and self._process_exists(p)]
             ok = all([self._signal(p, "resume") for p in [*tree, pid]])
-            del self._suspended[pid]
-            self._save_suspended()
+            if not ok and self._process_exists(pid) and self._is_stopped(pid):
+                self._suspended[pid] = record
+                self._save_suspended()
         result = self._bump(
             ActionResult(
                 kind=ActionKind.RESUME_PROCESS, target=target, ok=ok,
@@ -635,17 +719,25 @@ class Responder:
 
     @staticmethod
     def _is_stopped(pid: int) -> bool:
+        """Also when it is gone, when that cannot be told, and when the order to stop
+        has been given but it is still waiting for a disk."""
+        if _HAVE_PROC:
+            try:
+                with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as fh:
+                    fields = dict(line.split(":", 1) for line in fh if ":" in line)
+                ordered = int(fields.get("ShdPnd", "0"), 16) | int(fields.get("SigPnd", "0"), 16)
+                return (
+                    fields["State"].split()[0] in ("T", "t", "Z", "X")
+                    or bool(ordered >> (signal.SIGSTOP - 1) & 1)
+                )
+            except (OSError, ValueError, KeyError, IndexError):
+                return True
         if HAVE_PSUTIL:
             try:
                 return psutil.Process(pid).status() == psutil.STATUS_STOPPED
-            except Exception:  # noqa: BLE001 - cannot tell, so leave it on the list
-                return True
-        try:
-            with open(f"/proc/{pid}/stat", "rb") as fh:
-                raw = fh.read()
-            return raw[raw.rindex(b")") + 2 :].split()[0] in (b"T", b"t")
-        except (OSError, ValueError, IndexError):
-            return True
+            except Exception:  # noqa: BLE001 - cannot tell, so leave it as it is
+                pass
+        return True
 
     def _clean_after_kill(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """After stopping an actor, put away its program and what it left behind."""
@@ -1101,6 +1193,10 @@ class Responder:
         )
         self._bump(result)
         return result
+
+    def _say(self, message: str, *, level: str) -> None:
+        if self._bus is not None:
+            self._bus.publish(EventType.LOG, message, level=level)
 
     def _publish(
         self,

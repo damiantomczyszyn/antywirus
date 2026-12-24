@@ -552,6 +552,8 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         if waiting:
             _out()
             _print_suspended(waiting)
+            _out()
+            _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
     return EXIT_THREATS if threats_seen or waiting else EXIT_CLEAN
 
 
