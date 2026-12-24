@@ -48,6 +48,7 @@ __all__ = [
     "THRESHOLD_MEDIUM",
     "THRESHOLD_HIGH",
     "THRESHOLD_CRITICAL",
+    "MIN_FEED_SPECIFICITY",
 ]
 
 
@@ -128,6 +129,10 @@ class IndicatorKind(str, Enum):
         return self.value
 
 
+#: Least specific byte pattern accepted from a feed or an import: four literal
+#: bytes, counted in half-bytes (see :attr:`Indicator.specificity`).
+MIN_FEED_SPECIFICITY = 8
+
 HASH_KINDS: frozenset[IndicatorKind] = frozenset(
     {IndicatorKind.SHA256, IndicatorKind.SHA1, IndicatorKind.MD5}
 )
@@ -165,6 +170,27 @@ class Indicator:
     def pattern_from_text(text: str) -> str:
         """Encode plain text as a ``PATTERN`` value."""
         return text.encode("utf-8", "surrogateescape").hex()
+
+    @property
+    def specificity(self) -> int:
+        """How much a ``PATTERN`` pins down, in half-bytes (0 for other kinds).
+
+        A literal byte is worth 2, a byte with one ``?`` nibble 1, ``??`` 0.
+        """
+        if self.kind is not IndicatorKind.PATTERN:
+            return 0
+        return sum(1 for char in self.value if char in "0123456789abcdef")
+
+    @property
+    def is_too_generic(self) -> bool:
+        """True for a pattern no outside source may be allowed to install.
+
+        One pattern hit is worth 75 points, which is already HIGH, and realtime
+        protection quarantines from MEDIUM up.  A single careless row such as
+        ``"00"`` would therefore sweep the user's own files into the vault, so
+        feeds and imports must supply at least :data:`MIN_FEED_SPECIFICITY`.
+        """
+        return self.kind is IndicatorKind.PATTERN and self.specificity < MIN_FEED_SPECIFICITY
 
     @property
     def base_score(self) -> float:
@@ -299,10 +325,21 @@ class FileVerdict:
     duration_ms: float = 0.0
     error: str | None = None
     skipped: str | None = None      # reason if the file was not analysed
+    incomplete: str | None = None   # reason if only part of it was analysed
 
     @property
     def is_threat(self) -> bool:
         return self.severity is not Severity.CLEAN
+
+    @property
+    def was_checked(self) -> bool:
+        """False when the file was never analysed.
+
+        ``severity`` defaults to CLEAN, so on its own it cannot tell "nothing
+        found" from "never looked".  Anything that shows a verdict to the user
+        has to ask this first: an unread file must not be presented as safe.
+        """
+        return self.skipped is None and self.error is None
 
     @property
     def threat_name(self) -> str:
@@ -325,6 +362,7 @@ class FileVerdict:
             "duration_ms": self.duration_ms,
             "error": self.error,
             "skipped": self.skipped,
+            "incomplete": self.incomplete,
         }
 
 
@@ -349,6 +387,7 @@ class FileVerdict:
             duration_ms=float(data.get("duration_ms", 0.0) or 0.0),
             error=data.get("error"),
             skipped=data.get("skipped"),
+            incomplete=data.get("incomplete"),
         )
 
 
@@ -358,6 +397,7 @@ class ScanStats:
 
     files_scanned: int = 0
     files_skipped: int = 0
+    files_incomplete: int = 0       # analysed, but not in full
     bytes_scanned: int = 0
     threats_found: int = 0
     errors: int = 0
@@ -372,6 +412,7 @@ class ScanStats:
         return {
             "files_scanned": self.files_scanned,
             "files_skipped": self.files_skipped,
+            "files_incomplete": self.files_incomplete,
             "bytes_scanned": self.bytes_scanned,
             "threats_found": self.threats_found,
             "errors": self.errors,

@@ -75,7 +75,7 @@ class Config:
     follow_symlinks: bool = False
     scan_archives: bool = True
     archive_max_depth: int = 2
-    archive_max_members: int = 500
+    archive_max_members: int = 5000             # per file, nested archives included
     archive_max_uncompressed: int = 256 * 1024 * 1024
     excluded_names: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_NAMES))
     excluded_paths: list[str] = field(default_factory=list)

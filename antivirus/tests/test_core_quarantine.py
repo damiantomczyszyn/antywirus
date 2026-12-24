@@ -9,7 +9,8 @@ import stat
 
 import pytest
 
-from aegis.core.quarantine import ENTRY_SUFFIX, VAULT_KEY_NAME, Quarantine
+from aegis.core import quarantine as module
+from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine
 from aegis.models import ActionKind, FileVerdict, Severity
 
 
@@ -124,46 +125,129 @@ def test_identical_files_get_different_vault_bytes(vault: Quarantine, tmp_path) 
     assert vault.read_payload(id_a) == vault.read_payload(id_b) == payload
 
 
-def test_vault_key_is_private_and_stable(vault: Quarantine, victim) -> None:
-    quarantine_one(vault, victim)
-    key_path = vault.vault_dir / VAULT_KEY_NAME
-    assert key_path.is_file()
-    assert len(key_path.read_bytes()) == 32
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+def test_every_entry_has_its_own_key(vault: Quarantine, tmp_path) -> None:
+    """One shared key meant one failed read could make every entry unreadable."""
+    ids = []
+    for name in "ab":
+        target = tmp_path / name
+        target.write_bytes(b"ta sama tresc" * 10)
+        ids.append(quarantine_one(vault, target))
+    keys = {json.loads((vault.vault_dir / f"{i}{META_SUFFIX}").read_text())["key"] for i in ids}
+    assert len(keys) == 2
+    assert {p.name for p in vault.vault_dir.iterdir()} == {
+        f"{i}{suffix}" for i in ids for suffix in (ENTRY_SUFFIX, META_SUFFIX)
+    }
 
 
 # --------------------------------------------------------------------------
-# index
+# descriptions on disk
 # --------------------------------------------------------------------------
-def test_index_is_written_atomically_and_privately(vault: Quarantine, victim, config) -> None:
+def test_description_is_written_atomically_and_privately(vault: Quarantine, victim) -> None:
     entry_id = quarantine_one(vault, victim)
-    index = config.quarantine_index
-    assert index.is_file()
-    assert stat.S_IMODE(index.stat().st_mode) == 0o600
-    data = json.loads(index.read_text(encoding="utf-8"))
-    assert [row["entry_id"] for row in data["entries"]] == [entry_id]
-    leftovers = [p.name for p in config.quarantine_dir.glob(".index-*")]
-    assert leftovers == [], "plik tymczasowy indeksu nie został posprzątany"
+    meta = vault.vault_dir / f"{entry_id}{META_SUFFIX}"
+    assert stat.S_IMODE(meta.stat().st_mode) == 0o600
+    assert json.loads(meta.read_text(encoding="utf-8"))["entry"]["entry_id"] == entry_id
+    assert not list(vault.vault_dir.glob(".*")), "plik tymczasowy nie został posprzątany"
 
 
-def test_index_is_reloaded_by_a_fresh_instance(config, bus, victim) -> None:
+def test_entries_are_visible_to_a_fresh_instance(config, bus, victim) -> None:
     entry_id = quarantine_one(Quarantine(config, bus), victim)
     reopened = Quarantine(config, bus)
     assert [e.entry_id for e in reopened.list()] == [entry_id]
     assert reopened.get(entry_id).threat_name == "Sim.Eicar.TestFile"
 
 
-def test_corrupted_index_does_not_crash(config, bus) -> None:
-    config.quarantine_index.write_text("{to nie jest json", encoding="utf-8")
-    assert Quarantine(config, bus).list() == []
+def test_two_processes_do_not_lose_each_others_entries(config, tmp_path) -> None:
+    """The window and ``aegis realtime`` are routinely open at the same time.
+
+    Both used to rewrite one index from their own memory, so whoever saved last
+    erased the other's entries and left those files orphaned in the vault.
+    """
+    window, terminal = Quarantine(config), Quarantine(config)
+    assert window.list() == []
+    names = {}
+    for vault, name in ((terminal, "a.bin"), (window, "b.bin"), (terminal, "c.bin")):
+        target = tmp_path / name
+        target.write_bytes(name.encode() * 20)
+        names[quarantine_one(vault, target)] = name
+    for vault in (window, terminal, Quarantine(config)):
+        assert {e.entry_id for e in vault.list()} == set(names)
+
+    gone = next(iter(names))
+    assert terminal.delete(gone).ok
+    assert window.get(gone) is None
 
 
-def test_corrupted_row_is_skipped(config, bus, victim) -> None:
-    entry_id = quarantine_one(Quarantine(config, bus), victim)
-    data = json.loads(config.quarantine_index.read_text(encoding="utf-8"))
-    data["entries"].append({"nonsense": True})
-    config.quarantine_index.write_text(json.dumps(data), encoding="utf-8")
-    assert [e.entry_id for e in Quarantine(config, bus).list()] == [entry_id]
+def test_damaged_description_affects_only_its_own_entry(config, bus, tmp_path) -> None:
+    vault = Quarantine(config, bus)
+    ids = []
+    for name in "abc":
+        (tmp_path / name).write_bytes(name.encode() * 50)
+        ids.append(quarantine_one(vault, tmp_path / name))
+    (vault.vault_dir / f"{ids[1]}{META_SUFFIX}").write_text("{uciety", encoding="utf-8")
+
+    reopened = Quarantine(config, bus)
+    assert {e.entry_id for e in reopened.list()} == {ids[0], ids[2]}
+    assert (vault.vault_dir / f"{ids[1]}{ENTRY_SUFFIX}").is_file(), "zawartość musi zostać"
+    reopened.list()
+    warnings = [e for e in bus.history() if e.level == "error" and ids[1] in e.message]
+    assert len(warnings) == 1, "o uszkodzonym wpisie trzeba powiedzieć, ale tylko raz"
+
+
+def _legacy_vault(config, files: dict[str, bytes]) -> bytes:
+    """Lay out a vault the way version 1.0 did."""
+    import hashlib
+
+    key = b"K" * 32
+    rows = []
+    (config.quarantine_dir / "vault.key").write_bytes(key)
+    for number, (path, content) in enumerate(files.items()):
+        entry_id = f"{number:016x}"
+        own = hashlib.blake2b(entry_id.encode(), key=key, digest_size=32).digest()
+        (config.quarantine_dir / f"{entry_id}{ENTRY_SUFFIX}").write_bytes(
+            module._xor_at(own, 0, content)
+        )
+        rows.append(
+            {
+                "entry_id": entry_id, "original_path": path, "size": len(content),
+                "vault_name": f"{entry_id}{ENTRY_SUFFIX}", "threat_name": "Stare",
+                "sha256": hashlib.sha256(content).hexdigest(), "original_mode": 0o640,
+            }
+        )
+    config.quarantine_index.write_text(json.dumps({"entries": rows}), encoding="utf-8")
+    return key
+
+
+def test_vault_from_version_1_is_converted(config, tmp_path) -> None:
+    files = {str(tmp_path / "jeden.doc"): b"pierwszy" * 9, str(tmp_path / "dwa.doc"): b"drugi" * 9}
+    _legacy_vault(config, files)
+    vault = Quarantine(config)
+    assert {e.original_path for e in vault.list()} == set(files)
+    assert not config.quarantine_index.exists()
+    for entry in Quarantine(config).list():
+        assert vault.restore(entry.entry_id).ok
+        assert open(entry.original_path, "rb").read() == files[entry.original_path]
+
+
+@pytest.mark.parametrize("damage", ["indeks", "klucz"])
+def test_unreadable_version_1_vault_is_left_alone(config, bus, tmp_path, damage) -> None:
+    """It used to be replaced by an empty one on the next write."""
+    _legacy_vault(config, {str(tmp_path / "stary.doc"): b"stare dane"})
+    victim = config.quarantine_index if damage == "indeks" else config.quarantine_dir / "vault.key"
+    if damage == "indeks":
+        victim.write_text("{to nie jest json", encoding="utf-8")
+    else:
+        victim.unlink()
+        victim.mkdir()                # reading it fails, but not with "not found"
+    before = {p.name for p in config.quarantine_dir.iterdir()}
+
+    vault = Quarantine(config, bus)
+    assert vault.list() == []
+    (tmp_path / "nowy.bin").write_bytes(b"nowe")
+    quarantine_one(vault, tmp_path / "nowy.bin")
+    assert len(vault.list()) == 1
+    assert before <= {p.name for p in config.quarantine_dir.iterdir()}
+    assert sum("poprzedniej wersji" in e.message for e in bus.history()) == 1
 
 
 def test_list_is_newest_first(vault: Quarantine, tmp_path) -> None:
@@ -225,24 +309,86 @@ def test_restore_reports_a_missing_vault_file(vault: Quarantine, victim) -> None
     assert not os.path.exists(victim)
 
 
-def test_relocate_falls_back_to_copy_on_cross_device(vault, victim, eicar_bytes, monkeypatch) -> None:
-    """os.replace fails with EXDEV between filesystems; restore must still work."""
-    from aegis.core import quarantine as module
-
+def test_restore_works_without_hard_links(vault, victim, eicar_bytes, monkeypatch) -> None:
+    """FAT drives and some network shares do not support them."""
     entry_id = quarantine_one(vault, victim)
-    real_replace = os.replace
     calls: list[int] = []
 
-    def fake_replace(src, dst, *args, **kwargs):
-        if str(dst) == str(victim):
-            calls.append(1)
-            raise OSError(errno.EXDEV, "Invalid cross-device link")
-        return real_replace(src, dst, *args, **kwargs)
+    def no_links(*_args, **_kwargs):
+        calls.append(1)
+        raise OSError(errno.EPERM, "Operation not permitted")
 
-    monkeypatch.setattr(module.os, "replace", fake_replace)
+    monkeypatch.setattr(module.os, "link", no_links)
     assert vault.restore(entry_id).ok is True
     assert calls, "test nie wymusił ścieżki awaryjnej"
     assert open(victim, "rb").read() == eicar_bytes
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+    assert os.listdir(os.path.dirname(victim)) == ["eicar.com"]
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_restore_never_replaces_a_file_that_just_appeared(
+    vault, victim, monkeypatch, hard_links
+) -> None:
+    """Checking first and writing later left a gap in which work could be lost."""
+    entry_id = quarantine_one(vault, victim)
+    genuine = vault.read_payload
+
+    def user_saves_meanwhile(wanted):
+        data = genuine(wanted)
+        monkeypatch.setattr(module.os.path, "lexists", lambda _path: False)
+        with open(victim, "wb") as fh:
+            fh.write(b"nowa praca")
+        return data
+
+    monkeypatch.setattr(vault, "read_payload", user_saves_meanwhile)
+    if not hard_links:
+        monkeypatch.setattr(
+            module.os, "link", lambda *_: (_ for _ in ()).throw(OSError(errno.EPERM, "nie"))
+        )
+    result = vault.restore(entry_id)
+    assert result.ok is False
+    assert open(victim, "rb").read() == b"nowa praca"
+    assert vault.get(entry_id) is not None
+    assert os.listdir(os.path.dirname(victim)) == ["eicar.com"]
+
+
+def test_failed_restore_leaves_no_live_copy_behind(vault, victim, monkeypatch) -> None:
+    entry_id = quarantine_one(vault, victim)
+    monkeypatch.setattr(
+        module, "_place_new", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "brak miejsca"))
+    )
+    assert vault.restore(entry_id).ok is False
+    assert os.listdir(os.path.dirname(victim)) == []
+    assert vault.get(entry_id) is not None
+
+
+def test_restore_refuses_damaged_content(vault, victim) -> None:
+    """The vault holds the only copy, so garbage must not count as a success."""
+    entry_id = quarantine_one(vault, victim)
+    stored = vault.vault_dir / f"{entry_id}{ENTRY_SUFFIX}"
+    stored.write_bytes(b"\x00" + stored.read_bytes()[1:])
+    result = vault.restore(entry_id)
+    assert result.ok is False
+    assert not os.path.exists(victim)
+    assert stored.is_file() and vault.get(entry_id) is not None
+
+
+def test_restore_brings_back_the_modification_time(vault, victim) -> None:
+    os.utime(victim, ns=(10**18, 10**18))
+    assert vault.restore(quarantine_one(vault, victim)).ok
+    assert os.stat(victim).st_mtime_ns == 10**18
+
+
+def test_restore_rejects_a_target_inside_the_product(config, victim) -> None:
+    entry_id = quarantine_one(Quarantine(config), victim)
+    meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["entry"]["original_path"] = str(config.data_dir / "signatures.db")
+    data["entry"]["vault_name"] = "../../etc/passwd"
+    meta.write_text(json.dumps(data), encoding="utf-8")
+    assert Quarantine(config).restore(entry_id).ok is False
+    assert not (config.data_dir / "signatures.db").exists()
 
 
 # --------------------------------------------------------------------------
@@ -307,10 +453,63 @@ def test_quarantine_refuses_its_own_data(vault: Quarantine, config) -> None:
     assert internal.is_file()
 
 
+def test_quarantining_a_link_moves_what_it_points_to(vault, victim, tmp_path) -> None:
+    """Moving just the link reported success and left the payload in place."""
+    link = tmp_path / "skrot.exe"
+    link.symlink_to(victim)
+    result = vault.quarantine(link)
+    assert result.ok and result.target == str(victim)
+    assert not os.path.exists(victim)
+
+
+def test_dangling_link_is_reported(vault, tmp_path) -> None:
+    link = tmp_path / "donikad"
+    link.symlink_to(tmp_path / "nie-ma")
+    assert vault.quarantine(link).ok is False
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="wymaga /proc")
+def test_unreadable_source_does_not_leak_descriptors(vault, victim, monkeypatch) -> None:
+    import builtins
+
+    genuine = builtins.open
+
+    def refuse(path, *args, **kwargs):
+        if str(path) == str(victim):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return genuine(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", refuse)
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(20):
+        assert vault.quarantine(victim).ok is False
+    assert len(os.listdir("/proc/self/fd")) <= before + 1
+    assert list(vault.vault_dir.iterdir()) == []
+
+
+def test_failure_to_describe_the_entry_keeps_the_original(vault, victim, monkeypatch) -> None:
+    """A full disk must not cost the user the file."""
+    monkeypatch.setattr(
+        vault, "_write_meta", lambda _record: (_ for _ in ()).throw(OSError(errno.ENOSPC, "pełny"))
+    )
+    result = vault.quarantine(victim)
+    assert result.ok is False and "nietknięty" in result.detail
+    assert os.path.exists(victim)
+    assert list(vault.vault_dir.iterdir()) == []
+
+
+def test_checksum_describes_what_was_stored(vault, victim) -> None:
+    """The file may change between the scan and the quarantine."""
+    import hashlib
+
+    stale = FileVerdict(path=str(victim), sha256="0" * 64, severity=Severity.HIGH)
+    entry_id = vault.quarantine(victim, stale).detail
+    assert vault.get(entry_id).sha256 == hashlib.sha256(vault.read_payload(entry_id)).hexdigest()
+    assert vault.restore(entry_id).ok
+
+
 def test_failure_to_remove_the_original_rolls_back(vault, victim, monkeypatch) -> None:
     """A file must never be both live on disk and inside the vault."""
-    from aegis.core import quarantine as module
-
     real_unlink = os.unlink
 
     def fail_unlink(path, *args, **kwargs):

@@ -15,6 +15,7 @@ import pytest
 from aegis.core.scanner import CancellationToken, ScanResult, Scanner
 from aegis.core.signatures import SignatureDB
 from aegis.models import (
+    DetectionLayer,
     Indicator,
     IndicatorKind,
     Severity,
@@ -501,6 +502,117 @@ def test_cache_can_be_disabled_and_cleared(db, config, samples) -> None:
     assert not config.cache_path.exists()
 
 
+def _infected_zip(path, eicar_bytes) -> None:
+    items = {f"m{n:03d}.txt": b"wypelniacz" for n in range(30)}
+    items["zzz.com"] = eicar_bytes
+    path.write_bytes(make_zip(items))
+
+
+def test_interrupted_analysis_is_never_remembered(db, config, tmp_path, eicar_bytes) -> None:
+    """Pressing Stop used to file the unread archive as clean, for good."""
+    config.use_scan_cache = True
+    target = tmp_path / "paczka.zip"
+    _infected_zip(target, eicar_bytes)
+    scanner = Scanner(db, config)
+    token = CancellationToken()
+    token.cancel()
+    verdict = scanner._scan_one(target, token=token)
+    assert not verdict.is_threat
+    assert verdict.incomplete, "przerwana analiza nie może udawać pełnej"
+    assert scanner.scan_file(target).severity is Severity.CRITICAL
+
+
+NEW_SIGNATURE = Indicator(
+    kind=IndicatorKind.PATTERN, value=Indicator.pattern_from_text("NOWY-WZORZEC"), name="Sim.Nowy"
+)
+
+
+def test_running_scanner_honours_a_database_update(db, config, tmp_path) -> None:
+    """The window keeps one scanner for hours; downloading signatures must work there."""
+    config.use_scan_cache = True
+    target = tmp_path / "plik.bin"
+    target.write_bytes(b"..NOWY-WZORZEC..")
+    scanner = Scanner(db, config)
+    assert not scanner.scan_file(target).is_threat
+    db.add(NEW_SIGNATURE)
+    assert scanner.scan_file(target).is_threat
+
+
+def test_old_verdicts_are_not_saved_under_a_new_database_version(db, config, tmp_path) -> None:
+    config.use_scan_cache = True
+    target, other = tmp_path / "plik.bin", tmp_path / "inny.txt"
+    target.write_bytes(b"..NOWY-WZORZEC..")
+    other.write_text("cokolwiek")
+    scanner = Scanner(db, config)
+    scanner.scan_paths([target])
+    db.add(NEW_SIGNATURE)
+    scanner.scan_paths([other])                       # writes the cache file again
+    assert Scanner(db, config).scan_file(target).is_threat
+
+
+def test_verdict_made_during_an_update_is_not_stored(db, config, tmp_path, monkeypatch) -> None:
+    config.use_scan_cache = True
+    target = tmp_path / "plik.bin"
+    target.write_bytes(b"..NOWY-WZORZEC..")
+    scanner = Scanner(db, config)
+    genuine = scanner._analyse
+
+    def update_lands_meanwhile(verdict, **kwargs):
+        genuine(verdict, **kwargs)
+        db.add(NEW_SIGNATURE)
+
+    monkeypatch.setattr(scanner, "_analyse", update_lands_meanwhile)
+    assert not scanner.scan_file(target).is_threat
+    monkeypatch.undo()
+    assert scanner.scan_file(target).is_threat
+
+
+def test_cache_depends_on_the_scan_settings(db, config, tmp_path, eicar_bytes) -> None:
+    config.use_scan_cache = True
+    target = tmp_path / "paczka.zip"
+    _infected_zip(target, eicar_bytes)
+    config.scan_archives = False
+    scanner = Scanner(db, config)
+    assert not scanner.scan_file(target).is_threat
+    config.scan_archives = True
+    assert scanner.scan_file(target).is_threat
+
+
+@pytest.mark.skipif(os.name == "nt", reason="ctime oznacza tam datę utworzenia")
+def test_resetting_the_modification_time_does_not_fool_the_cache(
+    db, config, tmp_path, eicar_bytes
+) -> None:
+    config.use_scan_cache = True
+    target = tmp_path / "program.exe"
+    target.write_bytes(b"A" * len(eicar_bytes))
+    scanner = Scanner(db, config)
+    assert not scanner.scan_file(target).is_threat
+    before = target.stat()
+    time.sleep(0.02)
+    with open(target, "r+b") as fh:
+        fh.write(eicar_bytes)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = target.stat()
+    assert (after.st_size, after.st_mtime_ns, after.st_ino) == (
+        before.st_size, before.st_mtime_ns, before.st_ino
+    )
+    assert scanner.scan_file(target).is_threat
+
+
+def test_cache_does_not_grow_without_limit(db, config, tmp_path, monkeypatch) -> None:
+    """Realtime protection adds an entry per file for as long as it runs."""
+    from aegis.core import scanner as module
+
+    monkeypatch.setattr(module, "CACHE_MAX_ENTRIES", 10)
+    config.use_scan_cache = True
+    scanner = Scanner(db, config)
+    for index in range(40):
+        (tmp_path / f"{index}.txt").write_text(str(index))
+        scanner.scan_file(tmp_path / f"{index}.txt")
+    assert len(scanner._cache) == 10
+    assert str(tmp_path / "39.txt") in scanner._cache
+
+
 def test_unreadable_cache_file_is_ignored(db, config, samples) -> None:
     config.use_scan_cache = True
     config.cache_path.write_text("{to nie jest json", encoding="utf-8")
@@ -540,29 +652,64 @@ def test_file_vanishing_mid_scan_is_an_error_not_a_crash(scanner: Scanner, tmp_p
     assert verdict.error and verdict.skipped
 
 
-def test_large_file_is_hashed_whole_but_analysed_in_a_window(db, config, tmp_path, eicar_bytes, monkeypatch) -> None:
-    """Hashes must cover every byte even when the analysis window is capped."""
+@pytest.mark.parametrize("shift", [-40, -3, 0, 500])
+def test_big_file_is_examined_to_the_end(db, config, tmp_path, eicar_bytes, monkeypatch, shift) -> None:
+    """Padding a file used to be enough to push a threat out of sight."""
+    from aegis.core import scanner as scanner_module
+    from aegis.core import signatures as signatures_module
+
+    monkeypatch.setattr(scanner_module, "ANALYSIS_LIMIT", 1000)
+    monkeypatch.setattr(signatures_module, "_STREAM_WINDOW", 1000)
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    target = tmp_path / "duzy.bin"
+    # Around the edge of a window as well, where half a match is in each.
+    target.write_bytes(b"\x00" * (3000 + shift) + eicar_bytes + b"\x00" * 2500)
+    verdict = Scanner(db, config).scan_file(target)
+    assert verdict.size == target.stat().st_size
+    assert [d.rule for d in verdict.detections if d.layer is DetectionLayer.SIGNATURE] == ["pattern_match"]
+    assert f"pozycji {3000 + shift} " in verdict.detections[0].detail
+
+
+def test_big_archive_is_opened_from_disk(db, config, tmp_path, eicar_bytes, monkeypatch) -> None:
     from aegis.core import scanner as module
 
-    monkeypatch.setattr(module, "ANALYSIS_LIMIT", 4096)
-    payload = b"\x00" * 8192 + eicar_bytes
-    target = tmp_path / "big.bin"
-    target.write_bytes(payload)
-    config.use_scan_cache = False
-
-    verdict = Scanner(db, config).scan_file(target)
-    assert verdict.sha256 == hashlib.sha256(payload).hexdigest()
-    assert verdict.size == len(payload)
-    assert verdict.detections == [], "treść poza okienkiem nie jest analizowana"
-
-    db.add(
-        Indicator(
-            kind=IndicatorKind.SHA256,
-            value=hashlib.sha256(payload).hexdigest(),
-            name="Sim.Big.Sample",
-        )
-    )
+    monkeypatch.setattr(module, "ANALYSIS_LIMIT", 1000)
+    target = tmp_path / "duzy.zip"
+    target.write_bytes(make_zip({"szum.bin": os.urandom(5000), "eicar.com": eicar_bytes}))
     assert Scanner(db, config).scan_file(target).severity is Severity.CRITICAL
+
+
+def test_weak_hints_in_different_members_do_not_add_up(scanner, tmp_path) -> None:
+    """Forty source files with one odd string each are a code archive, not malware."""
+    member = b"import os\nos.system('chmod +x a')\n# wscript.shell schtasks /create\n" * 3
+    single, many = tmp_path / "jeden.zip", tmp_path / "wiele.zip"
+    single.write_bytes(make_zip({"a.py": member}))
+    many.write_bytes(make_zip({f"m{n}.py": member for n in range(60)}))
+    assert scanner.scan_file(single).score > 0
+    assert scanner.scan_file(many).score == scanner.scan_file(single).score
+
+
+def test_followed_link_to_a_parent_directory_is_walked_once(scanner, tmp_path) -> None:
+    root = tmp_path / "petla"
+    root.mkdir()
+    (root / "plik.txt").write_text("x")
+    (root / "w-gore").symlink_to(root)
+    (root / "jeszcze-raz").symlink_to(root)
+    scanner.config.follow_symlinks = True
+    assert scanner.scan_paths([root]).stats.files_scanned == 1
+
+
+def test_incomplete_files_are_counted(scanner, tmp_path, eicar_bytes) -> None:
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / "a.zip").write_bytes(make_zip({f"{n}": b"a" for n in range(9)}))
+    scanner.config.archive_max_members = 3
+    stats = scanner.scan_paths([tmp_path / "x"]).stats
+    assert (stats.files_scanned, stats.files_incomplete) == (1, 1)
+
+
+def test_unread_file_is_not_the_same_as_a_clean_one(scanner, tmp_path) -> None:
+    verdict = scanner.scan_file(tmp_path / "nie-ma-takiego")
+    assert verdict.severity is Severity.CLEAN and verdict.was_checked is False
 
 
 def test_concurrent_scans_share_the_scanner_safely(db, config, samples) -> None:

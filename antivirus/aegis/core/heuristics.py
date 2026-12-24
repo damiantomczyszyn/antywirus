@@ -18,7 +18,6 @@ library but the contract keeps the critical path on the standard library only.
 
 from __future__ import annotations
 
-import io
 import math
 import os
 import re
@@ -37,6 +36,7 @@ from ..models import (
     Detection,
     DetectionLayer,
 )
+from .archives import zip_directory
 
 __all__ = [
     "shannon_entropy",
@@ -286,14 +286,21 @@ def analyze(
     data: bytes,
     *,
     config: Config | None = None,
+    source: Path | None = None,
 ) -> list[Detection]:
     """Run every heuristic rule over one file.
 
     *path* is only used for name-based rules and may be ``None`` (archive
     members, in-memory buffers).  *data* is the file content - already capped
-    by the scanner.
+    by the scanner, which then passes the file itself as *source* so rules that
+    need the end of it (a zip keeps its directory there) can still work.
     """
-    facts = _FileFacts(data=bytes(data), path=str(path) if path is not None else None, config=config)
+    facts = _FileFacts(
+        data=bytes(data),
+        path=str(path) if path is not None else None,
+        config=config,
+        source=source,
+    )
     out: list[Detection] = []
     for rule in _RULES:
         try:
@@ -359,6 +366,7 @@ class _FileFacts:
     data: bytes
     path: str | None = None
     config: Config | None = None
+    source: Path | None = None
 
     # -- cheap ---------------------------------------------------------
     @cached_property
@@ -442,6 +450,16 @@ class _FileFacts:
         """
         return self.data.lower()
 
+    @cached_property
+    def squeezed(self) -> bytes:
+        """:attr:`lowered` without its zero bytes, where both encodings look alike.
+
+        A text absent from here is absent from the file in ASCII *and* in
+        UTF-16LE, which settles almost every lookup with one search instead of
+        two.  It can only rule out: dropping zeros may join unrelated strings.
+        """
+        return self.lowered.replace(b"\x00", b"")
+
     # -- containers ----------------------------------------------------
     @cached_property
     def pe(self) -> _PeInfo | None:
@@ -451,20 +469,16 @@ class _FileFacts:
     def zip_entries(self) -> list[zipfile.ZipInfo]:
         if self.file_type != "zip":
             return []
-        try:
-            with zipfile.ZipFile(io.BytesIO(self.data)) as zf:
-                return list(zf.infolist())
-        except (zipfile.BadZipFile, OSError, ValueError, EOFError):
-            return []
+        return zip_directory(self.source if self.source is not None else self.data)
 
     # -- helpers -------------------------------------------------------
     def contains(self, needle: str) -> bool:
         """Case-insensitive search for *needle* in ASCII **and** UTF-16LE."""
         low = needle.lower()
-        blob = self.lowered
-        if low.encode("utf-8", "ignore") in blob:
-            return True
-        return low.encode("utf-16-le", "ignore") in blob
+        narrow = low.encode("ascii")
+        if narrow not in self.squeezed:
+            return False
+        return narrow in self.lowered or low.encode("utf-16-le") in self.lowered
 
     def detection(
         self,

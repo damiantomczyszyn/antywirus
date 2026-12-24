@@ -2,9 +2,15 @@
 
 For every file:
 
-``stat`` -> skip checks -> read (capped) -> hashes -> known-bad hash lookup ->
+``stat`` -> skip checks -> read -> hashes -> known-bad hash lookup ->
 byte-pattern match -> heuristics -> archive members (recursively) ->
 :func:`aegis.engine.verdict.apply_to_file_verdict`.
+
+Hashes, byte patterns and archive members always cover the whole file, whatever
+its size (up to ``config.max_file_size``).  Only the heuristics work on a window
+of :data:`ANALYSIS_LIMIT` bytes.  When something could not be examined - an
+encrypted member, a limit reached, a scan stopped half way - the verdict says so
+in ``FileVerdict.incomplete`` instead of passing for a clean bill of health.
 
 :meth:`Scanner.iter_scan` is a generator so the GUI can stream verdicts into a
 table while the walk is still running; :meth:`Scanner.scan_paths` is the
@@ -26,7 +32,6 @@ import stat as stat_module
 import tempfile
 import threading
 import time
-import zipfile
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent import futures
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -35,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config
-from ..engine.verdict import apply_to_file_verdict
+from ..engine.verdict import apply_to_file_verdict, fuse
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -46,22 +51,26 @@ from ..models import (
     ScanStats,
     Severity,
 )
-from . import heuristics
+from . import archives, heuristics
 from .hashing import FileHashes, hash_bytes, hash_file
 from .signatures import SignatureDB
 
 __all__ = ["CancellationToken", "ScanResult", "Scanner"]
 
-#: Content handed to the pattern matcher and the heuristics.  Hashes always
-#: cover the whole file; only the *analysis* window is capped, so a 60 MiB
-#: installer does not cost 60 MiB of regex work.
+#: Most of a file held in memory at once, and all the heuristics get to see.
+#: Bigger files are hashed and matched in a stream, and their archive members
+#: read straight from disk, so nothing past this point goes unexamined.
 ANALYSIS_LIMIT = 24 * 1024 * 1024
 
 #: At most ~20 progress events per second, whatever the disk does.
 PROGRESS_INTERVAL = 0.05
 
-#: Upper bound on cached verdicts kept on disk.
+#: Upper bound on cached verdicts, in memory and on disk.
 CACHE_MAX_ENTRIES = 20_000
+
+#: Part of the cache key.  Raise it whenever a change to the engine could turn
+#: a stored "clean" into something else.
+CACHE_REVISION = 2
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -120,15 +129,6 @@ class ScanResult:
 
 
 @dataclass(slots=True)
-class _ArchiveBudget:
-    """Shared ceiling for one archive tree, so a zip bomb cannot run away."""
-
-    members_left: int
-    bytes_left: int
-    truncated: bool = False
-
-
-@dataclass(slots=True)
 class _Walked:
     path: Path
     skipped: str | None = None
@@ -145,6 +145,7 @@ class Scanner:
         self._bus = bus
         self._cache_lock = threading.RLock()
         self._cache: dict[str, dict[str, Any]] | None = None
+        self._cache_stamp = ""        # what the entries in memory were made with
         self._cache_dirty = False
         self._progress_lock = threading.Lock()
         self._last_progress = 0.0
@@ -198,6 +199,10 @@ class Scanner:
         path_obj = Path(path)
         verdict = FileVerdict(path=str(path_obj))
         stat_result: os.stat_result | None = None
+        source: Path | None = None
+        # Taken before reading: a verdict reached with yesterday's database must
+        # not be filed under the version that arrived while it was being made.
+        stamp = self._current_stamp()
 
         if data is None:
             decision = self._pre_check(path_obj)
@@ -217,6 +222,8 @@ class Scanner:
 
             try:
                 data, hashes = self._read_and_hash(path_obj, stat_result)
+                if hashes.size > len(data):
+                    source = path_obj         # `data` is only the beginning
             except OSError as exc:
                 verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
                 verdict.skipped = _SKIP_ERROR
@@ -235,14 +242,14 @@ class Scanner:
         verdict.size = hashes.size
         verdict.sha256 = hashes.sha256
         verdict.md5 = hashes.md5
-        verdict.detections = self._analyse(
-            label=str(path_obj), data=data, hashes=hashes, token=token
-        )
-        apply_to_file_verdict(verdict)
+        self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
 
-        if stat_result is not None:
-            self._cache_put(str(path_obj), stat_result, verdict)
+        # A cancelled scan leaves archive members unread.  Remembering that as
+        # the file's verdict would hide whatever they contain from every later
+        # scan, so only a finished analysis is stored.
+        if stat_result is not None and not (token is not None and token.cancelled):
+            self._cache_put(str(path_obj), stat_result, verdict, stamp)
         self._announce(verdict)
         return verdict
 
@@ -254,8 +261,7 @@ class Scanner:
         verdict = FileVerdict(
             path=name, size=hashes.size, sha256=hashes.sha256, md5=hashes.md5
         )
-        verdict.detections = self._analyse(label=name, data=payload, hashes=hashes)
-        apply_to_file_verdict(verdict)
+        self._analyse(verdict, data=payload, hashes=hashes)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
         self._announce(verdict)
         return verdict
@@ -282,6 +288,7 @@ class Scanner:
             severity=verdict.severity.value,
             score=verdict.score,
             threat_name=verdict.threat_name,
+            incomplete=verdict.incomplete,
             cached=cached_hit,
         )
         if verdict.is_threat:
@@ -371,40 +378,47 @@ class Scanner:
     # ------------------------------------------------------------------
     def _analyse(
         self,
+        verdict: FileVerdict,
         *,
-        label: str,
         data: bytes,
         hashes: FileHashes,
+        source: Path | None = None,
         token: CancellationToken | None = None,
-    ) -> list[Detection]:
-        """Run every static layer over one blob.
+    ) -> None:
+        """Run every static layer over one blob and fill in *verdict*.
 
-        *label* is what the finding is attributed to: a real path for a file on
-        disk, the member name for an archive entry, ``"<memory>"`` for a buffer.
-        The name-based heuristics use it too.
+        ``verdict.path`` is what findings are attributed to: a real path for a
+        file on disk, ``"<memory>"`` for a buffer.  *source* is set when *data*
+        holds only the beginning of a file too big to keep in memory; the layers
+        that must see everything then read it from disk.
         """
-        detections: list[Detection] = []
-        detections.extend(self._signature_detections(data, hashes, label))
-        detections.extend(heuristics.analyze(label, data, config=self.config))
+        label = verdict.path
+        detections = self._signature_detections(data, hashes, label, source)
+        detections.extend(heuristics.analyze(label, data, config=self.config, source=source))
         if self.config.scan_archives:
-            budget = _ArchiveBudget(
+            budget = archives.ArchiveBudget(
                 members_left=max(0, self.config.archive_max_members),
                 bytes_left=max(0, self.config.archive_max_uncompressed),
             )
             detections.extend(
-                self._scan_archive(
-                    data=data,
-                    outer_path=label,
-                    depth=0,
-                    budget=budget,
-                    token=token,
-                    prefix="",
+                _summarise_members(
+                    self._scan_archive(
+                        content=source if source is not None else data,
+                        name=os.path.basename(label),
+                        outer_path=label,
+                        depth=0,
+                        budget=budget,
+                        token=token,
+                        prefix="",
+                    )
                 )
             )
-        return detections
+            verdict.incomplete = "; ".join(sorted(budget.notes)) or None
+        verdict.detections = detections
+        apply_to_file_verdict(verdict)
 
     def _signature_detections(
-        self, data: bytes, hashes: FileHashes, path: str | None
+        self, data: bytes, hashes: FileHashes, path: str | None, source: Path | None = None
     ) -> list[Detection]:
         out: list[Detection] = []
         known = self.db.lookup_hash(sha256=hashes.sha256, sha1=hashes.sha1, md5=hashes.md5)
@@ -422,9 +436,21 @@ class Scanner:
                     indicator=known,
                 )
             )
-        for indicator, offset in self.db.match_bytes(data):
+        for indicator, offset in self._match_patterns(data, source):
             out.append(self._pattern_detection(indicator, offset, path))
         return out
+
+    def _match_patterns(self, data: bytes, source: Path | None) -> list[tuple[Indicator, int]]:
+        if source is None:
+            # The stream variant needs far less memory for a big buffer.
+            if len(data) > ANALYSIS_LIMIT:
+                return self.db.match_stream(io.BytesIO(data))
+            return self.db.match_bytes(data)
+        try:
+            with open(source, "rb") as fh:
+                return self.db.match_stream(fh)
+        except OSError:
+            return self.db.match_bytes(data)      # gone meanwhile: use what was read
 
     @staticmethod
     def _pattern_detection(indicator: Indicator, offset: int, path: str | None) -> Detection:
@@ -446,80 +472,55 @@ class Scanner:
     def _scan_archive(
         self,
         *,
-        data: bytes,
+        content: bytes | Path,
+        name: str,
         outer_path: str | None,
         depth: int,
-        budget: _ArchiveBudget,
+        budget: archives.ArchiveBudget,
         token: CancellationToken | None,
         prefix: str,
-    ) -> list[Detection]:
-        """Recurse into zip members in memory.
+    ) -> Iterator[list[Detection]]:
+        """Scan the members of an archive, yielding the findings of each one.
 
         A member's findings are attributed to the *outer* file (that is the
         thing on disk the user can act on); the member name goes into
         ``Detection.detail``.
         """
+        if archives.archive_kind(content) is None:
+            return
         if depth >= max(0, self.config.archive_max_depth):
-            return []
-        if data[:2] != b"PK":
-            return []
-        try:
-            archive = zipfile.ZipFile(io.BytesIO(data))
-        except (zipfile.BadZipFile, OSError, ValueError, EOFError):
-            return []
+            budget.notes.add(archives.NOTE_DEPTH)
+            return
 
-        out: list[Detection] = []
-        with archive:
-            try:
-                members = archive.infolist()
-            except (zipfile.BadZipFile, OSError, ValueError):
-                return []
-            for info in members:
-                if token is not None and token.cancelled:
-                    break
-                if budget.members_left <= 0 or budget.bytes_left <= 0:
-                    budget.truncated = True
-                    break
-                if info.is_dir():
-                    continue
-                budget.members_left -= 1
-                name = f"{prefix}{info.filename}"
-                cap = min(budget.bytes_left, self.config.max_file_size)
-                try:
-                    with archive.open(info) as member:
-                        payload = member.read(cap + 1)
-                except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError, RuntimeError):
-                    # Encrypted or broken member: nothing to analyse, and that
-                    # is worth a note rather than an exception.
-                    continue
-                if len(payload) > cap:
-                    payload = payload[:cap]
-                    budget.truncated = True
-                budget.bytes_left -= len(payload)
-                if not payload:
-                    continue
-
-                hashes = hash_bytes(payload)
-                found: list[Detection] = list(
-                    self._signature_detections(payload, hashes, outer_path)
-                )
-                found.extend(heuristics.analyze(name, payload, config=self.config))
-                for detection in found:
-                    detection.path = outer_path
-                    detection.detail = f"[w archiwum: {name}] {detection.detail}".strip()
-                out.extend(found)
-
-                out.extend(
-                    self._scan_archive(
-                        data=payload,
-                        outer_path=outer_path,
-                        depth=depth + 1,
-                        budget=budget,
-                        token=token,
-                        prefix=f"{name}!/",
-                    )
-                )
-        return out
+        members = archives.iter_members(
+            content,
+            budget,
+            member_cap=self.config.max_file_size,
+            name=name,
+            cancelled=lambda: token is not None and token.cancelled,
+        )
+        for member, payload in members:
+            if not payload:
+                continue
+            label = f"{prefix}{member}"
+            found = self._signature_detections(payload, hash_bytes(payload), outer_path)
+            found.extend(
+                heuristics.analyze(label, payload[:ANALYSIS_LIMIT], config=self.config)
+            )
+            for detection in found:
+                detection.path = outer_path
+                detection.detail = f"[w archiwum: {label}] {detection.detail}".strip()
+            if found:
+                yield found
+            yield from self._scan_archive(
+                content=payload,
+                name=member,
+                outer_path=outer_path,
+                depth=depth + 1,
+                budget=budget,
+                token=token,
+                prefix=f"{label}!/",
+            )
 
     # ------------------------------------------------------------------
     # walking
@@ -549,10 +550,21 @@ class Scanner:
         self, root: Path, recursive: bool, token: CancellationToken | None
     ) -> Iterator[Path]:
         stack: list[Path] = [root]
+        visited: set[tuple[int, int]] = set()
         while stack:
             if token is not None and token.cancelled:
                 return
             current = stack.pop()
+            if self.config.follow_symlinks:
+                # A link back to a parent directory would otherwise be walked
+                # again and again until the path gets too long.
+                try:
+                    info = current.stat()
+                except OSError:
+                    continue
+                if (info.st_dev, info.st_ino) in visited:
+                    continue
+                visited.add((info.st_dev, info.st_ino))
             try:
                 with os.scandir(current) as scan:
                     entries = list(scan)
@@ -720,6 +732,8 @@ class Scanner:
         else:
             stats.files_scanned += 1
             stats.bytes_scanned += verdict.size
+            if verdict.incomplete:
+                stats.files_incomplete += 1
         if verdict.is_threat:
             stats.threats_found += 1
 
@@ -729,20 +743,39 @@ class Scanner:
     def _cache_enabled(self) -> bool:
         return bool(self.config.use_scan_cache)
 
+    def _current_stamp(self) -> str:
+        """Everything a verdict depends on besides the file itself.
+
+        Stored verdicts are only valid while this stays the same: a new
+        signature, an archive limit raised in the settings or an engine upgrade
+        can each turn yesterday's "clean" into a detection.
+        """
+        if not self._cache_enabled():
+            return ""
+        cfg = self.config
+        settings = (
+            cfg.scan_archives, cfg.archive_max_depth, cfg.archive_max_members,
+            cfg.archive_max_uncompressed, cfg.max_file_size,
+        )
+        return f"{CACHE_REVISION}|{self.db.version()}|{settings}"
+
     def _cache_entries(self) -> dict[str, dict[str, Any]]:
-        """Load the on-disk cache, dropping it when the database moved on."""
-        if self._cache is not None:
+        """Verdicts made under the current stamp, loading them on first use."""
+        stamp = self._current_stamp()
+        if self._cache is not None and self._cache_stamp == stamp:
             return self._cache
         entries: dict[str, dict[str, Any]] = {}
-        try:
-            raw = json.loads(self.config.cache_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and raw.get("db_version") == self.db.version():
-                stored = raw.get("entries")
-                if isinstance(stored, dict):
+        if self._cache is None:
+            try:
+                raw = json.loads(self.config.cache_path.read_text(encoding="utf-8"))
+                stored = raw.get("entries") if isinstance(raw, dict) else None
+                if isinstance(stored, dict) and raw.get("stamp") == stamp:
                     entries = stored
-        except (OSError, ValueError, TypeError):
-            entries = {}
+            except (OSError, ValueError, TypeError):
+                pass
         self._cache = entries
+        self._cache_stamp = stamp
+        self._cache_dirty = False
         return entries
 
     def _cache_get(self, path: str, stat_result: os.stat_result | None) -> FileVerdict | None:
@@ -750,30 +783,30 @@ class Scanner:
             return None
         with self._cache_lock:
             record = self._cache_entries().get(path)
-            if not record:
-                return None
-            if (
-                record.get("size") != stat_result.st_size
-                or record.get("mtime_ns") != stat_result.st_mtime_ns
-                or record.get("inode") != stat_result.st_ino
-            ):
+            if not record or record.get("file") != _fingerprint(stat_result):
                 return None
             try:
                 return _verdict_from_cache(path, record)
             except (KeyError, TypeError, ValueError):
                 return None
 
-    def _cache_put(self, path: str, stat_result: os.stat_result, verdict: FileVerdict) -> None:
-        if not self._cache_enabled() or verdict.skipped or verdict.error:
+    def _cache_put(
+        self, path: str, stat_result: os.stat_result, verdict: FileVerdict, stamp: str
+    ) -> None:
+        if not self._cache_enabled() or not verdict.was_checked:
             return
         with self._cache_lock:
             entries = self._cache_entries()
+            if self._cache_stamp != stamp:
+                return
+            entries.pop(path, None)       # re-insert at the end: newest last
             entries[path] = {
-                "size": stat_result.st_size,
-                "mtime_ns": stat_result.st_mtime_ns,
-                "inode": stat_result.st_ino,
+                "file": _fingerprint(stat_result),
                 "verdict": verdict.to_dict(),
             }
+            # Realtime protection adds entries for as long as it runs.
+            while len(entries) > CACHE_MAX_ENTRIES:
+                del entries[next(iter(entries))]
             self._cache_dirty = True
 
     def _cache_save(self) -> None:
@@ -782,19 +815,10 @@ class Scanner:
         with self._cache_lock:
             if not self._cache_dirty or self._cache is None:
                 return
-            entries = self._cache
-            if len(entries) > CACHE_MAX_ENTRIES:
-                ordered = sorted(
-                    entries.items(),
-                    key=lambda item: item[1].get("verdict", {}).get("scanned_at", 0.0),
-                    reverse=True,
-                )
-                entries = dict(ordered[:CACHE_MAX_ENTRIES])
-                self._cache = entries
             payload = {
-                "db_version": self.db.version(),
+                "stamp": self._cache_stamp,
                 "saved_at": time.time(),
-                "entries": entries,
+                "entries": self._cache,
             }
             try:
                 target = self.config.cache_path
@@ -824,9 +848,48 @@ class Scanner:
             self._cache_dirty = False
 
 
+#: Most signature hits kept for one archive.  They saturate the score long
+#: before this; the rest would only bloat the report.
+_MAX_MEMBER_HITS = 25
+
+
+def _summarise_members(groups: Iterable[list[Detection]]) -> list[Detection]:
+    """Merge the findings of many archive members into evidence for one file.
+
+    Signature hits count wherever they are.  Heuristic hints only add up when
+    they concern the *same* member: one odd string in each of forty source files
+    says nothing about any of them, yet summed they would push an ordinary code
+    archive over the threshold.  So only the most suspicious member is kept.
+    """
+    certain: list[Detection] = []
+    worst: list[Detection] = []
+    worst_score = 0.0
+    for found in groups:
+        hints = [d for d in found if d.layer is DetectionLayer.HEURISTIC]
+        for detection in found:
+            if detection.layer is not DetectionLayer.HEURISTIC and len(certain) < _MAX_MEMBER_HITS:
+                certain.append(detection)
+        score, _severity = fuse(hints)
+        if score > worst_score:
+            worst, worst_score = hints, score
+    return certain + worst
+
+
 # --------------------------------------------------------------------------
 # cache (de)serialisation
 # --------------------------------------------------------------------------
+def _fingerprint(stat_result: os.stat_result) -> list[int]:
+    """Identity of a file's content, as far as ``stat`` can tell.
+
+    ``mtime`` alone is not enough: resetting it after changing a file is routine
+    for malware.  ``ctime`` moves with every write and cannot be set back from
+    user space (on Windows it is the creation time, which does no harm here).
+    """
+    return [
+        stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_ino
+    ]
+
+
 def _verdict_from_cache(path: str, record: dict[str, Any]) -> FileVerdict:
     """Rebuild a verdict stored by :meth:`Scanner._cache_put`.
 
