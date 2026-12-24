@@ -658,6 +658,7 @@ def test_waiting_programs_are_listed(run_cli, suspect):
 def test_ending_a_program_from_the_terminal(run_cli, suspect):
     code, out, _err = run_cli("suspended", "end", str(suspect.pid))
     assert code == cli.EXIT_CLEAN, out
+    assert f"Przeniesiono do kwarantanny: {suspect.program}" in out
     assert suspect.wait(5) is not None
     assert not suspect.program.exists(), "plik programu trafia do kwarantanny"
     entries = json.loads(run_cli("quarantine", "list", "--json")[1])

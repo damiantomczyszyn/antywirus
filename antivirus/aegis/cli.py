@@ -601,7 +601,7 @@ def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int
         _dump_json([result.to_dict() for result in results])
     else:
         for result in results:
-            (_out if result.ok else _err)(result.detail)
+            (_out if result.ok else _err)(result.describe())
     return EXIT_CLEAN if results and all(result.ok for result in results) else EXIT_ERROR
 
 
