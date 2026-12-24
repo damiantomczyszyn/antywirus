@@ -70,7 +70,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 2
+CACHE_REVISION = 3
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -393,7 +393,7 @@ class Scanner:
         that must see everything then read it from disk.
         """
         label = verdict.path
-        detections = self._signature_detections(data, hashes, label, source)
+        detections = self._signature_detections(data, hashes, label, source, name=label)
         detections.extend(heuristics.analyze(label, data, config=self.config, source=source))
         if self.config.scan_archives:
             budget = archives.ArchiveBudget(
@@ -418,7 +418,13 @@ class Scanner:
         apply_to_file_verdict(verdict)
 
     def _signature_detections(
-        self, data: bytes, hashes: FileHashes, path: str | None, source: Path | None = None
+        self,
+        data: bytes,
+        hashes: FileHashes,
+        path: str | None,
+        source: Path | None = None,
+        *,
+        name: str = "",
     ) -> list[Detection]:
         out: list[Detection] = []
         known = self.db.lookup_hash(sha256=hashes.sha256, sha1=hashes.sha1, md5=hashes.md5)
@@ -437,6 +443,8 @@ class Scanner:
                 )
             )
         for indicator, offset in self._match_patterns(data, source):
+            if "runnable" in indicator.tags and not heuristics.looks_runnable(name, data):
+                continue
             out.append(self._pattern_detection(indicator, offset, path))
         return out
 
@@ -503,7 +511,9 @@ class Scanner:
             if not payload:
                 continue
             label = f"{prefix}{member}"
-            found = self._signature_detections(payload, hash_bytes(payload), outer_path)
+            found = self._signature_detections(
+                payload, hash_bytes(payload), outer_path, name=member
+            )
             found.extend(
                 heuristics.analyze(label, payload[:ANALYSIS_LIMIT], config=self.config)
             )

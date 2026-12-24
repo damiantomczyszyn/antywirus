@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 import subprocess
 import threading
 
@@ -348,3 +349,141 @@ def test_status_shape(config, bus):
         "backend", "running", "primed", "processes", "polls", "events",
         "errors", "interval", "enabled",
     }
+
+
+# --------------------------------------------------------------------------
+# What the monitor has to notice on its own
+# --------------------------------------------------------------------------
+@pytest.fixture(params=["psutil", "procfs"])
+def monitor_backend(request):
+    if request.param == "psutil" and not _connections_readable():
+        pytest.skip("brak dostępu do tablicy połączeń")
+    if request.param == "procfs" and not os.path.isfile("/proc/net/tcp"):
+        pytest.skip("wymaga /proc")
+    return request.param
+
+
+def connects(events, port: int) -> list[BehaviorEvent]:
+    return [e for e in events_of(events, BehaviorKind.NET_CONNECT) if e.remote_port == port]
+
+
+def test_calling_the_same_server_again_counts_again(config, bus, loopback_server, monitor_backend):
+    """Every address used to be reported once per process, so ``beacon_pattern``
+    could never see the repetition it is looking for."""
+    monitor = ProcessMonitor(config, bus, RecordingEngine())
+    monitor._backend = monitor_backend                              # noqa: SLF001
+    monitor.poll_once()
+    seen = 0
+    for _ in range(4):
+        # Closed again before the monitor looks: only the system's table of
+        # recently closed connections still shows it.
+        socket.create_connection(("127.0.0.1", loopback_server), timeout=5).close()
+        seen += len(connects(monitor.poll_once(), loopback_server))
+    assert seen >= 3
+    assert not connects(monitor.poll_once(), loopback_server), "stare połączenia zgłoszone ponownie"
+
+
+def test_beacon_is_recognised_from_real_connections(config, bus, loopback_server, monkeypatch):
+    """From the socket table to the rule, with only the clock made up."""
+    from aegis.realtime import procmon as module
+
+    engine = BehaviorEngine(config, bus)
+    monitor = ProcessMonitor(config, bus, engine)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    monitor.poll_once()
+    fired = set()
+    for _ in range(8):
+        clock[0] += 5.0
+        socket.create_connection(("127.0.0.1", loopback_server), timeout=5).close()
+        monitor.poll_once()
+        for verdict in engine.verdicts():
+            fired |= {d.rule for d in verdict.detections}
+    rules = {d.rule for state in engine._actors.values() for d in state.detections}  # noqa: SLF001
+    assert "beacon_pattern" in rules | fired
+
+
+def test_incoming_connections_are_not_reported(config, bus, monitor_backend):
+    """A home server is called all day long; that is not its doing."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        monitor = ProcessMonitor(config, bus, RecordingEngine())
+        monitor._backend = monitor_backend                          # noqa: SLF001
+        monitor.poll_once()
+        with socket.create_connection(server.getsockname(), timeout=5) as client:
+            accepted, _ = server.accept()
+            with accepted:
+                # One conversation, two rows in the table: ours to the server,
+                # and the server's end of it, whose "remote" is our own port.
+                events = monitor.poll_once()
+                assert connects(events, server.getsockname()[1])
+                assert not connects(events, client.getsockname()[1])
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["przed-startem", "po-aktualizacji-bazy"])
+def test_existing_connection_to_a_bad_address_is_reported(config, bus, loopback_server, late):
+    """The implant may have been connected before protection was switched on, or
+    before its server made it onto the list."""
+
+    class Db(FakeSignatureDB):
+        current = 1
+
+        def revision(self):
+            return self.current
+
+    bad = Indicator(kind=IndicatorKind.IPV4, value="127.0.0.1", name="Sim.C2", source="test")
+    db = Db() if late else Db(bad)
+    engine = RecordingEngine()
+    monitor = ProcessMonitor(config, bus, engine, db)
+    with socket.create_connection(("127.0.0.1", loopback_server), timeout=5):
+        events = monitor.poll_once()
+        if late:
+            assert not connects(events, loopback_server)
+            db.indicators.append(bad)
+            db.current = 2
+            events = monitor.poll_once()
+        assert connects(events, loopback_server)
+        assert not connects(monitor.poll_once(), loopback_server), "tylko raz"
+
+
+def test_ipv4_behind_an_ipv6_socket_is_recognised():
+    from aegis.realtime.procmon import _plain_host
+
+    assert _plain_host("::ffff:203.0.113.7") == "203.0.113.7"
+    assert _plain_host("0000:0000:0000:0000:0000:ffff:cb00:7107") == "203.0.113.7"
+    assert _plain_host("fe80::1%eth0") == "fe80::1"
+    assert _plain_host("host.example") == "host.example"
+
+
+def test_restart_does_not_leave_a_second_thread(config, bus, monkeypatch):
+    """stop() gives up waiting after a while; the old thread must stay stopped."""
+    import threading
+
+    config.procmon_interval_sec = 0.2
+    monitor = ProcessMonitor(config, bus, RecordingEngine())
+    release, entered = threading.Event(), threading.Event()
+
+    def slow_poll():
+        entered.set()
+        release.wait(10)
+        return []
+
+    monkeypatch.setattr(monitor, "poll_once", slow_poll)
+    monitor.start()
+    assert entered.wait(5)
+    old = monitor._thread                                            # noqa: SLF001
+    monitor.stop(timeout=0.05)
+    assert old.is_alive()
+    monitor.start()
+    release.set()
+    old.join(5)
+    assert not old.is_alive(), "poprzedni wątek ożył razem z nowym"
+    monitor.stop()
+
+
+def test_start_times_are_real_dates(config, bus, spawn):
+    """They are compared with event times to tell a recycled pid apart."""
+    proc = spawn()
+    for backend in ("psutil", "procfs"):
+        monitor = ProcessMonitor(config, bus, RecordingEngine())
+        monitor._backend = backend                                   # noqa: SLF001
+        assert abs(monitor._sample_processes()[proc.pid].create_time - time.time()) < 30

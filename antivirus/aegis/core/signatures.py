@@ -17,10 +17,11 @@ Design constraints that shaped this module
   against ``PRAGMA data_version`` before use.  Without that a running window
   would go on matching yesterday's patterns until it was restarted.
 
-A ``PATTERN`` may carry two modifiers in its tags, borrowed from YARA:
-``nocase`` ignores ASCII case (Windows commands are case-insensitive, so
-``VSSADMIN Delete Shadows`` has to match too) and ``wide`` also matches the
-UTF-16LE spelling, which is how PowerShell saves scripts by default.
+A ``PATTERN`` may carry modifiers in its tags.  ``nocase`` ignores ASCII case
+(Windows commands are case-insensitive, so any capitalisation has to match) and
+``wide`` also matches the UTF-16LE spelling, which is how PowerShell saves
+scripts by default.  ``runnable`` is honoured by the scanner: such a pattern
+only counts in a file that can be executed.
 
 ``path=None`` opens an in-memory database - used by the test suite and by
 anything that just needs a scratch store.

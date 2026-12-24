@@ -42,6 +42,7 @@ __all__ = [
     "shannon_entropy",
     "detect_file_type",
     "analyze",
+    "looks_runnable",
     "HEURISTIC_RULES",
     "SUSPICIOUS_API_CATEGORIES",
 ]
@@ -279,6 +280,18 @@ def detect_file_type(data: bytes) -> str:
             return "script"
         return "text"
     return "data"
+
+
+def looks_runnable(name: str, data: bytes) -> bool:
+    """Could this file be executed, going by its name or its first bytes?
+
+    A file without any extension gets the benefit of the doubt - the doubt being
+    that it might be a program.
+    """
+    if data[:2] in (b"MZ", b"#!") or data[:4] == b"\x7fELF":
+        return True
+    _, dot, ext = os.path.basename(name.replace("\\", "/")).lower().rpartition(".")
+    return not dot or ext in _EXEC_EXTENSIONS
 
 
 def analyze(

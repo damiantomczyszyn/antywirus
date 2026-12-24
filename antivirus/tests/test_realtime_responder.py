@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
@@ -22,6 +23,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
+from aegis.realtime.attribution import describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
 
 
@@ -95,7 +97,11 @@ def file_threat(path, *, severity_score: float = SCORE_HASH_MATCH) -> FileVerdic
 
 
 def process_threat(pid: int | None, *, touched: list[str] | None = None) -> ProcessVerdict:
-    verdict = ProcessVerdict(pid=pid, process="locker.bin", cmdline="./locker.bin")
+    info = describe_process(pid) if pid else None
+    verdict = ProcessVerdict(
+        pid=pid, process="locker.bin", cmdline="./locker.bin",
+        created=info.created if info else 0.0,
+    )
     for rule in ("mass_file_modify", "encrypt_in_place", "mass_rename_extension"):
         verdict.detections.append(
             Detection(
@@ -388,19 +394,194 @@ def _children_of(pid: int) -> list[int]:
 # --------------------------------------------------------------------------
 # Processes
 # --------------------------------------------------------------------------
-def test_default_config_never_kills_anything(config, bus, spawn):
-    """``behavior_action`` defaults to REPORT - that default must be harmless."""
-    proc = spawn()
-    assert config.behavior_action is ActionKind.REPORT
+def state(pid: int) -> str:
+    """One-letter process state from /proc: T is stopped, S sleeping, Z dead."""
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+        return fh.read().rsplit(")", 1)[1].split()[0]
+
+
+needs_proc = pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="wymaga /proc")
+
+
+@pytest.fixture(params=[True, False], ids=["psutil", "bez-psutil"])
+def with_and_without_psutil(request, monkeypatch):
+    if request.param and not HAVE_PSUTIL:
+        pytest.skip("brak psutil")
+    monkeypatch.setattr("aegis.realtime.responder.HAVE_PSUTIL", request.param)
+
+
+@needs_proc
+def test_default_reaction_can_be_undone(config, bus, spawn, with_and_without_psutil):
+    """The default has to stop the damage *and* be harmless if it was wrong."""
+    proc = spawn(("sh", "-c", "sleep 30 & wait"))
+    deadline = time.monotonic() + 5
+    while not (children := _children_of(proc.pid)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert config.behavior_action is ActionKind.SUSPEND_PROCESS
     responder = Responder(config, bus, FakeQuarantine(config))
 
-    verdict = process_threat(proc.pid)
-    assert verdict.severity in (Severity.HIGH, Severity.CRITICAL)
-    results = responder.handle_process_threat(verdict)
+    results = responder.handle_process_threat(process_threat(proc.pid))
+    assert [(r.kind, r.ok) for r in results] == [(ActionKind.SUSPEND_PROCESS, True)]
+    assert {state(p) for p in (proc.pid, *children)} == {"T"}, "drzewo ma stać w całości"
+    waiting = responder.suspended()
+    assert [w.pid for w in waiting] == [proc.pid]
+    assert waiting[0].reasons and waiting[0].threat_name
 
-    assert [r.kind for r in results] == [ActionKind.REPORT]
-    assert results[0].ok
-    assert alive(proc.pid)
+    assert responder.resume_process(proc.pid).ok
+    assert "T" not in {state(p) for p in (proc.pid, *children)}
+    assert responder.suspended() == []
+
+    # The user has spoken: the same process is not stopped again.
+    again = responder.handle_process_threat(process_threat(proc.pid))
+    assert again[0].kind is ActionKind.REPORT and "dopuszczony" in again[0].detail
+    assert state(proc.pid) != "T"
+
+
+@needs_proc
+def test_ending_a_suspended_process_puts_its_program_away(config, bus, spawn, tmp_path):
+    """Otherwise the same program could simply be started again."""
+    import shutil
+
+    program = tmp_path / "pobrane" / "locker"
+    program.parent.mkdir()
+    shutil.copy(shutil.which("sleep"), program)
+    proc = spawn((str(program), "30"))
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    verdict = process_threat(proc.pid)
+    verdict.program = str(program)
+    responder.handle_process_threat(verdict)
+    assert vault.calls == [], "dopóki użytkownik nie zdecyduje, plik zostaje"
+
+    results = responder.end_suspended(proc.pid)
+    assert [(r.kind, r.ok) for r in results] == [
+        (ActionKind.KILL_PROCESS, True), (ActionKind.QUARANTINE, True)
+    ]
+    proc.wait(timeout=5)
+    assert not alive(proc.pid) and not program.exists()
+    assert responder.suspended() == []
+
+
+@needs_proc
+def test_programs_of_the_system_are_never_put_away(config, bus, spawn):
+    """``bash skrypt.sh``: stop the process, but bash itself is not the culprit."""
+    import shutil
+
+    proc = spawn()
+    vault = FakeQuarantine(config)
+    config.behavior_action = ActionKind.KILL_PROCESS
+    verdict = process_threat(proc.pid)
+    verdict.program = os.path.realpath(shutil.which("sleep"))
+    results = Responder(config, bus, vault).handle_process_threat(verdict)
+    assert [(r.kind, r.ok) for r in results] == [(ActionKind.KILL_PROCESS, True)]
+    assert vault.calls == [] and os.path.exists(verdict.program)
+
+
+@needs_proc
+def test_suspended_processes_survive_a_restart_of_the_product(config, bus, spawn):
+    """A frozen program with no trace of why would be worse than the alarm."""
+    proc = spawn()
+    Responder(config, bus, FakeQuarantine(config)).handle_process_threat(process_threat(proc.pid))
+    later = Responder(config, bus, FakeQuarantine(config))
+    assert [w.pid for w in later.suspended()] == [proc.pid]
+    assert later.resume_process(proc.pid).ok
+    assert Responder(config, bus, FakeQuarantine(config)).suspended() == []
+
+
+@needs_proc
+@pytest.mark.parametrize("action", [ActionKind.SUSPEND_PROCESS, ActionKind.KILL_PROCESS])
+def test_a_recycled_pid_is_left_alone(config, bus, spawn, action):
+    """The evidence is about a process that is gone; its number lives on."""
+    proc = spawn()
+    config.behavior_action = action
+    verdict = process_threat(proc.pid)
+    verdict.created -= 60
+    results = Responder(config, bus, FakeQuarantine(config)).handle_process_threat(verdict)
+    assert not results[0].ok and "innego procesu" in results[0].detail
+    assert state(proc.pid) not in "TZ"
+
+
+@needs_proc
+def test_automatic_reaction_needs_a_confirmed_identity(config, bus, spawn):
+    proc = spawn()
+    verdict = process_threat(proc.pid)
+    verdict.created = 0.0
+    results = Responder(config, bus, FakeQuarantine(config)).handle_process_threat(verdict)
+    assert not results[0].ok
+    assert state(proc.pid) not in "TZ"
+
+
+@needs_proc
+def test_a_thread_number_does_not_get_around_self_protection(config, bus):
+    """On Linux every thread has a number of its own that signals accept."""
+    ready, done = threading.Event(), threading.Event()
+    numbers = []
+
+    def idle():
+        numbers.append(threading.get_native_id())
+        ready.set()
+        done.wait(10)
+
+    thread = threading.Thread(target=idle, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+    try:
+        assert numbers[0] != os.getpid()
+        result = Responder(config, bus, FakeQuarantine(config)).kill_process_tree(numbers[0])
+        assert not result.ok and "własny proces" in result.detail
+    finally:
+        done.set()
+        thread.join(5)
+
+
+@needs_proc
+def test_protected_names_only_protect_system_programs(config, bus, spawn, tmp_path):
+    """Calling itself ``lsass`` must not make malware untouchable."""
+    import shutil
+
+    impostor = tmp_path / "systemd"
+    shutil.copy(shutil.which("sleep"), impostor)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    assert responder.kill_process_tree(spawn((str(impostor), "30")).pid).ok
+
+
+@needs_proc
+def test_protected_descendants_are_spared(config, bus, spawn, monkeypatch):
+    proc = spawn(("sh", "-c", "sleep 30 & sleep 31"))
+    deadline = time.monotonic() + 5
+    while len(children := _children_of(proc.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    genuine = responder._is_protected                      # noqa: SLF001
+    monkeypatch.setattr(responder, "_is_protected", lambda p: p == children[0] or genuine(p))
+    responder.kill_process_tree(proc.pid)
+    assert state(children[0]) not in "ZT"
+    os.kill(children[0], 9)
+
+
+def test_static_hints_alone_never_move_a_file(config, bus, tmp_path):
+    """The documentation promises it; MEDIUM is reachable with hints only."""
+    sample = tmp_path / "watched" / "instalator.exe"
+    sample.write_bytes(b"spakowany")
+    vault = FakeQuarantine(config)
+    verdict = file_threat(sample)
+    for detection in verdict.detections:
+        detection.layer = DetectionLayer.HEURISTIC
+    verdict.severity = Severity.MEDIUM
+    for action in (ActionKind.QUARANTINE, ActionKind.DELETE):
+        config.realtime_action = action
+        results = Responder(config, bus, vault).handle_file_threat(verdict)
+        assert [r.kind for r in results] == [ActionKind.REPORT]
+    assert sample.exists() and vault.calls == []
+
+
+def test_deleting_through_a_link_removes_the_content(config, bus, tmp_path):
+    sample, link = tmp_path / "zly.bin", tmp_path / "skrot"
+    sample.write_bytes(b"zly")
+    link.symlink_to(sample)
+    config.realtime_action = ActionKind.DELETE
+    assert Responder(config, bus, FakeQuarantine(config)).handle_file_threat(file_threat(link))[0].ok
+    assert not sample.exists()
 
 
 def test_process_threat_below_threshold_is_only_reported(config, bus):
@@ -474,7 +655,7 @@ def test_kill_action_on_unattributed_events_reports_instead(config, bus):
     results = responder.handle_process_threat(process_threat(None))
     assert [r.kind for r in results] == [ActionKind.REPORT]
     assert not results[0].ok
-    assert "nieprzypisane" in results[0].detail
+    assert "który proces" in results[0].detail
 
 
 def test_quarantine_action_on_a_process_verdict(config, bus, tmp_path):
@@ -550,3 +731,10 @@ def test_os_kill_fallback_terminates_the_tree(config, bus, monkeypatch, spawn):
     while time.monotonic() < deadline and any(alive(pid) for pid in children):
         time.sleep(0.02)
     assert not any(alive(pid) for pid in children)
+
+
+@pytest.mark.skipif(not is_kernel_thread(2), reason="wymaga widocznych wątków jądra")
+def test_kernel_threads_are_not_programs(config, bus):
+    """They ignore signals, so "suspending" one would only pretend to help."""
+    result = Responder(config, bus, None).kill_process_tree(2)
+    assert not result.ok and "jądra" in result.detail

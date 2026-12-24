@@ -9,40 +9,38 @@ stream of :class:`~aegis.models.BehaviorEvent` observations produced by
 
 State model
 -----------
-Observations are grouped per *actor*.  An actor is a pid, or the special
-``pid=None`` bucket for events we could not attribute - which on Linux is the
-normal case for filesystem events, since attributing them would need fanotify
-with ``FAN_REPORT_PID`` or an audit rule.  Each actor keeps a set of
-time-windowed deques (``config.behavior_window_sec``) that are pruned on every
-:meth:`BehaviorEngine.observe`, so memory stays bounded no matter how long the
-monitor runs or how hard a process hammers the disk.
+Observations are grouped per *actor*: a pid, or the ``pid=None`` bucket for
+events nobody could be found for.  The operating system does not say who changed
+a file; :mod:`aegis.realtime.attribution` works that out, so on a system where
+it can see other processes most events arrive with a pid.
+
+Two time spans matter.  *Pace* (how many files in how many seconds) only means
+something within ``config.behavior_window_sec``.  *Evidence* - a document turned
+into noise, a note demanding payment - keeps its meaning far longer, so it is
+remembered for :data:`EVIDENCE_TTL`; otherwise encrypting one file every ten
+seconds would be enough to stay invisible.
 
 False positives
 ---------------
-A compiler, an installer, ``git clone`` and ``unzip`` all write hundreds of
-files in a few seconds - exactly the shape of ransomware.  Four mitigations are
-applied, in order of importance:
+A compiler, an installer, ``git clone``, ``unzip`` and a backup all write
+hundreds of files in a few seconds - exactly the pace of ransomware.  So pace on
+its own is deliberately worth little:
 
-1. **Corroboration.** The bulk rules (``mass_file_modify``, ``mass_delete``,
-   ``self_propagation``) are emitted with a *low confidence* when they fire
-   alone, and their confidence is raised as other, far more specific rules
-   (in-place entropy rewrites, a uniform unknown rename extension, a ransom
-   note, shadow-copy tampering) corroborate them.  Bulk writes alone therefore
-   top out at MEDIUM and can never trigger an automated response.
-2. **Actor attribution.** Counters are per pid, so ten processes writing three
+1. **What happened to the content decides.**  A document that no longer looks
+   like a document counts; a new photo does not, however random its bytes are.
+2. **Bulk rules need company.**  ``mass_file_modify``, ``mass_delete`` and
+   ``self_propagation`` start with a low confidence and only gain weight when a
+   specific rule agrees.  Each rule counts once, no matter how long it keeps
+   firing: an hour-long backup is not more suspicious than a short one.
+3. **Actor attribution.** Counters are per pid, so ten processes writing three
    files each never look like one process writing thirty.
-3. **Name allowlist** (:data:`BENIGN_PROCESS_NAMES`, overridable with a
-   ``behavior_allowlist`` attribute on the config) suppresses the *bulk* rules
-   for build tools, package managers and archivers.  It deliberately does **not**
-   suppress the specific rules: a process called ``gcc`` is not licensed to
-   encrypt the home directory, and a name is trivially spoofed.
-4. **Shape gates.** Entropy rewrites require a stable file size and ignore
-   natively-compressed extensions; ransom-note matching ignores ``README.md``
-   style developer documentation and needs either several directories or actual
-   extortion language in the body.
+4. **Name allowlist** (:data:`BENIGN_PROCESS_NAMES`, overridable in the config)
+   silences the *bulk* rules for build tools, package managers and archivers
+   installed in a system directory.  It never silences a specific rule: a name
+   is trivially spoofed.
 
 Every rule also has a per-actor cooldown, so one rampage produces a handful of
-detections instead of five hundred identical ones.
+alerts instead of five hundred identical ones.
 """
 
 from __future__ import annotations
@@ -73,6 +71,8 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
+from .attribution import ProcessInfo
+from .filetypes import known_extension
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
     from ..core.signatures import SignatureDB
@@ -130,9 +130,9 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "id": RULE_ENCRYPT_IN_PLACE,
         "name": "Szyfrowanie plików w miejscu",
         "description": (
-            "Istniejące pliki są nadpisywane treścią o bardzo wysokiej entropii "
-            "przy zachowanym rozmiarze. Najsilniejsza przesłanka ransomware; "
-            "wymaga kilku wystąpień."
+            "Dokumenty zamieniają się w szum: treść przestaje pasować do typu "
+            "pliku albo jej losowość gwałtownie rośnie. Najsilniejsza przesłanka "
+            "ransomware; wymaga kilku różnych plików."
         ),
         "score": SCORE_BEHAVIOR_STRONG,
     },
@@ -168,8 +168,8 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "id": RULE_SELF_PROPAGATION,
         "name": "Samo-rozprzestrzenianie",
         "description": (
-            "Ta sama treść (skrót) lub ta sama nazwa pliku zapisywana do kilku "
-            "różnych katalogów - robak kopiujący się po dysku."
+            "Ten sam program lub skrypt zapisywany do kilku różnych katalogów "
+            "- robak kopiujący się po dysku."
         ),
         "score": _SCORE_MEDIUM,
     },
@@ -208,7 +208,8 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "description": (
             "Powtarzalne połączenia wychodzące do tego samego hosta w "
             "podejrzanie równych odstępach - tak wygląda beaconing do serwera "
-            "zarządzającego."
+            "zarządzającego, ale też komunikator czy poczta. Liczy się tylko "
+            "razem z innymi przesłankami."
         ),
         "score": _SCORE_BEACON,
     },
@@ -293,7 +294,6 @@ _ALLOWLISTABLE = frozenset(
     {
         RULE_MASS_FILE_MODIFY,
         RULE_MASS_DELETE,
-        RULE_MASS_RENAME_EXTENSION,
         RULE_SELF_PROPAGATION,
         RULE_EXEC_FROM_TEMP,
         RULE_SCRIPT_SPAWN_CHAIN,
@@ -301,27 +301,31 @@ _ALLOWLISTABLE = frozenset(
 )
 
 # --------------------------------------------------------------------------
-# Tunables that the frozen Config does not carry.  Each one is read from the
-# config first (``getattr``), so a future Config field overrides it without a
-# code change here.
+# Tunables.  The ones worth changing are read from the config first.
 # --------------------------------------------------------------------------
-ENCRYPT_MIN_HITS = 3            # in-place entropy rewrites before firing
+#: How long specific evidence counts, in seconds.
+EVIDENCE_TTL = 600.0
+ENCRYPT_MIN_HITS = 3            # different documents turned into noise before firing
+ENCRYPT_IS_MASS = 10            # this many are "mass" whatever the pace
 RENAME_EXT_MIN = 5              # renames converging on one extension
 RENAME_EXT_SHARE = 0.75         # share of renames that must agree
 NOTE_MIN_DIRS_STRONG = 2        # unambiguous note names (HOW_TO_DECRYPT...)
 NOTE_MIN_DIRS_WEAK = 3          # ambiguous note names (READ_ME...)
-NOTE_MIN_LANGUAGE_HITS = 2      # extortion phrases in the body
+NOTE_MIN_LANGUAGE_HITS = 3      # extortion phrases in the body
+NOTE_SURE_LANGUAGE_HITS = 4     # this many leave no doubt
+NOTE_MAX_SIZE = 64 * 1024       # ransom notes are short; articles about them are not
 PROPAGATION_MIN_DIRS = 3
 BEACON_MIN_SAMPLES = 5
 BEACON_MIN_INTERVAL = 1.0       # seconds; faster than this is a burst, not a beacon
 BEACON_MAX_CV = 0.25            # coefficient of variation of inter-arrival times
+BLANK_ENTROPY = 1.0             # below this a file holds next to nothing
 SIZE_STABLE_LOW = 0.75
 SIZE_STABLE_HIGH = 1.35
 SIZE_STABLE_SLACK = 512
 
 _MAX_TRACKED = 4096             # per-deque cap, so one rampage cannot eat RAM
 _MAX_ACTORS = 512
-_MAX_DETECTIONS_PER_ACTOR = 32
+_MAX_EVIDENCE_PER_ACTOR = 32
 _MAX_TOUCHED_PATHS = 256
 _MAX_PATH_CACHE = 4096
 _GC_EVERY = 256
@@ -332,7 +336,7 @@ BENIGN_PROCESS_NAMES: frozenset[str] = frozenset(
         # compilers / build systems
         "gcc", "g++", "cc", "c++", "clang", "clang++", "ld", "as", "ar", "ranlib",
         "make", "gmake", "ninja", "cmake", "meson", "scons", "bazel", "msbuild",
-        "rustc", "cargo", "go", "javac", "java", "gradle", "gradlew", "mvn",
+        "rustc", "cargo", "go", "javac", "gradle", "gradlew", "mvn",
         "dotnet", "tsc", "webpack", "esbuild", "rollup", "vite", "sphinx-build",
         # package managers
         "npm", "yarn", "pnpm", "pip", "pip3", "poetry", "uv", "conda", "mamba",
@@ -342,9 +346,9 @@ BENIGN_PROCESS_NAMES: frozenset[str] = frozenset(
         "git", "git-lfs", "hg", "svn", "bzr", "rsync", "rclone", "cp", "mv",
         "tar", "zip", "unzip", "gzip", "gunzip", "bzip2", "xz", "zstd", "7z",
         "7za", "unrar", "rar", "cpio", "dd", "cabextract", "msiexec",
-        # runtimes / editors / containers
-        "python", "python3", "pytest", "node", "deno", "bun", "ruby", "perl",
-        "php", "code", "codium", "vim", "nvim", "emacs", "subl", "idea",
+        # editors / containers.  No interpreters here: "python3" says nothing
+        # about what the script it runs is up to.
+        "code", "codium", "vim", "nvim", "emacs", "subl", "idea",
         "docker", "dockerd", "containerd", "podman", "buildkitd", "runc",
         # system maintenance
         "systemd", "systemd-journald", "journalctl", "rsyslogd", "logrotate",
@@ -355,16 +359,11 @@ BENIGN_PROCESS_NAMES: frozenset[str] = frozenset(
     }
 )
 
-#: Extensions whose content is high-entropy by nature, so a high-entropy
-#: rewrite of one of them proves nothing.
-_COMPRESSED_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".zip", ".rar", ".7z", ".gz", ".bz2", ".xz", ".zst", ".lz4", ".tgz",
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif", ".bmp",
-        ".mp3", ".mp4", ".m4a", ".mkv", ".avi", ".mov", ".webm", ".flac", ".ogg",
-        ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub",
-        ".jar", ".apk", ".whl", ".deb", ".rpm", ".iso", ".dmg", ".pack", ".crypt",
-    }
+#: Where a program has to live for its name to mean anything.  Everybody can
+#: call a file ``make``; putting it into one of these takes an administrator.
+_TRUSTED_LOCATIONS: tuple[str, ...] = (
+    "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/",
+    "/system/", "/applications/", "/library/", "c:/windows/", "c:/program files",
 )
 
 #: Extensions that are common enough that converging on them is not a signal.
@@ -379,6 +378,26 @@ _COMMON_EXTENSIONS: frozenset[str] = frozenset(
         ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".mp3", ".mp4", ".zip",
         ".tar", ".gz", ".bak", ".tmp", ".temp", ".swp", ".part", ".crdownload",
         ".lock", ".pid", ".db", ".sqlite", ".bin", ".dat", ".map", ".ico",
+        # encrypting or signing a single file on purpose
+        ".gpg", ".asc", ".sig", ".age", ".p7m",
+    }
+)
+
+#: Names a file only has while it is being written.  Renaming away from one of
+#: these is how downloads finish and how editors save, not an attack.
+_TRANSIENT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "", ".tmp", ".temp", ".part", ".partial", ".crdownload", ".download",
+        ".swp", ".swx", ".new", ".bak", ".old", ".lock", ".pid",
+    }
+)
+
+#: What a worm would copy around.  ``__init__.py`` or ``index.js`` in twenty
+#: directories is just a source tree.
+_PROGRAM_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe", ".dll", ".scr", ".com", ".pif", ".cpl", ".msi", ".jar", ".elf", ".run",
+        ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".wsf", ".hta", ".lnk", ".sh",
     }
 )
 
@@ -514,6 +533,16 @@ _SHELL_CHILDREN: frozenset[str] = frozenset(
 
 _WS_RE = re.compile(r"\s+")
 
+#: Rules fed by file changes, whose author can often only be inferred.
+_FILE_RULES = frozenset(
+    {
+        RULE_MASS_FILE_MODIFY, RULE_ENCRYPT_IN_PLACE, RULE_MASS_RENAME_EXTENSION,
+        RULE_RANSOM_NOTE, RULE_AUTOSTART_WRITE, RULE_SELF_PROPAGATION, RULE_MASS_DELETE,
+    }
+)
+#: Being seen writing this many destroyed documents is proof.
+CAUGHT_ENOUGH = 2
+
 #: Event kinds that count as "this actor wrote a file".
 _FILE_WRITE_KINDS = frozenset(
     {
@@ -602,27 +631,50 @@ def _size_is_stable(old: int, new: int) -> bool:
 # --------------------------------------------------------------------------
 @dataclass(slots=True)
 class _ActorState:
-    """Windowed observations for one pid (or the unattributed bucket)."""
+    """What is known about one pid (or the unattributed bucket)."""
 
     pid: int | None
     process: str = ""
     cmdline: str = ""
+    exe: str = ""
+    created: float = 0.0            # when the process started, if anybody said
     first_seen: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     event_count: int = 0
+    ended: bool = False
 
+    # pace: pruned to config.behavior_window_sec
     writes: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
     deletes: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
-    renames: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
-    encrypt_hits: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
-    notes: deque[tuple[float, str, bool]] = field(default_factory=lambda: deque(maxlen=256))
     propagation: deque[tuple[float, str, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
     connects: dict[str, deque[float]] = field(default_factory=dict)
 
+    # evidence: pruned to EVIDENCE_TTL
+    sealed: dict[str, float] = field(default_factory=dict)          # document -> when it became noise
+    renames: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
+    copies: dict[str, tuple[float, str]] = field(default_factory=dict)  # original -> added extension
+    noise: dict[str, float] = field(default_factory=dict)           # new files of unrecognisable noise
+    removed: dict[str, float] = field(default_factory=dict)         # deleted documents
+    notes: deque[tuple[float, str, float]] = field(default_factory=lambda: deque(maxlen=256))
+
+    caught: set[str] = field(default_factory=set)    # lost documents it was seen writing
     touched_paths: dict[str, None] = field(default_factory=dict)
-    detections: list[Detection] = field(default_factory=list)
+    evidence: dict[tuple[str, str], Detection] = field(default_factory=dict)
     cooldowns: dict[tuple[str, str], float] = field(default_factory=dict)
-    note_language_seen: bool = False
+
+    @property
+    def detections(self) -> list[Detection]:
+        return list(self.evidence.values())
+
+    @property
+    def lost_documents(self) -> int:
+        """Documents that are noise now, or gone with noise in their place.
+
+        A new file full of noise harms nobody: that is what encrypting a copy
+        looks like, and people do it on purpose.  It counts for as many
+        documents as disappeared along with it.
+        """
+        return len(self.sealed) + min(len(self.noise), len(self.removed))
 
     def touch(self, path: str | None) -> None:
         if not path:
@@ -661,6 +713,7 @@ class BehaviorEngine:
         self._observed = 0
         self._fired = 0
         self._since_gc = 0
+        self._latest = 0.0            # newest timestamp seen: the engine's clock
 
         allow = getattr(config, "behavior_allowlist", None)
         if allow:
@@ -708,6 +761,7 @@ class BehaviorEngine:
         with self._lock:
             self._observed += 1
             now = float(event.timestamp or time.time())
+            self._latest = max(self._latest, now)
             state = self._state_for(event)
             state.last_seen = max(state.last_seen, now)
             state.event_count += 1
@@ -726,13 +780,22 @@ class BehaviorEngine:
             self._publish(det, state)
         return fired
 
-    def verdicts(self, min_severity: Severity = Severity.LOW) -> list[ProcessVerdict]:
-        """Current per-actor verdicts at or above *min_severity*, worst first."""
+    def verdicts(
+        self, min_severity: Severity = Severity.LOW, *, now: float | None = None
+    ) -> list[ProcessVerdict]:
+        """Current per-actor verdicts at or above *min_severity*, worst first.
+
+        Evidence older than :data:`EVIDENCE_TTL` no longer counts.  *now*
+        defaults to the time of the latest observation; a caller running on the
+        real clock should pass it, so old alerts fade even when nothing happens.
+        """
         floor = parse_severity(min_severity, Severity.LOW)
         out: list[ProcessVerdict] = []
         with self._lock:
+            moment = self._latest if now is None else now
             for state in self._actors.values():
-                if not state.detections:
+                self._expire(state, moment)
+                if not state.evidence:
                     continue
                 verdict = self._build_verdict(state)
                 if severity_at_least(verdict.severity, floor):
@@ -745,12 +808,115 @@ class BehaviorEngine:
             state = self._actors.get(pid)
             if state is None:
                 return None
+            self._expire(state, self._latest)
             return self._build_verdict(state)
+
+    def adopt(self, who: ProcessInfo, since: float = 0.0) -> None:
+        """Put unattributed observations since then down to *who*.
+
+        The author of a burst is usually found out a moment after it began.
+        Without this, what happened before would stay with nobody, and the count
+        would start from zero.
+        """
+        with self._lock:
+            nobody = self._actors.get(None)
+            if nobody is None:
+                return
+            state = self._state_for(
+                BehaviorEvent(
+                    kind=BehaviorKind.FILE_MODIFY, pid=who.pid, process=who.name,
+                    cmdline=who.cmdline, timestamp=self._latest or time.time(),
+                    extra={"exe": who.exe, "create_time": who.created},
+                )
+            )
+            self._hand_over(nobody, state, since)
+
+    def disown(self, pid: int) -> None:
+        """Take back what was only presumed to be the work of *pid*."""
+        with self._lock:
+            state = self._actors.get(pid)
+            if state is None:
+                return
+            nobody = self._actors.setdefault(
+                None, _ActorState(pid=None, first_seen=state.first_seen, last_seen=state.last_seen)
+            )
+            self._hand_over(state, nobody, 0.0)
+
+    def _hand_over(self, source: _ActorState, target: _ActorState, since: float) -> None:
+        """Move file observations, and what was concluded from them."""
+        for name in ("writes", "deletes", "propagation", "renames", "notes"):
+            mine, theirs = getattr(source, name), getattr(target, name)
+            moved = [item for item in mine if item[0] >= since]
+            if moved:
+                merged = sorted([*moved, *theirs], key=lambda item: item[0])
+                kept = [item for item in mine if item[0] < since]
+                theirs.clear()
+                theirs.extend(merged)
+                mine.clear()
+                mine.extend(kept)
+        for name in ("sealed", "noise", "removed", "copies"):
+            mine, theirs = getattr(source, name), getattr(target, name)
+
+            def when(entry: tuple[str, Any]) -> float:
+                return entry[1][0] if isinstance(entry[1], tuple) else entry[1]
+
+            moved = {path: stamp for path, stamp in mine.items() if when((path, stamp)) >= since}
+            if moved:
+                for path in moved:
+                    del mine[path]
+                    target.touch(path)
+                # Kept in order of time, which is what pruning relies on.
+                merged = dict(sorted({**moved, **theirs}.items(), key=when))
+                theirs.clear()
+                theirs.update(merged)
+        exempt = _ALLOWLISTABLE if self._allowlisted(target) else frozenset()
+        for key, detection in list(source.evidence.items()):
+            if key[0] in _FILE_RULES - exempt and detection.timestamp >= since:
+                del source.evidence[key]
+                known = target.evidence.get(key)
+                if known is None or known.weighted < detection.weighted:
+                    detection.pid = target.pid
+                    target.evidence[key] = detection
+        self._rescore(target)
+
+    def spoiled(self, path: str, pid: int | None) -> bool:
+        """Has *path* been recorded as a document turned into noise?"""
+        with self._lock:
+            state = self._actors.get(pid)
+            return state is not None and self._lost_in(state, path)
+
+    @staticmethod
+    def _lost_in(state: _ActorState, path: str) -> bool:
+        if path in state.sealed or path in state.noise:
+            return True
+        extension = _extension(path)
+        original = path[: -len(extension)] if extension else path
+        return original in state.copies or original in state.sealed
+
+    def is_circumstantial(self, verdict: ProcessVerdict) -> bool:
+        """Does acting on *verdict* rest on an inference about who did it?
+
+        Not if it was caught in the act, nor if what is certain about it - its own
+        connections and commands, the content of its program - is enough.
+        """
+        if verdict.pid is None or verdict.caught >= CAUGHT_ENOUGH:
+            return False
+        certain = ProcessVerdict(
+            pid=verdict.pid,
+            detections=[d for d in verdict.detections if d.rule not in _FILE_RULES],
+        )
+        apply_to_process_verdict(certain)
+        return not severity_at_least(certain.severity, Severity.HIGH)
 
     # -- state management ------------------------------------------------
     def _state_for(self, event: BehaviorEvent) -> _ActorState:
         pid = event.pid
         state = self._actors.get(pid)
+        if state is not None and self._is_another_process(state, event):
+            # The system hands old numbers out again.  Whatever the previous
+            # owner did must not be held against (or get killed with) this one.
+            del self._actors[pid]
+            state = None
         if state is None:
             if len(self._actors) >= _MAX_ACTORS:
                 self._evict_actor()
@@ -764,11 +930,26 @@ class BehaviorEngine:
             state.process = event.process
         if event.cmdline and not state.cmdline:
             state.cmdline = event.cmdline
+        if not state.exe:
+            state.exe = str(event.extra.get("exe") or "")
+        if not state.created:
+            state.created = float(event.extra.get("create_time") or 0.0)
         return state
+
+    @staticmethod
+    def _is_another_process(state: _ActorState, event: BehaviorEvent) -> bool:
+        if state.pid is None or event.kind is BehaviorKind.PROCESS_STOP:
+            return False
+        if state.ended:
+            return True
+        # A start may be reported after the first file events of that process
+        # were already attributed to it, so compare with when it was created.
+        created = float(event.extra.get("create_time") or 0.0)
+        return created > state.first_seen + 1.0
 
     def _evict_actor(self) -> None:
         """Drop the least interesting actor: oldest with no detections."""
-        candidates = [s for s in self._actors.values() if not s.detections and s.pid is not None]
+        candidates = [s for s in self._actors.values() if not s.evidence and s.pid is not None]
         if not candidates:
             candidates = [s for s in self._actors.values() if s.pid is not None]
         if not candidates:
@@ -779,26 +960,41 @@ class BehaviorEngine:
     def _gc(self, now: float) -> None:
         """Forget actors that have been quiet for ten windows and look clean."""
         idle = float(self._config.behavior_window_sec) * 10.0
-        for pid in [
-            p
-            for p, s in self._actors.items()
-            if p is not None and not s.detections and now - s.last_seen > idle
-        ]:
-            self._actors.pop(pid, None)
+        for state in list(self._actors.values()):
+            self._expire(state, now)
+            if state.pid is not None and not state.evidence and now - state.last_seen > idle:
+                del self._actors[state.pid]
         for pid in [p for p in self._proc_names if p not in self._actors]:
             if len(self._proc_names) > _MAX_ACTORS * 4:
                 self._proc_names.pop(pid, None)
 
+    @staticmethod
+    def _expire(state: _ActorState, now: float) -> None:
+        """Drop evidence that is too old to say anything about the present."""
+        cutoff = now - EVIDENCE_TTL
+        for key in [k for k, d in state.evidence.items() if d.timestamp < cutoff]:
+            del state.evidence[key]
+
     def _prune(self, state: _ActorState, now: float) -> None:
-        """Drop everything that fell out of the correlation window."""
+        """Drop everything that fell out of its time span."""
         cutoff = now - float(self._config.behavior_window_sec)
-        for dq in (state.writes, state.deletes, state.renames, state.encrypt_hits):
-            while dq and dq[0][0] < cutoff:
-                dq.popleft()
-        while state.notes and state.notes[0][0] < cutoff:
-            state.notes.popleft()
-        while state.propagation and state.propagation[0][0] < cutoff:
-            state.propagation.popleft()
+        for recent in (state.writes, state.deletes, state.propagation):
+            while recent and recent[0][0] < cutoff:
+                recent.popleft()
+
+        cutoff = now - EVIDENCE_TTL
+        for lasting in (state.renames, state.notes):
+            while lasting and lasting[0][0] < cutoff:
+                lasting.popleft()
+        for table in (state.sealed, state.noise, state.removed, state.copies):
+            # Insertion order is time order, so only the front can be stale.
+            while table:
+                oldest = next(iter(table))
+                stamp = table[oldest]
+                when = stamp[0] if isinstance(stamp, tuple) else stamp
+                if when >= cutoff and len(table) <= _MAX_TRACKED:
+                    break
+                del table[oldest]
 
         # Beaconing needs a longer memory than the file-churn window.
         beacon_cutoff = now - self._beacon_window()
@@ -830,108 +1026,139 @@ class BehaviorEngine:
         if path:
             state.touch(path)
 
-        if kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY, BehaviorKind.AUTOSTART_WRITE):
+        if kind in _FILE_WRITE_KINDS:
             state.writes.append((now, path or ""))
-            self._check_encrypt_in_place(state, event, now)
-            self._check_propagation(state, event, now)
-            self._check_note(state, event, now)
-            if path:
-                self._remember_path(path, event.size, event.entropy)
-        elif kind is BehaviorKind.FILE_RENAME:
-            state.writes.append((now, path or ""))
-            state.renames.append((now, _extension(path)))
-            if event.old_path:
+            if kind is BehaviorKind.FILE_RENAME and event.old_path:
                 state.touch(event.old_path)
-            self._check_note(state, event, now)
+                self._follow_rename(state, event, now)
+            self._check_sealed(state, event, now)
+            self._check_copy(state, event, now)
+            if path and event.extra.get("seen") and self._lost_in(state, path):
+                state.caught.add(path)
             self._check_propagation(state, event, now)
+            self._check_note(state, event, now)
             if path:
                 self._remember_path(path, event.size, event.entropy)
         elif kind is BehaviorKind.FILE_DELETE:
             state.deletes.append((now, path or ""))
             if path:
                 self._path_info.pop(path, None)
+                replaced = state.copies.pop(path, None)
+                if replaced is not None:
+                    self._replaced_by_copy(state, path, replaced[1], now)
+                elif known_extension(path):
+                    state.removed.pop(path, None)
+                    state.removed[path] = now
         elif kind is BehaviorKind.NET_CONNECT:
             host = (event.remote_host or "").strip().lower()
             if host:
                 state.connects.setdefault(host, deque(maxlen=256)).append(now)
+        elif kind is BehaviorKind.PROCESS_STOP:
+            state.ended = True
 
-    def _check_encrypt_in_place(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
-        """Record a rewrite that looks like in-place encryption."""
-        if event.kind is BehaviorKind.FILE_CREATE:
-            return  # a brand new .zip is high entropy and perfectly innocent
-        if event.entropy is None or not event.path:
+    def _follow_rename(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
+        """Note a document being given an extension nobody knows."""
+        old_path, path = event.old_path or "", event.path or ""
+        known = self._path_info.pop(old_path, None)
+        if known is not None and path not in self._path_info:
+            self._remember_path(path, *known)
+        old, new = _extension(old_path), _extension(path)
+        if (
+            new != old
+            and old in _COMMON_EXTENSIONS
+            and old not in _TRANSIENT_EXTENSIONS
+            and new not in _COMMON_EXTENSIONS
+        ):
+            state.renames.append((now, new))
+
+    def _check_copy(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
+        """Watch new files of noise, and pair them with what they replace.
+
+        Much ransomware writes an encrypted copy and deletes the original, which
+        amounts to a rename but is never reported as one.
+        """
+        if event.kind is not BehaviorKind.FILE_CREATE or not event.path:
             return
+        if self._noise_level(event) < float(self._config.behavior_entropy_threshold):
+            return
+        if event.extra.get("recognised", True) and event.extra.get("fits_name") is not False:
+            return
+        ext = _extension(event.path)
+        original = event.path[: -len(ext)] if ext else ""
+        if ext and ext not in _COMMON_EXTENSIONS and _extension(original):
+            if state.removed.pop(original, None) is not None:
+                self._replaced_by_copy(state, original, ext, now)
+            else:
+                state.copies.pop(original, None)
+                state.copies[original] = (now, ext)
+            return
+        state.noise.pop(event.path, None)
+        state.noise[event.path] = now
+
+    @staticmethod
+    def _replaced_by_copy(state: _ActorState, original: str, ext: str, now: float) -> None:
+        state.renames.append((now, ext))
+        state.sealed.pop(original, None)
+        state.sealed[original] = now
+
+    @staticmethod
+    def _noise_level(event: BehaviorEvent) -> float:
+        return max(event.entropy or 0.0, float(event.extra.get("head_entropy") or 0.0))
+
+    def _check_sealed(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
+        """Record a document whose content has just turned into noise."""
+        if not event.path or event.kind is BehaviorKind.FILE_CREATE:
+            return                       # nothing was lost by adding a file
         threshold = float(self._config.behavior_entropy_threshold)
-        if event.entropy < threshold:
+        if self._noise_level(event) < threshold:
             return
-
-        prev_size = event.extra.get("prev_size")
-        prev_entropy = event.extra.get("prev_entropy")
-        cached = self._path_info.get(event.path)
-        if prev_size is None and cached is not None:
-            prev_size = cached[0]
-        if prev_entropy is None and cached is not None:
-            prev_entropy = cached[1]
-        if prev_size is None:
-            return
-        if not _size_is_stable(int(prev_size), int(event.size)):
-            return
-
-        # A file that used to be low-entropy and is now ciphertext is the
-        # strongest form of this signal, and it holds even for .jpg or .zip.
-        entropy_jumped = prev_entropy is not None and float(prev_entropy) < threshold - 0.8
-        if not entropy_jumped and _extension(event.path) in _COMPRESSED_EXTENSIONS:
-            return
-        state.encrypt_hits.append((now, event.path))
+        if event.extra.get("fits_name") is not False:
+            # Nothing wrong with the content as such, so it takes a comparison
+            # with what was there before.
+            known = self._path_info.get(event.path, (None, None))
+            size = event.extra.get("prev_size", known[0])
+            before = event.extra.get("prev_entropy", known[1])
+            if size is None or before is None or not _size_is_stable(int(size), int(event.size)):
+                return
+            # A file that was noise already has lost nothing by being rewritten
+            # (password stores, disk images), and one that was all zeros was
+            # only reserving space for a download.
+            if not BLANK_ENTROPY <= float(before) < threshold - 0.8:
+                return
+        state.sealed.pop(event.path, None)
+        state.sealed[event.path] = now
 
     def _check_propagation(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
-        if not event.path:
-            return
-        directory = _dirname(event.path)
-        if not directory:
-            return
-        content_hash = (
-            event.extra.get("content_hash")
-            or event.extra.get("sha256")
-            or event.extra.get("prefix_sha256")
-        )
-        if content_hash:
-            state.propagation.append((now, f"hash:{content_hash}", directory))
         name = _basename(event.path).lower()
-        if name and _extension(name) not in ("", ".tmp", ".part", ".swp", ".log"):
-            state.propagation.append((now, f"name:{name}", directory))
+        directory = _dirname(event.path)
+        if not name or not directory:
+            return
+        if not event.extra.get("is_program") and _extension(name) not in _PROGRAM_EXTENSIONS:
+            return
+        content_hash = event.extra.get("content_hash")
+        if content_hash:
+            state.propagation.append((now, f"treść {str(content_hash)[:12]}", directory))
+        state.propagation.append((now, f"nazwa {name}", directory))
 
     def _check_note(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
-        if not event.path:
-            return
         name = _basename(event.path).lower()
-        if not name:
+        if not name or _extension(name) not in _NOTE_EXTENSIONS or event.size > NOTE_MAX_SIZE:
             return
-        if _extension(name) not in _NOTE_EXTENSIONS:
-            strong_name = False
-            weak_name = False
+        phrases = self._note_language_hits(event)
+        if phrases >= NOTE_SURE_LANGUAGE_HITS:
+            strength = 1.0
+        elif any(p.search(name) for p in _NOTE_PATTERNS_STRONG) or phrases >= NOTE_MIN_LANGUAGE_HITS:
+            strength = 0.7
+        elif any(p.search(name) for p in _NOTE_PATTERNS_WEAK):
+            strength = 0.3
         else:
-            strong_name = any(p.search(name) for p in _NOTE_PATTERNS_STRONG)
-            weak_name = not strong_name and any(p.search(name) for p in _NOTE_PATTERNS_WEAK)
-
-        if self._note_language_hits(event) >= NOTE_MIN_LANGUAGE_HITS:
-            state.note_language_seen = True
-            state.notes.append((now, _dirname(event.path), True))
-        elif strong_name or weak_name:
-            state.notes.append((now, _dirname(event.path), strong_name))
+            return
+        state.notes.append((now, _dirname(event.path), strength))
 
     @staticmethod
     def _note_language_hits(event: BehaviorEvent) -> int:
-        sample = ""
-        for key in ("sample_text", "text", "content", "preview"):
-            value = event.extra.get(key)
-            if isinstance(value, str) and value:
-                sample = value
-                break
-            if isinstance(value, bytes) and value:
-                sample = value.decode("utf-8", "replace")
-                break
-        if not sample:
+        sample = event.extra.get("sample_text")
+        if not isinstance(sample, str) or not sample:
             return 0
         lowered = sample.lower()
         return sum(1 for phrase in RANSOM_NOTE_LANGUAGE if phrase in lowered)
@@ -943,34 +1170,33 @@ class BehaviorEngine:
 
         # --- ransomware cluster, specific rules first so that the bulk rules
         # --- fire with corroboration already on the record.
-        if len(state.encrypt_hits) >= self._min_encrypt_hits():
-            hits = len(state.encrypt_hits)
+        hits = state.lost_documents
+        if hits >= self._min_encrypt_hits():
             det = self._fire(
                 state,
                 RULE_ENCRYPT_IN_PLACE,
                 now,
                 confidence=min(1.0, 0.6 + 0.12 * hits),
                 detail=(
-                    f"{hits} plików nadpisanych treścią o entropii powyżej "
-                    f"{self._config.behavior_entropy_threshold:.1f}/8.0 przy zachowanym rozmiarze"
+                    f"{hits} dokumentów zamienionych w szum (entropia powyżej "
+                    f"{self._config.behavior_entropy_threshold:.1f}/8.0)"
                 ),
-                path=state.encrypt_hits[-1][1],
+                path=next(reversed(state.sealed or state.noise)),
             )
             if det:
                 fired.append(det)
 
-        rename_ext, rename_count, rename_share = (None, 0, 0.0)
-        if event.kind is BehaviorKind.FILE_RENAME:
-            rename_ext, rename_count, rename_share = self._dominant_rename_extension(state)
+        rename_ext, rename_count, rename_share = self._dominant_rename_extension(state)
         if rename_ext is not None:
             det = self._fire(
                 state,
                 RULE_MASS_RENAME_EXTENSION,
                 now,
-                confidence=0.9,
+                # New names on files that are otherwise fine are odd at most.
+                confidence=0.9 if hits else 0.5,
                 detail=(
-                    f"{rename_count} zmian nazw zbiegających się do rozszerzenia "
-                    f"{rename_ext} ({rename_share * 100:.0f}% wszystkich zmian nazw)"
+                    f"{rename_count} dokumentów dostało nieznane rozszerzenie "
+                    f"{rename_ext} ({rename_share * 100:.0f}% takich zmian)"
                 ),
                 path=event.path,
             )
@@ -981,7 +1207,12 @@ class BehaviorEngine:
         if note_det:
             fired.append(note_det)
 
-        shadow = self._matched_shadow_pattern(event)
+        # Only when the command is run: file changes carry the command line of
+        # whoever made them, and that would repeat the alarm for each file.
+        shadow = (
+            self._matched_shadow_pattern(event)
+            if event.kind is BehaviorKind.PROCESS_START else None
+        )
         if shadow:
             det = self._fire(
                 state,
@@ -1004,7 +1235,7 @@ class BehaviorEngine:
                 now,
                 confidence=max(0.7, self._scaled_confidence(state, RULE_SELF_PROPAGATION)),
                 detail=(
-                    f"ta sama treść/nazwa ({prop_key}) zapisana w {prop_dirs} różnych katalogach"
+                    f"ten sam program ({prop_key}) zapisany w {prop_dirs} różnych katalogach"
                 ),
                 path=event.path,
             )
@@ -1024,7 +1255,7 @@ class BehaviorEngine:
                 fired.append(det)
 
         # --- bulk rules, deliberately last and confidence-scaled -------
-        if len(state.writes) > threshold:
+        if len(state.writes) > threshold or hits >= ENCRYPT_IS_MASS:
             det = self._fire(
                 state,
                 RULE_MASS_FILE_MODIFY,
@@ -1033,6 +1264,9 @@ class BehaviorEngine:
                 detail=(
                     f"{len(state.writes)} zapisów/zmian nazw w ciągu "
                     f"{self._config.behavior_window_sec:.0f} s (próg {threshold})"
+                    if len(state.writes) > threshold
+                    else f"{hits} zaszyfrowanych plików w ciągu ostatnich "
+                    f"{EVIDENCE_TTL / 60:.0f} min"
                 ),
                 path=event.path,
             )
@@ -1103,17 +1337,20 @@ class BehaviorEngine:
     ) -> Detection | None:
         if not state.notes:
             return None
-        strong_dirs = {d for _, d, strong in state.notes if strong}
+        sure = max(strength for _, _, strength in state.notes)
+        named_dirs = {d for _, d, strength in state.notes if strength >= 0.7}
         all_dirs = {d for _, d, _ in state.notes}
-        if state.note_language_seen:
-            detail = "plik zawiera język żądania okupu"
+        if sure >= 1.0:
+            detail = "plik zawiera żądanie okupu"
             confidence = 1.0
-        elif len(strong_dirs) >= NOTE_MIN_DIRS_STRONG:
-            detail = f"jednoznaczne nazwy listów okupowych w {len(strong_dirs)} katalogach"
+        elif len(named_dirs) >= NOTE_MIN_DIRS_STRONG:
+            detail = f"listy z żądaniem okupu w {len(named_dirs)} katalogach"
             confidence = 0.9
         elif len(all_dirs) >= NOTE_MIN_DIRS_WEAK:
+            # README.txt in many places is what every source archive looks like;
+            # it means something only next to documents that stopped being ones.
             detail = f"pliki typu README/UWAGA utworzone w {len(all_dirs)} katalogach"
-            confidence = 0.75
+            confidence = 0.75 if state.lost_documents or state.renames else 0.25
         else:
             return None
         return self._fire(
@@ -1271,7 +1508,7 @@ class BehaviorEngine:
             state,
             RULE_BEACON_PATTERN,
             now,
-            confidence=0.7,
+            confidence=0.45,          # chat, mail and sync clients do the same
             detail=(
                 f"{len(stamps)} połączeń do {host} co ~{mean:.1f} s "
                 f"(odchylenie {stdev:.2f} s, zmienność {cv * 100:.0f}%)"
@@ -1282,25 +1519,16 @@ class BehaviorEngine:
 
     # -- detection plumbing ----------------------------------------------
     def _allowlisted(self, state: _ActorState) -> bool:
-        names = {_norm_name(state.process)}
-        if state.cmdline:
-            names.add(_norm_name(state.cmdline.split()[0] if state.cmdline.split() else ""))
-        names.discard("")
-        return bool(names & self._allowlist)
+        if _norm_name(state.process) not in self._allowlist:
+            return False
+        exe = state.exe.replace("\\", "/").lower()
+        return not exe or exe.startswith(_TRUSTED_LOCATIONS)
 
     def _scaled_confidence(self, state: _ActorState, rule: str) -> float:
         """Confidence of a bulk rule, as a function of corroborating evidence."""
-        fired = {d.rule for d in state.detections} & _CORROBORATORS
+        fired = {name for name, _key in state.evidence} & _CORROBORATORS
         fired.discard(rule)
         signals = len(fired)
-        threshold = max(1, int(self._config.behavior_mass_ops_threshold))
-        if len(state.writes) > threshold and len(state.deletes) > threshold:
-            signals += 1
-        if (
-            RULE_ENCRYPT_IN_PLACE not in fired
-            and len(state.encrypt_hits) >= self._min_encrypt_hits()
-        ):
-            signals += 1
         if signals >= 2:
             return 1.0
         if signals == 1:
@@ -1322,22 +1550,19 @@ class BehaviorEngine:
         indicator: Indicator | None = None,
         cooldown_key: str = "",
     ) -> Detection | None:
-        """Emit a detection unless the allowlist or the cooldown says otherwise."""
+        """Put a finding on record; return it only when it is worth an alert.
+
+        There is one piece of evidence per rule, renewed for as long as the rule
+        keeps matching.  Appending a new one every time let a single weak rule
+        add up to a HIGH verdict just by going on long enough.
+        """
         if rule in _ALLOWLISTABLE and self._allowlisted(state):
             return None
 
         key = (rule, cooldown_key)
-        last = state.cooldowns.get(key)
-        cooldown = float(
-            getattr(self._config, "behavior_cooldown_sec", 0) or 0
-        ) or _RULE_COOLDOWN.get(rule, _DEFAULT_COOLDOWN)
-        if last is not None and now - last < cooldown:
-            return None
-        state.cooldowns[key] = now
-        if len(state.cooldowns) > 512:  # pathological host churn
-            for stale in [k for k, t in state.cooldowns.items() if now - t > cooldown * 4][:256]:
-                state.cooldowns.pop(stale, None)
-
+        previous = state.evidence.pop(key, None)
+        if previous is not None:
+            confidence = max(confidence, previous.confidence)
         detection = Detection(
             layer=layer,
             rule=rule,
@@ -1350,11 +1575,21 @@ class BehaviorEngine:
             indicator=indicator,
             timestamp=now,
         )
-        state.detections.append(detection)
-        if len(state.detections) > _MAX_DETECTIONS_PER_ACTOR:
-            # Keep the strongest evidence, drop the weakest.
-            state.detections.sort(key=lambda d: d.weighted, reverse=True)
-            del state.detections[_MAX_DETECTIONS_PER_ACTOR:]
+        state.evidence[key] = detection
+        if len(state.evidence) > _MAX_EVIDENCE_PER_ACTOR:
+            weakest = min(state.evidence, key=lambda k: state.evidence[k].weighted)
+            del state.evidence[weakest]
+
+        last = state.cooldowns.get(key)
+        cooldown = float(
+            self._config.behavior_cooldown_sec or _RULE_COOLDOWN.get(rule, _DEFAULT_COOLDOWN)
+        )
+        if last is not None and now - last < cooldown:
+            return None
+        state.cooldowns[key] = now
+        if len(state.cooldowns) > 512:  # pathological host churn
+            for stale in [k for k, t in state.cooldowns.items() if now - t > cooldown * 4][:256]:
+                state.cooldowns.pop(stale, None)
         return detection
 
     def _rescore(self, state: _ActorState) -> None:
@@ -1365,7 +1600,7 @@ class BehaviorEngine:
         the actor would never cross the response threshold even though the
         evidence is now overwhelming.
         """
-        for det in state.detections:
+        for det in state.evidence.values():
             if det.rule not in _CORROBORATION_SCALED:
                 continue
             scaled = self._scaled_confidence(state, det.rule)
@@ -1378,11 +1613,13 @@ class BehaviorEngine:
             pid=state.pid,
             process=state.process,
             cmdline=state.cmdline,
-            detections=list(state.detections),
+            detections=state.detections,
             event_count=state.event_count,
             first_seen=state.first_seen,
             last_seen=state.last_seen,
             touched_paths=list(state.touched_paths),
+            created=state.created,
+            caught=len(state.caught),
         )
         return apply_to_process_verdict(verdict)
 

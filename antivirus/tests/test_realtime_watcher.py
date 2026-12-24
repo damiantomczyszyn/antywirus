@@ -32,6 +32,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict
+from aegis.realtime.attribution import Author, ProcessInfo
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
@@ -41,7 +42,8 @@ from aegis.realtime.watcher import (
 )
 
 EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR"          # in two pieces, or every
+    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"        # antivirus would take this file away
 ).encode()
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
@@ -607,8 +609,66 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
             if e.payload.get("pid") == 31337
         ]
         assert actions, "werdykt procesowy nie dotarł do modułu reakcji"
-        assert actions[0].payload["action"] == "report"   # default behavior_action
+        # A made-up pid: nobody can confirm who that is now, so nothing is touched.
+        assert actions[0].payload["ok"] is False
+        assert "ten sam proces" in actions[0].payload["detail"]
         assert monitor.status()["actions"] >= 1
+    finally:
+        harness.stop()
+
+
+# --------------------------------------------------------------------------
+# Who did it
+# --------------------------------------------------------------------------
+class FakeTracker:
+    """Answers with whatever the test has decided."""
+
+    backend = "fake"
+
+    def __init__(self) -> None:
+        self.by_name: dict[str, ProcessInfo] = {}
+        self.busy: ProcessInfo | None = None
+
+    def authors(self, changes):
+        named = ((c.path, self.by_name.get(os.path.basename(c.path), self.busy)) for c in changes)
+        return {path: Author(info) for path, info in named if info is not None}
+
+    def guess(self, exclude=()):
+        return None
+
+    def busy_author(self, since):
+        return self.busy
+
+    def watch(self, roots): ...
+    def start(self): ...
+    def stop(self, timeout=2.0): ...
+    def poke(self): ...
+    def look(self, now=None): ...
+    def info(self, pid): return None
+
+
+def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
+    """The author of one file used to inherit everything unattributed around it -
+    that is how a film being downloaded got suspended for somebody's encryption."""
+    tracker = FakeTracker()
+    tracker.by_name["film.part"] = ProcessInfo(os.getppid(), "pobieranie", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    try:
+        harness.monitor.start(background=False)
+        for number in range(12):
+            harness.write(f"umowa{number}.docx", os.urandom(3000))
+        harness.write("film.part", os.urandom(3000))
+        assert harness.monitor.drain_once() == 13
+        actors = harness.behavior._actors                            # noqa: SLF001
+        assert len(actors[os.getppid()].writes) == 1
+        assert len(actors[None].writes) == 12
+
+        # Once somebody is found going through the files, the start was theirs too.
+        tracker.busy = ProcessInfo(1, "sprawca", created=1.0)
+        harness.write("umowa99.docx", os.urandom(3000))
+        assert harness.monitor.drain_once() == 1
+        assert len(actors[1].writes) == 13 and not actors[None].writes
+        assert len(actors[os.getppid()].writes) == 1
     finally:
         harness.stop()
 

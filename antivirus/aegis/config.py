@@ -94,7 +94,10 @@ class Config:
 
     # --- behaviour monitoring ---
     behavior_enabled: bool = True
-    behavior_action: ActionKind = ActionKind.REPORT   # KILL_PROCESS once trusted
+    #: What to do with a process that behaves like malware (HIGH or worse).
+    #: Suspending stops the damage at once and can be undone if the alarm turns
+    #: out to be false, which neither reporting nor killing can offer.
+    behavior_action: ActionKind = ActionKind.SUSPEND_PROCESS
     behavior_window_sec: float = 20.0
     behavior_mass_ops_threshold: int = 25
     behavior_entropy_threshold: float = 7.2

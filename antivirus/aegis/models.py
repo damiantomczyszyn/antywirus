@@ -483,6 +483,10 @@ class ProcessVerdict:
     first_seen: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     touched_paths: list[str] = field(default_factory=list)
+    program: str | None = None      # file the process runs, when it can be told
+    created: float = 0.0            # start time; tells a recycled pid apart
+    caught: int = 0                 # documents destroyed while seen in its hands
+    circumstantial: bool = False    # that it was this process is only inferred
 
     @property
     def is_threat(self) -> bool:
@@ -496,6 +500,7 @@ class ProcessVerdict:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "circumstantial": self.circumstantial,
             "pid": self.pid,
             "process": self.process,
             "cmdline": self.cmdline,
@@ -507,6 +512,8 @@ class ProcessVerdict:
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
             "touched_paths": list(self.touched_paths),
+            "program": self.program,
+            "created": self.created,
         }
 
 
@@ -520,6 +527,8 @@ class ActionKind(str, Enum):
     REPORT = "report"
     QUARANTINE = "quarantine"
     DELETE = "delete"
+    SUSPEND_PROCESS = "suspend_process"
+    RESUME_PROCESS = "resume_process"
     KILL_PROCESS = "kill_process"
     RESTORE = "restore"
 

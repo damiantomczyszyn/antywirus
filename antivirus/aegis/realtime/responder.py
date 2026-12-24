@@ -2,26 +2,35 @@
 
 Detection without response is a notification service.  This module turns a
 :class:`~aegis.models.FileVerdict` or :class:`~aegis.models.ProcessVerdict`
-into concrete, logged, reversible action:
+into concrete, logged action:
 
 * files are quarantined (reversible), deleted (not reversible, opt-in) or
-  merely reported, following ``config.realtime_action``;
-* processes are reported or killed together with their children, following
-  ``config.behavior_action``.
+  merely reported, following ``config.realtime_action``.  A file against which
+  there is nothing but static hints is only ever reported: installers are packed
+  too, and somebody's work is not worth a hunch;
+* processes are suspended (the default), killed or reported, following
+  ``config.behavior_action``.  Suspending freezes the process and its children
+  between two instructions: encryption stops at that very moment, yet nothing is
+  lost if it turns out to be a false alarm.  The user then decides whether to
+  let it go on or end it.  A process that is only *presumed* to be the culprit is
+  suspended whatever the setting says, never killed: see
+  :mod:`aegis.realtime.trial` for how the presumption is put to the test.
 
-Self-protection is the hard rule here.  :meth:`Responder.kill_process_tree`
-refuses PID 1, its own process and **any ancestor of its own process**: an
-antivirus that terminates its own shell, session or desktop is worse than no
-antivirus at all.  The default configuration (``behavior_action = REPORT``)
-never signals anything, and ``dry_run=True`` makes every destructive path
-describe itself instead of running.
+Self-protection is the hard rule here.  Neither suspending nor killing is ever
+applied to PID 1, to Aegis, to **any ancestor of Aegis** or to the programs the
+desktop hangs on - an antivirus that freezes its own session is worse than none.
+A process is also only touched if it is still the one that was observed: numbers
+are handed out again, so they are checked against the start time.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import signal
+import threading
 import time
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 from ..config import Config
@@ -29,11 +38,14 @@ from ..events import EventBus, EventType
 from ..models import (
     ActionKind,
     ActionResult,
+    DetectionLayer,
     FileVerdict,
     ProcessVerdict,
     Severity,
 )
+from .attribution import describe_process, is_kernel_thread
 from .behavior import parse_severity, severity_at_least
+from .programs import is_system_file
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -44,21 +56,59 @@ try:  # pragma: no cover - presence depends on the environment
 except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
-__all__ = ["Responder", "HAVE_PSUTIL"]
+__all__ = ["Responder", "SuspendedProcess", "HAVE_PSUTIL"]
 
 HAVE_PSUTIL = psutil is not None
 
-#: Grace period between SIGTERM and SIGKILL.
-DEFAULT_KILL_GRACE_SEC = 1.5
+#: Settings that make Aegis change something rather than just say so.
+_HANDS_ON = frozenset(
+    {
+        ActionKind.QUARANTINE, ActionKind.DELETE, ActionKind.KILL_PROCESS,
+        ActionKind.SUSPEND_PROCESS,
+    }
+)
 
-#: Processes that must never be terminated, whatever a rule says.
+#: Never suspended or terminated, whatever a rule says: without these the machine
+#: or the desktop stops working.  Only honoured for programs installed by the
+#: system - anybody can call a file ``lsass``.
 _PROTECTED_NAMES: frozenset[str] = frozenset(
     {
         "init", "systemd", "systemd-journald", "systemd-logind", "kthreadd",
-        "launchd", "wininit", "csrss", "smss", "services", "lsass", "winlogon",
-        "sshd", "login",
+        "dbus-daemon", "dbus-broker", "sshd", "login", "networkmanager",
+        "xorg", "xwayland", "gdm", "gdm-session-wor", "sddm", "lightdm",
+        "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11", "xfwm4",
+        "sway", "hyprland", "i3", "openbox", "mutter", "cinnamon", "labwc",
+        "gnome-session-b", "xfce4-session", "ksmserver", "pipewire", "pulseaudio",
+        "launchd", "windowserver", "loginwindow", "finder",
+        "wininit", "csrss", "smss", "services", "lsass", "winlogon", "svchost",
+        "explorer", "dwm",
     }
 )
+
+#: Two start times this close belong to the same process; the sources differ in
+#: precision.
+_SAME_START = 1.5
+
+
+@dataclass(slots=True)
+class SuspendedProcess:
+    """A process waiting, frozen, for the user's decision."""
+
+    pid: int
+    created: float
+    name: str = ""
+    cmdline: str = ""
+    program: str | None = None
+    threat_name: str = ""
+    score: float = 0.0
+    severity: str = Severity.HIGH.value
+    reasons: list[str] = field(default_factory=list)
+    since: float = field(default_factory=time.time)
+    tree: list[int] = field(default_factory=list)
+    presumed: bool = False           # suspended to find out whether it is the culprit
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class Responder:
@@ -79,6 +129,9 @@ class Responder:
         self._scanner = scanner
         self.dry_run = bool(dry_run)
         self._counters: dict[str, int] = {}
+        self._lock = threading.RLock()
+        self._cleared: set[tuple[int, float]] = set()     # let go by the user
+        self._suspended = self._load_suspended()
 
     # ------------------------------------------------------------------
     # Wiring / introspection
@@ -106,16 +159,17 @@ class Responder:
     def process_min_severity(self) -> Severity:
         """Severity at or above which a process is acted upon.
 
-        Killing a process destroys work in progress, so the floor is HIGH -
-        strictly stricter than the file threshold unless the configuration asks
-        for something even stricter.
+        Stopping a program is a bigger intrusion than putting a file away, so the
+        floor is HIGH, or the file threshold if that is even stricter.
         """
-        configured = getattr(self._config, "behavior_min_severity", None)
-        if configured is not None:
-            return parse_severity(configured, Severity.HIGH)
         floor = Severity.HIGH
         wanted = parse_severity(self._config.realtime_min_severity, Severity.MEDIUM)
         return wanted if severity_at_least(wanted, floor) else floor
+
+    @property
+    def process_action(self) -> str:
+        """What the user wants done with a dangerous process."""
+        return str(self._config.behavior_action)
 
     def stats(self) -> dict[str, Any]:
         return dict(self._counters)
@@ -153,8 +207,15 @@ class Responder:
             self._publish(result, verdict.threat_name, severity=verdict.severity)
             return [result]
 
-        if action in (ActionKind.QUARANTINE, ActionKind.KILL_PROCESS):
-            # KILL_PROCESS makes no sense for a bare file: quarantine instead.
+        if action in _HANDS_ON and self._only_hints(verdict):
+            result = self._report(
+                verdict.path,
+                f"{verdict.threat_name}: same poszlaki w budowie pliku, bez potwierdzenia "
+                "sygnaturą ani zachowaniem - plik pozostaje na miejscu",
+                threat=verdict.threat_name,
+            )
+        elif action in _HANDS_ON and action is not ActionKind.DELETE:
+            # Process actions make no sense for a bare file: quarantine instead.
             result = self._quarantine_file(verdict, dry=dry)
         elif action is ActionKind.DELETE:
             result = self._delete_file(verdict, dry=dry)
@@ -167,7 +228,17 @@ class Responder:
         self._publish(result, verdict.threat_name, severity=verdict.severity)
         return [result]
 
-    def _quarantine_file(self, verdict: FileVerdict, *, dry: bool) -> ActionResult:
+    @staticmethod
+    def _only_hints(verdict: FileVerdict) -> bool:
+        """Nothing but structural suspicion - never enough to touch a file."""
+        return bool(verdict.detections) and all(
+            detection.layer is DetectionLayer.HEURISTIC for detection in verdict.detections
+        )
+
+    def _quarantine_file(
+        self, verdict: FileVerdict, *, dry: bool, threat_name: str = ""
+    ) -> ActionResult:
+        threat_name = threat_name or verdict.threat_name
         if dry:
             return self._bump(
                 ActionResult(
@@ -175,7 +246,7 @@ class Responder:
                     target=verdict.path,
                     ok=True,
                     detail=f"[próba] plik zostałby przeniesiony do kwarantanny "
-                    f"({verdict.threat_name})",
+                    f"({threat_name})",
                 )
             )
         if self._quarantine is None:
@@ -189,7 +260,7 @@ class Responder:
             )
         try:
             result = self._quarantine.quarantine(
-                verdict.path, verdict, threat_name=verdict.threat_name
+                verdict.path, verdict, threat_name=threat_name
             )
         except Exception as exc:  # noqa: BLE001 - a failed vault must not crash realtime
             return self._bump(
@@ -220,7 +291,8 @@ class Responder:
                 )
             )
         try:
-            os.remove(verdict.path)
+            # The content is what is dangerous, not a link that leads to it.
+            os.remove(os.path.realpath(verdict.path))
         except FileNotFoundError:
             return self._bump(
                 ActionResult(
@@ -254,7 +326,7 @@ class Responder:
     def handle_process_threat(
         self, verdict: ProcessVerdict, *, dry_run: bool | None = None
     ) -> list[ActionResult]:
-        """Kill / report one misbehaving actor, per ``config.behavior_action``."""
+        """Suspend / kill / report one misbehaving actor."""
         dry = self.dry_run if dry_run is None else bool(dry_run)
         if verdict is None or not verdict.is_threat:
             return []
@@ -272,22 +344,35 @@ class Responder:
 
         action = ActionKind(self._config.behavior_action)
         results: list[ActionResult] = []
+        cleared = verdict.pid is not None and (verdict.pid, verdict.created) in self._cleared
 
-        if action is ActionKind.KILL_PROCESS and verdict.pid is not None:
-            kill = self._kill_tree(verdict.pid, dry=dry)
-            results.append(kill)
-            if kill.ok:
-                results.extend(self._clean_after_kill(verdict, dry=dry))
-        elif action is ActionKind.KILL_PROCESS:
-            results.append(
-                self._report(
-                    target,
-                    "zdarzenia nieprzypisane do procesu - nie ma czego zatrzymać, "
-                    "zgłoszenie zamiast zakończenia procesu",
-                    threat=verdict.threat_name,
-                    ok=False,
+        if action in (ActionKind.SUSPEND_PROCESS, ActionKind.KILL_PROCESS) and not cleared:
+            if verdict.pid is not None and not verdict.created:
+                # Without a start time there is no telling whether the number
+                # still belongs to the process that was observed.
+                results.append(
+                    self._refuse(
+                        target, "nie można potwierdzić, że to wciąż ten sam proces - "
+                        "tylko zgłoszenie", kind=action,
+                    )
                 )
-            )
+            elif verdict.pid is None:
+                results.append(
+                    self._report(
+                        target,
+                        "nie udało się ustalić, który proces to robi - nie ma czego "
+                        "zatrzymać, tylko zgłoszenie",
+                        threat=verdict.threat_name,
+                        ok=False,
+                    )
+                )
+            elif action is ActionKind.SUSPEND_PROCESS or verdict.circumstantial:
+                results.append(self._suspend(verdict, dry=dry))
+            else:
+                kill = self._kill_tree(verdict.pid, dry=dry, force=True, created=verdict.created)
+                results.append(kill)
+                if kill.ok:
+                    results.extend(self._clean_after_kill(verdict, dry=dry))
         elif action in (ActionKind.QUARANTINE, ActionKind.DELETE):
             results.extend(self._quarantine_touched(verdict, dry=dry))
             if not results:
@@ -299,11 +384,12 @@ class Responder:
                     )
                 )
         else:
+            note = " - proces dopuszczony przez użytkownika" if cleared else ""
             results.append(
                 self._report(
                     target,
                     f"wykryto zachowanie {verdict.threat_name} "
-                    f"({verdict.severity.value}, {verdict.score:.0f}/100)",
+                    f"({verdict.severity.value}, {verdict.score:.0f}/100){note}",
                     threat=verdict.threat_name,
                 )
             )
@@ -312,9 +398,227 @@ class Responder:
             self._publish(result, verdict.threat_name, severity=verdict.severity, pid=verdict.pid)
         return results
 
+    # ------------------------------------------------------------------
+    # Suspending, and what the user decides afterwards
+    # ------------------------------------------------------------------
+    def _suspend(self, verdict: ProcessVerdict, *, dry: bool) -> ActionResult:
+        """Freeze a process with its children and remember it for the user."""
+        assert verdict.pid is not None
+        pid, target = verdict.pid, f"pid:{verdict.pid}"
+        with self._lock:
+            if pid in self._suspended:
+                return self._report(target, "proces jest już wstrzymany", threat=verdict.threat_name)
+        reason = self._why_not(pid, verdict.created)
+        if reason:
+            return self._refuse(target, reason, kind=ActionKind.SUSPEND_PROCESS)
+        if dry:
+            return self._bump(
+                ActionResult(
+                    kind=ActionKind.SUSPEND_PROCESS, target=target, ok=True,
+                    detail=f"[próba] proces zostałby wstrzymany ({verdict.threat_name})",
+                )
+            )
+        tree = self._freeze(pid)
+        if pid not in tree:
+            return self._refuse(
+                target, "nie udało się wstrzymać procesu (brak uprawnień albo już się zakończył)",
+                kind=ActionKind.SUSPEND_PROCESS,
+            )
+        info = describe_process(pid)
+        record = SuspendedProcess(
+            pid=pid,
+            created=verdict.created or (info.created if info else 0.0),
+            name=verdict.process or (info.name if info else ""),
+            cmdline=verdict.cmdline or (info.cmdline if info else ""),
+            program=verdict.program,
+            threat_name=verdict.threat_name,
+            score=verdict.score,
+            severity=verdict.severity.value,
+            reasons=[detection.detail or detection.rule for detection in verdict.detections],
+            tree=tree,
+            presumed=verdict.circumstantial,
+        )
+        with self._lock:
+            self._suspended[pid] = record
+            self._save_suspended()
+        return self._bump(
+            ActionResult(
+                kind=ActionKind.SUSPEND_PROCESS, target=target, ok=True,
+                detail=f"wstrzymano {record.name or 'proces'} (procesów: {len(tree)}) - "
+                + (
+                    "wskazują na niego poszlaki, więc sprawdzam, czy to naprawdę on"
+                    if record.presumed else "czeka na decyzję: zakończyć albo wznowić"
+                ),
+            )
+        )
+
+    def _freeze(self, pid: int) -> list[int]:
+        """Stop a whole tree.  The parent goes first so it cannot start more."""
+        frozen: list[int] = []
+        for _ in range(5):
+            pending = [
+                p for p in reversed(self._collect_tree(pid, forbidden=self._untouchable()))
+                if p not in frozen
+            ]
+            if not pending:
+                break
+            for candidate in pending:
+                if self._signal(candidate, "suspend"):
+                    frozen.append(candidate)
+            if pid not in frozen:
+                break
+        return frozen
+
+    def suspended(self) -> list[SuspendedProcess]:
+        """Processes waiting for a decision; ones that are gone drop out."""
+        with self._lock:
+            gone = [
+                pid for pid, record in self._suspended.items()
+                if not self._process_exists(pid) or not self._is_same(pid, record.created)
+            ]
+            for pid in gone:
+                del self._suspended[pid]
+            if gone:
+                self._save_suspended()
+            return sorted(self._suspended.values(), key=lambda r: r.since)
+
+    def confirm(self, pid: int) -> list[ActionResult]:
+        """It was this one: the files have been safe ever since it was suspended."""
+        with self._lock:
+            record = self._suspended.get(pid)
+            if record is None or not record.presumed:
+                return []
+            record.presumed = False
+            self._save_suspended()
+        if self._config.behavior_action == ActionKind.KILL_PROCESS.value:
+            return self.end_suspended(pid)
+        result = self._bump(
+            ActionResult(
+                kind=ActionKind.SUSPEND_PROCESS, target=f"pid:{pid}", ok=True,
+                detail=f"to {record.name or 'ten proces'}: odkąd stoi, pliki są bezpieczne - "
+                "czeka na decyzję: zakończyć albo wznowić",
+            )
+        )
+        self._publish(result, record.threat_name, pid=pid)
+        return [result]
+
+    def release(self, pid: int, why: str) -> ActionResult:
+        """It was not this one.  Unlike :meth:`resume_process` this is no blank cheque."""
+        return self._resume(pid, why, trusted=False)
+
+    def resume_process(self, pid: int) -> ActionResult:
+        """The user says it is harmless: let it run, and leave it alone from now on."""
+        return self._resume(pid, "na życzenie użytkownika", trusted=True)
+
+    def _resume(self, pid: int, why: str, *, trusted: bool) -> ActionResult:
+        target = f"pid:{pid}"
+        with self._lock:
+            record = next((r for r in self.suspended() if r.pid == pid), None)
+            if record is None:
+                return self._refuse(
+                    target, "ten proces nie jest wstrzymany", kind=ActionKind.RESUME_PROCESS
+                )
+            if trusted:
+                self._cleared.add((pid, record.created))
+            # Children first: the parent may be waiting for them.
+            ok = all([self._signal(p, "resume") for p in reversed(record.tree)
+                      if self._process_exists(p)])
+            del self._suspended[pid]
+            self._save_suspended()
+        result = self._bump(
+            ActionResult(
+                kind=ActionKind.RESUME_PROCESS, target=target, ok=ok,
+                detail=f"wznowiono {record.name or 'proces'}: {why}",
+            )
+        )
+        self._publish(result, record.threat_name, pid=pid)
+        return result
+
+    def end_suspended(self, pid: int) -> list[ActionResult]:
+        """The user confirms the threat: kill the process and put its program away."""
+        with self._lock:
+            record = next((r for r in self.suspended() if r.pid == pid), None)
+            if record is None:
+                return [self._refuse(f"pid:{pid}", "ten proces nie jest wstrzymany")]
+            kill = self._kill_tree(pid, dry=self.dry_run, force=True, created=record.created)
+            if kill.ok and not self.dry_run:
+                del self._suspended[pid]
+                self._save_suspended()
+        results = [kill]
+        if kill.ok:
+            put_away = self._quarantine_program(
+                record.program, record.threat_name, parse_severity(record.severity), record.score,
+                dry=self.dry_run,
+            )
+            if put_away is not None:
+                results.append(put_away)
+        for result in results:
+            self._publish(result, record.threat_name, pid=pid)
+        return results
+
+    @property
+    def _suspended_file(self) -> str:
+        return str(self._config.data_dir / "suspended.json")
+
+    def _save_suspended(self) -> None:
+        """A frozen process outlives Aegis; the next start has to know about it."""
+        try:
+            if not self._suspended:
+                if os.path.exists(self._suspended_file):
+                    os.unlink(self._suspended_file)
+                return
+            tmp = f"{self._suspended_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump([r.to_dict() for r in self._suspended.values()], fh, ensure_ascii=False)
+            os.replace(tmp, self._suspended_file)
+        except OSError:
+            pass
+
+    def _load_suspended(self) -> dict[int, SuspendedProcess]:
+        try:
+            with open(self._suspended_file, encoding="utf-8") as fh:
+                records = [SuspendedProcess(**row) for row in json.load(fh)]
+        except (OSError, ValueError, TypeError):
+            return {}
+        return {
+            r.pid: r for r in records
+            if self._process_exists(r.pid) and self._is_same(r.pid, r.created)
+        }
+
     def _clean_after_kill(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
-        """After stopping an actor, put away the files it left behind."""
-        return self._quarantine_touched(verdict, dry=dry)
+        """After stopping an actor, put away its program and what it left behind."""
+        results = []
+        program = self._quarantine_program(
+            verdict.program, verdict.threat_name, verdict.severity, verdict.score, dry=dry,
+            detections=verdict.detections,
+        )
+        if program is not None:
+            results.append(program)
+        results.extend(self._quarantine_touched(verdict, dry=dry))
+        return results
+
+    def _quarantine_program(
+        self,
+        program: str | None,
+        threat_name: str,
+        severity: Severity,
+        score: float,
+        *,
+        dry: bool,
+        detections: Sequence[Any] = (),
+    ) -> ActionResult | None:
+        """Without this the same program could simply be started again."""
+        if not program or is_system_file(program) or self._config.is_internal(program):
+            return None
+        if not os.path.isfile(program):
+            return None
+        return self._quarantine_file(
+            FileVerdict(
+                path=program, severity=severity, score=score, detections=list(detections)
+            ),
+            dry=dry,
+            threat_name=threat_name,
+        )
 
     def _quarantine_touched(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """Quarantine the actor's touched files that still look malicious.
@@ -339,7 +643,7 @@ class Responder:
                 continue
             if file_verdict is None or not file_verdict.is_threat:
                 continue
-            if not severity_at_least(file_verdict.severity, floor):
+            if not severity_at_least(file_verdict.severity, floor) or self._only_hints(file_verdict):
                 continue
             results.append(self._quarantine_file(file_verdict, dry=dry))
         return results
@@ -353,44 +657,85 @@ class Responder:
         self._publish(result, "")
         return result
 
-    def _kill_tree(self, pid: int, *, dry: bool) -> ActionResult:
-        """Implementation of :meth:`kill_process_tree` without publishing."""
-        target = f"pid:{pid}"
+    def _why_not(self, pid: int, created: float = 0.0) -> str | None:
+        """Reason not to touch *pid*, or ``None`` when it is fair game."""
+        if pid <= 0:
+            return "odmowa: PID <= 0 oznaczałby grupę procesów lub cały system"
+        if pid == 1:
+            return "odmowa: PID 1 to proces init/systemd"
+        own = os.getpid()
+        if pid == own or self._thread_group(pid) == own:
+            return "odmowa: to własny proces Aegis"
+        ancestors = self._own_ancestors()
+        if pid in ancestors or self._thread_group(pid) in ancestors:
+            return (
+                f"odmowa: PID {pid} jest przodkiem procesu Aegis (PID {own}) - "
+                "zatrzymanie go zatrzymałoby również antywirusa"
+            )
+        if is_kernel_thread(pid):
+            return f"odmowa: {self._process_name(pid)} to część jądra systemu, a nie program"
+        if self._is_protected(pid):
+            return f"odmowa: {self._process_name(pid)} jest procesem chronionym systemowo"
+        if not self._process_exists(pid):
+            return f"proces o PID {pid} nie istnieje"
+        if not self._is_same(pid, created):
+            return (
+                f"odmowa: PID {pid} należy już do innego procesu niż ten, "
+                "którego dotyczy wykrycie"
+            )
+        return None
 
+    def _untouchable(self) -> set[int]:
+        return self._own_ancestors() | {os.getpid(), 1}
+
+    @staticmethod
+    def _is_same(pid: int, created: float) -> bool:
+        """Is *pid* still the process that started at *created* (0 = unknown)?"""
+        if not created:
+            return True
+        info = describe_process(pid)
+        return info is None or not info.created or abs(info.created - created) <= _SAME_START
+
+    @staticmethod
+    def _thread_group(pid: int) -> int:
+        """The process a number belongs to; on Linux it may be a mere thread."""
+        try:
+            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Tgid:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+        return pid
+
+    def _is_protected(self, pid: int) -> bool:
+        name = self._process_name(pid).lower().removesuffix(".exe")
+        if name not in _PROTECTED_NAMES:
+            return False
+        info = describe_process(pid)
+        return info is None or not info.exe or is_system_file(info.exe)
+
+    def _kill_tree(
+        self, pid: int, *, dry: bool, force: bool = False, created: float = 0.0
+    ) -> ActionResult:
+        """Implementation of :meth:`kill_process_tree` without publishing.
+
+        With *force* the tree is frozen and killed outright.  Asking a program
+        politely and waiting is right for one that merely misbehaves; one that is
+        encrypting documents would use the time to go on.
+        """
+        target = f"pid:{pid}"
         try:
             pid = int(pid)
         except (TypeError, ValueError):
             return self._refuse(target, "nieprawidłowy identyfikator procesu")
+        reason = self._why_not(pid, created)
+        if reason:
+            return self._refuse(target, reason)
 
-        if pid <= 0:
-            return self._refuse(
-                target,
-                "odmowa: PID <= 0 oznaczałby grupę procesów lub cały system",
-            )
-        if pid == 1:
-            return self._refuse(target, "odmowa: PID 1 to proces init/systemd")
-        own = os.getpid()
-        if pid == own:
-            return self._refuse(target, "odmowa: to własny proces Aegis")
-
-        ancestors = self._own_ancestors()
-        if pid in ancestors:
-            return self._refuse(
-                target,
-                f"odmowa: PID {pid} jest przodkiem procesu Aegis (PID {own}) - "
-                "zakończenie go zabiłoby również antywirusa",
-            )
-
-        name = self._process_name(pid)
-        if name and name.lower() in _PROTECTED_NAMES:
-            return self._refuse(
-                target, f"odmowa: {name} jest procesem chronionym systemowo"
-            )
-
-        if not self._process_exists(pid):
-            return self._refuse(target, f"proces o PID {pid} nie istnieje")
-
-        tree = self._collect_tree(pid, forbidden=ancestors | {own, 1})
+        if force and not dry:
+            self._freeze(pid)
+        tree = self._collect_tree(pid, forbidden=self._untouchable())
         if not tree:
             return self._refuse(target, f"proces o PID {pid} nie istnieje")
 
@@ -405,11 +750,11 @@ class Responder:
                 )
             )
 
-        grace = float(getattr(self._config, "kill_grace_sec", DEFAULT_KILL_GRACE_SEC))
+        grace = 0.0 if force else float(self._config.kill_grace_sec)
         if HAVE_PSUTIL:
-            killed, survivors, denied = self._kill_psutil(tree, grace)
+            killed, survivors, denied = self._kill_psutil(tree, grace, polite=not force)
         else:  # pragma: no cover - exercised only without psutil
-            killed, survivors, denied = self._kill_posix(tree, grace)
+            killed, survivors, denied = self._kill_posix(tree, grace, polite=not force)
 
         if denied and not killed:
             return self._refuse(
@@ -429,9 +774,20 @@ class Responder:
             )
         )
 
+    def _signal(self, pid: int, what: str) -> bool:
+        """Suspend or resume one process; False when it is gone or off limits."""
+        try:
+            if HAVE_PSUTIL:
+                getattr(psutil.Process(pid), what)()
+            else:
+                os.kill(pid, signal.SIGSTOP if what == "suspend" else signal.SIGCONT)
+            return True
+        except Exception:  # noqa: BLE001 - gone, or not ours
+            return False
+
     # -- termination backends -------------------------------------------
     def _kill_psutil(
-        self, tree: Sequence[int], grace: float
+        self, tree: Sequence[int], grace: float, *, polite: bool = True
     ) -> tuple[int, set[int], set[int]]:
         procs = []
         denied: set[int] = set()
@@ -444,12 +800,12 @@ class Responder:
                 denied.add(pid)
         for proc in procs:
             try:
-                proc.terminate()
+                proc.terminate() if polite else proc.kill()
             except psutil.NoSuchProcess:
                 continue
             except psutil.AccessDenied:
                 denied.add(proc.pid)
-        gone, alive = psutil.wait_procs(procs, timeout=grace)
+        gone, alive = psutil.wait_procs(procs, timeout=grace if polite else 1.0)
 
         # A zombie has already stopped executing; it lingers only until its
         # parent reaps it, and psutil.wait_procs() cannot reap a process that
@@ -473,13 +829,14 @@ class Responder:
         return killed, survivors, denied
 
     def _kill_posix(
-        self, tree: Sequence[int], grace: float
+        self, tree: Sequence[int], grace: float, *, polite: bool = True
     ) -> tuple[int, set[int], set[int]]:  # pragma: no cover - psutil present here
         denied: set[int] = set()
         pending: list[int] = []
+        started = {pid: self._start_time(pid) for pid in tree}
         for pid in tree:
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM if polite else signal.SIGKILL)
                 pending.append(pid)
             except ProcessLookupError:
                 continue
@@ -491,6 +848,9 @@ class Responder:
             if pending:
                 time.sleep(0.05)
         for pid in pending:
+            # The one we asked to leave may be gone and its number taken over.
+            if self._start_time(pid) != started[pid]:
+                continue
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -514,6 +874,11 @@ class Responder:
             time.sleep(0.02)
         killed = len([pid for pid in tree if pid not in survivors and pid not in denied])
         return killed, survivors, denied
+
+    @staticmethod
+    def _start_time(pid: int) -> float:
+        info = describe_process(pid)
+        return info.created if info else 0.0
 
     # -- process introspection ------------------------------------------
     def _own_ancestors(self) -> set[int]:
@@ -624,6 +989,8 @@ class Responder:
         for candidate in found:
             if candidate in blocked or candidate in ordered or candidate <= 1:
                 continue
+            if candidate != pid and self._is_protected(candidate):
+                continue
             ordered.append(candidate)
         # Children first, so a parent cannot respawn them while we work.
         ordered.sort(key=lambda p: (p == pid, p))
@@ -659,11 +1026,10 @@ class Responder:
         self._counters[key] = self._counters.get(key, 0) + 1
         return result
 
-    def _refuse(self, target: str, reason: str) -> ActionResult:
-        result = ActionResult(
-            kind=ActionKind.KILL_PROCESS, target=target, ok=False, detail=reason
-        )
-        return self._bump(result)
+    def _refuse(
+        self, target: str, reason: str, *, kind: ActionKind = ActionKind.KILL_PROCESS
+    ) -> ActionResult:
+        return self._bump(ActionResult(kind=kind, target=target, ok=False, detail=reason))
 
     def _report(
         self, target: str, detail: str, *, threat: str = "", ok: bool = True
