@@ -741,3 +741,60 @@ def test_heuristic_only_file_stays_below_quarantine_level(scanner: Scanner, tmp_
     verdict = scanner.scan_file(target)
     assert verdict.severity in (Severity.CLEAN, Severity.LOW, Severity.MEDIUM)
     assert all(d.score <= SCORE_HEURISTIC_STRONG for d in verdict.detections)
+
+
+# --------------------------------------------------------------------------
+# Files the user vouched for, and results nobody needs
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("cached", [False, True], ids=["bez-pamieci", "z-pamiecia"])
+def test_a_file_the_user_vouched_for_is_left_alone(db, config, bus, samples, eicar_bytes, cached):
+    config.use_scan_cache = cached
+    scanner = Scanner(db, config, bus)
+    target = samples / "eicar.com"
+    assert scanner.scan_file(target).is_threat          # remembered as a threat, if at all
+    config.trusted_files.append(hashlib.sha256(eicar_bytes).hexdigest())
+    verdict = scanner.scan_file(target)
+    assert verdict.trusted and not verdict.is_threat and verdict.detections == []
+
+    # Trust is in the content.  Neither the name nor the place inherits it...
+    target.write_bytes(eicar_bytes + b" ")
+    assert not scanner.scan_file(target).trusted
+    # ...and it can be withdrawn.
+    target.write_bytes(eicar_bytes)
+    config.trusted_files.clear()
+    assert scanner.scan_file(target).is_threat
+
+
+def test_clean_files_need_not_be_kept(scanner: Scanner, samples) -> None:
+    """A whole system has a million of them; the counters still know."""
+    for number in range(30):
+        (samples / f"czysty{number}.txt").write_text("nic ciekawego " * 9)
+    everything = scanner.scan_paths([samples])
+    short = scanner.scan_paths([samples], keep_clean=False)
+    assert len(everything.verdicts) == 33 and len(short.verdicts) == 2
+    assert {v.path for v in short.verdicts} == {v.path for v in everything.threats}
+    assert short.stats.files_scanned == everything.stats.files_scanned == 33
+
+
+def test_what_could_not_be_checked_is_always_kept(
+    scanner: Scanner, samples, config, monkeypatch
+) -> None:
+    """Links and exclusions get a mention while there are few; these always do."""
+    monkeypatch.setattr("aegis.core.scanner._KEEP_SKIPPED", 0)
+    config.max_file_size = 1000
+    (samples / "wielki.bin").write_bytes(b"\x00" * 5000)
+    (samples / "uszkodzony.zip").write_bytes(b"PK\x03\x04" + b"\x00" * 60)
+    kept = {os.path.basename(v.path) for v in scanner.scan_paths([samples], keep_clean=False).verdicts}
+    assert {"wielki.bin", "uszkodzony.zip"} <= kept
+
+
+def test_events_tell_a_scan_from_a_file_checked_in_passing(scanner: Scanner, samples, bus) -> None:
+    """Otherwise realtime protection would move the progress bar of a scan."""
+    from aegis.events import EventType
+
+    scanner.scan_file(samples / "eicar.com")
+    passing = bus.history(types={EventType.SCAN_FILE_DONE, EventType.THREAT_FOUND})
+    assert passing and all(event.payload["job"] is False for event in passing)
+    scanner.scan_paths([samples])
+    asked_for = bus.history(types={EventType.SCAN_FILE_DONE, EventType.THREAT_FOUND})[len(passing):]
+    assert asked_for and all(event.payload["job"] is True for event in asked_for)

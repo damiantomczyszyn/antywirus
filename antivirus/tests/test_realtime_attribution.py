@@ -297,6 +297,33 @@ def test_program_behind_a_process(tmp_path):
         assert program_of(info(tmp_path, *argv)) == (str(expected) if expected else None), argv
 
 
+@pytest.mark.parametrize(
+    "command, found",
+    [
+        # The same letter means something else to every interpreter.
+        ("python3 -I zly", True), ("python3 -O zly", True), ("python3 -uB zly", True),
+        ("python3 -um pakiet", False), ("python3 -uc kod zly", False),
+        ("python3 -Wignore zly", True), ("python3 -X dev zly", True),
+        ("bash -e zly", True), ("bash -o pipefail zly", True), ("bash +e zly", True),
+        ("bash -ec kod zly", False), ("sh -x zly", True), ("bash --rcfile inny zly", True),
+        ("perl -I lib zly", True), ("perl -Ilib zly", True), ("perl -we kod zly", False),
+        ("node --require inny zly", True), ("node --eval kod zly", False),
+        ("php -d x=1 -f zly", True), ("php -r kod zly", False), ("ruby -rset zly", True),
+        ("java -cp lib -jar zly", True), ("java -cp zly Klasa", False),
+        ("pwsh -NoProfile -ExecutionPolicy Bypass -File zly", True),
+        ("powershell.exe -nop -w hidden -ep bypass -f zly", True),
+        ("powershell.exe -ec AAAA zly", False), ("powershell.exe -Command kod zly", False),
+        ("cmd.exe /c zly", True), ("wscript.exe //B //Nologo zly", True),
+    ],
+)
+def test_the_script_is_found_among_the_options(tmp_path, command, found):
+    """Unless it is, ending the program would leave the script where it was."""
+    (tmp_path / "zly").write_text("")
+    (tmp_path / "inny").write_text("")
+    exe, *arguments = command.split()
+    assert program_of(info(tmp_path, exe, *arguments)) == (str(tmp_path / "zly") if found else None)
+
+
 def test_who_could_be_ruining_files(tmp_path):
     """Suspending the display server would freeze the very window that asks what to
     do about it - which is exactly what happened while this was being tested."""

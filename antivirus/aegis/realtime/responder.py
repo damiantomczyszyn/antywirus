@@ -541,7 +541,7 @@ class Responder:
             record = next((r for r in self.suspended() if r.pid == pid), None)
             if record is None:
                 return self._refuse(
-                    target, "ten proces nie jest wstrzymany", kind=ActionKind.RESUME_PROCESS
+                    target, f"proces {pid} nie jest wstrzymany", kind=ActionKind.RESUME_PROCESS
                 )
             if trusted:
                 self._cleared.add((pid, record.created))
@@ -564,7 +564,7 @@ class Responder:
         with self._lock:
             record = next((r for r in self.suspended() if r.pid == pid), None)
             if record is None:
-                return [self._refuse(f"pid:{pid}", "ten proces nie jest wstrzymany")]
+                return [self._refuse(f"pid:{pid}", f"proces {pid} nie jest wstrzymany")]
             kill = self._kill_tree(pid, dry=self.dry_run, force=True, created=record.created)
             if kill.ok and not self.dry_run:
                 del self._suspended[pid]

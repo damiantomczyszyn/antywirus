@@ -586,3 +586,88 @@ def test_run_gui_launcher_explains_the_missing_toolkit(tmp_path):
     assert proc.returncode == 2
     assert "python3-tk" in proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+# --------------------------------------------------------------------------
+# Programs waiting for a decision
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def suspect(run_cli, tmp_path):
+    """A real program, suspended by another Aegis with the same data directory."""
+    from aegis.core.quarantine import Quarantine
+    from aegis.events import EventBus
+    from aegis.models import Detection, DetectionLayer, ProcessVerdict
+    from aegis.engine.verdict import apply_to_process_verdict
+    from aegis.realtime.attribution import describe_process
+    from aegis.realtime.responder import Responder
+
+    if not os.path.exists("/proc/self/stat"):
+        pytest.skip("wymaga /proc")
+    program = tmp_path / "podejrzany.py"
+    program.write_text("import time\nprint('gotowy', flush=True)\ntime.sleep(60)\n")
+    process = subprocess.Popen([sys.executable, str(program)], stdout=subprocess.PIPE)
+    process.stdout.readline()
+    info = describe_process(process.pid)
+    verdict = ProcessVerdict(
+        pid=process.pid, process=info.name, cmdline=info.cmdline, created=info.created,
+        program=str(program),
+    )
+    for rule, threat in (("encrypt_in_place", "Behav.EncryptInPlace"),
+                         ("mass_rename_extension", "Behav.MassRename")):
+        verdict.detections.append(
+            Detection(layer=DetectionLayer.BEHAVIOR, rule=rule, threat_name=threat, score=55.0,
+                      detail="17 dokumentów zamienionych w szum")
+        )
+    config = Config(data_dir=run_cli.data_dir)
+    config.ensure_dirs()
+    bus = EventBus()
+    Responder(config, bus, Quarantine(config, bus)).handle_process_threat(
+        apply_to_process_verdict(verdict)
+    )
+    assert state_of(process) == "T"
+    process.program = program
+    yield process
+    process.kill()
+    process.wait(5)
+    process.stdout.close()
+
+
+def state_of(process) -> str:
+    with open(f"/proc/{process.pid}/stat", encoding="ascii") as handle:
+        return handle.read().rsplit(")", 1)[1].split()[0]
+
+
+def test_nothing_is_waiting(run_cli):
+    code, out, _err = run_cli("suspended", "list")
+    assert code == cli.EXIT_CLEAN and "Żaden program nie czeka" in out
+    code, _out, err = run_cli("suspended", "end", "999999")
+    assert code == cli.EXIT_ERROR and "999999" in err
+
+
+def test_waiting_programs_are_listed(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "list")
+    assert code == cli.EXIT_THREATS
+    assert str(suspect.pid) in out and str(suspect.program) in out
+    assert "17 dokumentów zamienionych w szum" in out and "suspended end PID" in out
+    code, out, _err = run_cli("suspended", "list", "--json")
+    assert [row["pid"] for row in json.loads(out)] == [suspect.pid]
+    code, out, _err = run_cli("status", "--json")
+    assert [row["pid"] for row in json.loads(out)["suspended"]] == [suspect.pid]
+
+
+def test_ending_a_program_from_the_terminal(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "end", str(suspect.pid))
+    assert code == cli.EXIT_CLEAN, out
+    assert suspect.wait(5) is not None
+    assert not suspect.program.exists(), "plik programu trafia do kwarantanny"
+    entries = json.loads(run_cli("quarantine", "list", "--json")[1])
+    assert [entry["original_path"] for entry in entries] == [str(suspect.program)]
+    assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN
+
+
+def test_resuming_a_program_from_the_terminal(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "resume", str(suspect.pid))
+    assert code == cli.EXIT_CLEAN, out
+    assert suspect.poll() is None and state_of(suspect) != "T"
+    assert suspect.program.exists()
+    assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN

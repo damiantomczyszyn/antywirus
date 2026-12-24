@@ -1584,7 +1584,7 @@ class AegisController:
             f"PID: {row['pid']}, wstrzymany o {row['since']}",
             f"Rozpoznanie: {row['threat']} (poziom: {row['severity_label']}, {row['score']:.0f}/100)",
             "",
-            "Co zrobił:",
+            "Po czym go rozpoznano:",
             *(f"  • {reason}" for reason in row["reasons"]),
             "",
         ]

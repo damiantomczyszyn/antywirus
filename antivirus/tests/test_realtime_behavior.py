@@ -785,3 +785,67 @@ def test_garbage_input_is_survivable(config):
     engine = BehaviorEngine(config)
     assert engine.observe("nie jestem zdarzeniem") == []    # type: ignore[arg-type]
     assert engine.observe(None) == []                        # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------
+# Everyday work, and attacks that try to look like it
+# --------------------------------------------------------------------------
+def test_a_long_backup_does_not_add_up_to_an_attack(config):
+    """Five minutes of copying photos: the same weak hint over and over."""
+    engine = BehaviorEngine(config)
+    for i in range(3000):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_CREATE, timestamp=1e6 + i * 0.1, size=1000,
+                          path=f"/home/u/kopia/plik{i}.jpg", pid=70, process="kopia", entropy=7.9)
+        )
+    assert not severity_at_least(engine.verdict_for(70).severity, Severity.HIGH)
+
+
+def test_a_repository_is_not_a_worm(config):
+    """Every package has an ``__init__.py``, and it is often the same one."""
+    engine = BehaviorEngine(config)
+    names = ("__init__.py", "index.js", "package.json", "LICENSE")
+    for i in range(80):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_CREATE, timestamp=1e6 + i * 0.05, size=300,
+                          path=f"/home/u/repo/pkg{i // 4}/{names[i % 4]}", pid=71,
+                          process="pobieracz", entropy=4.5,
+                          extra={"content_hash": names[i % 4] * 4})
+        )
+    assert PROPAGATION not in rules_fired(engine, 71)
+
+
+def test_renaming_photos_is_not_changing_their_type(config):
+    engine = BehaviorEngine(config)
+    for i in range(30):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_RENAME, timestamp=1e6 + i, pid=72,
+                          old_path=f"/z/IMG_{i}.nef", path=f"/z/Wakacje_{i}.nef",
+                          process="menedzer", size=9, entropy=7.9)
+        )
+    assert rules_fired(engine, 72) == set()
+
+
+def test_encrypting_slowly_does_not_help(config):
+    """One document every twelve seconds, never three within the usual window."""
+    engine = BehaviorEngine(config)
+    for i in range(12):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_MODIFY, timestamp=1e6 + i * 12, pid=73,
+                          process="cierpliwy", path=f"/d/u{i}.txt", size=5000, entropy=7.95,
+                          extra={"prev_size": 5000, "prev_entropy": 4.2})
+        )
+    assert ENCRYPT in rules_fired(engine, 73)
+
+
+def test_guilt_is_not_inherited_with_the_number(config):
+    """The system gives the pid of a program that ended to the next one."""
+    engine = BehaviorEngine(config)
+    ransomware_burst(engine, pid=74, process="zly")
+    assert severity_at_least(engine.verdict_for(74).severity, Severity.HIGH)
+    engine.observe(BehaviorEvent(kind=BehaviorKind.PROCESS_STOP, timestamp=1_100.0, pid=74))
+    engine.observe(
+        BehaviorEvent(kind=BehaviorKind.PROCESS_START, timestamp=1_101.0, pid=74,
+                      process="libreoffice", extra={"create_time": 1_101.0})
+    )
+    assert rules_fired(engine, 74) == set()
