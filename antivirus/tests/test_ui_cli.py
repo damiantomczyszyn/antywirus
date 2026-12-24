@@ -178,7 +178,7 @@ def test_scan_eicar_exits_one_and_explains_why(run_cli, eicar_dir):
     # the hybrid-analysis breakdown must be visible, layer by layer
     assert "Dlaczego" in out
     assert "WYNIK:" in out
-    assert "signature" in out
+    assert "sygnatura" in out
 
 
 @requires_scanner
@@ -221,10 +221,35 @@ def test_scan_quick_uses_the_configured_paths(run_cli, tmp_path, eicar_bytes):
     assert str(watched) in out
 
 
-def test_scan_warns_about_a_missing_path(run_cli, tmp_path):
-    code, _out, err = run_cli("scan", str(tmp_path / "nie-ma-mnie"))
+def test_scan_of_a_missing_path_is_not_a_clean_bill_of_health(run_cli, tmp_path):
+    """It used to say "nothing found, all clean" and exit with 0."""
+    code, out, err = run_cli("scan", str(tmp_path / "nie-ma-mnie"))
     assert "nie istnieje" in err
-    assert code in (cli.EXIT_CLEAN, cli.EXIT_ERROR)
+    assert "czyste" not in out and "Nie znaleziono zagrożeń" not in out
+    assert code == cli.EXIT_ERROR
+
+
+@requires_scanner
+def test_unreadable_files_are_named_and_reported(run_cli, tmp_path, monkeypatch):
+    from aegis.core import scanner as scanner_mod
+
+    folder = tmp_path / "dokumenty"
+    folder.mkdir()
+    (folder / "jawny.txt").write_text("nic ciekawego")
+    (folder / "tajny.txt").write_text("nie dla nas")
+    read = scanner_mod.Scanner._read_and_hash
+
+    def refusing(self, path, stat_result):
+        if path.name == "tajny.txt":
+            raise PermissionError(13, "Permission denied")
+        return read(self, path, stat_result)
+
+    monkeypatch.setattr(scanner_mod.Scanner, "_read_and_hash", refusing)
+    code, out, _err = run_cli("scan", str(folder))
+    assert code == cli.EXIT_ERROR
+    assert "tajny.txt" in out and "nie sprawdzono" in out.lower()
+    code, out, _err = run_cli("scan", str(folder), "--json")
+    assert json.loads(out)["exit_code"] == cli.EXIT_ERROR
 
 
 @requires_scanner
@@ -279,12 +304,27 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Przywrócono" in out
     assert sample.exists()
 
-    run_cli("scan", str(eicar_dir), "--quarantine")
+    # Given back on purpose, so it is not taken away again...
+    code, _out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert code == cli.EXIT_CLEAN and sample.exists()
+    # ...but only exactly this content.
+    sample.write_bytes(sample.read_bytes() + b"\n")
+    code, _out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert code == cli.EXIT_THREATS and not sample.exists()
+
     code, out, _err = run_cli("quarantine", "purge", "--yes")
     assert code == cli.EXIT_CLEAN
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@requires_scanner
+def test_restore_without_vouching_for_the_file(run_cli, eicar_dir):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    entry_id = json.loads(run_cli("quarantine", "list", "--json")[1])[0]["entry_id"]
+    assert run_cli("quarantine", "restore", entry_id, "--no-trust")[0] == cli.EXIT_CLEAN
+    assert run_cli("scan", str(eicar_dir))[0] == cli.EXIT_THREATS
 
 
 @requires_scanner
@@ -546,3 +586,89 @@ def test_run_gui_launcher_explains_the_missing_toolkit(tmp_path):
     assert proc.returncode == 2
     assert "python3-tk" in proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+# --------------------------------------------------------------------------
+# Programs waiting for a decision
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def suspect(run_cli, tmp_path):
+    """A real program, suspended by another Aegis with the same data directory."""
+    from aegis.core.quarantine import Quarantine
+    from aegis.events import EventBus
+    from aegis.models import Detection, DetectionLayer, ProcessVerdict
+    from aegis.engine.verdict import apply_to_process_verdict
+    from aegis.realtime.attribution import describe_process
+    from aegis.realtime.responder import Responder
+
+    if not os.path.exists("/proc/self/stat"):
+        pytest.skip("wymaga /proc")
+    program = tmp_path / "podejrzany.py"
+    program.write_text("import time\nprint('gotowy', flush=True)\ntime.sleep(60)\n")
+    process = subprocess.Popen([sys.executable, str(program)], stdout=subprocess.PIPE)
+    process.stdout.readline()
+    info = describe_process(process.pid)
+    verdict = ProcessVerdict(
+        pid=process.pid, process=info.name, cmdline=info.cmdline, created=info.created,
+        program=str(program),
+    )
+    for rule, threat in (("encrypt_in_place", "Behav.EncryptInPlace"),
+                         ("mass_rename_extension", "Behav.MassRename")):
+        verdict.detections.append(
+            Detection(layer=DetectionLayer.BEHAVIOR, rule=rule, threat_name=threat, score=55.0,
+                      detail="17 dokumentów zamienionych w szum")
+        )
+    config = Config(data_dir=run_cli.data_dir)
+    config.ensure_dirs()
+    bus = EventBus()
+    Responder(config, bus, Quarantine(config, bus)).handle_process_threat(
+        apply_to_process_verdict(verdict)
+    )
+    assert state_of(process) == "T"
+    process.program = program
+    yield process
+    process.kill()
+    process.wait(5)
+    process.stdout.close()
+
+
+def state_of(process) -> str:
+    with open(f"/proc/{process.pid}/stat", encoding="ascii") as handle:
+        return handle.read().rsplit(")", 1)[1].split()[0]
+
+
+def test_nothing_is_waiting(run_cli):
+    code, out, _err = run_cli("suspended", "list")
+    assert code == cli.EXIT_CLEAN and "Żaden program nie czeka" in out
+    code, _out, err = run_cli("suspended", "end", "999999")
+    assert code == cli.EXIT_ERROR and "999999" in err
+
+
+def test_waiting_programs_are_listed(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "list")
+    assert code == cli.EXIT_THREATS
+    assert str(suspect.pid) in out and str(suspect.program) in out
+    assert "17 dokumentów zamienionych w szum" in out and "suspended end PID" in out
+    code, out, _err = run_cli("suspended", "list", "--json")
+    assert [row["pid"] for row in json.loads(out)] == [suspect.pid]
+    code, out, _err = run_cli("status", "--json")
+    assert [row["pid"] for row in json.loads(out)["suspended"]] == [suspect.pid]
+
+
+def test_ending_a_program_from_the_terminal(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "end", str(suspect.pid))
+    assert code == cli.EXIT_CLEAN, out
+    assert f"Przeniesiono do kwarantanny: {suspect.program}" in out
+    assert suspect.wait(5) is not None
+    assert not suspect.program.exists(), "plik programu trafia do kwarantanny"
+    entries = json.loads(run_cli("quarantine", "list", "--json")[1])
+    assert [entry["original_path"] for entry in entries] == [str(suspect.program)]
+    assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN
+
+
+def test_resuming_a_program_from_the_terminal(run_cli, suspect):
+    code, out, _err = run_cli("suspended", "resume", str(suspect.pid))
+    assert code == cli.EXIT_CLEAN, out
+    assert suspect.poll() is None and state_of(suspect) != "T"
+    assert suspect.program.exists()
+    assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN

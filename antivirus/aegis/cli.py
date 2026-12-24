@@ -4,7 +4,8 @@ Exit codes are deliberately script friendly::
 
     0   wszystko czyste (lub operacja się udała)
     1   znaleziono zagrożenia
-    2   błąd (zły argument, niedostępny moduł, awaria operacji)
+    2   błąd (zły argument, niedostępny moduł, awaria operacji) - także wtedy, gdy
+        nic nie znaleziono, ale części plików nie udało się odczytać
 
 Every user facing string is Polish; docstrings and comments stay English per
 the integration contract.  ``--json`` switches the output to machine readable
@@ -17,7 +18,9 @@ import argparse
 import json
 import os
 import queue
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -228,6 +231,10 @@ def build_parser() -> argparse.ArgumentParser:
     q_list.add_argument("--json", action="store_true", help="wynik w formacie JSON")
     q_restore = q_sub.add_parser("restore", help="przywróć plik z kwarantanny")
     q_restore.add_argument("entry_id", metavar="ID")
+    q_restore.add_argument(
+        "--no-trust", dest="trust", action="store_false",
+        help="nie zapamiętuj pliku jako zaufanego (zostanie znów wykryty)",
+    )
     q_restore.add_argument("--json", action="store_true", help="wynik w formacie JSON")
     q_delete = q_sub.add_parser("delete", help="usuń trwale wpis z kwarantanny")
     q_delete.add_argument("entry_id", metavar="ID")
@@ -235,6 +242,21 @@ def build_parser() -> argparse.ArgumentParser:
     q_purge = q_sub.add_parser("purge", help="wyczyść całą kwarantannę")
     q_purge.add_argument("--yes", "-y", action="store_true", help="nie pytaj o potwierdzenie")
     q_purge.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+
+    # -- suspended programs --------------------------------------------
+    suspended = sub.add_parser(
+        "suspended", help="programy wstrzymane za podejrzane zachowanie: zakończ je albo wznów"
+    )
+    s_sub = suspended.add_subparsers(dest="suspended_command", metavar="PODPOLECENIE")
+    s_list = s_sub.add_parser("list", help="pokaż programy czekające na decyzję")
+    s_list.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+    for name, text in (
+        ("end", "zakończ program i przenieś jego plik do kwarantanny"),
+        ("resume", "wznów program - znam go i mu ufam"),
+    ):
+        command = s_sub.add_parser(name, help=text)
+        command.add_argument("pid", metavar="PID", type=int)
+        command.add_argument("--json", action="store_true", help="wynik w formacie JSON")
 
     # -- status / gui --------------------------------------------------
     status = sub.add_parser("status", help="pokaż stan ochrony")
@@ -298,7 +320,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         _out(_table(["cel"], [[p] for p in paths]))
         _out()
 
-    if not controller.start_scan(paths, recursive=args.recursive):
+    if not controller.start_scan(paths, recursive=args.recursive, keep_clean=args.json):
         _err("Nie udało się rozpocząć skanowania (zobacz dziennik).")
         return EXIT_ERROR
 
@@ -329,6 +351,11 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     threats = _threats_of(result)
+    unread = [
+        v for v in (getattr(result, "verdicts", []) or [])
+        if isinstance(v, FileVerdict) and v.error
+    ]
+    exit_code = EXIT_THREATS if threats else EXIT_ERROR if unread or missing else EXIT_CLEAN
     actions: list[Any] = []
     if args.quarantine and threats:
         actions = controller.handle_threats(threats)
@@ -347,18 +374,23 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                     if isinstance(v, FileVerdict)
                 ],
                 "actions": [a.to_dict() for a in actions if hasattr(a, "to_dict")],
-                "exit_code": EXIT_THREATS if threats else EXIT_CLEAN,
+                "exit_code": exit_code,
             }
         )
     else:
         if interrupted:
             _out("Przerwano skanowanie na żądanie użytkownika.")
-        _print_scan_summary(result, threats, actions)
+        _print_scan_summary(result, threats, unread, actions)
 
-    return EXIT_THREATS if threats else EXIT_CLEAN
+    return exit_code
 
 
-def _print_scan_summary(result: Any, threats: Sequence[FileVerdict], actions: Sequence[Any]) -> None:
+def _print_scan_summary(
+    result: Any,
+    threats: Sequence[FileVerdict],
+    unread: Sequence[FileVerdict],
+    actions: Sequence[Any],
+) -> None:
     stats = getattr(result, "stats", None)
     _out("Podsumowanie skanowania")
     _out(
@@ -367,6 +399,7 @@ def _print_scan_summary(result: Any, threats: Sequence[FileVerdict], actions: Se
             [
                 ["przeskanowane pliki", int(getattr(stats, "files_scanned", 0) or 0)],
                 ["pominięte pliki", int(getattr(stats, "files_skipped", 0) or 0)],
+                ["sprawdzone częściowo", int(getattr(stats, "files_incomplete", 0) or 0)],
                 ["przeczytane dane", _fmt_size(getattr(stats, "bytes_scanned", 0))],
                 ["wykryte zagrożenia", len(threats)],
                 ["błędy", int(getattr(stats, "errors", 0) or 0)],
@@ -377,8 +410,21 @@ def _print_scan_summary(result: Any, threats: Sequence[FileVerdict], actions: Se
     )
     _out()
 
+    if unread:
+        _out(f"Nie sprawdzono, bo nie dało się odczytać: {len(unread)}")
+        shown = [[v.path, v.error] for v in unread[:20]]
+        if len(unread) > len(shown):
+            shown.append(["...", f"i jeszcze {len(unread) - len(shown)}"])
+        _out(_table(["ścieżka", "powód"], shown))
+        _out()
+
     if not threats:
-        _out("Nie znaleziono zagrożeń. Obiekty czyste.")
+        if not int(getattr(stats, "files_scanned", 0) or 0):
+            _out("Nie sprawdzono żadnego pliku.")
+        elif unread:
+            _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
+        else:
+            _out("Nie znaleziono zagrożeń. Obiekty czyste.")
         return
 
     _out(f"Wykryte zagrożenia: {len(threats)}")
@@ -456,10 +502,14 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
     threats_seen = 0
     alerts_seen = 0
     deadline = time.monotonic() + args.duration if args.duration else None
+    next_update = time.monotonic()
     try:
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 break
+            if deadline is None and time.monotonic() >= next_update:
+                next_update = time.monotonic() + 600.0
+                controller.update_if_due()
             try:
                 event = events.get(timeout=0.25)
             except queue.Empty:
@@ -478,7 +528,9 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         controller.bus.unsubscribe(token)
         controller.set_realtime(False)
 
+    waiting = controller.suspended_rows()
     summary = {
+        "suspended": waiting,
         "threats": threats_seen,
         "behavior_alerts": alerts_seen,
         "backend": status.get("backend", "?"),
@@ -497,7 +549,60 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                 ],
             )
         )
-    return EXIT_THREATS if threats_seen else EXIT_CLEAN
+        if waiting:
+            _out()
+            _print_suspended(waiting)
+            _out()
+            _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
+    return EXIT_THREATS if threats_seen or waiting else EXIT_CLEAN
+
+
+# --------------------------------------------------------------------------
+# suspended programs
+# --------------------------------------------------------------------------
+def _print_suspended(rows: Sequence[dict[str, Any]]) -> None:
+    _out(f"Wstrzymane programy: {len(rows)}")
+    _out(
+        _table(
+            ["PID", "program", "rozpoznanie", "od", "stan"],
+            [
+                [r["pid"], r["program"] or r["cmdline"][:60], r["threat"], r["since"], r["state"]]
+                for r in rows
+            ],
+        )
+    )
+    for row in rows:
+        _out()
+        for line in row["reasons"]:
+            _out(f"  [{row['pid']}] {line}")
+    if rows:
+        _out()
+        _out(f"  Zakończ:  {PROG} suspended end PID")
+        _out(f"  Wznów:    {PROG} suspended resume PID")
+
+
+def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int:
+    command = getattr(args, "suspended_command", None) or "list"
+    if command == "list":
+        rows = controller.suspended_rows()
+        if getattr(args, "json", False):
+            _dump_json(rows)
+        elif rows:
+            _print_suspended(rows)
+        else:
+            _out("Żaden program nie czeka na decyzję.")
+        return EXIT_THREATS if rows else EXIT_CLEAN
+
+    results = (
+        controller.end_suspended(args.pid)
+        if command == "end" else [controller.resume_suspended(args.pid)]
+    )
+    if args.json:
+        _dump_json([result.to_dict() for result in results])
+    else:
+        for result in results:
+            (_out if result.ok else _err)(result.describe())
+    return EXIT_CLEAN if results and all(result.ok for result in results) else EXIT_ERROR
 
 
 # --------------------------------------------------------------------------
@@ -652,7 +757,7 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
 
     if command in ("restore", "delete"):
         result = (
-            controller.restore(args.entry_id)
+            controller.restore(args.entry_id, trust=args.trust)
             if command == "restore"
             else controller.delete(args.entry_id)
         )
@@ -686,6 +791,14 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
 # --------------------------------------------------------------------------
 # status
 # --------------------------------------------------------------------------
+def _realtime_state(status: dict[str, Any]) -> str:
+    if status["running"]:
+        return "włączona"
+    if status["guarded_by"]:
+        return f"włączona (w procesie {status['guarded_by']})"
+    return "wyłączona"
+
+
 def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     data = controller.dashboard()
     if args.json:
@@ -704,7 +817,8 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
                 ["wersja bazy", data["db_version"]],
                 ["wskaźniki w bazie", data["db_indicators"]],
                 ["ostatnia aktualizacja", data["db_last_update_text"]],
-                ["ochrona w czasie rzeczywistym", "włączona" if data["realtime"]["running"] else "wyłączona"],
+                ["ochrona w czasie rzeczywistym", _realtime_state(data["realtime"])],
+                ["programy czekające na decyzję", len(data["suspended"])],
                 ["mechanizm", data["realtime"].get("backend", "?")],
                 ["przeskanowane pliki (sesja)", counts.get("scanned", 0)],
                 ["wykryte zagrożenia (sesja)", counts.get("threats", 0)],
@@ -751,6 +865,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             return EXIT_CLEAN
 
+    # `systemctl stop` and the like: leave as tidily as after Ctrl+C.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+
     json_mode = bool(getattr(args, "json", False))
     controller: AegisController | None = None
     try:
@@ -766,6 +884,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_db(controller, args)
         if args.command == "quarantine":
             return _cmd_quarantine(controller, args)
+        if args.command == "suspended":
+            return _cmd_suspended(controller, args)
         if args.command == "status":
             return _cmd_status(controller, args)
         parser.print_help()

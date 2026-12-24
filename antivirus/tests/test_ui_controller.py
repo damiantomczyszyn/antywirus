@@ -9,6 +9,9 @@ fixture is rooted in ``tmp_path``.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -294,7 +297,7 @@ def test_explain_path_shows_every_layer(ctrl, samples):
     ctrl.bus.publish(EventType.THREAT_FOUND, "zagrożenie", verdict=_verdict(path))
     text = ctrl.explain_path(path)
     assert "Analiza hybrydowa" in text
-    assert "[signature]" in text and "[heuristic]" in text
+    assert "[sygnatura]" in text and "[heurystyka]" in text
     assert "WYNIK" in text
     assert ctrl.explain_path("/nie/ma/takiego") .startswith("Brak szczegółów")
 
@@ -396,11 +399,18 @@ def test_set_realtime_is_idempotent(ctrl):
     assert ctrl.set_realtime(True) is True
     assert ctrl.set_realtime(True) is True
     assert ctrl.realtime_running is True
-    assert ctrl.config.realtime_enabled is True
     assert ctrl.set_realtime(False) is True
     assert ctrl.set_realtime(False) is True
     assert ctrl.realtime_running is False
-    assert ctrl.config.realtime_enabled is False
+
+
+def test_switching_protection_off_for_good(ctrl, config):
+    """Stopping when the program closes is not the same as the user's decision."""
+    ctrl.set_realtime(True)
+    ctrl.set_realtime(False)
+    assert config.realtime_enabled is True
+    ctrl.set_realtime(False, remember=True)
+    assert Config.load(config.config_path).realtime_enabled is False
 
 
 def test_realtime_status_is_renderable_either_way(ctrl):
@@ -542,7 +552,7 @@ def test_apply_settings_coerces_and_validates(ctrl):
             "scan_archives": False,
             "excluded_paths": "/tmp/a\n\n/tmp/b\n",
             "realtime_action": "delete",
-            "language": "pl",
+            "theme": "light",
         }
     )
     assert (ok, errors) == (True, [])
@@ -561,7 +571,7 @@ def test_apply_settings_rejects_bad_values_without_changing_config(ctrl):
     assert len(errors) == 2
     assert all(isinstance(message, str) for message in errors)
     assert ctrl.config.scan_threads == before
-    ok, errors = ctrl.apply_settings({"language": "klingon"})
+    ok, errors = ctrl.apply_settings({"theme": "tęczowy"})
     assert ok is False and "nieznana wartość" in errors[0]
 
 
@@ -690,3 +700,136 @@ def test_controller_works_as_a_context_manager(config, bus):
     with AegisController(config, bus) as controller:
         assert controller.dashboard()["status"] in ("protected", "warning", "threat")
     assert controller.scan_running is False
+
+
+# --------------------------------------------------------------------------
+# Files given back
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("trust", [True, False], ids=["zaufany", "bez-zaufania"])
+def test_a_restored_file_meets_realtime_protection(ctrl, config, eicar_bytes, trust):
+    """It used to be taken away again a second after the user had got it back."""
+    _needs_quarantine(ctrl)
+    config.realtime_debounce_ms = 50
+    target = Path(config.realtime_paths[0]) / "moje.com"
+    target.write_bytes(eicar_bytes)
+    entry = ctrl.quarantine_path(str(target)) and ctrl.quarantine_items()[0]
+    assert ctrl.set_realtime(True)
+    assert ctrl.restore(entry.entry_id, trust=trust).ok
+    deadline = time.monotonic() + (1.5 if trust else 8.0)
+    while time.monotonic() < deadline and target.exists():
+        time.sleep(0.05)
+    assert target.exists() is trust
+    assert Config.load(config.config_path).trusted_files == ([entry.sha256] if trust else [])
+
+
+def test_a_failed_restore_leaves_no_trust_behind(ctrl, config, samples, monkeypatch):
+    _needs_quarantine(ctrl)
+    ctrl.quarantine_path(str(samples / "eicar.com"))
+    entry = ctrl.quarantine_items()[0]
+    monkeypatch.setattr(
+        ctrl.quarantine, "restore", lambda _id: (_ for _ in ()).throw(OSError("dysk pełny"))
+    )
+    result = ctrl.restore(entry.entry_id)
+    assert not result.ok and "dysk pełny" in result.detail
+    assert config.trusted_files == []
+
+
+# --------------------------------------------------------------------------
+# More than one Aegis at a time
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def keeper(config, tmp_path):
+    """Realtime protection running in a process of its own, as from a terminal."""
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
+         "--paths", *config.realtime_paths, "--duration", "60"],
+        cwd=Path(__file__).resolve().parents[1], stdout=subprocess.DEVNULL,
+    )
+    yield process
+    process.kill()
+    process.wait(5)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+def test_protection_running_elsewhere_counts(ctrl, config, keeper):
+    """The window called the computer unprotected while the terminal guarded it."""
+    config.auto_update_on_start = False
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and ctrl.guarded_by() is None:
+        time.sleep(0.05)
+    assert ctrl.guarded_by() == keeper.pid
+    assert ctrl.realtime_status()["guarded_by"] == keeper.pid
+    assert "wyłączona" not in str(ctrl.dashboard())
+
+    # Killed, it cannot tidy up after itself.  Its number proves nothing any more.
+    keeper.kill()
+    keeper.wait(5)
+    assert ctrl.guarded_by() is None
+    mark = json.loads((config.data_dir / "realtime.json").read_text())
+    (config.data_dir / "realtime.json").write_text(json.dumps({**mark, "pid": os.getppid()}))
+    assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
+    (config.data_dir / "realtime.json").write_text("nie json")
+    assert ctrl.guarded_by() is None
+
+
+# --------------------------------------------------------------------------
+# Keeping the database fresh
+# --------------------------------------------------------------------------
+class IdleUpdater:
+    """Only knows when the last update was, and counts requests."""
+
+    def __init__(self, last: float | None) -> None:
+        self.last = last
+        self.calls = 0
+
+    def last_update(self) -> float | None:
+        return self.last
+
+    def update(self, feed_ids=None, *, force=False) -> list:
+        self.calls += 1
+        return []
+
+    def available(self) -> list:
+        return []
+
+
+@pytest.mark.parametrize(
+    "age_hours, enabled, expected",
+    [(None, True, 1), (25, True, 1), (23, True, 0), (None, False, 0)],
+    ids=["nigdy", "stara", "świeża", "wyłączone"],
+)
+def test_the_database_updates_itself_when_due(ctrl, config, age_hours, enabled, expected):
+    config.auto_update_on_start = enabled
+    config.update_interval_hours = 24.0
+    ctrl.updater = IdleUpdater(None if age_hours is None else time.time() - age_hours * 3600)
+    assert ctrl.update_if_due() is bool(expected)
+    ctrl.wait_for_update(5)
+    # Without a connection the date stays old.  That is no reason to try every minute.
+    assert ctrl.update_if_due() is False
+    ctrl.wait_for_update(5)
+    assert ctrl.updater.calls == expected
+
+
+# --------------------------------------------------------------------------
+# Programs waiting for a decision
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("on_trial", [False, True])
+def test_the_user_is_told_why_a_program_was_stopped(ctrl, monkeypatch, on_trial):
+    from aegis.realtime.responder import SuspendedProcess
+
+    record = SuspendedProcess(
+        pid=4321, created=1.0, name="python3", cmdline="python3 /dom/zly.py",
+        program="/dom/zly.py", threat_name="Behav.EncryptInPlace", score=85.0,
+        reasons=["17 dokumentów zamienionych w szum"], presumed=on_trial,
+    )
+    monkeypatch.setattr(ctrl.responder, "suspended", lambda: [record])
+    lost = {f"/dom/umowa{number}.pdf.locked" for number in range(12)}
+    monkeypatch.setattr(ctrl.behavior, "lost_files", lambda pid: lost)
+    row = ctrl.suspended_rows()[0]
+    said = ctrl.explain_suspended(row)
+    # The script and not the interpreter, which would say nothing.
+    assert row["name"] == "zly.py" and "Program: /dom/zly.py" in said
+    assert "szyfrowanie plików" in said and "17 dokumentów zamienionych w szum" in said
+    assert "Zniszczone pliki (12)" in said and "i jeszcze 4" in said
+    assert ("poszlaki" in said) is on_trial
+    assert row["state"] == ("sprawdzany" if on_trial else "czeka na decyzję")

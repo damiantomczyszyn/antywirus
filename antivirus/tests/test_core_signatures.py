@@ -258,6 +258,68 @@ def test_pattern_cache_is_invalidated_by_mutations(db: SignatureDB) -> None:
     assert db.match_bytes(data) == []
 
 
+def test_pattern_added_while_compiling_is_not_lost(db: SignatureDB, monkeypatch) -> None:
+    """The stale set was cached and the new pattern ignored until the next change."""
+    late = ind(IndicatorKind.PATTERN, Indicator.pattern_from_text("SPOZNIONY"), name="Late")
+    genuine = db.iter_indicators
+
+    def update_lands_meanwhile(kind=None):
+        yield from genuine(kind)
+        monkeypatch.undo()
+        db.add(late)
+
+    monkeypatch.setattr(db, "iter_indicators", update_lands_meanwhile)
+    db.match_bytes(b"cokolwiek")
+    assert db.match_bytes(b"..SPOZNIONY..")
+
+
+def test_update_by_another_process_is_noticed(tmp_path) -> None:
+    """``aegis update`` in a terminal has to reach a window that is already open."""
+    with SignatureDB(tmp_path / "s.db") as window, SignatureDB(tmp_path / "s.db") as terminal:
+        assert window.match_bytes(b"..OBCY-WZORZEC..") == []
+        versions = {window.version()}
+        terminal.add(ind(IndicatorKind.PATTERN, Indicator.pattern_from_text("OBCY-WZORZEC")))
+        versions.add(window.version())
+        assert window.match_bytes(b"..OBCY-WZORZEC..")
+        window.add(ind(IndicatorKind.SHA256, SHA))
+        versions.add(terminal.version())
+        assert len(versions) == 3, "każdy stan bazy musi mieć inną wersję"
+        assert window.version() == terminal.version()
+
+
+def test_feed_cannot_take_over_built_in_rows(db: SignatureDB) -> None:
+    """Rolling such a feed back would have deleted the product's own signatures."""
+    db.add(ind(IndicatorKind.SHA256, SHA, name="Wbudowana", source="builtin"))
+    version = db.version()
+    theirs = ind(IndicatorKind.SHA256, SHA, name="Podmieniona", source="feed", severity=Severity.LOW)
+    assert db.add_many([theirs]) == (0, 0)
+    assert db.version() == version, "nic się nie zmieniło, więc cache skanera ma zostać"
+    db.add(theirs)
+    db.clear_source("feed")
+    assert db.lookup_hash(sha256=SHA).name == "Wbudowana"
+    newer = ind(IndicatorKind.SHA256, SHA, name="Nowsza", source="builtin")
+    assert db.add_many([newer]) == (0, 1)
+
+
+def test_nocase_and_wide_patterns(db: SignatureDB) -> None:
+    text = "vssadmin delete shadows"
+    db.add(ind(IndicatorKind.PATTERN, Indicator.pattern_from_text(text), tags=("nocase", "wide")))
+    db.add(ind(IndicatorKind.PATTERN, Indicator.pattern_from_text("ScIsLy"), name="Exact"))
+    for spelling in (text, text.upper(), "VssAdmin Delete Shadows"):
+        assert db.match_bytes(b"\x01" + spelling.encode())
+        assert db.match_bytes(b"\x01" + spelling.encode("utf-16-le"))
+    assert db.match_bytes(b"ScIsLy") and not db.match_bytes(b"scisly")
+
+
+def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB) -> None:
+    """One row like that would send the user's own files to quarantine."""
+    import json
+
+    rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
+    (tmp_path / "x.json").write_text(json.dumps(rows), encoding="utf-8")
+    assert db.import_json(tmp_path / "x.json") == (1, 0)
+
+
 def test_malformed_pattern_rows_do_not_break_matching(db: SignatureDB) -> None:
     db.add(ind(IndicatorKind.PATTERN, "nonsense??", name="Broken"))
     db.add(ind(IndicatorKind.PATTERN, Indicator.pattern_from_text("GOOD"), name="Good"))

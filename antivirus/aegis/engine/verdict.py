@@ -32,6 +32,7 @@ from ..models import (
 )
 
 __all__ = [
+    "count_pl",
     "LAYER_CAPS",
     "CORROBORATION_BONUS",
     "SECONDARY_WEIGHT",
@@ -39,9 +40,38 @@ __all__ = [
     "apply_to_file_verdict",
     "apply_to_process_verdict",
     "explain",
+    "LAYER_LABELS_PL",
+    "SEVERITY_LABELS_PL",
 ]
 
+#: What the user reads instead of the internal names.  One place for the window,
+#: the command line and :func:`explain`, so they always agree.
+LAYER_LABELS_PL: dict[DetectionLayer, str] = {
+    DetectionLayer.SIGNATURE: "sygnatura",
+    DetectionLayer.HEURISTIC: "heurystyka",
+    DetectionLayer.INTEL: "znane adresy",
+    DetectionLayer.BEHAVIOR: "zachowanie",
+}
+SEVERITY_LABELS_PL: dict[Severity, str] = {
+    Severity.CLEAN: "czysty",
+    Severity.LOW: "niski",
+    Severity.MEDIUM: "średni",
+    Severity.HIGH: "wysoki",
+    Severity.CRITICAL: "krytyczny",
+}
+
 #: Highest score a single layer may contribute on its own.
+def count_pl(number: int, one: str, few: str, many: str) -> str:
+    """*number* with the right one of three Polish forms: 1 plik, 3 pliki, 12 plików."""
+    if number == 1:
+        form = one
+    elif number % 10 in (2, 3, 4) and number % 100 not in (12, 13, 14):
+        form = few
+    else:
+        form = many
+    return f"{number} {form}"
+
+
 LAYER_CAPS: dict[DetectionLayer, float] = {
     DetectionLayer.SIGNATURE: 100.0,
     DetectionLayer.INTEL: 80.0,
@@ -125,7 +155,9 @@ def explain(detections: Iterable[Detection]) -> str:
         dets = by_layer.get(layer)
         if not dets:
             continue
-        lines.append(f"[{layer.value}] wkład warstwy: {_layer_score(dets, layer):.1f} pkt")
+        lines.append(
+            f"[{LAYER_LABELS_PL[layer]}] wkład warstwy: {_layer_score(dets, layer):.1f} pkt"
+        )
         for det in sorted(dets, key=lambda d: d.weighted, reverse=True):
             detail = f" - {det.detail}" if det.detail else ""
             lines.append(
@@ -139,5 +171,5 @@ def explain(detections: Iterable[Detection]) -> str:
             f"Premia za zgodność {len(by_layer)} warstw: "
             f"x{1.0 + CORROBORATION_BONUS * (len(by_layer) - 1):.2f}"
         )
-    lines.append(f"WYNIK: {score:.1f}/100 -> {severity.value.upper()}")
+    lines.append(f"WYNIK: {score:.1f}/100, poziom {SEVERITY_LABELS_PL[severity]}")
     return "\n".join(lines)

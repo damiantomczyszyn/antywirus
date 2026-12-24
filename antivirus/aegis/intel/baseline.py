@@ -50,11 +50,11 @@ __all__ = [
 ]
 
 #: Bumped by hand whenever the baseline content changes.
-BASELINE_VERSION = "2026.11.14.1"
+BASELINE_VERSION = "2026.12.24.1"
 
 #: Fixed, not ``time.time()``: the generated JSON must be byte-for-byte
 #: reproducible so a regeneration shows up as "no diff" instead of churn.
-BASELINE_GENERATED_AT = "2026-11-14T00:00:00Z"
+BASELINE_GENERATED_AT = "2026-12-24T00:00:00Z"
 
 #: Default file name of the shipped dump, next to this package.
 BASELINE_FILENAME = "signatures_baseline.json"
@@ -79,34 +79,16 @@ EICAR_BYTES: bytes = EICAR_BODY.encode("ascii")
 
 
 def _eicar_hashes() -> dict[IndicatorKind, str]:
-    """Hash the EICAR bytes through a real file on disk.
+    """Digests of the EICAR file, computed in memory.
 
-    Hashing the in-memory bytes would give the same answer, but going through
-    a temporary file is the same code path the scanner uses, so a stray
-    newline or encoding slip in :data:`EICAR_BODY` cannot silently produce a
-    hash that no real file ever has.  The temp file lives in the OS temp
-    directory and is removed immediately; nothing is written to the repository
-    or to the user's data directory.
+    Never through a file: this runs on every start, and any other antivirus on
+    the machine would rightly pounce on it - and take our signatures with it.
     """
-    digests = {
-        IndicatorKind.SHA256: hashlib.sha256(),
-        IndicatorKind.SHA1: hashlib.sha1(),
-        IndicatorKind.MD5: hashlib.md5(),
+    return {
+        IndicatorKind.SHA256: hashlib.sha256(EICAR_BYTES).hexdigest(),
+        IndicatorKind.SHA1: hashlib.sha1(EICAR_BYTES, usedforsecurity=False).hexdigest(),
+        IndicatorKind.MD5: hashlib.md5(EICAR_BYTES, usedforsecurity=False).hexdigest(),
     }
-    fd, tmp = tempfile.mkstemp(prefix="aegis-eicar-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(EICAR_BYTES)
-        with open(tmp, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 16), b""):
-                for digest in digests.values():
-                    digest.update(chunk)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    return {kind: digest.hexdigest() for kind, digest in digests.items()}
 
 
 # --------------------------------------------------------------------------
@@ -131,9 +113,10 @@ SIM_MARKERS: dict[str, tuple[str, str]] = {
 #:
 #: Kept deliberately long and specific: a ``PATTERN`` hit is worth
 #: ``SCORE_PATTERN_MATCH`` (75) on its own, which is already HIGH, so a short
-#: or ambiguous pattern would be a false-positive machine.  Matching is
-#: byte-exact (``match_bytes`` has no case folding), so the casing below is the
-#: one actually seen in the wild.
+#: or ambiguous pattern would be a false-positive machine.  They ignore case and
+#: also match UTF-16 (see :mod:`aegis.core.signatures`), and count only in files
+#: that can be run: notes, documentation and detection rules quote these very
+#: commands, and nobody wants those in quarantine.
 _SCRIPT_PATTERNS: tuple[tuple[str, str, Severity, str], ...] = (
     (
         _j("vssadmin delete ", "shadows"),
@@ -200,9 +183,8 @@ _SCRIPT_PATTERNS: tuple[tuple[str, str, Severity, str], ...] = (
 def builtin_indicators() -> list[Indicator]:
     """Build the shipped starter database.
 
-    Deterministic and side-effect free apart from one short-lived temporary
-    file used to hash EICAR.  ``added_at`` is left at ``0.0`` so the generated
-    JSON is reproducible.
+    Deterministic and side-effect free.  ``added_at`` is left at ``0.0`` so the
+    generated JSON is reproducible.
     """
     out: list[Indicator] = []
 
@@ -266,7 +248,7 @@ def builtin_indicators() -> list[Indicator]:
                 name=name,
                 severity=severity,
                 source="builtin",
-                tags=("script", "generic", "baseline"),
+                tags=("script", "generic", "baseline", "nocase", "wide", "runnable"),
                 description=description,
             )
         )
@@ -277,14 +259,10 @@ def builtin_indicators() -> list[Indicator]:
 def ensure_baseline(db: Any) -> int:
     """Load the starter database into *db*; returns how many rows were new.
 
-    Idempotent: the second call adds 0 because ``(kind, value)`` is the primary
-    key of the signature store.
+    Idempotent.  Rows that an earlier version shipped and this one does not are
+    removed: withdrawing a pattern that causes false alarms has to work too.
     """
-    indicators = builtin_indicators()
-    if not indicators:
-        return 0
-    added, _updated = db.add_many(indicators)
-    return int(added)
+    return int(db.sync_source("builtin", builtin_indicators())[0])
 
 
 # --------------------------------------------------------------------------

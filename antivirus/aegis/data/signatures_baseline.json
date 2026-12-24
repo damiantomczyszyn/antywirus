@@ -1,6 +1,6 @@
 {
-  "version": "2026.11.14.1",
-  "generated_at": "2026-11-14T00:00:00Z",
+  "version": "2026.12.24.1",
+  "generated_at": "2026-12-24T00:00:00Z",
   "indicators": [
     {
       "kind": "sha256",
@@ -152,7 +152,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Usuwanie kopii w cieniu (Volume Shadow Copy) - typowe dla ransomware przed szyfrowaniem plików.",
       "added_at": 0.0
@@ -166,7 +169,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Niszczenie katalogu kopii zapasowych systemu Windows - typowe dla ransomware.",
       "added_at": 0.0
@@ -180,7 +186,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Ukryty PowerShell z poleceniem zakodowanym w Base64 - klasyczny sposób uruchamiania złośliwego kodu bez okna.",
       "added_at": 0.0
@@ -194,7 +203,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Ukryte okno PowerShell z zakodowanym poleceniem - wariant pisany pełnymi nazwami parametrów.",
       "added_at": 0.0
@@ -208,7 +220,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Odwrotna powłoka w Bash (przekierowanie deskryptorów do /dev/tcp) - daje atakującemu zdalny dostęp do powłoki.",
       "added_at": 0.0
@@ -222,7 +237,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Pobranie i natychmiastowe uruchomienie skryptu z sieci (download cradle) - typowy pierwszy etap infekcji.",
       "added_at": 0.0
@@ -236,7 +254,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Pobranie i natychmiastowe uruchomienie skryptu z sieci (download cradle), wariant ze spacją.",
       "added_at": 0.0
@@ -250,7 +271,10 @@
       "tags": [
         "script",
         "generic",
-        "baseline"
+        "baseline",
+        "nocase",
+        "wide",
+        "runnable"
       ],
       "description": "Dekodowanie ładunku z Base64 w pamięci - w połączeniu z IEX oznacza bezplikowe uruchomienie kodu.",
       "added_at": 0.0

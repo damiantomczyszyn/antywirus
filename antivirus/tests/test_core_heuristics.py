@@ -622,3 +622,19 @@ def test_truncated_and_degenerate_input_never_raises(data: bytes) -> None:
     H.analyze("/t/x.bin", data)
     H.detect_file_type(data)
     H.shannon_entropy(data)
+
+
+def test_search_strings_are_plain_ascii() -> None:
+    """The search works on bytes; anything else would silently disable the rule."""
+    from aegis.core.heuristics import SUSPICIOUS_API_CATEGORIES
+
+    for needles in SUSPICIOUS_API_CATEGORIES.values():
+        assert all(needle.isascii() for needle in needles)
+
+
+def test_joined_strings_are_not_mistaken_for_one() -> None:
+    """Dropping zero bytes joins neighbours; the exact search has the last word."""
+    from aegis.core.heuristics import _FileFacts
+
+    assert not _FileFacts(b"Create\x00RemoteThread").contains("CreateRemoteThread")
+    assert _FileFacts("CreateRemoteThread".encode("utf-16-le")).contains("createremotethread")

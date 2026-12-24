@@ -48,6 +48,7 @@ __all__ = [
     "THRESHOLD_MEDIUM",
     "THRESHOLD_HIGH",
     "THRESHOLD_CRITICAL",
+    "MIN_FEED_SPECIFICITY",
 ]
 
 
@@ -128,6 +129,10 @@ class IndicatorKind(str, Enum):
         return self.value
 
 
+#: Least specific byte pattern accepted from a feed or an import: four literal
+#: bytes, counted in half-bytes (see :attr:`Indicator.specificity`).
+MIN_FEED_SPECIFICITY = 8
+
 HASH_KINDS: frozenset[IndicatorKind] = frozenset(
     {IndicatorKind.SHA256, IndicatorKind.SHA1, IndicatorKind.MD5}
 )
@@ -165,6 +170,27 @@ class Indicator:
     def pattern_from_text(text: str) -> str:
         """Encode plain text as a ``PATTERN`` value."""
         return text.encode("utf-8", "surrogateescape").hex()
+
+    @property
+    def specificity(self) -> int:
+        """How much a ``PATTERN`` pins down, in half-bytes (0 for other kinds).
+
+        A literal byte is worth 2, a byte with one ``?`` nibble 1, ``??`` 0.
+        """
+        if self.kind is not IndicatorKind.PATTERN:
+            return 0
+        return sum(1 for char in self.value if char in "0123456789abcdef")
+
+    @property
+    def is_too_generic(self) -> bool:
+        """True for a pattern no outside source may be allowed to install.
+
+        One pattern hit is worth 75 points, which is already HIGH, and realtime
+        protection quarantines from MEDIUM up.  A single careless row such as
+        ``"00"`` would therefore sweep the user's own files into the vault, so
+        feeds and imports must supply at least :data:`MIN_FEED_SPECIFICITY`.
+        """
+        return self.kind is IndicatorKind.PATTERN and self.specificity < MIN_FEED_SPECIFICITY
 
     @property
     def base_score(self) -> float:
@@ -299,10 +325,22 @@ class FileVerdict:
     duration_ms: float = 0.0
     error: str | None = None
     skipped: str | None = None      # reason if the file was not analysed
+    incomplete: str | None = None   # reason if only part of it was analysed
+    trusted: bool = False           # the user vouched for exactly this content
 
     @property
     def is_threat(self) -> bool:
         return self.severity is not Severity.CLEAN
+
+    @property
+    def was_checked(self) -> bool:
+        """False when the file was never analysed.
+
+        ``severity`` defaults to CLEAN, so on its own it cannot tell "nothing
+        found" from "never looked".  Anything that shows a verdict to the user
+        has to ask this first: an unread file must not be presented as safe.
+        """
+        return self.skipped is None and self.error is None
 
     @property
     def threat_name(self) -> str:
@@ -325,6 +363,8 @@ class FileVerdict:
             "duration_ms": self.duration_ms,
             "error": self.error,
             "skipped": self.skipped,
+            "incomplete": self.incomplete,
+            "trusted": self.trusted,
         }
 
 
@@ -349,6 +389,8 @@ class FileVerdict:
             duration_ms=float(data.get("duration_ms", 0.0) or 0.0),
             error=data.get("error"),
             skipped=data.get("skipped"),
+            incomplete=data.get("incomplete"),
+            trusted=bool(data.get("trusted", False)),
         )
 
 
@@ -358,6 +400,7 @@ class ScanStats:
 
     files_scanned: int = 0
     files_skipped: int = 0
+    files_incomplete: int = 0       # analysed, but not in full
     bytes_scanned: int = 0
     threats_found: int = 0
     errors: int = 0
@@ -372,6 +415,7 @@ class ScanStats:
         return {
             "files_scanned": self.files_scanned,
             "files_skipped": self.files_skipped,
+            "files_incomplete": self.files_incomplete,
             "bytes_scanned": self.bytes_scanned,
             "threats_found": self.threats_found,
             "errors": self.errors,
@@ -442,6 +486,9 @@ class ProcessVerdict:
     first_seen: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     touched_paths: list[str] = field(default_factory=list)
+    program: str | None = None      # file the process runs, when it can be told
+    created: float = 0.0            # start time; tells a recycled pid apart
+    circumstantial: bool = False    # that it was this process is only inferred
 
     @property
     def is_threat(self) -> bool:
@@ -455,6 +502,7 @@ class ProcessVerdict:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "circumstantial": self.circumstantial,
             "pid": self.pid,
             "process": self.process,
             "cmdline": self.cmdline,
@@ -466,6 +514,8 @@ class ProcessVerdict:
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
             "touched_paths": list(self.touched_paths),
+            "program": self.program,
+            "created": self.created,
         }
 
 
@@ -479,6 +529,8 @@ class ActionKind(str, Enum):
     REPORT = "report"
     QUARANTINE = "quarantine"
     DELETE = "delete"
+    SUSPEND_PROCESS = "suspend_process"
+    RESUME_PROCESS = "resume_process"
     KILL_PROCESS = "kill_process"
     RESTORE = "restore"
 
@@ -498,6 +550,21 @@ class ActionResult:
 
     def __post_init__(self) -> None:
         self.kind = ActionKind(self.kind)
+
+    def describe(self, threat_name: str = "") -> str:
+        """One sentence for the log, in the user's language."""
+        subject = self.target
+        if subject.startswith("pid:"):
+            subject = "Program" if subject == "pid:?" else f"PID {subject[4:]}"
+        name = f" ({threat_name})" if threat_name else ""
+        done = {
+            ActionKind.QUARANTINE: f"Przeniesiono do kwarantanny: {subject}{name}",
+            ActionKind.RESTORE: f"Przywrócono z kwarantanny: {subject}",
+            ActionKind.DELETE: f"Usunięto trwale: {subject}{name}",
+        }
+        if self.ok and self.kind in done and not self.detail.startswith("["):   # [próba]
+            return done[self.kind]
+        return f"{subject}: {self.detail}" if self.detail else subject
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -560,6 +627,7 @@ class FeedResult:
     indicators: list[Indicator] = field(default_factory=list)
     added: int = 0
     updated: int = 0
+    removed: int = 0                # withdrawn by the publisher
     skipped_unchanged: bool = False
     error: str = ""
     duration_ms: float = 0.0
@@ -572,6 +640,7 @@ class FeedResult:
             "count": len(self.indicators),
             "added": self.added,
             "updated": self.updated,
+            "removed": self.removed,
             "skipped_unchanged": self.skipped_unchanged,
             "error": self.error,
             "duration_ms": self.duration_ms,
