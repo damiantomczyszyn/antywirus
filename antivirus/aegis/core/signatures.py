@@ -428,14 +428,29 @@ class SignatureDB:
         have done work.  Rows shipped with the product stay as they are: a feed
         listing the same hash neither renames nor takes them over.
         """
+        return self._merge(indicators)[:2]
+
+    def sync_source(self, source: str, indicators: Iterable[Indicator]) -> tuple[int, int, int]:
+        """Make the rows of *source* exactly *indicators*: ``(added, updated, removed)``.
+
+        For lists that describe the present.  An address dropped by its publisher
+        has been cleaned up or given to somebody else, and must stop raising
+        alarms here as well.
+        """
+        return self._merge(indicators, replacing=source)
+
+    def _merge(
+        self, indicators: Iterable[Indicator], replacing: str | None = None
+    ) -> tuple[int, int, int]:
         # Deduplicate inside the batch - feeds happily list the same hash twice
         # and SQLite would otherwise abort the whole executemany.
         deduped: dict[tuple[str, str], Indicator] = {}
         for ind in indicators:
             deduped[(ind.kind.value, ind.value)] = ind
-        if not deduped:
-            return (0, 0)
+        if not deduped and replacing is None:
+            return (0, 0, 0)
         rows = [_indicator_to_row(ind) for ind in deduped.values()]
+        removed = 0
 
         with self._write():
             self._conn.execute("DROP TABLE IF EXISTS temp.incoming")
@@ -465,10 +480,17 @@ class SignatureDB:
                 f"INSERT INTO indicators ({_COLUMNS}) "
                 f"SELECT {_COLUMNS} FROM temp.incoming WHERE true {_ON_CONFLICT}"
             )
+            if replacing is not None:
+                removed = self._conn.execute(
+                    "DELETE FROM indicators WHERE source=? AND NOT EXISTS ("
+                    "SELECT 1 FROM temp.incoming i "
+                    "WHERE i.kind=indicators.kind AND i.value=indicators.value)",
+                    (replacing,),
+                ).rowcount
             self._conn.execute("DROP TABLE temp.incoming")
-            if added or updated:
+            if added or updated or removed:
                 self._bump()
-        return (int(added), int(updated))
+        return (int(added), int(updated), int(removed))
 
     def remove(self, kind: IndicatorKind, value: str) -> bool:
         """Delete one indicator.  Returns ``True`` if a row disappeared."""

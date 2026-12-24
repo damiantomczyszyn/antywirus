@@ -602,7 +602,7 @@ def test_process_threat_below_threshold_is_only_reported(config, bus):
 
     results = responder.handle_process_threat(verdict)
     assert [r.kind for r in results] == [ActionKind.REPORT]
-    assert "poniżej progu" in results[0].detail
+    assert "od poziomu: wysoki" in results[0].detail
 
 
 def test_kill_action_stops_the_process_and_quarantines_its_payload(config, bus, spawn, tmp_path):

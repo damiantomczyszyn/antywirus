@@ -79,11 +79,15 @@ class Config:
     archive_max_uncompressed: int = 256 * 1024 * 1024
     excluded_names: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_NAMES))
     excluded_paths: list[str] = field(default_factory=list)
+    #: SHA-256 of files the user has restored from quarantine, i.e. vouched for.
+    #: Tied to the content: a file that changes in any way is judged again.
+    trusted_files: list[str] = field(default_factory=list)
     priority_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_PRIORITY_EXTENSIONS))
     use_scan_cache: bool = True
 
     # --- realtime protection ---
-    realtime_enabled: bool = False
+    #: Switched on with the window, as anybody would expect of an antivirus.
+    realtime_enabled: bool = True
     realtime_paths: list[str] = field(default_factory=default_scan_roots)
     realtime_action: ActionKind = ActionKind.QUARANTINE
     realtime_debounce_ms: int = 400
@@ -132,10 +136,9 @@ class Config:
     #     offline and historical C2 addresses, and an address that has since
     #     been reassigned to a legitimate service would be reported as a hit.
     #     One click in Settings turns it on; the description states the trade.
-    #   malwarebazaar_* / urlhaus_online / threatfox_recent - abuse.ch retired
-    #     its anonymous bulk exports (HTTP 410 Gone); the replacements live on
-    #     *-api.abuse.ch and need a free Auth-Key, so enabling them by default
-    #     would only produce "needs a key" warnings on a fresh install.
+    #   malwarebazaar_recent / urlhaus_online / threatfox_recent - need a free
+    #     key, so enabling them by default would only produce warnings on a fresh
+    #     install.
     #   sslbl_ipblocklist - upstream deprecated it on 2025-01-03; it still
     #     answers 200 but the body is a header and zero addresses.
     #   sslbl_certs - TLS certificate fingerprints, not file hashes. They can
@@ -151,12 +154,26 @@ class Config:
     feed_api_keys: dict[str, str] = field(default_factory=dict)
     feed_timeout_sec: float = 30.0
     feed_max_indicators: int = 400_000
-    auto_update_on_start: bool = False
+    #: Keep the database fresh on its own, for as long as the window or the
+    #: realtime command runs: at the start and then every so many hours.
+    auto_update_on_start: bool = True
     update_interval_hours: float = 24.0
 
     # --- ui ---
     language: str = "pl"
     theme: str = "dark"
+
+    @property
+    def abuse_ch_key(self) -> str:
+        """The free key that opens the sources of abuse.ch which need one."""
+        return self.feed_api_keys.get("abuse.ch", "")
+
+    @abuse_ch_key.setter
+    def abuse_ch_key(self, value: str) -> None:
+        if value.strip():
+            self.feed_api_keys["abuse.ch"] = value.strip()
+        else:
+            self.feed_api_keys.pop("abuse.ch", None)
 
     # ------------------------------------------------------------------
     # Derived paths

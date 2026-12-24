@@ -31,7 +31,7 @@ class GuessingTracker:
     def __init__(self, *suspects) -> None:
         self.suspects = list(suspects)
 
-    def guess(self, exclude=()):
+    def guess(self, exclude=(), topic=""):
         return next((s for s in self.suspects if s.pid not in set(exclude)), None)
 
 
@@ -152,6 +152,32 @@ def test_two_culprits_end_up_suspended_both(court, programs):
     assert court.waiting() == {programs[0].pid: False, programs[1].pid: False}
 
 
+def test_late_news_does_not_turn_on_the_neighbour(court, programs):
+    """Files ruined just before the culprit was stopped are looked at just after.
+    By then the only program still moving is an innocent one."""
+    before = time.time()
+    court.documents_lost(12, before - 1)
+    court.trial.accuse_next(time.time())
+    court.documents_lost(12, before - 0.1)
+    assert court.trial.explained(time.time())
+    assert court.trial.accuse_next(time.time()) == []
+    assert court.stopped() == [True, False, False]
+
+    court.documents_lost(module.ENOUGH_HARM)
+    assert not court.trial.explained(time.time()), "a to już naprawdę ktoś inny"
+
+
+def test_the_culprit_takes_over_what_others_were_blamed_for(court, programs):
+    court.documents_lost(12, time.time() - 1)
+    for number in range(12):
+        spoil(court.engine, programs[2], 100 + number)
+    assert court.engine.verdict_for(programs[2].pid).severity is Severity.HIGH
+    court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 3)
+    assert court.engine.verdict_for(programs[2].pid).detections == []
+    assert len(court.engine.lost_files(programs[0].pid)) == 24
+
+
 def test_slow_destruction_takes_longer_to_be_over(court, programs):
     """One file every four seconds: two quiet seconds prove nothing."""
     now = time.time()
@@ -162,6 +188,44 @@ def test_slow_destruction_takes_longer_to_be_over(court, programs):
     assert court.waiting() == {programs[0].pid: True}
     assert court.trial.review(time.time() + 25)
     assert court.waiting() == {programs[0].pid: False}
+
+
+def test_ending_the_culprit_settles_the_matter(court, programs):
+    """Late news must not start the search all over again."""
+    before = time.time()
+    court.documents_lost(12, before - 1)
+    court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 2.5)
+    court.responder.end_suspended(programs[0].pid)
+    court.engine.forget(programs[0].pid)
+    court.documents_lost(12, before - 0.1)
+    assert court.trial.accuse_next(time.time()) == []
+    assert court.waiting() == {}
+
+
+def test_what_the_user_vouched_for_explains_the_damage(court, programs):
+    """Encrypting one's own files is allowed, and nobody else is to blame for it."""
+    court.documents_lost(12, time.time() - 1)
+    court.trial.accuse_next(time.time())
+    court.responder.resume_process(programs[0].pid)
+    court.documents_lost(12)
+    assert court.trial.accuse_next(time.time()) == []
+    assert court.stopped() == [False, False, False]
+
+
+@pytest.mark.parametrize("goes_on", [False, True], ids=["ustało", "trwa"])
+def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on):
+    """Whoever stands still on mere suspicion would do so for good."""
+    court.documents_lost(12, time.time() - 1)
+    court.trial.accuse_next(time.time())
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.stopped() == [True, True, False]
+    if goes_on:
+        court.documents_lost(3)
+    court.trial.close(time.time())
+    assert court.stopped() == [False, not goes_on, False]
+    assert court.waiting() == ({} if goes_on else {programs[1].pid: False})
 
 
 def test_nobody_is_killed_on_suspicion(court, config, programs):
@@ -192,44 +256,24 @@ def test_untouchable_suspects_are_skipped(court, programs):
     assert court.waiting() == {programs[0].pid: True}
 
 
-def test_program_trusted_by_the_user_is_left_alone(court, programs):
-    court.documents_lost(12, time.time() - 1)
-    court.trial.accuse_next(time.time())
-    court.responder.resume_process(programs[0].pid)
-    court.documents_lost(12)
-    court.trial.accuse_next(time.time())
-    assert court.waiting() == {programs[1].pid: True}
-
-
 # --------------------------------------------------------------------------
 # What counts as proof
 # --------------------------------------------------------------------------
-def spoil(engine, who, number: int, *, seen: bool) -> None:
+def spoil(engine, who, number: int) -> None:
     engine.observe(
         BehaviorEvent(
             kind=BehaviorKind.FILE_MODIFY, path=f"/dom/{number}.docx", size=5000, entropy=7.95,
             pid=who.pid, process=who.name, cmdline=who.cmdline,
-            extra={"fits_name": False, "seen": seen, "create_time": who.created},
+            extra={"fits_name": False, "create_time": who.created},
         )
     )
-
-
-def test_caught_in_the_act_is_proof(config, bus, programs):
-    engine = BehaviorEngine(config, bus)
-    for number in range(12):
-        spoil(engine, programs[0], number, seen=False)
-        spoil(engine, programs[1], number, seen=number < module.ENOUGH_HARM)
-    inferred, caught = (engine.verdict_for(p.pid) for p in programs[:2])
-    assert inferred.severity is caught.severity is Severity.HIGH
-    assert engine.is_circumstantial(inferred)
-    assert not engine.is_circumstantial(caught)
 
 
 def test_known_malware_needs_no_experiment(config, bus, programs):
     """What its own program contains is certain, whoever destroyed the files."""
     engine = BehaviorEngine(config, bus)
     for number in range(12):
-        spoil(engine, programs[0], number, seen=False)
+        spoil(engine, programs[0], number)
     verdict = engine.verdict_for(programs[0].pid)
     assert engine.is_circumstantial(verdict)
     verdict.detections.append(

@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config
-from ..engine.verdict import apply_to_file_verdict, fuse
+from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -80,6 +80,7 @@ _SKIP_EXCLUDED = "wykluczony ze skanowania"
 _SKIP_TOO_BIG = "plik zbyt duży"
 _SKIP_NOT_FILE = "nie jest zwykłym plikiem"
 _SKIP_ERROR = "błąd odczytu"
+_KEEP_SKIPPED = 1000
 
 
 class CancellationToken:
@@ -216,8 +217,11 @@ class Scanner:
 
             cached = self._cache_get(str(path_obj), stat_result)
             if cached is not None:
+                if self._is_trusted(cached.sha256):
+                    cached.detections, cached.trusted = [], True
+                    apply_to_file_verdict(cached)
                 cached.duration_ms = (time.perf_counter() - started) * 1000
-                self._announce(cached, cached_hit=True)
+                self._announce(cached, cached_hit=True, job=token is not None)
                 return cached
 
             try:
@@ -242,16 +246,23 @@ class Scanner:
         verdict.size = hashes.size
         verdict.sha256 = hashes.sha256
         verdict.md5 = hashes.md5
-        self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
+        verdict.trusted = self._is_trusted(hashes.sha256)
+        if not verdict.trusted:
+            self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
 
         # A cancelled scan leaves archive members unread.  Remembering that as
         # the file's verdict would hide whatever they contain from every later
         # scan, so only a finished analysis is stored.
-        if stat_result is not None and not (token is not None and token.cancelled):
+        # Nor is trust: it can be withdrawn.
+        interrupted = token is not None and token.cancelled
+        if stat_result is not None and not interrupted and not verdict.trusted:
             self._cache_put(str(path_obj), stat_result, verdict, stamp)
-        self._announce(verdict)
+        self._announce(verdict, job=token is not None)
         return verdict
+
+    def _is_trusted(self, sha256: str) -> bool:
+        return bool(sha256) and sha256 in self.config.trusted_files
 
     def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
         """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""
@@ -277,7 +288,11 @@ class Scanner:
                 skipped=_SKIP_ERROR,
             )
 
-    def _announce(self, verdict: FileVerdict, cached_hit: bool = False) -> None:
+    def _announce(
+        self, verdict: FileVerdict, cached_hit: bool = False, *, job: bool = False
+    ) -> None:
+        """Tell the bus.  *job* sets a scan somebody asked for apart from single
+        files looked at in the background."""
         if self._bus is None:
             return
         self._publish(
@@ -289,18 +304,23 @@ class Scanner:
             score=verdict.score,
             threat_name=verdict.threat_name,
             incomplete=verdict.incomplete,
+            trusted=verdict.trusted,
+            size=verdict.size,
             cached=cached_hit,
+            job=job,
         )
         if verdict.is_threat:
             self._publish(
                 EventType.THREAT_FOUND,
-                f"{verdict.severity.value.upper()}: {verdict.threat_name} - {verdict.path}",
+                f"Zagrożenie ({SEVERITY_LABELS_PL[verdict.severity]}): "
+                f"{verdict.threat_name} - {verdict.path}",
                 level="error" if verdict.severity is Severity.CRITICAL else "warning",
                 path=verdict.path,
                 severity=verdict.severity.value,
                 score=verdict.score,
                 threat_name=verdict.threat_name,
                 verdict=verdict.to_dict(),
+                job=job,
             )
 
     # ------------------------------------------------------------------
@@ -625,11 +645,25 @@ class Scanner:
         *,
         token: CancellationToken | None = None,
         recursive: bool = True,
+        keep_clean: bool = True,
     ) -> ScanResult:
-        """Scan everything under *paths* and collect the result."""
+        """Scan everything under *paths* and collect the result.
+
+        With ``keep_clean=False`` files with nothing to report are only counted.  A
+        whole system has a million of them, and all their verdicts would otherwise
+        be held in memory.
+        """
         stats = ScanStats()
         sink: dict[str, Any] = {"cancelled": False}
-        verdicts = list(self._run(paths, token=token, recursive=recursive, stats=stats, sink=sink))
+        verdicts: list[FileVerdict] = []
+        for verdict in self._run(paths, token=token, recursive=recursive, stats=stats, sink=sink):
+            if (
+                keep_clean or verdict.is_threat or verdict.incomplete or verdict.error
+                or verdict.trusted or verdict.skipped == _SKIP_TOO_BIG
+                # Links, sockets and exclusions: worth a mention, not a million.
+                or (verdict.skipped and len(verdicts) < _KEEP_SKIPPED)
+            ):
+                verdicts.append(verdict)
         return ScanResult(verdicts=verdicts, stats=stats, cancelled=bool(sink["cancelled"]))
 
     def _run(
@@ -645,6 +679,7 @@ class Scanner:
             targets: list[str | os.PathLike[str]] = [paths]
         else:
             targets = list(paths)
+        token = token if token is not None else CancellationToken()
 
         self._publish(
             EventType.SCAN_STARTED,
@@ -687,7 +722,7 @@ class Scanner:
                 self._publish(
                     EventType.SCAN_FINISHED,
                     f"Skanowanie zakończone: {stats.files_scanned} plików, "
-                    f"{stats.threats_found} zagrożeń, {stats.duration:.1f}s",
+                    f"znalezisk: {stats.threats_found}, czas: {stats.duration:.1f} s",
                     level="warning" if stats.threats_found else "success",
                     **stats.to_dict(),
                 )

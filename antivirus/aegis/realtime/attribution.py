@@ -16,15 +16,18 @@ process may look at, for processes of the same user:
   a script that runs ``openssl`` once per file is recognised as the common cause.
 
 A program and its own worker processes count as one: that is who gets named.
+Numbers never speak against installed software that has no business ruining
+files - see :func:`aegis.realtime.programs.could_ruin_files`.
 
 What gives a culprit away beyond doubt is going *through* files: opening one after
 another and closing them again.  A download, a torrent or a database keeps its own
 files open and stays put.  So when the numbers fit several processes, they are
 observed for a fraction of a second to see which of them is on the move.
 
-If that does not settle it either, nobody is named.  And a name that rests on
-numbers alone is marked as such (:attr:`Author.seen`), so that it can be put to the
-test before anything irreversible happens - see :mod:`aegis.realtime.trial`.
+If that does not settle it either, nobody is named.  And even a name is only a
+well-founded suspicion: a file seen in somebody's hands may have been ruined by
+somebody else a moment later.  So before anything irreversible happens, it is put
+to the test - see :mod:`aegis.realtime.trial`.
 
 Backends: ``procfs`` (Linux), ``psutil`` (where it offers I/O counters, i.e.
 Windows), otherwise ``none`` - every answer is then "unknown" and file events
@@ -47,7 +50,7 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 __all__ = [
-    "Author", "Change", "ProcessInfo", "WriterTracker", "describe_process", "is_kernel_thread",
+    "Change", "ProcessInfo", "WriterTracker", "describe_process", "is_kernel_thread",
 ]
 
 #: Pause between looks while files are changing, and while nothing happens.
@@ -71,7 +74,7 @@ _MIN_PER_FILE = 512
 #: mostly busy with something else.
 _PLAUSIBLE = 3.0
 #: A match this close stands on its own if the next best is off by this much more.
-_EXACT = 0.6
+_EXACT = 1.0
 _LEAD = 1.0
 #: Anybody can match a handful of changes by accident, but not one batch after
 #: another.  So matches are averaged over this long, a miss counting this much.
@@ -122,14 +125,6 @@ class Change:
 
 
 @dataclass(frozen=True, slots=True)
-class Author:
-    """Who changed a file."""
-
-    process: ProcessInfo
-    seen: bool = False           # caught with it in hand, not just inferred
-
-
-@dataclass(frozen=True, slots=True)
 class _Total:
     """Counters of one process since it started."""
 
@@ -138,6 +133,7 @@ class _Total:
     anywhere: int                # bytes passed to write()
     to_disk: int = 0             # memory pages made ready for the disk, in bytes
     name: str = ""
+    stopped: bool = False        # suspended, by us or by somebody else
 
 
 _ANYWHERE, _TO_DISK = 0, 1
@@ -255,6 +251,12 @@ def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
     return program is not None and program_of(worker) in (program, None)
 
 
+def _could_ruin_files(info: ProcessInfo) -> bool:
+    from .programs import could_ruin_files
+
+    return could_ruin_files(info)
+
+
 class WriterTracker:
     """Keeps enough recent history to say who wrote a file.
 
@@ -279,8 +281,11 @@ class WriterTracker:
         self._roots: tuple[str, ...] = ()
         self._people: dict[int, ProcessInfo] = {}
         self._leaders: dict[int, tuple[float, int]] = {}    # pid -> (created, program it belongs to)
-        self._matches: deque[tuple[float, int, dict[int, float]]] = deque()
-        self._ranking: list[int] = []                       # likeliest authors of the last burst
+        self._above_suspicion: dict[int, float] = {}        # pid -> created
+        # Both per topic: whoever is copying photos has no bearing on the question of
+        # who is ruining documents.
+        self._matches: dict[str, deque[tuple[float, int, dict[int, float]]]] = {}
+        self._rankings: dict[str, tuple[float, list[int]]] = {}   # likeliest authors of late
         self._wake = threading.Event()
         self._busy_until = 0.0
         self._thread: threading.Thread | None = None
@@ -392,6 +397,9 @@ class WriterTracker:
             if len(self._people) > 2048:
                 self._people = {p: i for p, i in self._people.items() if p in totals}
                 self._leaders = {p: v for p, v in self._leaders.items() if p in totals}
+                self._above_suspicion = {
+                    p: v for p, v in self._above_suspicion.items() if p in totals
+                }
 
     def _person(self, pid: int) -> ProcessInfo | None:
         """Description of *pid*, remembered for as long as it is the same process."""
@@ -406,6 +414,10 @@ class WriterTracker:
             known = describe_process(pid)
             if known is not None:
                 self._people[pid] = known
+                if _could_ruin_files(known):
+                    self._above_suspicion.pop(pid, None)
+                else:
+                    self._above_suspicion[pid] = known.created
         return known
 
     def _leader_of(self, pid: int) -> int:
@@ -480,6 +492,7 @@ class WriterTracker:
                         anywhere=int(counters[b"wchar"]),
                         to_disk=int(counters[b"write_bytes"]),
                         name=name,
+                        stopped=fields[0] in (b"T", b"t"),
                     )
                 except (OSError, ValueError, IndexError, KeyError):
                     continue          # gone, a kernel thread, or somebody else's
@@ -519,17 +532,17 @@ class WriterTracker:
     # ------------------------------------------------------------------
     # answering
     # ------------------------------------------------------------------
-    def authors(self, changes: Sequence[Change]) -> dict[str, Author]:
+    def authors(self, changes: Sequence[Change], topic: str = "") -> dict[str, ProcessInfo]:
         """Who made each of these changes, for those where that is clear.
 
         The changes should be the ones that became known together: taken as a
-        whole they are much harder to match by accident.
+        whole they are much harder to match by accident.  *topic* sets apart kinds
+        of changes that are likely to have different authors.
         """
         if self._backend == "none" or not changes:
             return {}
         out: dict[str, int] = {}
         moved: dict[int, int] = {}           # pid -> files it opened and closed again
-        seen: set[str] = set()
         with self._lock:
             looks = list(self._looks)
             for change in changes:
@@ -539,13 +552,12 @@ class WriterTracker:
                     continue
                 pid = out[change.path] = sighting.pid
                 if path not in self._held:
-                    seen.add(change.path)
                     moved[pid] = moved.get(pid, 0) + 1
             rest = [change for change in changes if change.path not in out]
         now = max(change.end for change in changes)
         suspects, exact = self._suspects(rest, [c for c in changes if c.path in out], looks)
         if suspects:
-            suspects = self._averaged(suspects, len(rest), now)
+            suspects = self._averaged(suspects, len(rest), now, topic)
         culprit = self._settle(suspects, exact, moved)
 
         with self._lock:
@@ -559,16 +571,16 @@ class WriterTracker:
                     out[change.path] = culprit
                 if len(rest) >= _SEVERAL:
                     self._recent = (now, culprit)
-            return {
-                path: Author(self._people[pid], path in seen)
-                for path, pid in out.items() if pid in self._people
-            }
+            return {path: self._people[pid] for path, pid in out.items() if pid in self._people}
 
-    def guess(self, exclude: Iterable[int] = ()) -> ProcessInfo | None:
-        """The likeliest author of the last burst, whether or not that was clear."""
+    def guess(self, exclude: Iterable[int] = (), topic: str = "") -> ProcessInfo | None:
+        """The likeliest author of the last changes, whether or not that was clear."""
         ruled_out = set(exclude)
         with self._lock:
-            for pid in self._ranking:
+            when, ranking = self._rankings.get(topic, (0.0, []))
+            if self._last_look is None or self._last_look - when > _RECENT_TTL:
+                return None                  # about something long gone
+            for pid in ranking:
                 if pid not in ruled_out and pid in self._totals and pid in self._people:
                     return self._people[pid]
         return None
@@ -623,14 +635,16 @@ class WriterTracker:
         )
         # Those with the least choice go first.
         bills.sort(key=lambda bill: len(bill[1]))
+        exact = True
+        able: dict[int, float] = {}
         if sum(size for size, _ in bills) >= _MIN_VOLUME:
             able = self._able_to_pay(bills, extra, looks)
-            if able:
-                return able, True
-            # Changing a few bytes inside big files takes far less than their size.
-            bills = [(min(size, _MIN_PER_FILE), span) for size, span in bills]
-            return self._able_to_pay(bills, extra, looks), False
-        return {}, False
+            if not able:
+                # Changing a few bytes inside big files takes far less than their size.
+                bills = [(min(size, _MIN_PER_FILE), span) for size, span in bills]
+                able, exact = self._able_to_pay(bills, extra, looks), False
+        with self._lock:
+            return {p: s for p, s in able.items() if p not in self._above_suspicion}, exact
 
     @classmethod
     def _able_to_pay(
@@ -682,20 +696,23 @@ class WriterTracker:
                 paid += part
         return paid
 
-    def _averaged(self, suspects: dict[int, float], weight: int, now: float) -> dict[int, float]:
+    def _averaged(
+        self, suspects: dict[int, float], weight: int, now: float, topic: str
+    ) -> dict[int, float]:
         """Judge the suspects by the last few batches rather than by one."""
         with self._lock:
-            self._matches.append((now, weight, suspects))
-            while self._matches[0][0] < now - _MATCH_SEC:
-                self._matches.popleft()
-            total = sum(weight for _, weight, _ in self._matches)
+            matches = self._matches.setdefault(topic, deque())
+            matches.append((now, weight, suspects))
+            while matches[0][0] < now - _MATCH_SEC:
+                matches.popleft()
+            total = sum(weight for _, weight, _ in matches)
             average = {
                 pid: sum(
-                    weight * min(match.get(pid, _MISS), _MISS) for _, weight, match in self._matches
+                    weight * min(match.get(pid, _MISS), _MISS) for _, weight, match in matches
                 ) / total
-                for pid in {pid for _, _, match in self._matches for pid in match}
+                for pid in {pid for _, _, match in matches for pid in match}
             }
-            self._ranking = sorted(average, key=lambda pid: average[pid])
+            self._rankings[topic] = (now, sorted(average, key=lambda pid: average[pid]))
         return {pid: average[pid] for pid in suspects}
 
     def _settle(
@@ -740,6 +757,11 @@ class WriterTracker:
         always: dict[int, set[str]] = {}
         if len(ever) > _MAX_SUSPECTS:
             return None
+        with self._lock:
+            # News of what a suspended program did may still be coming in.  Then the
+            # others are the only ones that move, which says nothing against them.
+            if any(pid in self._totals and self._totals[pid].stopped for pid in ever):
+                return None
         deadline = time.monotonic() + CLOSE_WATCH
         workers: dict[int, list[int]] = {pid: [pid] for pid in ever}
         with self._lock:

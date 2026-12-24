@@ -12,7 +12,7 @@ import re
 
 from .attribution import ProcessInfo
 
-__all__ = ["program_of", "is_system_file"]
+__all__ = ["could_ruin_files", "is_system_file", "program_of"]
 
 _INTERPRETER = re.compile(
     r"(python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|java|javaw|bash|dash|sh|zsh|ksh|fish|"
@@ -25,6 +25,16 @@ _TAKES_VALUE = frozenset({"-W", "-X", "-I", "-r", "--require", "-cp", "-classpat
 #: Options after which code follows on the command line itself.
 _INLINE_CODE = frozenset({"-c", "-e", "--eval", "-Command", "-EncodedCommand", "-enc", "/c"})
 
+#: Installed programs that ruin files when told to.  Ransomware likes to make do
+#: with what it finds on the machine.
+_TOOLS = re.compile(
+    r"(openssl|gpg2?|gpg-agent|age|rage|ccrypt|aescrypt|mcrypt|veracrypt|cryptomator|"
+    r"7z[ar]?|7zz|zip|rar|tar|bsdtar|gzip|pigz|bzip2|xz|zstd|lz4|"
+    r"cp|mv|rm|dd|shred|srm|wipe|sed|tee|install|rsync|rclone|find|xargs|git|"
+    r"cipher|robocopy|xcopy|certutil|format)(\.exe)?",
+    re.IGNORECASE,
+)
+
 _SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/", "/etc/",
            "/system/", "/library/", "/applications/", "c:/windows/", "c:/program files")
 
@@ -32,6 +42,22 @@ _SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/
 def is_system_file(path: str) -> bool:
     """Installed where only an administrator can write."""
     return os.path.abspath(path).replace("\\", "/").lower().startswith(_SYSTEM)
+
+
+def could_ruin_files(info: ProcessInfo) -> bool:
+    """Is it conceivable that this process is destroying documents?
+
+    Whatever somebody brought along, code handed to an interpreter, and tools that
+    do as they are told.  Not the rest of what is installed: a browser, a database
+    or the display server may well write as much as the culprit does, but blaming
+    one of those by mistake would do more damage than most malware.
+    """
+    program = program_of(info)
+    return (
+        program is None
+        or not is_system_file(program)
+        or _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
+    )
 
 
 def program_of(info: ProcessInfo) -> str | None:

@@ -26,7 +26,10 @@ from .attribution import WriterTracker, describe_process
 from .behavior import BehaviorEngine
 from .responder import Responder, SuspendedProcess
 
-__all__ = ["Trial"]
+__all__ = ["RUINED", "Trial"]
+
+#: What the tracker is asked about: who ruins documents, not who writes files.
+RUINED = "ruined"
 
 #: This many documents lost after a program was suspended clear it.
 ENOUGH_HARM = 3
@@ -58,6 +61,7 @@ class Trial:
         self._responder = responder
         self._complete = complete
         self._harm: dict[str, float] = {}
+        self._last_stop = 0.0                 # when somebody was last suspended
         self._cleared: dict[tuple[int, float], float] = {}
 
     def harm(self, path: str, when: float) -> None:
@@ -68,6 +72,31 @@ class Trial:
             del self._harm[next(iter(self._harm))]
 
     @property
+    def in_progress(self) -> bool:
+        """Is somebody suspended without being found guilty yet?"""
+        return any(record.presumed for record in self._responder.suspended())
+
+    def _harm_since(self, moment: float, now: float) -> int:
+        """Documents lost since then.  Later than *now* means a clock that is not ours."""
+        return sum(1 for t in self._harm.values() if moment + GRACE < t <= now + 1.0)
+
+    def explained(self, now: float) -> bool:
+        """Is everything lost so far the work of somebody already suspended?
+
+        What was lost before that moment is put down to them.  News of it may well
+        arrive afterwards, and is no reason to turn on anybody else.
+        """
+        self._standing_still()
+        return bool(self._last_stop) and self._harm_since(self._last_stop, now) < ENOUGH_HARM
+
+    def _standing_still(self) -> list[SuspendedProcess]:
+        """Everybody suspended; the time of the last one is remembered, because the
+        user may end the culprit any moment."""
+        records = self._responder.suspended()
+        self._last_stop = max([self._last_stop, *(record.since for record in records)])
+        return records
+
+    @property
     def cleared(self) -> set[tuple[int, float]]:
         """``(pid, start time)`` of programs shown not to be behind it."""
         now = time.time()
@@ -76,13 +105,12 @@ class Trial:
 
     def review(self, now: float) -> list[ActionResult]:
         """Draw conclusions from what has happened since the last suspension."""
-        everybody = self._responder.suspended()
+        everybody = self._standing_still()
         held = [record for record in everybody if record.presumed]
         if not held:
             return []
         latest = max(everybody, key=lambda record: record.since)
-        after = sum(1 for t in self._harm.values() if latest.since + GRACE < t <= now + 1.0)
-        if after >= ENOUGH_HARM:
+        if self._harm_since(latest.since, now) >= ENOUGH_HARM:
             for record in held:
                 self._behavior.disown(record.pid)
             results = self.accuse_next(now)
@@ -96,15 +124,35 @@ class Trial:
         if now - latest.since < self._quiet_needed(latest.since):
             return []
         others = [record for record in held if record.pid != latest.pid]
-        for record in others:
-            self._behavior.disown(record.pid)
+        # What had been put down to anybody else was its work, too.
+        for pid in self._behavior.suspected_of_ruin():
+            if pid != latest.pid:
+                self._behavior.disown(pid)
         culprit = describe_process(latest.pid)
         if culprit is not None:
-            # What had been put down to the others was its work, too.
             self._behavior.adopt(culprit)
         return [
             *self._responder.confirm(latest.pid),
             *self._let_go(others, f"za niszczeniem plików stał {latest.name or latest.pid}"),
+        ]
+
+    def close(self, now: float) -> list[ActionResult]:
+        """Protection is being switched off: come to a conclusion right away.
+
+        Nobody may be left standing still on mere suspicion once there is nobody to
+        clear them.  Only the last one suspended stays, if that did put an end to it.
+        """
+        held = [record for record in self._responder.suspended() if record.presumed]
+        if not held:
+            return []
+        latest = max(held, key=lambda record: record.since)
+        guilty = self._harm_since(latest.since, now) < ENOUGH_HARM
+        return [
+            *(self._responder.confirm(latest.pid, ask=True) if guilty else []),
+            *self._let_go(
+                [record for record in held if not guilty or record.pid != latest.pid],
+                "wyłączono ochronę, a były przeciw niemu tylko poszlaki",
+            ),
         ]
 
     def accuse_next(self, now: float) -> list[ActionResult]:
@@ -117,10 +165,12 @@ class Trial:
         ):
             return []
         held = self._responder.suspended()
-        if sum(1 for record in held if record.presumed) >= MAX_HELD:
+        if sum(1 for record in held if record.presumed) >= MAX_HELD or self.explained(now):
             return []
         passed_over = {record.pid for record in held} | {pid for pid, _created in self.cleared}
-        while (suspect := self._tracker.guess(passed_over)) is not None:
+        while (suspect := self._tracker.guess(passed_over, RUINED)) is not None:
+            if self._responder.is_let_go(suspect.pid, suspect.created):
+                return []                     # the user's own doing, so nobody else's
             passed_over.add(suspect.pid)
             self._behavior.adopt(suspect)
             verdict = self._behavior.verdict_for(suspect.pid)
@@ -130,6 +180,7 @@ class Trial:
             verdict.circumstantial = self._behavior.is_circumstantial(verdict)
             results = self._responder.handle_process_threat(verdict)
             if any(r.ok and r.kind is ActionKind.SUSPEND_PROCESS for r in results):
+                self._standing_still()
                 return results
             # Not one we may touch - part of the desktop, say, or let go by the user.
             self._behavior.disown(suspect.pid)

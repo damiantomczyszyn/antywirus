@@ -326,6 +326,7 @@ class FileVerdict:
     error: str | None = None
     skipped: str | None = None      # reason if the file was not analysed
     incomplete: str | None = None   # reason if only part of it was analysed
+    trusted: bool = False           # the user vouched for exactly this content
 
     @property
     def is_threat(self) -> bool:
@@ -363,6 +364,7 @@ class FileVerdict:
             "error": self.error,
             "skipped": self.skipped,
             "incomplete": self.incomplete,
+            "trusted": self.trusted,
         }
 
 
@@ -388,6 +390,7 @@ class FileVerdict:
             error=data.get("error"),
             skipped=data.get("skipped"),
             incomplete=data.get("incomplete"),
+            trusted=bool(data.get("trusted", False)),
         )
 
 
@@ -485,7 +488,6 @@ class ProcessVerdict:
     touched_paths: list[str] = field(default_factory=list)
     program: str | None = None      # file the process runs, when it can be told
     created: float = 0.0            # start time; tells a recycled pid apart
-    caught: int = 0                 # documents destroyed while seen in its hands
     circumstantial: bool = False    # that it was this process is only inferred
 
     @property
@@ -549,6 +551,21 @@ class ActionResult:
     def __post_init__(self) -> None:
         self.kind = ActionKind(self.kind)
 
+    def describe(self, threat_name: str = "") -> str:
+        """One sentence for the log, in the user's language."""
+        subject = self.target
+        if subject.startswith("pid:"):
+            subject = "Program" if subject == "pid:?" else f"PID {subject[4:]}"
+        name = f" ({threat_name})" if threat_name else ""
+        done = {
+            ActionKind.QUARANTINE: f"Przeniesiono do kwarantanny: {subject}{name}",
+            ActionKind.RESTORE: f"Przywrócono z kwarantanny: {subject}",
+            ActionKind.DELETE: f"Usunięto trwale: {subject}{name}",
+        }
+        if self.ok and self.kind in done and not self.detail.startswith("["):   # [próba]
+            return done[self.kind]
+        return f"{subject}: {self.detail}" if self.detail else subject
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind.value,
@@ -610,6 +627,7 @@ class FeedResult:
     indicators: list[Indicator] = field(default_factory=list)
     added: int = 0
     updated: int = 0
+    removed: int = 0                # withdrawn by the publisher
     skipped_unchanged: bool = False
     error: str = ""
     duration_ms: float = 0.0
@@ -622,6 +640,7 @@ class FeedResult:
             "count": len(self.indicators),
             "added": self.added,
             "updated": self.updated,
+            "removed": self.removed,
             "skipped_unchanged": self.skipped_unchanged,
             "error": self.error,
             "duration_ms": self.duration_ms,

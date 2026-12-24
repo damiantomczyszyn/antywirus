@@ -34,6 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 from ..config import Config
+from ..engine.verdict import SEVERITY_LABELS_PL
 from ..events import EventBus, EventType
 from ..models import (
     ActionKind,
@@ -130,8 +131,12 @@ class Responder:
         self.dry_run = bool(dry_run)
         self._counters: dict[str, int] = {}
         self._lock = threading.RLock()
+        # Shared, through a file, with every other Aegis of this user: a decision
+        # made on the command line has to reach the window and the other way round.
         self._cleared: set[tuple[int, float]] = set()     # let go by the user
-        self._suspended = self._load_suspended()
+        self._suspended: dict[int, SuspendedProcess] = {}
+        self._decisions_seen: tuple[int, ...] | None = None
+        self._read_decisions()
 
     # ------------------------------------------------------------------
     # Wiring / introspection
@@ -187,8 +192,8 @@ class Responder:
         if not severity_at_least(verdict.severity, self.file_min_severity):
             result = self._report(
                 verdict.path,
-                f"poniżej progu reakcji ({verdict.severity.value} < "
-                f"{self.file_min_severity.value}) - tylko zgłoszenie",
+                f"poziom: {SEVERITY_LABELS_PL[verdict.severity]}, a reakcja ustawiona jest "
+                f"od poziomu: {SEVERITY_LABELS_PL[self.file_min_severity]}",
                 threat=verdict.threat_name,
             )
             self._publish(result, verdict.threat_name, severity=verdict.severity)
@@ -222,7 +227,7 @@ class Responder:
         else:
             result = self._report(
                 verdict.path,
-                f"wykryto {verdict.threat_name} ({verdict.severity.value})",
+                f"wykryto {verdict.threat_name} (poziom: {SEVERITY_LABELS_PL[verdict.severity]})",
                 threat=verdict.threat_name,
             )
         self._publish(result, verdict.threat_name, severity=verdict.severity)
@@ -335,8 +340,8 @@ class Responder:
         if not severity_at_least(verdict.severity, self.process_min_severity):
             result = self._report(
                 target,
-                f"poniżej progu reakcji ({verdict.severity.value} < "
-                f"{self.process_min_severity.value}) - tylko zgłoszenie",
+                f"poziom: {SEVERITY_LABELS_PL[verdict.severity]}, a na programy reaguję "
+                f"od poziomu: {SEVERITY_LABELS_PL[self.process_min_severity]}",
                 threat=verdict.threat_name,
             )
             self._publish(result, verdict.threat_name, severity=verdict.severity, pid=verdict.pid)
@@ -344,7 +349,7 @@ class Responder:
 
         action = ActionKind(self._config.behavior_action)
         results: list[ActionResult] = []
-        cleared = verdict.pid is not None and (verdict.pid, verdict.created) in self._cleared
+        cleared = verdict.pid is not None and self.is_let_go(verdict.pid, verdict.created)
 
         if action in (ActionKind.SUSPEND_PROCESS, ActionKind.KILL_PROCESS) and not cleared:
             if verdict.pid is not None and not verdict.created:
@@ -389,13 +394,17 @@ class Responder:
                 self._report(
                     target,
                     f"wykryto zachowanie {verdict.threat_name} "
-                    f"({verdict.severity.value}, {verdict.score:.0f}/100){note}",
+                    f"(poziom: {SEVERITY_LABELS_PL[verdict.severity]}, "
+                    f"{verdict.score:.0f}/100){note}",
                     threat=verdict.threat_name,
                 )
             )
 
         for result in results:
-            self._publish(result, verdict.threat_name, severity=verdict.severity, pid=verdict.pid)
+            self._publish(
+                result, verdict.threat_name, severity=verdict.severity, pid=verdict.pid,
+                presumed=verdict.circumstantial,
+            )
         return results
 
     # ------------------------------------------------------------------
@@ -471,10 +480,14 @@ class Responder:
 
     def suspended(self) -> list[SuspendedProcess]:
         """Processes waiting for a decision; ones that are gone drop out."""
+        now = time.time()
         with self._lock:
+            self._read_decisions()
             gone = [
                 pid for pid, record in self._suspended.items()
                 if not self._process_exists(pid) or not self._is_same(pid, record.created)
+                # Woken up by somebody else.  A stop may take a moment to show.
+                or (now - record.since > 2.0 and not self._is_stopped(pid))
             ]
             for pid in gone:
                 del self._suspended[pid]
@@ -482,15 +495,27 @@ class Responder:
                 self._save_suspended()
             return sorted(self._suspended.values(), key=lambda r: r.since)
 
-    def confirm(self, pid: int) -> list[ActionResult]:
-        """It was this one: the files have been safe ever since it was suspended."""
+    def is_let_go(self, pid: int, created: float) -> bool:
+        """Has the user vouched for this process?"""
+        with self._lock:
+            self._read_decisions()
+            return any(
+                known == pid and abs(started - created) <= _SAME_START
+                for known, started in self._cleared
+            )
+
+    def confirm(self, pid: int, *, ask: bool = False) -> list[ActionResult]:
+        """It was this one: the files have been safe ever since it was suspended.
+
+        With *ask* the decision is left to the user whatever the settings say.
+        """
         with self._lock:
             record = self._suspended.get(pid)
             if record is None or not record.presumed:
                 return []
             record.presumed = False
             self._save_suspended()
-        if self._config.behavior_action == ActionKind.KILL_PROCESS.value:
+        if self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask:
             return self.end_suspended(pid)
         result = self._bump(
             ActionResult(
@@ -521,8 +546,8 @@ class Responder:
             if trusted:
                 self._cleared.add((pid, record.created))
             # Children first: the parent may be waiting for them.
-            ok = all([self._signal(p, "resume") for p in reversed(record.tree)
-                      if self._process_exists(p)])
+            tree = [p for p in reversed(record.tree) if p != pid and self._process_exists(p)]
+            ok = all([self._signal(p, "resume") for p in [*tree, pid]])
             del self._suspended[pid]
             self._save_suspended()
         result = self._bump(
@@ -560,30 +585,67 @@ class Responder:
     def _suspended_file(self) -> str:
         return str(self._config.data_dir / "suspended.json")
 
+    def _decisions_stamp(self) -> tuple[int, ...] | None:
+        try:
+            stat = os.stat(self._suspended_file)
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+
     def _save_suspended(self) -> None:
         """A frozen process outlives Aegis; the next start has to know about it."""
+        cleared = [who for who in self._cleared if self._process_exists(who[0])]
+        content = {
+            "suspended": [record.to_dict() for record in self._suspended.values()],
+            "cleared": cleared,
+        }
         try:
-            if not self._suspended:
+            if not self._suspended and not cleared:
                 if os.path.exists(self._suspended_file):
                     os.unlink(self._suspended_file)
-                return
-            tmp = f"{self._suspended_file}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump([r.to_dict() for r in self._suspended.values()], fh, ensure_ascii=False)
-            os.replace(tmp, self._suspended_file)
+            else:
+                tmp = f"{self._suspended_file}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(content, fh, ensure_ascii=False)
+                os.replace(tmp, self._suspended_file)
+            self._decisions_seen = self._decisions_stamp()
         except OSError:
-            pass
+            pass                          # what is in memory still holds
 
-    def _load_suspended(self) -> dict[int, SuspendedProcess]:
+    def _read_decisions(self) -> None:
+        """Take over what another Aegis has written since we last looked."""
+        stamp = self._decisions_stamp()
+        if stamp == self._decisions_seen:
+            return
+        self._decisions_seen = stamp
         try:
             with open(self._suspended_file, encoding="utf-8") as fh:
-                records = [SuspendedProcess(**row) for row in json.load(fh)]
-        except (OSError, ValueError, TypeError):
-            return {}
-        return {
+                content = json.load(fh)
+            records = [SuspendedProcess(**row) for row in content["suspended"]]
+            cleared = {(int(pid), float(created)) for pid, created in content["cleared"]}
+        except FileNotFoundError:
+            records, cleared = [], set()
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+        self._suspended = {
             r.pid: r for r in records
             if self._process_exists(r.pid) and self._is_same(r.pid, r.created)
         }
+        self._cleared |= cleared
+
+    @staticmethod
+    def _is_stopped(pid: int) -> bool:
+        if HAVE_PSUTIL:
+            try:
+                return psutil.Process(pid).status() == psutil.STATUS_STOPPED
+            except Exception:  # noqa: BLE001 - cannot tell, so leave it on the list
+                return True
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                raw = fh.read()
+            return raw[raw.rindex(b")") + 2 :].split()[0] in (b"T", b"t")
+        except (OSError, ValueError, IndexError):
+            return True
 
     def _clean_after_kill(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """After stopping an actor, put away its program and what it left behind."""
@@ -1047,13 +1109,14 @@ class Responder:
         *,
         severity: Severity | None = None,
         pid: int | None = None,
+        presumed: bool = False,
     ) -> None:
         if self._bus is None:
             return
         try:
             self._bus.publish(
                 EventType.ACTION_TAKEN,
-                f"{result.kind.value}: {result.target} - {result.detail}",
+                result.describe(threat_name),
                 level="success" if result.ok else "warning",
                 action=result.kind.value,
                 target=result.target,
@@ -1062,6 +1125,7 @@ class Responder:
                 threat_name=threat_name,
                 severity=severity.value if severity else None,
                 pid=pid,
+                presumed=presumed,
             )
         except Exception:  # noqa: BLE001 - best effort
             pass

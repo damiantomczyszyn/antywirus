@@ -48,6 +48,14 @@ class FakeDB:
             self.rows[indicator.key] = indicator
         return added, updated
 
+    def sync_source(self, source: str, indicators: Any) -> tuple[int, int, int]:
+        batch = list(indicators)
+        wanted = {indicator.key for indicator in batch}
+        gone = [k for k, v in self.rows.items() if v.source == source and k not in wanted]
+        for key in gone:
+            del self.rows[key]
+        return (*self.add_many(batch), len(gone))
+
     def clear_source(self, source: str) -> int:
         victims = [k for k, v in self.rows.items() if v.source == source]
         for key in victims:
@@ -164,7 +172,7 @@ SSLBL_IP_CSV = b"""\
 URLHAUS_TEXT = b"""\
 # URLhaus plain-text dump
 HTTP://Example-Bad.COM.:80/Payload/BOT.exe
-https://198.51.100.7:443/dropper.bin
+https://93.184.216.34:443/dropper.bin
 https://cdn.bad.example/a.php?id=1
 garbage-without-host
 """
@@ -194,7 +202,7 @@ THREATFOX_JSON = json.dumps(
         ],
         "1002": [
             {
-                "ioc_value": "203.0.113.9:8443",
+                "ioc_value": "93.184.215.14:8443",
                 "ioc_type": "ip:port",
                 "threat_type": "botnet_cc",
                 "malware_printable": "AsyncRAT",
@@ -208,6 +216,17 @@ THREATFOX_JSON = json.dumps(
         ],
     }
 ).encode()
+
+
+THREATFOX_CSV = b"""\
+################################################################
+# ThreatFox IOCs: full data dump
+################################################################
+# "first_seen_utc","ioc_id","ioc_value","ioc_type","threat_type","fk_malware","malware_alias","malware_printable","last_seen_utc","confidence_level","is_compromised","reference","tags","anonymous","reporter"
+"2026-12-20 10:00:00", "1", "bad-c2.example.org", "domain", "botnet_cc", "win.cobalt_strike", "Agentemis,BEACON", "Cobalt Strike", "", "100", "False", "", "c2", "0", "rep"
+"2026-12-20 10:00:01", "2", "93.184.215.14:8443", "ip:port", "botnet_cc", "win.asyncrat", "", "AsyncRAT", "", "75", "False", "", "", "0", "rep"
+"2026-12-20 10:00:02", "3", "93.184.216.34:443", "ip:port", "botnet_cc", "unknown", "", "Unknown malware", "", "25", "False", "", "", "0", "rep"
+"""
 
 
 def _make_cvd(members: dict[str, bytes]) -> bytes:
@@ -246,15 +265,11 @@ def test_every_configured_default_feed_exists() -> None:
         assert feed_id in AVAILABLE_FEEDS, f"default config references unknown feed {feed_id}"
 
 
-def test_key_in_url_versus_header() -> None:
-    urlhaus = AVAILABLE_FEEDS["urlhaus_online"]
-    assert urlhaus.key_in_url is True
-    assert "SECRET" in urlhaus.resolved_url("SECRET")
-    assert "{key}" not in urlhaus.resolved_url("SECRET")
-
-    bazaar = AVAILABLE_FEEDS["malwarebazaar_recent"]
-    assert bazaar.key_in_url is False
-    assert bazaar.resolved_url("SECRET") == bazaar.url
+def test_sources_that_need_a_key_take_it_in_the_address() -> None:
+    for spec in AVAILABLE_FEEDS.values():
+        assert spec.requires_key == ("{key}" in spec.url), spec.id
+        assert "SECRET" in spec.resolved_url("SECRET") or not spec.requires_key
+        assert "{" not in spec.resolved_url("SECRET")
 
 
 # ==========================================================================
@@ -345,8 +360,8 @@ def test_parse_urlhaus_text_derives_host_indicators() -> None:
     assert "http://example-bad.com/Payload/BOT.exe" in urls
     assert "example-bad.com" in domains
     # A bare-IP host becomes an IPV4 indicator, not a bogus domain.
-    assert "https://198.51.100.7/dropper.bin" in urls
-    assert "198.51.100.7" in ips
+    assert "https://93.184.216.34/dropper.bin" in urls
+    assert "93.184.216.34" in ips
     assert "cdn.bad.example" in domains
     # Derived hosts are weaker evidence than the exact URL.
     host_indicators = [i for i in out if i.kind is not IndicatorKind.URL]
@@ -376,7 +391,8 @@ def test_parse_bazaar_csv_extracts_all_three_hashes_with_family() -> None:
 
 def test_parse_bazaar_sha256_plain_list() -> None:
     body = b"# comment\n" + b"\n".join(bytes(str(d), "ascii") * 64 for d in range(1, 4))
-    out = parse_feed(AVAILABLE_FEEDS["malwarebazaar_sha256"], body)
+    spec = FeedSpec("inne", "Inne źródło", "", "", IndicatorKind.SHA256, "Inne")
+    out = parse_feed(spec, body)
     assert len(out) == 3
     assert all(i.kind is IndicatorKind.SHA256 for i in out)
 
@@ -388,7 +404,7 @@ def test_parse_threatfox_mixed_kinds() -> None:
         by_kind.setdefault(indicator.kind, []).append(indicator)
 
     assert by_kind[IndicatorKind.DOMAIN]
-    assert by_kind[IndicatorKind.IPV4][0].value == "203.0.113.9"      # port stripped
+    assert by_kind[IndicatorKind.IPV4][0].value == "93.184.215.14"      # port stripped
     assert by_kind[IndicatorKind.IPV4][0].name == "ThreatFox.AsyncRAT"
     assert by_kind[IndicatorKind.URL][0].value == "http://bad.example/p.bin"
     # "Unknown" is not a family name.
@@ -440,8 +456,8 @@ def test_parsers_never_raise_on_garbage() -> None:
     for feed_id, spec in AVAILABLE_FEEDS.items():
         if feed_id in ("clamav_daily", "builtin"):
             continue
-        for junk in (b"", b"\x00\xff\xfe binary junk", b"<html>404</html>", b"{]"):
-            assert isinstance(parse_feed(spec, junk), list)
+        for junk in (b"", b"\x00\xff\xfe binary junk", b"{]", b",,,\n\"", b"[[[1]]]", b'{"a": 1}'):
+            assert parse_feed(spec, junk) == []
 
 
 def test_every_indicator_is_tagged_with_its_feed_id() -> None:
@@ -474,7 +490,7 @@ def test_fetch_sends_neutral_user_agent_and_no_identity(monkeypatch: pytest.Monk
         captured["url"] = request.full_url
         return FakeResponse(b"ok")
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     body, meta = feeds.fetch("https://example.invalid/feed")
 
     assert body == b"ok"
@@ -499,7 +515,7 @@ def test_fetch_conditional_headers_and_304(monkeypatch: pytest.MonkeyPatch) -> N
         seen.update({k.lower(): v for k, v in request.headers.items()})
         return FakeResponse(b"", status=304, headers={"ETag": '"abc"'})
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     body, meta = feeds.fetch(
         "https://example.invalid/f", etag='"abc"', last_modified="Tue, 30 Jun 2026 04:53:05 GMT"
     )
@@ -518,7 +534,7 @@ def test_fetch_304_delivered_as_httperror(monkeypatch: pytest.MonkeyPatch) -> No
             request.full_url, 304, "Not Modified", _Headers({"ETag": '"z"'}), None  # type: ignore[arg-type]
         )
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     body, meta = feeds.fetch("https://example.invalid/f", etag='"z"')
     assert body is None
     assert meta["status"] == "304"
@@ -531,8 +547,8 @@ def test_fetch_captures_caching_metadata(monkeypatch: pytest.MonkeyPatch) -> Non
         "Content-Type": "text/plain",
     }
     monkeypatch.setattr(
-        feeds.urllib.request,
-        "urlopen",
+        feeds,
+        "_open",
         lambda request, timeout=0: FakeResponse(b"1.2.3.4\n", headers=headers),
     )
     body, meta = feeds.fetch("https://example.invalid/f")
@@ -546,8 +562,8 @@ def test_fetch_captures_caching_metadata(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_fetch_handles_gzip_body(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = gzip.compress(b"1.1.1.1\n2.2.2.2\n")
     monkeypatch.setattr(
-        feeds.urllib.request,
-        "urlopen",
+        feeds,
+        "_open",
         lambda request, timeout=0: FakeResponse(
             payload, headers={"Content-Encoding": "gzip"}
         ),
@@ -562,8 +578,8 @@ def test_fetch_handles_zip_taking_largest_member(monkeypatch: pytest.MonkeyPatch
         archive.writestr("readme.txt", "small")
         archive.writestr("full_sha256.txt", "A" * 500)
     monkeypatch.setattr(
-        feeds.urllib.request,
-        "urlopen",
+        feeds,
+        "_open",
         lambda request, timeout=0: FakeResponse(buffer.getvalue()),
     )
     body, _ = feeds.fetch("https://example.invalid/full.zip")
@@ -573,8 +589,8 @@ def test_fetch_handles_zip_taking_largest_member(monkeypatch: pytest.MonkeyPatch
 def test_fetch_enforces_max_bytes_while_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
     """A feed far bigger than advertised must not exhaust memory."""
     monkeypatch.setattr(
-        feeds.urllib.request,
-        "urlopen",
+        feeds,
+        "_open",
         lambda request, timeout=0: FakeResponse(b"x" * 10_000),
     )
     body, meta = feeds.fetch("https://example.invalid/huge", max_bytes=1000)
@@ -595,7 +611,7 @@ def test_fetch_retries_5xx_then_succeeds(
             )
         return FakeResponse(b"recovered")
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     body, _ = feeds.fetch("https://example.invalid/f")
     assert body == b"recovered"
     assert len(attempts) == 3
@@ -616,7 +632,7 @@ def test_fetch_honours_retry_after_on_429(
             )
         return FakeResponse(b"ok")
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     body, _ = feeds.fetch("https://example.invalid/f")
     assert body == b"ok"
     assert no_sleep == [7.0]
@@ -631,7 +647,7 @@ def test_fetch_gives_up_after_max_attempts(
         attempts.append(1)
         raise urllib.error.URLError("timed out")
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     with pytest.raises(OSError):
         feeds.fetch("https://example.invalid/f")
     assert len(attempts) == feeds.MAX_ATTEMPTS == 3
@@ -649,7 +665,7 @@ def test_fetch_does_not_retry_permanent_410(
             request.full_url, 410, "Gone", _Headers({}), None  # type: ignore[arg-type]
         )
 
-    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds, "_open", fake_urlopen)
     with pytest.raises(urllib.error.HTTPError):
         feeds.fetch("https://example.invalid/export/")
     assert len(attempts) == 1
@@ -748,6 +764,7 @@ def test_feed_requiring_a_key_is_skipped_not_attempted(
 
     monkeypatch.setattr(feeds, "fetch", tracker)
     monkeypatch.delenv("AEGIS_URLHAUS_ONLINE_KEY", raising=False)
+    monkeypatch.delenv("AEGIS_ABUSE_CH_KEY", raising=False)
     config.feed_api_keys = {}
 
     result = IntelUpdater(db, config).update_feed("urlhaus_online")
@@ -759,41 +776,48 @@ def test_feed_requiring_a_key_is_skipped_not_attempted(
     assert "Źródło" in result.error
 
 
-def test_api_key_from_config_is_used(monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any) -> None:
-    seen: dict[str, Any] = {}
-
-    def fake_fetch(url: str, **kwargs: Any) -> tuple[bytes | None, dict[str, str]]:
-        seen["url"] = url
-        seen["headers"] = kwargs.get("headers")
-        return URLHAUS_CSV, {"status": "200"}
-
-    monkeypatch.setattr(feeds, "fetch", fake_fetch)
-    config.feed_api_keys = {"urlhaus_online": "SECRET-KEY"}
-    result = IntelUpdater(db, config).update_feed("urlhaus_online")
-
-    assert result.ok is True
-    assert "SECRET-KEY" in seen["url"], "URLhaus v2 takes the key in the URL path"
-    assert not seen["headers"], "and therefore not as a header"
-
-
-def test_api_key_from_environment_goes_in_auth_key_header(
-    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+@pytest.mark.parametrize("where", ["one-source", "all-of-abuse.ch", "environment"])
+@pytest.mark.parametrize("feed_id", ["urlhaus_online", "malwarebazaar_recent", "threatfox_recent"])
+def test_api_key_becomes_part_of_the_address(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, feed_id: str, where: str
 ) -> None:
-    seen: dict[str, Any] = {}
-
-    def fake_fetch(url: str, **kwargs: Any) -> tuple[bytes | None, dict[str, str]]:
-        seen["url"] = url
-        seen["headers"] = kwargs.get("headers") or {}
-        return BAZAAR_CSV, {"status": "200"}
-
-    monkeypatch.setattr(feeds, "fetch", fake_fetch)
-    monkeypatch.setenv("AEGIS_MALWAREBAZAAR_RECENT_KEY", "ENV-KEY")
+    """abuse.ch moved every export that needs a key to such addresses, and one key
+    opens them all.  Two of the three used to point at pages that answer 410 Gone
+    whatever the key."""
+    bodies = {
+        "urlhaus_online": URLHAUS_CSV, "malwarebazaar_recent": BAZAAR_CSV,
+        "threatfox_recent": THREATFOX_CSV,
+    }
+    seen: list[str] = []
+    monkeypatch.setattr(
+        feeds, "fetch", lambda url, **kw: seen.append(url) or (bodies[feed_id], {"status": "200"})
+    )
     config.feed_api_keys = {}
+    if where == "one-source":
+        config.feed_api_keys = {feed_id: "TAJNY/KLUCZ"}
+    elif where == "all-of-abuse.ch":
+        config.abuse_ch_key = " TAJNY/KLUCZ "
+    else:
+        monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "TAJNY/KLUCZ")
 
-    result = IntelUpdater(db, config).update_feed("malwarebazaar_recent")
-    assert result.ok is True
-    assert seen["headers"].get("Auth-Key") == "ENV-KEY"
-    assert "ENV-KEY" not in seen["url"]
+    result = IntelUpdater(db, config).update_feed(feed_id)
+    assert result.ok is True and result.added
+    assert "-api.abuse.ch/v2/files/exports/TAJNY%2FKLUCZ/" in seen[0]
+
+
+def test_api_key_never_ends_up_in_the_log(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, bus: Any
+) -> None:
+    def failing(url: str, **kwargs: Any) -> Any:
+        raise OSError(f"nie można otworzyć {url}")
+
+    monkeypatch.setattr(feeds, "fetch", failing)
+    config.abuse_ch_key = "TAJNYKLUCZ"
+    result = IntelUpdater(db, config, bus).update(["urlhaus_online"])[0]
+    assert not result.ok
+    assert "TAJNYKLUCZ" not in result.error + "".join(
+        event.message + repr(event.payload) for event in bus.history()
+    )
 
 
 def test_unchanged_feed_reports_304_and_adds_nothing(
@@ -866,7 +890,7 @@ def test_state_file_is_private(monkeypatch: pytest.MonkeyPatch, db: FakeDB, conf
 def test_feed_max_indicators_truncates_with_a_warning(
     monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, bus: Any
 ) -> None:
-    big = b"\n".join(f"10.0.{a}.{b}".encode() for a in range(5) for b in range(50))
+    big = b"\n".join(f"45.10.{a}.{b}".encode() for a in range(5) for b in range(50))
     monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (big, {"status": "200"}))
     config.feed_max_indicators = 10
 
@@ -975,3 +999,234 @@ def test_update_into_real_signature_db(monkeypatch: pytest.MonkeyPatch, config: 
         assert len(real_db) == len(baseline.builtin_indicators())
     finally:
         real_db.close()
+
+
+# ==========================================================================
+# A list is only as good as what is left out of it
+# ==========================================================================
+def values(feed_id: str, body: bytes) -> set[str]:
+    return {indicator.value for indicator in parse_feed(AVAILABLE_FEEDS[feed_id], body)}
+
+
+def test_threatfox_csv_leaves_out_unconfirmed_reports() -> None:
+    out = parse_feed(AVAILABLE_FEEDS["threatfox_recent"], THREATFOX_CSV)
+    assert {(i.kind, i.value, i.name) for i in out} == {
+        (IndicatorKind.DOMAIN, "bad-c2.example.org", "ThreatFox.Cobalt.Strike"),
+        (IndicatorKind.IPV4, "93.184.215.14", "ThreatFox.AsyncRAT"),
+    }
+
+
+def test_private_addresses_are_nobodys_c2() -> None:
+    """One bad row, and every contact with the router would raise an alarm."""
+    body = b"192.168.1.1\n127.0.0.1\n10.0.0.5\n0.0.0.0\n224.0.0.1\n93.184.216.34\n"
+    assert values("feodo_aggressive", body) == {"93.184.216.34"}
+
+
+def test_malware_on_a_shared_service_does_not_condemn_the_service() -> None:
+    body = (
+        b"https://raw.githubusercontent.com/zly/repo/main/x.exe\n"
+        b"https://www.dropbox.com/s/abc/x.exe\nhttps://cdn.zla-domena.example/x.exe\n"
+    )
+    out = parse_feed(AVAILABLE_FEEDS["urlhaus_online"], body)
+    assert sum(i.kind is IndicatorKind.URL for i in out) == 3, "same adresy pozostają"
+    assert {i.value for i in out if i.kind is IndicatorKind.DOMAIN} == {"cdn.zla-domena.example"}
+
+
+def test_patterns_that_match_anything_are_refused() -> None:
+    body = json.dumps(
+        {"indicators": [
+            {"kind": "pattern", "value": "00", "name": "Zly.Wzorzec"},
+            {"kind": "pattern", "value": "4d5a??????", "name": "Kazdy.Program"},
+            {"kind": "sha256", "value": "a" * 64, "name": "Dobry.Skrot"},
+        ]}
+    ).encode()
+    assert values("github_curated", body) == {"a" * 64}
+
+
+@pytest.mark.parametrize(
+    "feed_id, bad_line, good_line, expected",
+    [
+        ("urlhaus_online", b"http://host.example:99999/x", b"http://dobry.example/x", "dobry.example"),
+        ("feodo_aggressive", b", , ,", b"93.184.216.34", "93.184.216.34"),
+        ("feodo_aggressive", b"\x00\xff\xfe", b"93.184.216.34", "93.184.216.34"),
+    ],
+)
+def test_one_bad_line_does_not_spoil_the_rest(feed_id, bad_line, good_line, expected) -> None:
+    assert expected in values(feed_id, bad_line + b"\n" + good_line + b"\n")
+
+
+def test_a_web_page_is_not_an_empty_list(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    """A login page of a hotel network, or "this service has moved"."""
+    monkeypatch.setattr(
+        feeds, "fetch", lambda url, **kw: (b"<!DOCTYPE html><html>...", {"status": "200", "etag": "x"})
+    )
+    updater = IntelUpdater(db, config)
+    assert updater.update_feed("feodo_ipblocklist").ok is False
+    entry = next(r for r in updater.available() if r["id"] == "feodo_ipblocklist")
+    assert entry["last_error"] and not entry["last_success"]
+
+
+# ==========================================================================
+# Downloading
+# ==========================================================================
+def test_redirects_must_stay_encrypted() -> None:
+    handler = feeds._HttpsRedirects()                                # noqa: SLF001
+    request = feeds.urllib.request.Request("https://zrodlo.example/lista")
+    followed = handler.redirect_request(request, None, 302, "Found", {}, "https://nowe.example/l")
+    assert followed.full_url == "https://nowe.example/l"
+    for target in ("http://zrodlo.example/lista", "ftp://zrodlo.example/lista"):
+        with pytest.raises(urllib.error.HTTPError, match="bez szyfrowania"):
+            handler.redirect_request(request, None, 302, "Found", {}, target)
+
+
+@pytest.mark.parametrize("packing", ["gzip", "zip"])
+def test_compression_bombs_are_refused(monkeypatch: pytest.MonkeyPatch, packing: str) -> None:
+    monkeypatch.setattr(feeds, "MAX_UNPACKED", 1 << 20)
+    if packing == "gzip":
+        bomb = gzip.compress(bytes(50 << 20))
+    else:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("lista.csv", bytes(50 << 20))
+        bomb = buffer.getvalue()
+    assert len(bomb) < 100_000
+    monkeypatch.setattr(feeds, "_open", lambda request, timeout=0: FakeResponse(bomb))
+    with pytest.raises(ValueError, match="po rozpakowaniu"):
+        feeds.fetch("https://example.invalid/bomba")
+
+
+def test_a_trickling_download_ends_some_day(monkeypatch: pytest.MonkeyPatch, no_sleep) -> None:
+    """The timeout of the connection only limits the wait for the next byte."""
+    clock = [0.0]
+
+    class Trickle(FakeResponse):
+        def read(self, size: int = -1) -> bytes:
+            clock[0] += 25.0
+            return b"x"
+
+    monkeypatch.setattr(feeds.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(feeds, "_open", lambda request, timeout=0: Trickle())
+    with pytest.raises(TimeoutError):
+        feeds.fetch("https://example.invalid/kapie")
+
+
+# ==========================================================================
+# Being honest about how fresh the database is
+# ==========================================================================
+def test_failed_update_does_not_count_as_one(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    """Without a connection the window used to say "updated just now"."""
+    def offline(url: str, **kwargs: Any) -> Any:
+        raise OSError("brak sieci")
+
+    monkeypatch.setattr(feeds, "fetch", offline)
+    updater = IntelUpdater(db, config)
+    updater.update(["builtin", "feodo_ipblocklist"])
+    assert updater.last_update() is None
+
+
+def test_an_update_by_another_process_is_noticed(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (FEODO_JSON, {"status": "200"}))
+    window, cron = IntelUpdater(db, config), IntelUpdater(db, config)
+    cron.update(["feodo_ipblocklist"])
+    assert window.last_update() == cron.last_update() is not None
+    row = next(r for r in window.available() if r["id"] == "feodo_ipblocklist")
+    assert row["last_count"] == 2
+
+
+def test_switching_every_source_off_is_respected(db: FakeDB, config: Any) -> None:
+    config.feeds_enabled = []
+    assert IntelUpdater(db, config).update() == []
+
+
+# ==========================================================================
+# Addresses get cleaned up and change hands
+# ==========================================================================
+def lists(monkeypatch: pytest.MonkeyPatch, *bodies: bytes) -> list[dict[str, Any]]:
+    """Serve these one after another, and record what was asked for."""
+    queue, asked = list(bodies), []
+
+    def fake_fetch(url: str, **kwargs: Any) -> tuple[bytes, dict[str, str]]:
+        asked.append(kwargs)
+        return queue.pop(0), {"status": "200", "etag": f"e{len(queue)}"}
+
+    monkeypatch.setattr(feeds, "fetch", fake_fetch)
+    return asked
+
+
+@pytest.fixture()
+def real_db():
+    from aegis.core.signatures import SignatureDB
+
+    database = SignatureDB(None)
+    yield database
+    database.close()
+
+
+def test_withdrawn_addresses_stop_raising_alarms(monkeypatch, real_db, config) -> None:
+    lists(monkeypatch, b"93.184.216.34\n93.184.215.14\n", b"93.184.215.14\n")
+    updater = IntelUpdater(real_db, config)
+    updater.update_feed("feodo_aggressive")
+    assert real_db.lookup_network(ip="93.184.216.34")
+
+    result = updater.update_feed("feodo_aggressive")
+    assert (result.added, result.updated, result.removed) == (0, 0, 1)
+    assert real_db.lookup_network(ip="93.184.216.34") is None
+    assert real_db.lookup_network(ip="93.184.215.14")
+
+
+def test_hashes_from_successive_lists_add_up(monkeypatch, real_db, config) -> None:
+    """MalwareBazaar only lists the last 48 hours; a bad file stays bad."""
+    config.abuse_ch_key = "k"
+    lists(monkeypatch, BAZAAR_CSV, BAZAAR_CSV.replace(b"a" * 64, b"d" * 64))
+    updater = IntelUpdater(real_db, config)
+    updater.update_feed("malwarebazaar_recent")
+    updater.update_feed("malwarebazaar_recent")
+    assert real_db.lookup_hash(sha256="a" * 64) and real_db.lookup_hash(sha256="d" * 64)
+
+
+@pytest.mark.parametrize("trouble", ["nothing", "part-of-it"])
+def test_an_incomplete_list_withdraws_nothing(monkeypatch, real_db, config, trouble) -> None:
+    asked = lists(
+        monkeypatch, b"93.184.216.34\n93.184.215.14\n",
+        b"# nic\n" if trouble == "nothing" else b"93.184.215.14\n93.184.216.35\n",
+        b"93.184.215.14\n",
+    )
+    updater = IntelUpdater(real_db, config)
+    updater.update_feed("feodo_aggressive")
+    config.feed_max_indicators = 1
+    updater.update_feed("feodo_aggressive")
+    assert real_db.lookup_network(ip="93.184.216.34")
+    updater.update_feed("feodo_aggressive")
+    if trouble == "part-of-it":
+        assert asked[2]["etag"] is None, "reszta listy nigdy nie zostałaby pobrana"
+
+
+def test_unchanged_is_no_answer_when_the_database_is_new(monkeypatch, real_db, config) -> None:
+    from aegis.core.signatures import SignatureDB
+
+    asked = lists(monkeypatch, FEODO_JSON, FEODO_JSON, FEODO_JSON)
+    IntelUpdater(real_db, config).update_feed("feodo_ipblocklist")
+    IntelUpdater(real_db, config).update_feed("feodo_ipblocklist")
+    assert asked[1]["etag"], "zwykle wystarczy zapytać, czy coś się zmieniło"
+    with SignatureDB(None) as fresh:
+        IntelUpdater(fresh, config).update_feed("feodo_ipblocklist")
+        assert asked[2]["etag"] is None and len(fresh) == 2
+
+
+def test_patterns_withdrawn_from_the_product_disappear(real_db) -> None:
+    """How else would a pattern that causes false alarms ever go away?"""
+    from aegis.models import Indicator
+
+    real_db.add(
+        Indicator(kind=IndicatorKind.PATTERN, value="deadbeefdeadbeef", name="Stary.Wzorzec",
+                  source="builtin")
+    )
+    baseline.ensure_baseline(real_db)
+    assert len(real_db) == len(baseline.builtin_indicators())
+    assert baseline.ensure_baseline(real_db) == 0

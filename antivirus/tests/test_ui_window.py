@@ -1,0 +1,220 @@
+"""The real window, driven the way a user would - wherever there is a display.
+
+Skipped on a machine without Tk or without a screen.  To run it there anyway::
+
+    xvfb-run python3 -m pytest tests/test_ui_window.py
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+
+import pytest
+
+from aegis.events import EventType
+from aegis.gui import app as app_mod
+from aegis.gui.controller import AegisController
+from aegis.models import FileVerdict, Severity
+from aegis.realtime.responder import SuspendedProcess
+
+tk = pytest.importorskip("tkinter")
+
+
+@pytest.fixture()
+def window(config, bus, monkeypatch):
+    """The window with a controller, without background work of its own."""
+    config.realtime_enabled = False
+    config.auto_update_on_start = False
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"brak ekranu: {exc}")
+    answers: list[str] = []
+    for name in ("askyesno", "askyesnocancel", "showinfo", "showwarning", "showerror"):
+        monkeypatch.setattr(
+            app_mod.messagebox, name, lambda title, text="", _n=name: answers.append(text) or True
+        )
+    built = app_mod.AegisApp(AegisController(config, bus), root)
+    built.answers = answers
+    yield built
+    if not built._closing:                                           # noqa: SLF001
+        built.on_close()
+    assert built.ui_errors == [], "okno zgłosiło błędy"
+
+
+def settle(window, until=lambda: True, timeout: float = 8.0) -> None:
+    """Let the window work until *until* holds."""
+    end = time.monotonic() + timeout
+    while True:
+        window.root.update()
+        if until():
+            return
+        assert time.monotonic() < end, "okno nie doczekało się oczekiwanego stanu"
+        time.sleep(0.02)
+
+
+def rows(tree) -> list[tuple]:
+    return [tree.item(item)["values"] for item in tree.get_children()]
+
+
+def texts(widget) -> str:
+    """Everything that can be read in a window, menus and buttons included."""
+    found = []
+    for child in widget.winfo_children():
+        try:
+            found.append(str(child.cget("text")))
+        except tk.TclError:
+            pass
+        if child.winfo_class() == "Text":
+            found.append(child.get("1.0", "end"))
+        found.append(texts(child))
+    return "\n".join(found)
+
+
+def buttons(widget) -> dict[str, object]:
+    out = {}
+    for child in widget.winfo_children():
+        if child.winfo_class() == "TButton":
+            out[str(child.cget("text"))] = child
+        out.update(buttons(child))
+    return out
+
+
+# --------------------------------------------------------------------------
+def test_every_tab_opens(window):
+    for tab in window.notebook.tabs():
+        window.notebook.select(tab)
+        settle(window)
+    assert [window.notebook.tab(t, "text") for t in window.notebook.tabs()] == [
+        "Pulpit", "Skanowanie", "Kwarantanna", "Ochrona w czasie rzeczywistym",
+        "Baza wirusów", "Dziennik", "Ustawienia",
+    ]
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_theme_setting_does_something(window, theme):
+    """It used to be stored, and that was all."""
+    window.controller.config.theme = theme
+    window._apply_theme()                                            # noqa: SLF001
+    settle(window)
+    look = app_mod.THEMES[theme]
+    assert window.root.cget("bg") == look["window"]
+    assert window.log_text.cget("bg") == look["panel"]
+    assert str(window.scan_tree.tag_configure("high", "foreground")) == look["tags"]["high"]
+
+
+def test_settings_can_be_saved_as_they_are(window):
+    """The form did not know the default reaction, so nothing could be saved."""
+    window.on_save_settings()
+    assert window.answers == [], "formularz odrzucił własne wartości domyślne"
+    assert window.controller.config.config_path.is_file()
+
+
+def test_what_needs_attention_is_on_top_of_the_results(window, tmp_path, eicar_bytes):
+    folder = tmp_path / "pliki"
+    folder.mkdir()
+    for number in range(30):
+        (folder / f"a{number}.txt").write_text("zwykła notatka")
+    (folder / "zly.com").write_bytes(eicar_bytes)
+    (folder / "ucieta.zip").write_bytes(b"PK\x03\x04 to nie jest archiwum")
+    os.symlink("/nie/ma", folder / "link")
+    window._start_scan([str(folder)])                                # noqa: SLF001
+    settle(window, lambda: len(rows(window.scan_tree)) == 33)
+    table = [(row[0], row[1]) for row in rows(window.scan_tree)]
+    assert table[0] == ("zly.com", "zagrożenie (100)")
+    assert set(table[1:3]) == {("ucieta.zip", "sprawdzono częściowo"), ("link", "nie sprawdzono")}
+    assert {result for _name, result in table[3:]} == {"czysty"}
+
+
+def test_a_threat_is_shown_however_many_files_came_before(window):
+    """The table stopped at 5000 rows, and dropped whatever came later."""
+    controller = window.controller
+    controller.MAX_ROWS = 50
+    for number in range(200):
+        controller._remember_row(                                    # noqa: SLF001
+            controller.row_from_verdict(FileVerdict(path=f"/dom/{number}.txt"))
+        )
+    controller._remember_row(                                        # noqa: SLF001
+        controller.row_from_verdict(
+            FileVerdict(path="/dom/zly.exe", score=90, severity=Severity.HIGH)
+        )
+    )
+    window._drain_rows()                                             # noqa: SLF001
+    assert len(rows(window.scan_tree)) == 51
+    assert rows(window.scan_tree)[0][0] == "zly.exe"
+
+
+def test_the_log_is_not_a_list_of_files(window, tmp_path):
+    for number in range(20):
+        (tmp_path / f"{number}.txt").write_text("nic")
+    window._start_scan([str(tmp_path)])                              # noqa: SLF001
+    settle(window, lambda: "Skanowanie zakończone" in window.log_text.get("1.0", "end"))
+    log = window.log_text.get("1.0", "end")
+    assert ".txt" not in log and log.count("Skanowanie zakończone") == 1
+
+
+# --------------------------------------------------------------------------
+# The question everything leads up to
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def suspended(window):
+    """A real program, suspended and waiting for the user's decision."""
+    process = subprocess.Popen(["sleep", "60"])
+    responder = window.controller.responder
+    responder._freeze(process.pid)                                   # noqa: SLF001
+    responder._suspended[process.pid] = SuspendedProcess(            # noqa: SLF001
+        pid=process.pid, created=0.0, name="sleep", cmdline="sleep 60",
+        threat_name="Behav.EncryptInPlace", score=85.0, reasons=["17 dokumentów zamienionych w szum"],
+    )
+    yield process
+    process.kill()
+    process.wait(5)
+
+
+def question(window):
+    found = [w for w in window.root.winfo_children() if w.winfo_class() == "Toplevel"]
+    assert len(found) == 1, "jedno pytanie, nie zero i nie seria"
+    return found[0]
+
+
+def test_the_user_is_asked_what_to_do(window, suspended):
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    asked = question(window)
+    said = texts(asked)
+    assert "Zatrzymałem program „sleep”" in said and "17 dokumentów" in said
+    assert set(buttons(asked)) == {
+        "Zakończ program", "Wznów — znam ten program", "Zdecyduję później"
+    }
+    assert window.banner.cget("text") == "ZAGROŻENIE"
+    assert rows(window.suspended_tree)[0][0] == "sleep"
+
+
+@pytest.mark.parametrize("decision", ["Zakończ program", "Wznów — znam ten program"])
+def test_the_decision_is_carried_out(window, suspended, decision):
+    window._refresh_dashboard()                                      # noqa: SLF001
+    buttons(question(window))[decision].invoke()
+    settle(window, lambda: not window.controller.suspended_rows())
+    if decision.startswith("Zakończ"):
+        assert suspended.wait(5) is not None
+    else:
+        assert suspended.poll() is None
+        with open(f"/proc/{suspended.pid}/stat", encoding="ascii") as fh:
+            assert fh.read().rsplit(")", 1)[1].split()[0] != "T"
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert window.banner.cget("text") != "ZAGROŻENIE"
+    assert not window.suspended_box.winfo_ismapped()
+
+
+def test_closing_does_not_forget_about_suspended_programs(window, suspended):
+    window.on_close()
+    assert "sleep" in window.answers[-1]
+    assert suspended.wait(5) is not None, "odpowiedź brzmiała: zakończ"
+
+
+def test_events_reach_the_window(window, bus):
+    bus.publish(EventType.LOG, "zażółć gęślą jaźń", level="warning")
+    settle(window, lambda: "zażółć gęślą jaźń" in window.log_text.get("1.0", "end"))

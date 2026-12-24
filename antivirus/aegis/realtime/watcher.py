@@ -63,12 +63,12 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
-from .attribution import Author, Change, WriterTracker
+from .attribution import Change, ProcessInfo, WriterTracker
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .filetypes import content_fits_name, is_program, is_recognised
 from .programs import program_of
 from .responder import Responder
-from .trial import Trial
+from .trial import RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -487,6 +487,8 @@ class RealtimeMonitor:
         thread, self._thread = self._thread, None
         if thread and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+        if self._trial is not None:
+            self._note_results(self._trial.close(time.time()))
         self._publish(
             EventType.REALTIME_STOPPED,
             "Ochrona w czasie rzeczywistym wyłączona.",
@@ -740,9 +742,10 @@ class RealtimeMonitor:
 
         # Asked separately, because the two may be the work of different programs:
         # photos being copied while something encrypts the documents next to them.
-        authors: dict[str, Author] = {}
-        for noise in (True, False):
-            authors.update(self._find_authors([f for f in findings if f.noise is noise]))
+        authors: dict[str, ProcessInfo] = {}
+        for noise, topic in ((True, RUINED), (False, "")):
+            group = [finding for finding in findings if finding.noise is noise]
+            authors.update(self._find_authors(group, topic))
 
         handled = 0
         for finding in findings:
@@ -803,7 +806,7 @@ class RealtimeMonitor:
                     return                    # full again; the directory is back on the list
                 self._count("recovered")
 
-    def _find_authors(self, findings: Sequence[_Finding]) -> dict[str, Author]:
+    def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
         """Ask who made these changes."""
         if self._behavior is None or not findings:
             return {}
@@ -817,7 +820,7 @@ class RealtimeMonitor:
                 begin = end                                  # deleted: no more to learn
             changes.append(Change(item.path, begin, end, finding.size if item.wrote else 0))
         try:
-            authors = self._tracker.authors(changes)
+            authors = self._tracker.authors(changes, topic)
         except Exception as exc:  # noqa: BLE001 - attribution is best effort
             self._log(f"Nie udało się ustalić autora zmian: {exc}", level="error")
             return {}
@@ -917,7 +920,7 @@ class RealtimeMonitor:
             extra=extra,
         )
 
-    def _conclude(self, finding: _Finding, author: Author | None) -> None:
+    def _conclude(self, finding: _Finding, author: ProcessInfo | None) -> None:
         """Put one change on record, scan the file and react to what is found."""
         item, path = finding.item, finding.item.path
         if finding.kind is BehaviorKind.FILE_DELETE:
@@ -933,7 +936,7 @@ class RealtimeMonitor:
         if item.old_path:
             self._forget(item.old_path)
         if self._trial is not None:
-            pid = author.process.pid if author is not None else None
+            pid = author.pid if author is not None else None
             if self._behavior.spoiled(path, pid):
                 self._trial.harm(path, finding.touched)
         self._remember(path, finding.size, finding.entropy)
@@ -997,15 +1000,21 @@ class RealtimeMonitor:
         except Exception:  # noqa: BLE001
             return
         floor = getattr(self._responder, "process_min_severity", Severity.HIGH)
+        standing_still = {record.pid for record in self._responder.suspended()}
         for verdict in verdicts:
+            if verdict.pid in standing_still:
+                continue
             self._add_program_evidence(verdict)
             if not severity_at_least(verdict.severity, floor):
                 continue
-            if verdict.pid is None and self._trial is not None:
-                results = self._trial.accuse_next(now)
-                if results:
-                    self._note_results(results)
-                    continue
+            if self._trial is not None and (verdict.pid is None or verdict.circumstantial):
+                if self._trial.in_progress or self._trial.explained(now):
+                    continue                 # somebody else is already standing still for it
+                if verdict.pid is None:
+                    results = self._trial.accuse_next(now)
+                    if results:
+                        self._note_results(results)
+                        continue
             key = (verdict.pid, verdict.created)
             last = self._handled_actors.get(key)
             if last is not None:
@@ -1030,6 +1039,8 @@ class RealtimeMonitor:
         self._note_own(results)
         self._count("actions", len(results))
         for result in results:
+            if result.kind is ActionKind.KILL_PROCESS and result.ok:
+                self._behavior.forget(int(result.target.removeprefix("pid:")))
             if result.kind is ActionKind.RESUME_PROCESS:
                 # Free again, so what it does from now on is judged afresh.
                 self._handled_actors = {
@@ -1197,7 +1208,7 @@ class RealtimeMonitor:
     def _observe(
         self,
         item: _Pending,
-        author: Author | None,
+        author: ProcessInfo | None,
         kind: BehaviorKind,
         *,
         extra: dict[str, Any],
@@ -1206,9 +1217,8 @@ class RealtimeMonitor:
         if self._behavior is None:
             return
         if author is not None:
-            process = author.process
-            extra.update(exe=process.exe, create_time=process.created, seen=author.seen)
-            values.update(pid=process.pid, process=process.name, cmdline=process.cmdline)
+            extra.update(exe=author.exe, create_time=author.created)
+            values.update(pid=author.pid, process=author.name, cmdline=author.cmdline)
         event = BehaviorEvent(
             kind=kind, path=item.path, old_path=item.old_path, extra=extra, **values
         )

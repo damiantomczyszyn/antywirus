@@ -373,16 +373,10 @@ class Quarantine:
                 return failed(f"Nie można usunąć oryginału: {_reason(exc)}")
             count = len(self._refresh())
 
-        self._publish(
-            EventType.ACTION_TAKEN,
-            f"Plik przeniesiony do kwarantanny: {source.name} ({name})",
-            level="warning",
-            action=ActionKind.QUARANTINE.value,
-            path=str(source),
-            entry_id=entry_id,
-            threat_name=name,
+        self._changed(
+            count, f"Do kwarantanny trafił plik {source.name} ({name}).",
+            path=str(source), entry_id=entry_id, threat_name=name,
         )
-        self._changed(count)
         return ActionResult(
             kind=ActionKind.QUARANTINE, target=str(source.absolute()), ok=True, detail=entry_id
         )
@@ -464,14 +458,10 @@ class Quarantine:
             _remove(self._meta_path(entry_id))
             count = len(self._refresh())
 
-        self._publish(
-            EventType.ACTION_TAKEN,
-            f"Plik przywrócony z kwarantanny: {entry.original_path}",
-            action=ActionKind.RESTORE.value,
-            path=entry.original_path,
-            entry_id=entry_id,
+        self._changed(
+            count, f"Z kwarantanny wrócił plik {entry.original_path}.",
+            path=entry.original_path, entry_id=entry_id,
         )
-        self._changed(count)
         return ActionResult(
             kind=ActionKind.RESTORE, target=entry.original_path, ok=True, detail=entry_id
         )
@@ -511,14 +501,7 @@ class Quarantine:
                 )
             count = len(self._refresh())
 
-        self._publish(
-            EventType.ACTION_TAKEN,
-            f"Usunięto z kwarantanny: {path}",
-            action=ActionKind.DELETE.value,
-            path=path,
-            entry_id=entry_id,
-        )
-        self._changed(count)
+        self._changed(count, f"Z kwarantanny usunięto {path}.", path=path, entry_id=entry_id)
         return ActionResult(kind=ActionKind.DELETE, target=path, ok=True, detail=entry_id)
 
     def _destroy(self, entry_id: str) -> None:
@@ -545,13 +528,9 @@ class Quarantine:
             self._changed(count, f"Wyczyszczono kwarantannę ({removed}).", removed=removed)
         return removed
 
-    def _changed(self, count: int, message: str = "", **payload: Any) -> None:
-        self._publish(
-            EventType.QUARANTINE_CHANGED,
-            message or "Zawartość kwarantanny się zmieniła.",
-            count=count,
-            **payload,
-        )
+    def _changed(self, count: int, message: str, **payload: Any) -> None:
+        """What was done and why is announced by whoever asked for it."""
+        self._publish(EventType.QUARANTINE_CHANGED, message, count=count, **payload)
 
     def list(self) -> list[QuarantineEntry]:
         """Entries, newest first - including those other processes added."""

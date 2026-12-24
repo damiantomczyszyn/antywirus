@@ -32,7 +32,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict
-from aegis.realtime.attribution import Author, ProcessInfo
+from aegis.realtime.attribution import ProcessInfo, WriterTracker
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
@@ -133,6 +133,8 @@ class Harness:
             self.behavior,
             self.responder,
             backend=backend,
+            # What other programs on this machine are doing is none of our business.
+            tracker=kwargs.pop("tracker", None) or WriterTracker(backend="none"),
             **kwargs,
         )
 
@@ -629,11 +631,11 @@ class FakeTracker:
         self.by_name: dict[str, ProcessInfo] = {}
         self.busy: ProcessInfo | None = None
 
-    def authors(self, changes):
+    def authors(self, changes, topic=""):
         named = ((c.path, self.by_name.get(os.path.basename(c.path), self.busy)) for c in changes)
-        return {path: Author(info) for path, info in named if info is not None}
+        return {path: info for path, info in named if info is not None}
 
-    def guess(self, exclude=()):
+    def guess(self, exclude=(), topic=""):
         return None
 
     def busy_author(self, since):

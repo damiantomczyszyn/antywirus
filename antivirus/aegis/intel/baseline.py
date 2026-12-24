@@ -259,14 +259,10 @@ def builtin_indicators() -> list[Indicator]:
 def ensure_baseline(db: Any) -> int:
     """Load the starter database into *db*; returns how many rows were new.
 
-    Idempotent: the second call adds 0 because ``(kind, value)`` is the primary
-    key of the signature store.
+    Idempotent.  Rows that an earlier version shipped and this one does not are
+    removed: withdrawing a pattern that causes false alarms has to work too.
     """
-    indicators = builtin_indicators()
-    if not indicators:
-        return 0
-    added, _updated = db.add_many(indicators)
-    return int(added)
+    return int(db.sync_source("builtin", builtin_indicators())[0])
 
 
 # --------------------------------------------------------------------------

@@ -20,7 +20,7 @@ from aegis.realtime.attribution import (
     describe_process,
     is_kernel_thread,
 )
-from aegis.realtime.programs import is_system_file, program_of
+from aegis.realtime.programs import could_ruin_files, is_system_file, program_of
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
 
@@ -66,6 +66,7 @@ def tracker(monkeypatch):
     built = WriterTracker(backend="procfs")
     built._people = {pid: ProcessInfo(pid, f"p{pid}", created=1.0) for pid in range(100, 110)}
     built._totals = {pid: _Total(1.0, 1, 0) for pid in range(100, 110)}
+    built._last_look = 12.0
     monkeypatch.setattr(built, "_files_written_by", lambda pid: [])
     monkeypatch.setattr(module, "CLOSE_WATCH", 0.05)
     return built
@@ -86,7 +87,7 @@ CHANGES = [Change(f"/d/{n}", 11.0, 11.5, 1000) for n in range(20)]
 
 
 def named(tracker, changes=CHANGES):
-    return {author.process.pid for author in tracker.authors(changes).values()}
+    return {author.pid for author in tracker.authors(changes).values()}
 
 
 def test_the_only_one_who_could_have(tracker):
@@ -132,9 +133,8 @@ def test_an_open_file_only_speaks_for_itself(tracker):
     written(tracker, p100=(21_000, 21_000), p101=(900_000, 900_000))
     seen_open(tracker, 101, "/d/film.part")
     found = tracker.authors([Change("/d/film.part", 11.0, 11.5, 5000), *CHANGES])
-    assert found.pop("/d/film.part").process.pid == 101
-    assert {author.process.pid for author in found.values()} == {100}
-    assert not any(author.seen for author in found.values()), "to tylko wniosek z liczb"
+    assert found.pop("/d/film.part").pid == 101
+    assert {author.pid for author in found.values()} == {100}
 
 
 def test_many_files_held_at_once_are_not_going_through_them(tracker, monkeypatch):
@@ -148,8 +148,8 @@ def test_many_files_held_at_once_are_not_going_through_them(tracker, monkeypatch
     )
     seen_open(tracker, 101, *torrent)
     found = tracker.authors([*(Change(path, 11.0, 11.5, 9000) for path in torrent), *CHANGES])
-    assert {found[path].process.pid for path in torrent} == {101}
-    assert {found[change.path].process.pid for change in CHANGES} == {100}
+    assert {found[path].pid for path in torrent} == {101}
+    assert {found[change.path].pid for change in CHANGES} == {100}
 
 
 def test_saving_one_file_does_not_make_an_author_of_what_follows(tracker):
@@ -190,6 +190,40 @@ def test_close_looks_are_rationed(tracker, monkeypatch):
     assert first > 0 and len(looks) == first
 
 
+def test_each_question_has_its_own_history(tracker):
+    """Copying photos for minutes says nothing about who ruins the documents."""
+    photos = [Change(f"/d/IMG_{n}.jpg", 11.0, 11.5, 40_000) for n in range(20)]
+    written(tracker, p100=(21_000, 21_000), p101=(820_000, 820_000))
+    for _ in range(5):
+        assert named(tracker, photos) == {101}
+    found = tracker.authors(CHANGES, "ruined")
+    assert {info.pid for info in found.values()} == {100}
+    assert tracker.guess(topic="ruined").pid == 100 and tracker.guess().pid == 101
+
+
+def test_an_old_ranking_accuses_nobody(tracker):
+    written(tracker, p100=(21_000, 21_000))
+    tracker.authors(CHANGES, "ruined")
+    tracker._last_look = 13.0
+    assert tracker.guess(topic="ruined").pid == 100
+    tracker._last_look = 60.0
+    assert tracker.guess(topic="ruined") is None
+
+
+def test_nobody_can_be_seen_moving_next_to_a_suspended_suspect(tracker, monkeypatch):
+    """It would only show that the others are still running."""
+    written(tracker, p100=(21_000, 21_000), p101=(22_000, 22_000))
+    turn = iter(range(10**6))
+    monkeypatch.setattr(
+        tracker, "_files_written_by", lambda pid: [f"/d/{next(turn)}"] if pid == 101 else []
+    )
+    tracker._totals[100] = _Total(1.0, 1, 0, stopped=True)
+    assert named(tracker) == set()
+    tracker._totals[100] = _Total(1.0, 1, 0)
+    tracker._rested = 0.0
+    assert named(tracker) == {101}
+
+
 def test_a_lone_suspect_busy_with_something_else_is_not_blamed(tracker):
     """The author may be somebody we are not allowed to see."""
     written(tracker, p101=(900_000_000, 900_000_000))
@@ -211,6 +245,7 @@ def test_real_processes(tmp_path):
     tracker.watch([str(tmp_path)])
     tracker.look()
     tracker.start()
+    time.sleep(0.05)
     first = time.time()
     writer = subprocess.Popen(
         ["sh", "-c",
@@ -223,8 +258,11 @@ def test_real_processes(tmp_path):
             tracker.poke()
             time.sleep(0.02)
         tracker.look()
-        changes = [Change(str(p), first, time.time(), 4000) for p in tmp_path.glob("*.txt")]
-        assert {a.process.pid for a in tracker.authors(changes).values()} == {writer.pid}
+        changes = [
+            Change(str(p), p.stat().st_ctime, p.stat().st_ctime, 4000)
+            for p in tmp_path.glob("*.txt") if p.stat().st_ctime > first
+        ]
+        assert {a.pid for a in tracker.authors(changes).values()} == {writer.pid}
     finally:
         writer.kill()
         writer.wait(5)
@@ -257,6 +295,32 @@ def test_program_behind_a_process(tmp_path):
     }
     for argv, expected in cases.items():
         assert program_of(info(tmp_path, *argv)) == (str(expected) if expected else None), argv
+
+
+def test_who_could_be_ruining_files(tmp_path):
+    """Suspending the display server would freeze the very window that asks what to
+    do about it - which is exactly what happened while this was being tested."""
+    script = tmp_path / "zly.py"
+    script.write_text("")
+    could = {
+        ("/usr/bin/python3", str(script)), ("/usr/bin/python3", "-c", "..."), ("/bin/bash",),
+        ("/usr/bin/openssl", "enc"), ("/usr/bin/7z", "a"), (str(script),), ("/usr/bin/cp",),
+    }
+    could_not = {("/usr/bin/Xvfb", ":77"), ("/usr/lib/firefox/firefox",), ("/usr/sbin/mysqld",)}
+    for argv in could:
+        assert could_ruin_files(info(tmp_path, *argv)), argv
+    for argv in could_not:
+        # Whether it is installed here or not, it is named after a real place.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os.path, "isfile", lambda path: True)
+            assert not could_ruin_files(info(tmp_path, *argv)), argv
+
+
+def test_installed_programs_are_above_suspicion(tracker, monkeypatch):
+    written(tracker, p100=(21_000, 21_000), p101=(20_500, 20_500))
+    assert named(tracker) == set(), "równie dobrze mógł to być jeden, jak i drugi"
+    tracker._above_suspicion[101] = 1.0
+    assert named(tracker) == {100}
 
 
 def test_system_files(tmp_path):

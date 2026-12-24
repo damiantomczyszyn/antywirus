@@ -38,6 +38,9 @@ class FakeDB:
             self.rows[indicator.key] = indicator
         return added, updated
 
+    def sync_source(self, source: str, indicators: Any) -> tuple[int, int, int]:
+        return (*self.add_many(indicators), 0)
+
     def __len__(self) -> int:
         return len(self.rows)
 

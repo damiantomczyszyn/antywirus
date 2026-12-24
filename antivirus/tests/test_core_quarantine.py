@@ -531,15 +531,15 @@ def test_failure_to_remove_the_original_rolls_back(vault, victim, monkeypatch) -
 # events and stats
 # --------------------------------------------------------------------------
 def test_events_are_published(vault: Quarantine, victim, bus) -> None:
+    """The vault says that it has changed.  What was done and why is announced by
+    whoever asked for it - once, not twice."""
     entry_id = quarantine_one(vault, victim)
     vault.restore(entry_id)
-    types = [event.type.value for event in bus.history()]
-    assert types.count("action_taken") == 2
-    assert types.count("quarantine_changed") == 2
-    payloads = [e.payload for e in bus.history() if e.type.value == "action_taken"]
-    assert payloads[0]["entry_id"] == entry_id
-    assert payloads[0]["action"] == "quarantine"
-    assert payloads[1]["action"] == "restore"
+    events = bus.history()
+    assert [event.type.value for event in events] == ["quarantine_changed"] * 2
+    assert [event.payload["entry_id"] for event in events] == [entry_id] * 2
+    assert [event.payload["count"] for event in events] == [1, 0]
+    assert victim.name in events[0].message
 
 
 def test_stats(vault: Quarantine, victim, eicar_bytes) -> None:

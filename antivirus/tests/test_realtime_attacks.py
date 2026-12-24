@@ -95,11 +95,16 @@ def stack(config, bus, tmp_path):
     built = Stack(config, bus, Path(config.realtime_paths[0]))
     yield built
     built.monitor.stop()
+    ours = {process.pid for process in built.started}
+    strangers = [record for record in built.responder.suspended() if record.pid not in ours]
+    for record in strangers:                 # never leave this machine with a frozen desktop
+        built.responder.release(record.pid, "koniec testu")
     for process in built.started:
         if process.poll() is None:
             process.kill()
         process.wait(5)
     built.db.close()
+    assert not strangers, "wstrzymano obcy program"
 
 
 def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:

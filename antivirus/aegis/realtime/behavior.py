@@ -82,6 +82,7 @@ __all__ = [
     "BEHAVIOR_RULES",
     "BENIGN_PROCESS_NAMES",
     "RANSOM_NOTE_LANGUAGE",
+    "describe_threat",
     "parse_severity",
     "severity_at_least",
 ]
@@ -540,8 +541,6 @@ _FILE_RULES = frozenset(
         RULE_RANSOM_NOTE, RULE_AUTOSTART_WRITE, RULE_SELF_PROPAGATION, RULE_MASS_DELETE,
     }
 )
-#: Being seen writing this many destroyed documents is proof.
-CAUGHT_ENOUGH = 2
 
 #: Event kinds that count as "this actor wrote a file".
 _FILE_WRITE_KINDS = frozenset(
@@ -570,6 +569,14 @@ def parse_severity(value: Any, default: Severity = Severity.MEDIUM) -> Severity:
 def severity_at_least(value: Severity, floor: Severity) -> bool:
     """True when *value* is at least as severe as *floor*."""
     return SEVERITY_ORDER.get(value, 0) >= SEVERITY_ORDER.get(floor, 0)
+
+
+def describe_threat(threat_name: str) -> str:
+    """Name of a behavioural finding for people; other names stay as they are."""
+    for rule, name in _THREAT_NAMES.items():
+        if name == threat_name:
+            return f"{_RULE_NAMES[rule].lower()} ({threat_name})"
+    return threat_name
 
 
 def _basename(path: str | None) -> str:
@@ -657,7 +664,6 @@ class _ActorState:
     removed: dict[str, float] = field(default_factory=dict)         # deleted documents
     notes: deque[tuple[float, str, float]] = field(default_factory=lambda: deque(maxlen=256))
 
-    caught: set[str] = field(default_factory=set)    # lost documents it was seen writing
     touched_paths: dict[str, None] = field(default_factory=dict)
     evidence: dict[tuple[str, str], Detection] = field(default_factory=dict)
     cooldowns: dict[tuple[str, str], float] = field(default_factory=dict)
@@ -879,6 +885,25 @@ class BehaviorEngine:
                     target.evidence[key] = detection
         self._rescore(target)
 
+    def forget(self, pid: int | None) -> None:
+        """The matter is settled: the process was ended, or the user dealt with it."""
+        with self._lock:
+            self._actors.pop(pid, None)
+
+    def suspected_of_ruin(self) -> list[int]:
+        """Processes that lost documents have been put down to."""
+        with self._lock:
+            return [
+                pid for pid, state in self._actors.items()
+                if pid is not None and state.lost_documents
+            ]
+
+    def lost_files(self, pid: int | None) -> list[str]:
+        """Documents turned into noise by *pid*, or gone with noise in their place."""
+        with self._lock:
+            state = self._actors.get(pid)
+            return [*state.sealed, *state.noise] if state is not None else []
+
     def spoiled(self, path: str, pid: int | None) -> bool:
         """Has *path* been recorded as a document turned into noise?"""
         with self._lock:
@@ -896,10 +921,11 @@ class BehaviorEngine:
     def is_circumstantial(self, verdict: ProcessVerdict) -> bool:
         """Does acting on *verdict* rest on an inference about who did it?
 
-        Not if it was caught in the act, nor if what is certain about it - its own
-        connections and commands, the content of its program - is enough.
+        Who changed a file is always inferred, more or less surely.  What is
+        certain about a process are its own connections and commands, and what its
+        program contains; if that is enough on its own, no test is needed.
         """
-        if verdict.pid is None or verdict.caught >= CAUGHT_ENOUGH:
+        if verdict.pid is None:
             return False
         certain = ProcessVerdict(
             pid=verdict.pid,
@@ -1033,8 +1059,6 @@ class BehaviorEngine:
                 self._follow_rename(state, event, now)
             self._check_sealed(state, event, now)
             self._check_copy(state, event, now)
-            if path and event.extra.get("seen") and self._lost_in(state, path):
-                state.caught.add(path)
             self._check_propagation(state, event, now)
             self._check_note(state, event, now)
             if path:
@@ -1619,7 +1643,6 @@ class BehaviorEngine:
             last_seen=state.last_seen,
             touched_paths=list(state.touched_paths),
             created=state.created,
-            caught=len(state.caught),
         )
         return apply_to_process_verdict(verdict)
 

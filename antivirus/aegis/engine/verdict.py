@@ -39,7 +39,25 @@ __all__ = [
     "apply_to_file_verdict",
     "apply_to_process_verdict",
     "explain",
+    "LAYER_LABELS_PL",
+    "SEVERITY_LABELS_PL",
 ]
+
+#: What the user reads instead of the internal names.  One place for the window,
+#: the command line and :func:`explain`, so they always agree.
+LAYER_LABELS_PL: dict[DetectionLayer, str] = {
+    DetectionLayer.SIGNATURE: "sygnatura",
+    DetectionLayer.HEURISTIC: "heurystyka",
+    DetectionLayer.INTEL: "znane adresy",
+    DetectionLayer.BEHAVIOR: "zachowanie",
+}
+SEVERITY_LABELS_PL: dict[Severity, str] = {
+    Severity.CLEAN: "czysty",
+    Severity.LOW: "niski",
+    Severity.MEDIUM: "średni",
+    Severity.HIGH: "wysoki",
+    Severity.CRITICAL: "krytyczny",
+}
 
 #: Highest score a single layer may contribute on its own.
 LAYER_CAPS: dict[DetectionLayer, float] = {
@@ -125,7 +143,9 @@ def explain(detections: Iterable[Detection]) -> str:
         dets = by_layer.get(layer)
         if not dets:
             continue
-        lines.append(f"[{layer.value}] wkład warstwy: {_layer_score(dets, layer):.1f} pkt")
+        lines.append(
+            f"[{LAYER_LABELS_PL[layer]}] wkład warstwy: {_layer_score(dets, layer):.1f} pkt"
+        )
         for det in sorted(dets, key=lambda d: d.weighted, reverse=True):
             detail = f" - {det.detail}" if det.detail else ""
             lines.append(
@@ -139,5 +159,5 @@ def explain(detections: Iterable[Detection]) -> str:
             f"Premia za zgodność {len(by_layer)} warstw: "
             f"x{1.0 + CORROBORATION_BONUS * (len(by_layer) - 1):.2f}"
         )
-    lines.append(f"WYNIK: {score:.1f}/100 -> {severity.value.upper()}")
+    lines.append(f"WYNIK: {score:.1f}/100, poziom {SEVERITY_LABELS_PL[severity]}")
     return "\n".join(lines)

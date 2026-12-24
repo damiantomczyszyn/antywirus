@@ -178,7 +178,7 @@ def test_scan_eicar_exits_one_and_explains_why(run_cli, eicar_dir):
     # the hybrid-analysis breakdown must be visible, layer by layer
     assert "Dlaczego" in out
     assert "WYNIK:" in out
-    assert "signature" in out
+    assert "sygnatura" in out
 
 
 @requires_scanner
@@ -221,10 +221,35 @@ def test_scan_quick_uses_the_configured_paths(run_cli, tmp_path, eicar_bytes):
     assert str(watched) in out
 
 
-def test_scan_warns_about_a_missing_path(run_cli, tmp_path):
-    code, _out, err = run_cli("scan", str(tmp_path / "nie-ma-mnie"))
+def test_scan_of_a_missing_path_is_not_a_clean_bill_of_health(run_cli, tmp_path):
+    """It used to say "nothing found, all clean" and exit with 0."""
+    code, out, err = run_cli("scan", str(tmp_path / "nie-ma-mnie"))
     assert "nie istnieje" in err
-    assert code in (cli.EXIT_CLEAN, cli.EXIT_ERROR)
+    assert "czyste" not in out and "Nie znaleziono zagrożeń" not in out
+    assert code == cli.EXIT_ERROR
+
+
+@requires_scanner
+def test_unreadable_files_are_named_and_reported(run_cli, tmp_path, monkeypatch):
+    from aegis.core import scanner as scanner_mod
+
+    folder = tmp_path / "dokumenty"
+    folder.mkdir()
+    (folder / "jawny.txt").write_text("nic ciekawego")
+    (folder / "tajny.txt").write_text("nie dla nas")
+    read = scanner_mod.Scanner._read_and_hash
+
+    def refusing(self, path, stat_result):
+        if path.name == "tajny.txt":
+            raise PermissionError(13, "Permission denied")
+        return read(self, path, stat_result)
+
+    monkeypatch.setattr(scanner_mod.Scanner, "_read_and_hash", refusing)
+    code, out, _err = run_cli("scan", str(folder))
+    assert code == cli.EXIT_ERROR
+    assert "tajny.txt" in out and "nie sprawdzono" in out.lower()
+    code, out, _err = run_cli("scan", str(folder), "--json")
+    assert json.loads(out)["exit_code"] == cli.EXIT_ERROR
 
 
 @requires_scanner
@@ -279,12 +304,27 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Przywrócono" in out
     assert sample.exists()
 
-    run_cli("scan", str(eicar_dir), "--quarantine")
+    # Given back on purpose, so it is not taken away again...
+    code, _out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert code == cli.EXIT_CLEAN and sample.exists()
+    # ...but only exactly this content.
+    sample.write_bytes(sample.read_bytes() + b"\n")
+    code, _out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert code == cli.EXIT_THREATS and not sample.exists()
+
     code, out, _err = run_cli("quarantine", "purge", "--yes")
     assert code == cli.EXIT_CLEAN
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@requires_scanner
+def test_restore_without_vouching_for_the_file(run_cli, eicar_dir):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    entry_id = json.loads(run_cli("quarantine", "list", "--json")[1])[0]["entry_id"]
+    assert run_cli("quarantine", "restore", entry_id, "--no-trust")[0] == cli.EXIT_CLEAN
+    assert run_cli("scan", str(eicar_dir))[0] == cli.EXIT_THREATS
 
 
 @requires_scanner

@@ -294,7 +294,7 @@ def test_explain_path_shows_every_layer(ctrl, samples):
     ctrl.bus.publish(EventType.THREAT_FOUND, "zagrożenie", verdict=_verdict(path))
     text = ctrl.explain_path(path)
     assert "Analiza hybrydowa" in text
-    assert "[signature]" in text and "[heuristic]" in text
+    assert "[sygnatura]" in text and "[heurystyka]" in text
     assert "WYNIK" in text
     assert ctrl.explain_path("/nie/ma/takiego") .startswith("Brak szczegółów")
 
@@ -396,11 +396,18 @@ def test_set_realtime_is_idempotent(ctrl):
     assert ctrl.set_realtime(True) is True
     assert ctrl.set_realtime(True) is True
     assert ctrl.realtime_running is True
-    assert ctrl.config.realtime_enabled is True
     assert ctrl.set_realtime(False) is True
     assert ctrl.set_realtime(False) is True
     assert ctrl.realtime_running is False
-    assert ctrl.config.realtime_enabled is False
+
+
+def test_switching_protection_off_for_good(ctrl, config):
+    """Stopping when the program closes is not the same as the user's decision."""
+    ctrl.set_realtime(True)
+    ctrl.set_realtime(False)
+    assert config.realtime_enabled is True
+    ctrl.set_realtime(False, remember=True)
+    assert Config.load(config.config_path).realtime_enabled is False
 
 
 def test_realtime_status_is_renderable_either_way(ctrl):
@@ -542,7 +549,7 @@ def test_apply_settings_coerces_and_validates(ctrl):
             "scan_archives": False,
             "excluded_paths": "/tmp/a\n\n/tmp/b\n",
             "realtime_action": "delete",
-            "language": "pl",
+            "theme": "light",
         }
     )
     assert (ok, errors) == (True, [])
@@ -561,7 +568,7 @@ def test_apply_settings_rejects_bad_values_without_changing_config(ctrl):
     assert len(errors) == 2
     assert all(isinstance(message, str) for message in errors)
     assert ctrl.config.scan_threads == before
-    ok, errors = ctrl.apply_settings({"language": "klingon"})
+    ok, errors = ctrl.apply_settings({"theme": "tęczowy"})
     assert ok is False and "nieznana wartość" in errors[0]
 
 
