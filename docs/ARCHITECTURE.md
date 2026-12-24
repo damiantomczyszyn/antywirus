@@ -2,156 +2,186 @@
 
 ## Dlaczego hybrydowo
 
-Każda pojedyncza warstwa detekcji ma wadę, której sama nie naprawi:
+Każda warstwa wykrywania ma wadę, której sama nie naprawi:
 
 | warstwa | widzi | nie widzi |
 |---|---|---|
-| sygnatury (hash) | dokładnie to, co już ktoś opisał | cokolwiek nowego — zmiana jednego bajtu i hash nie pasuje |
-| wzorce bajtowe | rodziny, nie konkretne pliki | kod spakowany lub zaszyfrowany |
-| heurystyka statyczna | podejrzaną *budowę* pliku | nic o intencji — instalatory też są spakowane |
-| threat intel (sieć) | złą infrastrukturę C2 | zły kod, który jeszcze nie zadzwonił do domu |
-| behawior | świeże, nieznane malware — po tym, co **robi** | musi poczekać, aż coś się stanie |
+| sygnatury (skrót) | dokładnie to, co ktoś już opisał | niczego nowego — wystarczy zmienić jeden bajt |
+| wzorce bajtowe | rodziny, nie konkretne pliki | kodu spakowanego lub zaszyfrowanego |
+| heurystyka | podejrzaną *budowę* pliku | zamiarów — instalatory też są spakowane |
+| baza sieci | znane serwery C2 | kodu, który jeszcze nie zadzwonił do domu |
+| zachowanie | nieznane szkodniki, po tym, co **robią** | niczego, dopóki się nie zacznie |
 
-Aegis uruchamia wszystkie pięć i **łączy ich głosy**. Decyduje o tym jedna
-funkcja — `aegis/engine/verdict.py::fuse()`.
+Aegis pyta wszystkie pięć i łączy ich głosy w jednej funkcji:
+`aegis/engine/verdict.py::fuse()`.
 
-## Model punktacji
+## Punktacja
 
 ```
-wkład warstwy = min(cap, najmocniejsze + 0,4 × suma pozostałych)
+wkład warstwy = min(limit, najmocniejsze + 0,4 × suma pozostałych)
 
-cap:  sygnatura 100 | behawior 85 | intel 80 | heurystyka 55
+limit:  sygnatura 100 | zachowanie 85 | sieć 80 | heurystyka 55
 
-wynik = min(100, Σ wkładów warstw × (1 + 0,15 × (liczba_warstw − 1)))
-                                    └── premia za zgodność warstw
+wynik = min(100, Σ wkładów × (1 + 0,15 × (liczba_warstw − 1)))
+                              └── premia za zgodność warstw
 
 0–15 czysty | 15–40 niski | 40–70 średni | 70–100 wysoki | 100 krytyczny
 ```
 
-Dwie konsekwencje tego wzoru są celowe:
+Dwie konsekwencje są celowe:
 
-1. **Heurystyka sama nie wystarczy do kwarantanny.** Jej cap to 55 punktów,
-   czyli maksymalnie poziom *średni*. Spakowany instalator nie wyląduje
-   w kwarantannie tylko za to, że jest spakowany.
-2. **Zgoda warstw jest mocniejsza niż suma części.** Plik spakowany
-   (heurystyka, 30 pkt) *który dodatkowo* masowo szyfruje dokumenty
-   (behawior, 55 pkt) dostaje 97,8 pkt → poziom *wysoki*, mimo że żadna
-   z warstw osobno nie przekroczyłaby progu reakcji. To jest cała idea analizy
-   hybrydowej zapisana w jednym mnożniku.
+1. **Sama heurystyka nie zabierze pliku.** Jej limit to 55 punktów, najwyżej
+   poziom *średni*, a przy samych poszlakach Aegis tylko zgłasza. Spakowany
+   instalator nie trafi do kwarantanny za to, że jest spakowany.
+2. **Zgoda warstw znaczy więcej niż suma.** Program spakowany (heurystyka, 30),
+   który *do tego* szyfruje dokumenty (zachowanie, 55), dostaje 97,8 punktu,
+   choć żadna z warstw osobno nie przekroczyła progu reakcji.
 
-Dokładne wyliczenie dla każdego wykrycia pokazuje `verdict.explain()` — i ten
-tekst trafia prosto do okna GUI, żeby użytkownik widział *dlaczego*, a nie samo
-„wykryto zagrożenie".
+Rozbicie punktów każdego wykrycia pokazuje okno i wiersz poleceń, żeby było
+widać *dlaczego*, a nie samo „wykryto zagrożenie”.
 
 ## Przepływ
 
 ```
-                      ┌──────────────── GUI (Tkinter) ───────────────┐
-                      │  Pulpit · Skanowanie · Kwarantanna · Baza    │
-                      │  Ochrona RT · Dziennik · Ustawienia          │
-                      └──────────────┬────────────┬──────────────────┘
-                                     │ polecenia  │ EventBus (kolejka)
-                                     ▼            ▲
-                            ┌──────────────────────────────┐
-                            │   gui/controller.py          │
-                            │   AegisController            │
-                            └───┬───────┬────────┬─────────┘
-          ┌─────────────────────┘       │        └──────────────────┐
-          ▼                             ▼                           ▼
-┌───────────────────┐        ┌────────────────────┐      ┌────────────────────┐
-│  SKANOWANIE       │        │  CZAS RZECZYWISTY  │      │  THREAT INTEL      │
-│  core/scanner.py  │        │ realtime/watcher   │      │  intel/feeds.py    │
-│                   │        │  (watchdog/poll)   │      │                    │
-│ hash → DB         │        │        │           │      │ MalwareBazaar      │
-│ wzorce → DB       │        │        ├──► scan ──┤      │ URLhaus            │
-│ heurystyka        │        │        │           │      │ Feodo / SSLBL      │
-│ archiwa (rekur.)  │        │        ▼           │      │ ThreatFox          │
-└────────┬──────────┘        │ realtime/behavior  │      │ ClamAV CVD         │
-         │                   │  BehaviorEngine    │      └─────────┬──────────┘
-         │                   │                    │                │
-         │                   │ realtime/procmon   │                │
-         │                   │  procesy + sieć    │                │
-         │                   └─────────┬──────────┘                │
-         │                             │                           │
-         └──────────┬──────────────────┴───────────────────────────┘
-                    ▼
-        ┌───────────────────────────┐        ┌──────────────────────────┐
-        │ engine/verdict.py::fuse() │◄───────│ core/signatures.py       │
-        │ scalanie warstw → wynik   │        │ SignatureDB (SQLite)     │
-        └───────────┬───────────────┘        └──────────────────────────┘
-                    ▼
-        ┌───────────────────────────┐
-        │ realtime/responder.py     │  kwarantanna · usunięcie
-        │ przeciwdziałanie          │  zabicie drzewa procesów
-        └───────────┬───────────────┘
-                    ▼
-        ┌───────────────────────────┐
-        │ core/quarantine.py        │  skarbiec: XOR + indeks 0o600
-        └───────────────────────────┘
+        okno (gui/app.py)            wiersz poleceń (cli.py)
+                 └───────────┬───────────────┘
+                 gui/controller.py — cała logika, bez Tkintera
+      ┌──────────────────────┼─────────────────────────┐
+      ▼                      ▼                         ▼
+  SKANOWANIE          CZAS RZECZYWISTY             BAZA WIRUSÓW
+  core/scanner        realtime/watcher             intel/feeds
+  skrót → wzorce →    każda zmiana pliku idzie     pobieranie, parsery,
+  heurystyka →        dwiema drogami:              synchronizacja źródeł
+  archiwa             ├─ skan pliku ──► core           │
+      │               └─ zdarzenie ──► behavior        │
+      │                  ▲   kto to zrobił? attribution│
+      │     procmon ─────┘   procesy i połączenia      │
+      ▼                      ▼                         ▼
+  engine/verdict.fuse()  ◄── dowody ──►  core/signatures (SQLite)
+      ▼
+  realtime/responder — kwarantanna pliku, wstrzymanie lub zakończenie programu
+      ▲
+  realtime/trial — sprawdza, czy wstrzymano właściwy program
 ```
 
-## Moduły
+## Skanowanie — `aegis/core/`
 
-### `aegis/models.py`, `events.py`, `config.py` — kontrakt
-Wspólny słownik pojęć. `Indicator` to wiersz bazy wirusów, `Detection` to jedna
-przesłanka z jednej warstwy, `FileVerdict`/`ProcessVerdict` to wynik scalenia.
-`EventBus` rozwiązuje problem „silnik pracuje na wątkach, a Tkinter wolno ruszać
-tylko z głównego": wątki *publikują*, GUI *odsącza kolejkę* z `root.after`.
-Cały stan runtime siedzi w `~/.aegis`, a `Config.is_internal()` pilnuje, żeby
-skaner nigdy nie wszedł do własnej kwarantanny — bez tego kwarantanna wywołuje
-skan, który wywołuje kwarantannę, i tak w kółko.
+Plik jest czytany raz: powstają trzy skróty, dopasowywane są wzorce (szesnastkowe,
+z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głębokości,
+liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
-### `aegis/core/` — analiza statyczna
-Potok dla pliku: `hash_file` (jeden przebieg, trzy skróty) → `lookup_hash`
-→ `match_bytes` (wzorce hex z maskami `??`, skompilowane do regexów bajtowych)
-→ `heuristics.analyze` → rekurencja w archiwa z limitami głębokości, liczby
-składników i rozmiaru po rozpakowaniu (ochrona przed zip-bombą) → `fuse()`.
-Kwarantanna zaciemnia plik XOR-em: nie po to, żeby było „bezpiecznie
-kryptograficznie" (nie jest i dokumentacja modułu to mówi wprost), ale żeby
-próbki nie dało się odpalić dwuklikiem i żeby nie drażniła innych skanerów.
+* **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
+  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty.
+* **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
+  SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
+  jednego bajtu unieważnia zaufanie.
+* **Kwarantanna** trzyma każdy plik osobno, z własnym opisem i kluczem, więc
+  uszkodzenie jednego wpisu nie szkodzi innym, a okno i terminal mogą odkładać
+  pliki jednocześnie. Zawartość jest zaciemniona XOR-em: nie dla tajności (klucz
+  leży obok), tylko żeby próbki nie dało się uruchomić dwuklikiem.
 
-### `aegis/intel/` — baza wirusów z internetu
-Pobieranie z otwartych źródeł, z `If-None-Match`/`If-Modified-Since` (powtórna
-aktualizacja kończy się na HTTP 304 i nie przepala łącza), limitem bajtów przy
-strumieniowaniu, wykładniczym backoffem i obsługą `Retry-After`. Błąd sieci
-nigdy nie leci wyjątkiem w górę — zamienia się w `FeedResult(ok=False)`.
-Każdy wskaźnik nosi `source=<feed_id>`, więc `clear_source()` cofa jedno źródło
-bez ruszania pozostałych. Z URL-i wyciągane są dodatkowo wskaźniki domenowe,
-bo monitor behawioralny widzi hosty, nie pełne adresy.
+## Baza wirusów — `aegis/intel/`
 
-### `aegis/realtime/` — co się dzieje teraz
-`RealtimeMonitor` rozdziela każdą zmianę w systemie plików na **dwie** ścieżki:
-skan statyczny pliku *oraz* `BehaviorEvent` do silnika behawioralnego. To ta
-dwutorowość daje analizę hybrydową w czasie rzeczywistym.
-`BehaviorEngine` trzyma okno czasowe zdarzeń per aktor (PID) i odpala reguły:
-masowe modyfikacje, szyfrowanie w miejscu (wzrost entropii przy zachowanym
-rozmiarze), masowa zmiana rozszerzenia, notki okupu, zapis do autostartu,
-samo-propagacja, kasowanie kopii w tle, beaconing o regularnym interwale,
-połączenie do hosta z blacklisty. Reguły mają cooldown, bo jeden przebieg
-ransomware wygenerowałby setki identycznych alertów.
-`Responder` przeciwdziała — i ma wbudowane bezpieczniki: nie zabije PID 1,
-siebie, ani żadnego swojego przodka.
+Każdy wskaźnik zna swoje źródło. Po pobraniu listy, która jest pełnym obrazem
+stanu, wskaźniki z niej wycofane znikają też u nas — inaczej adres oddany komuś
+uczciwemu zgłaszałby się w nieskończoność. Prywatne adresy IP, wielkie wspólne
+hosty i zbyt ogólne wzorce są odrzucane, skądkolwiek przyszły.
 
-### `aegis/gui/` — okno
-`controller.py` nie importuje Tkintera i dzięki temu jest testowalny headless.
-`app.py` to same widgety. Skany i aktualizacje chodzą na wątkach roboczych;
-główna pętla nigdy nie blokuje.
+Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
+(także po rozpakowaniu) i czasu. Klucz API jest wycinany z komunikatów o błędach.
+
+## Ochrona w czasie rzeczywistym — `aegis/realtime/`
+
+### Zachowanie (`behavior.py`)
+
+Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,
+`encrypt_in_place`, pyta, czy **dokument zamienił się w szum**: treść przestała
+pasować do rozszerzenia (`filetypes.py`) albo jej losowość gwałtownie wzrosła. Sama
+wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia, archiwa i pliki
+`.docx`.
+
+Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
+samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś mocniejszym.
+
+### Kto to robi? (`attribution.py`)
+
+System plików mówi *co* się zmieniło, nigdy *kto* to zrobił, a bez sprawcy nie ma
+kogo zatrzymać. Zapytanie jądra wprost wymaga sterownika albo uprawnień roota,
+więc Aegis wnioskuje z dwóch rzeczy dostępnych zwykłemu użytkownikowi:
+
+* **otwarte pliki** — kto trzyma plik otwarty do zapisu, ten go zmienia (o ile
+  uda się spojrzeć w tej właśnie milisekundzie);
+* **liczniki zapisu** — kto zmienił 40 plików, musiał zapisać co najmniej tyle
+  bajtów, ile one mają, i to dokładnie w chwilach, gdy się zmieniały.
+
+Gdy liczby pasują do kilku programów, rozstrzyga ruch: szkodnik otwiera plik za
+plikiem, a pobieranie czy baza danych trzyma wciąż te same. Jeśli i to nie
+wystarczy, nikt nie zostaje wskazany. Zainstalowane programy, które nie mają
+powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
+`openssl` czy `7z` już nie.
+
+### Czy to na pewno on? (`trial.py`)
+
+Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
+poszlak. Podejrzany zostaje **wstrzymany na próbę**:
+
+```
+podejrzany stoi ─┬─ pliki dalej się niszczą ─► to nie on: następny podejrzany
+                 └─ cisza przez 1,5 s ───────► to on: pytanie do użytkownika,
+                                               pozostali wracają do pracy
+```
+
+Niewinny program stoi najwyżej kilka sekund, i to tylko wtedy, gdy właśnie giną
+dokumenty.
+
+### Reakcja (`responder.py`)
+
+Domyślną reakcją jest **wstrzymanie**: szyfrowanie ustaje w tej samej chwili,
+a jeśli alarm był fałszywy, program można wznowić bez żadnej straty. Decyduje
+użytkownik, w oknie albo poleceniem `aegis suspended`.
+
+* Nie da się wstrzymać ani zakończyć PID 1, samego Aegis, jego przodków, wątków
+  jądra ani programów, na których opiera się pulpit.
+* Numery procesów wracają do obiegu, więc każdy jest sprawdzany z czasem startu.
+* Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu
+  terminala), jest zatrzymywany ponownie. Udowodniony sprawca, którego ktoś
+  budzi uporczywie, zostaje zakończony.
+* Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
+  `python3 zly.py` winny jest `zly.py`.
+
+### Procesy i sieć (`procmon.py`)
+
+Lista procesów jest porównywana co dwie sekundy, a tablica połączeń na Linuksie
+cztery razy na sekundę, bo kontakt z serwerem C2 trwa krócej niż mgnienie. Dzięki
+zegarom jądra znany jest moment zamknięcia każdego połączenia, a regularność tych
+momentów to właśnie to, po czym poznaje się „beaconing”. Urządzenia w sieci domowej
+nie są brane pod uwagę: regularne odpytywanie czujników to codzienność automatyki
+domowej, a nie sygnał do serwera C2.
+
+## Kilka procesów Aegis naraz
+
+Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny stan leży
+w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
+decyzje o wstrzymanych programach w `suspended.json`, znacznik działającej ochrony
+w `realtime.json`. Program wstrzymany przez terminal można więc wznowić w oknie.
+
+## Okno — `aegis/gui/`
+
+`controller.py` nie importuje Tkintera, dlatego całą logikę da się testować bez
+ekranu. `app.py` tylko rysuje. Silnik pracuje na wątkach, a Tkinter wolno ruszać
+wyłącznie z głównego, więc wątki *publikują* zdarzenia na `EventBus`, a okno
+odbiera je z kolejki.
 
 ## Fałszywe alarmy
 
-Kompilator, instalator, `git clone` i rozpakowywanie archiwum wyglądają jak
-ransomware: dużo zapisów w krótkim czasie. Przeciwdziałania:
+Kompilator, instalator, `git clone` i kopiowanie zdjęć też zapisują setki plików
+w kilka sekund. Testy uruchamiają takie prace naprawdę i sprawdzają, że nikt nie
+został wstrzymany. W symulatorze tę samą rolę pełnią `benign_control` (szybkie,
+niewinne zapisy) i `entropia.bin` (losowe bajty bez podejrzanego kontekstu).
 
-* atrybucja do konkretnego PID-u zamiast globalnego licznika,
-* cap heurystyki na poziomie *średnim* — sama nie uruchomi reakcji,
-* reguła `encrypt_in_place` wymaga **wzrostu entropii przy podobnym rozmiarze**,
-  co odsiewa zapis nowych plików,
-* `benign_control` w symulatorze: celowa seria niewinnych, szybkich zapisów,
-  na której testy sprawdzają, że AV **nie** reaguje.
+## Symulator
 
-## Granica bezpieczeństwa symulatora
-
-Patrz `docs/SAFETY.md`. W skrócie: symulator to atrapa, która produkuje
-*sygnały*, a nie skutki. Wszystko dzieje się w katalogu-piaskownicy oznaczonym
-plikiem-znacznikiem, „szyfrowanie" jest odwracalne XOR-em, autostart jest
-podrobiony w piaskownicy, a ruch sieciowy nie wychodzi poza `127.0.0.1`.
+Zasady bezpieczeństwa opisuje [`SAFETY.md`](SAFETY.md). W skrócie: wytwarza
+*sygnały*, a nie skutki. Działa w jednym oznaczonym katalogu, na plikach, które
+sam utworzył, „szyfrowanie” da się cofnąć, autostart jest podrobiony, a ruch
+sieciowy nie wychodzi poza `127.0.0.1`.

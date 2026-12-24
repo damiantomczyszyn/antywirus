@@ -1,67 +1,69 @@
 # Granice bezpieczeństwa
 
-## Po co w repo z antywirusem leży „złośliwy" kod
+## Po co w repozytorium z antywirusem leży „złośliwy” kod
 
-Antywirusa nie da się sensownie rozwijać bez celu do strzelania. Cały przemysł
-rozwiązuje to tak samo: **obojętna próbka testowa**. Najstarsza i najbardziej
-znana to [EICAR](https://www.eicar.org/download-anti-malware-testfile/) —
-68-bajtowy ciąg znaków, który każdy skaner rozpoznaje jako „zagrożenie", a który
-nie robi absolutnie nic. Podobnie działa Atomic Red Team: odtwarza *technikę*,
-żeby obrona dała się zweryfikować.
+Antywirusa nie da się rozwijać bez celu do strzelania. Branża rozwiązuje to od
+dawna tak samo: **nieszkodliwą próbką testową**. Najbardziej znana to
+[EICAR](https://www.eicar.org/download-anti-malware-testfile/), 68 znaków, które
+każdy skaner uznaje za zagrożenie, a które nic nie robią. Podobnie działa Atomic
+Red Team: odtwarza *technikę*, żeby dało się sprawdzić obronę.
 
-`malware-sim/` w tym repozytorium to dokładnie to: **generator sygnałów, nie
-skutków**.
+`malware-sim/` to dokładnie to: **generator sygnałów, nie skutków**.
 
-## Czego symulator NIE robi
+## Czego symulator nie robi
 
-Te ograniczenia są wymuszone strukturalnie w `malware-sim/simulator/safety.py`,
-nie są kwestią dobrych intencji:
+Te ograniczenia wymusza kod w `malware-sim/simulator/safety.py`, a nie dobre
+intencje:
 
-| nie robi | dlaczego to ważne |
+| nie robi | jak to jest zapewnione |
 |---|---|
-| nie niszczy żadnych danych użytkownika | operuje wyłącznie na plikach-wabikach, które sam wygenerował w piaskownicy |
-| nie utrwala się w systemie | „autostart" to katalog `<piaskownica>/fake-autostart/` i plik `fake-registry.json`; prawdziwy rejestr, `~/.config/autostart`, cron, systemd i LaunchAgents są nietykalne |
-| nie szyfruje nieodwracalnie | „szyfrowanie" to XOR kluczem zapisanym obok danych, z komendą `restore` i testem sprawdzającym bajt-w-bajt powrót |
-| nie łączy się z internetem | wyłącznie `127.0.0.1`, do serwera-atrapy z tego repo. Adres jest walidowany po rozwiązaniu nazwy, nie po napisie — **a od wersji po przeglądzie także na poziomie gniazdka**: żądania idą przez opener, który odmawia przekierowań i ignoruje `*_proxy` ze środowiska |
-| nie podnosi uprawnień, nie wstrzykuje się w procesy | te techniki nie służą testowaniu detekcji, tylko jej obchodzeniu |
-| nie obfuskuje się, nie omija AMSI/ETW, nie ma anty-debuga | symulator ma być **łatwy** do wykrycia — to jego zadanie |
-| nie rozprzestrzenia się | „propagacja" to kopie markerów do podkatalogów piaskownicy |
+| nie niszczy danych użytkownika | rusza wyłącznie pliki, które sam utworzył w piaskownicy i zapisał w rejestrze |
+| nie utrwala się w systemie | „autostart” to katalog `fake-autostart/` w piaskownicy, a „rejestr” to plik JSON; prawdziwych miejsc nikt nie otwiera do zapisu |
+| nie szyfruje nieodwracalnie | to XOR z kluczem leżącym obok; `restore` sprawdza sumę kontrolną każdego pliku |
+| nie łączy się z internetem | tylko `127.0.0.1`, sprawdzane po rozwiązaniu nazwy, bez przekierowań i bez serwerów proxy |
+| nie podnosi uprawnień i nie wstrzykuje się w procesy | nie ma takiego kodu |
+| nie ukrywa się i nie przeszkadza antywirusowi | ma być **łatwy** do wykrycia, bo po to istnieje |
+| nie rozprzestrzenia się | „rozsiewanie” to kopie plików tekstowych w podkatalogach piaskownicy |
+
+## Co uruchamia
+
+Scenariusz działa jako osobny program: symulator zapisuje w piaskownicy krótki
+skrypt `atrapa_<scenariusz>.py`, który przedstawia się w pierwszych wierszach
+i tylko wywołuje symulator. Dzięki temu antywirus może tę atrapę wstrzymać,
+zakończyć i zabrać do kwarantanny, nie ruszając źródeł. Innych plików symulator
+nigdy nie uruchamia.
 
 ## Jak wymuszona jest piaskownica
 
-1. Piaskownica to katalog utworzony przez sam symulator, oznaczony plikiem
-   `.aegis-sim-sandbox` z wygenerowanym identyfikatorem i znacznikiem czasu.
-2. `require_sandbox()` odmawia działania, jeśli znacznika nie ma — oraz
-   bezwarunkowo dla `/`, katalogu domowego, katalogu repozytorium i jego
-   przodków, `/etc`, `/usr`, `/bin`, `/boot`, `/var`, `/sys`, `/proc`, `/dev`
-   i katalogów systemowych Windows.
-3. **Każdy** zapis przechodzi przez pomocnik, który ponownie sprawdza, że cel
-   leży wewnątrz aktywnej piaskownicy — walidacja na wejściu nie wystarcza,
-   bo ścieżka może być zbudowana później.
-4. Obowiązuje limit liczby tworzonych plików i zapisanych bajtów na przebieg.
-5. CLI wymaga jawnego potwierdzenia (`--confirm`), a `--dry-run` wypisuje plan
-   i nie dotyka niczego.
-6. `clean` odmawia usunięcia katalogu bez znacznika piaskownicy — a `create()`
-   odmawia **zaadoptowania** istniejącego, niepustego katalogu bez znacznika.
-   Bez tego drugiego wskazanie `--sandbox` na katalog z czyimiś plikami
-   ostemplowałoby go jako piaskownicę, a późniejszy `clean` usunąłby zawartość,
-   której symulator nigdy nie utworzył.
-7. Żądania sieciowe nie podążają za przekierowaniami. Sama brama sprawdza cel
-   *przed* otwarciem gniazdka, co jest bezwartościowe, jeśli serwer może potem
-   odpowiedzieć `302` i przesłać urllib tam, gdzie brama nigdy by nie
-   przepuściła. Sprawdzone doświadczalnie: domyślny opener próbował wyjść.
+1. To katalog, który symulator sam utworzył i oznaczył plikiem
+   `.aegis-sim-sandbox`. Istniejącego, niepustego katalogu bez znacznika nie
+   przejmie.
+2. Bezwarunkowo odmawia dla `/`, katalogu domowego, repozytorium i ich
+   nadkatalogów, katalogów systemowych oraz wszystkiego poza katalogiem
+   tymczasowym (albo wskazanym w `AEGIS_SIM_SANDBOX_ROOT`).
+3. **Każdy** zapis przechodzi przez jeden pomocnik, który ponownie sprawdza, czy
+   cel leży w piaskownicy. Dowiązania symboliczne i twarde prowadzące na
+   zewnątrz są odrzucane.
+4. **Cudzego pliku nie nadpisze.** Jeśli w piaskownicy leży coś, czego symulator
+   nie utworzył, odmawia. `clean` usuwa tylko własne pliki, a resztę zostawia
+   i wymienia.
+5. **Można go zabić w dowolnej chwili.** Antywirus właśnie to robi. Rejestr
+   plików jest zapisywany *przed* utworzeniem każdego z nich, a klucz i lista
+   dokumentów przed pierwszym „zaszyfrowaniem”, więc `restore` i `clean` działają
+   po przerwaniu w każdym momencie.
+6. Obowiązuje limit liczby plików i bajtów na przebieg.
+7. Uruchomienie wymaga zgody (`--confirm` albo odpowiedzi w terminalu),
+   a `--dry-run` nie ma nawet możliwości zapisu.
 
 ## Uruchamianie
 
-Mimo powyższego: **nie uruchamiaj symulatora na maszynie produkcyjnej.**
-Nie dlatego, że coś zepsuje, ale dlatego, że zainstalowany antywirus zacznie
-reagować na pliki EICAR i markery — i słusznie. Właściwe miejsce to maszyna
-wirtualna, kontener albo osobne konto testowe.
+**Nie uruchamiaj symulatora na maszynie produkcyjnej.** Nic nie zepsuje, ale
+zainstalowany antywirus zareaguje na pliki EICAR, i słusznie. Właściwe miejsce
+to maszyna wirtualna, kontener albo osobne konto testowe.
 
-Jeśli Twój systemowy antywirus skasuje pliki z piaskownicy w trakcie demo —
-to znaczy, że działa. Aegis ma zrobić to samo.
+Jeśli Twój systemowy antywirus skasuje pliki z piaskownicy, to znaczy, że działa.
 
 ## Odpowiedzialność
 
-Kod jest materiałem do nauki detekcji. Używaj go na własnym sprzęcie albo tam,
+Kod jest materiałem do nauki wykrywania. Używaj go na własnym sprzęcie albo tam,
 gdzie masz na to pisemną zgodę.
