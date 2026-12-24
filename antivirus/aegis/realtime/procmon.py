@@ -40,6 +40,7 @@ import ipaddress
 import os
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +51,7 @@ from ..models import BehaviorEvent, BehaviorKind
 if TYPE_CHECKING:  # pragma: no cover - optional sibling module
     from ..core.signatures import SignatureDB
 
-from .attribution import _BOOT, _TICKS
+from .attribution import _BOOT, _TICKS, describe_process
 from .behavior import BehaviorEngine
 
 try:  # pragma: no cover - presence depends on the environment
@@ -64,7 +65,18 @@ HAVE_PSUTIL = psutil is not None
 
 #: TCP states in ``/proc/net/tcp``.  The rest are connections, open or closing.
 _LISTEN = "0A"
+#: The timer of a connection that is over and merely waits to be forgotten.
+_LINGERING = "03"
 _NOT_A_CONNECTION = frozenset({"03", "07"})      # SYN_RECV (somebody calling), CLOSE
+
+_TIME_WAIT_SEC = 60.0
+
+#: How often to look for new connections where that is cheap.  Going through all
+#: processes to find out whose they are is not, so that is allowed once a second on
+#: average, and a few times in a row.
+CONNECTION_INTERVAL = 0.25
+OWNERS_PER_SEC = 1.0
+OWNERS_IN_A_ROW = 5.0
 
 #: Remembered "who usually talks to this address" entries.
 _MAX_TALKERS = 4096
@@ -83,6 +95,18 @@ class _ProcInfo:
     exe: str = ""
     cmdline: str = ""
     create_time: float = 0.0
+
+
+@dataclass(slots=True)
+class _Row:
+    """One line of the table of connections; port 0 means "listening"."""
+
+    local: int
+    host: str = ""
+    port: int = 0
+    pid: int | None = None
+    inode: str = ""
+    ago: float = 0.0                 # seconds since it was closed; 0 while it is open
 
 
 def _plain_host(host: str) -> str:
@@ -121,6 +145,12 @@ class ProcessMonitor:
         self._connections: set[Connection] = set()
         self._talkers: dict[tuple[str, int], int] = {}    # address -> pid last seen using it
         self._db_revision: Any = None
+        # Linux keeps the table of connections in a file that takes a fraction of a
+        # millisecond to read, so it can be looked at often enough to see calls
+        # that last a moment.
+        self._table = "/proc/net/tcp" if os.path.isfile("/proc/net/tcp") else ""
+        self._lookups = OWNERS_IN_A_ROW
+        self._lookups_at = time.monotonic()
         self._primed = False
         self._polls = 0
         self._events = 0
@@ -199,14 +229,20 @@ class ProcessMonitor:
 
     def _loop(self, stop: threading.Event) -> None:
         interval = max(0.2, float(self._config.procmon_interval_sec))
+        due = 0.0
         while not stop.is_set():
             try:
-                self.poll_once()
+                if time.monotonic() >= due:
+                    due = time.monotonic() + interval
+                    self.poll_once()
+                else:
+                    self.poll_connections()
             except Exception as exc:  # noqa: BLE001 - the thread must survive anything
                 with self._lock:
                     self._errors += 1
                 self._log(f"Błąd próbkowania procesów: {exc}", level="error")
-            stop.wait(interval)
+            left = max(0.05, due - time.monotonic())
+            stop.wait(min(CONNECTION_INTERVAL, left) if self._table else left)
 
     # ------------------------------------------------------------------
     # The poll itself
@@ -232,7 +268,35 @@ class ProcessMonitor:
             events.extend(self._connection_events(connections, snapshot, now, first))
             self._known = snapshot
             self._events += len(events)
+        return self._hand_over(events)
 
+    def poll_connections(self) -> list[BehaviorEvent]:
+        """Look for new connections only - cheap enough to do several times a second.
+
+        Many are over within a moment, and the one thing beaconing consists of is
+        when they were made.
+        """
+        if not self._primed or not self._table:
+            return []
+        rows = self._read_table()
+        fresh = self._outgoing(rows, {}).keys() - self._connections
+        owners: dict[str, int] = {}
+        now = time.monotonic()
+        self._lookups = min(
+            OWNERS_IN_A_ROW, self._lookups + (now - self._lookups_at) * OWNERS_PER_SEC
+        )
+        self._lookups_at = now
+        if fresh and self._lookups >= 1.0:
+            self._lookups -= 1.0
+            owners = self._socket_owners(int(p) for p in os.listdir("/proc") if p.isdigit())
+        with self._lock:
+            events = self._connection_events(
+                self._outgoing(rows, owners), self._known, time.time(), first=False
+            )
+            self._events += len(events)
+        return self._hand_over(events)
+
+    def _hand_over(self, events: list[BehaviorEvent]) -> list[BehaviorEvent]:
         for event in events:
             try:
                 self._behavior.observe(event)
@@ -267,13 +331,13 @@ class ProcessMonitor:
 
     def _connection_events(
         self,
-        connections: dict[Connection, int | None],
+        connections: dict[Connection, tuple[int | None, float]],
         snapshot: dict[int, _ProcInfo],
         now: float,
         first: bool,
     ) -> list[BehaviorEvent]:
         """Outgoing connections that are new, or known to be bad."""
-        for (host, port, _local), pid in connections.items():
+        for (host, port, _local), (pid, _ago) in connections.items():
             if pid is not None:
                 if len(self._talkers) >= _MAX_TALKERS:
                     self._talkers.clear()
@@ -287,18 +351,26 @@ class ProcessMonitor:
             fresh |= {c for c in connections if self._is_blocklisted(c[0])}
 
         events: list[BehaviorEvent] = []
-        for connection in sorted(fresh):
+        for connection in sorted(fresh, key=lambda c: (-connections[c][1], c)):
             host, port, _local = connection
-            pid = connections[connection]
+            pid, ago = connections[connection]
             if pid is None:
                 pid = self._talkers.get((host, port))
-            info = snapshot.get(pid) if pid is not None else None
-            event = self._event(
-                BehaviorKind.NET_CONNECT, info or _ProcInfo(pid=pid), now  # type: ignore[arg-type]
-            )
+            event = self._event(BehaviorKind.NET_CONNECT, self._person(pid, snapshot), now - ago)
             event.remote_host, event.remote_port = host, port
             events.append(event)
         return events
+
+    @staticmethod
+    def _person(pid: int | None, snapshot: dict[int, _ProcInfo]) -> _ProcInfo:
+        known = snapshot.get(pid) if pid is not None else None
+        if known is None and pid is not None:
+            found = describe_process(pid)            # started since the last sample
+            if found is not None:
+                known = _ProcInfo(
+                    pid, found.name, exe=found.exe, cmdline=found.cmdline, create_time=found.created
+                )
+        return known or _ProcInfo(pid=pid)  # type: ignore[arg-type]
 
     def _event(self, kind: BehaviorKind, info: _ProcInfo, now: float) -> BehaviorEvent:
         return BehaviorEvent(
@@ -423,30 +495,32 @@ class ProcessMonitor:
 
     def _sample_connections(
         self, snapshot: dict[int, _ProcInfo]
-    ) -> dict[Connection, int | None]:
-        """Outgoing connections and who owns them; closed ones have no owner."""
+    ) -> dict[Connection, tuple[int | None, float]]:
+        """Outgoing connections: who owns them, and how long ago they were closed."""
+        if self._table:
+            return self._outgoing(self._read_table(), self._socket_owners(snapshot))
         if self._backend == "psutil":
-            rows = self._connections_psutil(snapshot)
-        elif self._backend == "procfs":
-            rows = self._connections_procfs(snapshot)
-        else:
-            return {}
-        listening = {local for local, _host, _port, _pid in rows if _port == 0}
-        out: dict[Connection, int | None] = {}
-        for local, host, port, pid in rows:
+            return self._outgoing(self._connections_psutil(snapshot), {})
+        return {}
+
+    @staticmethod
+    def _outgoing(
+        rows: list[_Row], owners: dict[str, int]
+    ) -> dict[Connection, tuple[int | None, float]]:
+        listening = {row.local for row in rows if not row.port}
+        out: dict[Connection, tuple[int | None, float]] = {}
+        for row in rows:
             # Talking through a port we listen on means somebody called us.
-            if port == 0 or not host or local in listening:
+            if not row.port or not row.host or row.local in listening:
                 continue
-            key = (_plain_host(host), port, local)
-            if out.get(key) is None:
-                out[key] = pid
+            key = (_plain_host(row.host), row.port, row.local)
+            pid = row.pid if row.pid is not None else owners.get(row.inode)
+            if key not in out or out[key][0] is None:
+                out[key] = (pid, row.ago)
         return out
 
     @staticmethod
-    def _connections_psutil(
-        snapshot: dict[int, _ProcInfo],
-    ) -> list[tuple[int, str, int, int | None]]:
-        """``(local port, remote host, remote port, pid)``; port 0 = listening."""
+    def _connections_psutil(snapshot: dict[int, _ProcInfo]) -> list[_Row]:
         found: list[Any] = []
         try:
             found = [(conn, conn.pid) for conn in psutil.net_connections(kind="inet")]
@@ -458,20 +532,19 @@ class ProcessMonitor:
                     found.extend((conn, pid) for conn in getter(kind="inet"))
                 except Exception:  # noqa: BLE001 - per-process failure is expected
                     continue
-        rows: list[tuple[int, str, int, int | None]] = []
+        rows: list[_Row] = []
         for conn, pid in found:
             local = conn.laddr.port if conn.laddr else 0
             if conn.raddr:
-                rows.append((local, str(conn.raddr.ip), int(conn.raddr.port), pid or None))
+                rows.append(_Row(local, str(conn.raddr.ip), int(conn.raddr.port), pid or None))
             elif conn.status == psutil.CONN_LISTEN:
-                rows.append((local, "", 0, None))
+                rows.append(_Row(local))
         return rows
 
-    def _connections_procfs(
-        self, snapshot: dict[int, _ProcInfo]
-    ) -> list[tuple[int, str, int, int | None]]:
+    def _socket_owners(self, pids: Iterable[int]) -> dict[str, int]:
+        """Which process has which socket open: ``inode -> pid``."""
         owners: dict[str, int] = {}
-        for pid in snapshot:
+        for pid in pids:
             try:
                 handles = os.listdir(f"/proc/{pid}/fd")
             except OSError:
@@ -483,10 +556,13 @@ class ProcessMonitor:
                     continue
                 if link.startswith("socket:["):
                     owners[link[8:-1]] = pid
-        rows: list[tuple[int, str, int, int | None]] = []
-        for table in ("tcp", "tcp6"):
+        return owners
+
+    def _read_table(self) -> list[_Row]:
+        rows: list[_Row] = []
+        for table in (self._table, f"{self._table}6"):
             try:
-                with open(f"/proc/net/{table}", encoding="ascii", errors="replace") as fh:
+                with open(table, encoding="ascii", errors="replace") as fh:
                     lines = fh.readlines()[1:]
             except OSError:
                 continue
@@ -496,11 +572,18 @@ class ProcessMonitor:
                     continue
                 local = int(parts[1].rsplit(":", 1)[1], 16)
                 if parts[3] == _LISTEN:
-                    rows.append((local, "", 0, None))
+                    rows.append(_Row(local))
                 elif parts[3] not in _NOT_A_CONNECTION:
                     remote = self._parse_hex_endpoint(parts[2])
-                    if remote is not None:
-                        rows.append((local, *remote, owners.get(parts[9])))
+                    if remote is None:
+                        continue
+                    ago = 0.0
+                    timer, left = parts[5].split(":", 1)
+                    if timer == _LINGERING:
+                        # Closed, and forgotten a minute later: the timer says when.
+                        left = int(left, 16) / _TICKS
+                        ago = min(max(_TIME_WAIT_SEC - left, 0.0), _TIME_WAIT_SEC)
+                    rows.append(_Row(local, *remote, inode=parts[9], ago=ago))
         return rows
 
     @staticmethod

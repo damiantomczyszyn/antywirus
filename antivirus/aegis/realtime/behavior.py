@@ -1649,6 +1649,13 @@ class BehaviorEngine:
     def _publish(self, detection: Detection, state: _ActorState) -> None:
         if self._bus is None:
             return
+        if (
+            detection.rule in (RULE_MASS_FILE_MODIFY, RULE_MASS_DELETE)
+            and detection.confidence < 0.7
+        ):
+            # Unpacking an archive does as much.  On record, but not worth an alarm
+            # until something else speaks against the program, too.
+            return
         who = f"PID {state.pid}" if state.pid is not None else "nieprzypisany"
         name = _RULE_NAMES.get(detection.rule, detection.rule)
         process = state.process or "?"

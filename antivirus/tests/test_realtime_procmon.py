@@ -363,6 +363,12 @@ def monitor_backend(request):
     return request.param
 
 
+def use_backend(monitor, name: str) -> None:
+    monitor._backend = name                                          # noqa: SLF001
+    if name == "psutil":
+        monitor._table = ""          # as on Windows, where there is no such file
+
+
 def connects(events, port: int) -> list[BehaviorEvent]:
     return [e for e in events_of(events, BehaviorKind.NET_CONNECT) if e.remote_port == port]
 
@@ -371,7 +377,7 @@ def test_calling_the_same_server_again_counts_again(config, bus, loopback_server
     """Every address used to be reported once per process, so ``beacon_pattern``
     could never see the repetition it is looking for."""
     monitor = ProcessMonitor(config, bus, RecordingEngine())
-    monitor._backend = monitor_backend                              # noqa: SLF001
+    use_backend(monitor, monitor_backend)
     monitor.poll_once()
     seen = 0
     for _ in range(4):
@@ -407,7 +413,7 @@ def test_incoming_connections_are_not_reported(config, bus, monitor_backend):
     """A home server is called all day long; that is not its doing."""
     with socket.create_server(("127.0.0.1", 0)) as server:
         monitor = ProcessMonitor(config, bus, RecordingEngine())
-        monitor._backend = monitor_backend                          # noqa: SLF001
+        use_backend(monitor, monitor_backend)
         monitor.poll_once()
         with socket.create_connection(server.getsockname(), timeout=5) as client:
             accepted, _ = server.accept()
@@ -487,3 +493,42 @@ def test_start_times_are_real_dates(config, bus, spawn):
         monitor = ProcessMonitor(config, bus, RecordingEngine())
         monitor._backend = backend                                   # noqa: SLF001
         assert abs(monitor._sample_processes()[proc.pid].create_time - time.time()) < 30
+
+
+@pytest.mark.skipif(not os.path.isfile("/proc/net/tcp"), reason="wymaga /proc/net/tcp")
+def test_brief_calls_are_noticed_and_put_down_to_their_author(config, bus, loopback_server):
+    """The full sample is taken every two seconds; a call may last half of one."""
+    monitor = ProcessMonitor(config, bus, RecordingEngine())
+    monitor.poll_once()
+    with socket.create_connection(("127.0.0.1", loopback_server), timeout=5):
+        found = connects(monitor.poll_connections(), loopback_server)
+    assert [event.pid for event in found] == [os.getpid()]
+    assert not connects(monitor.poll_connections(), loopback_server), "ta sama rozmowa"
+    assert not connects(monitor.poll_once(), loopback_server)
+
+
+@pytest.mark.skipif(not os.path.isfile("/proc/net/tcp"), reason="wymaga /proc/net/tcp")
+def test_the_kernel_remembers_when_a_connection_was_closed(config, bus, loopback_server):
+    monitor = ProcessMonitor(config, bus, RecordingEngine())
+    monitor.poll_once()
+    socket.create_connection(("127.0.0.1", loopback_server), timeout=5).close()
+    closed = time.time()
+    time.sleep(1.2)
+    found = connects(monitor.poll_once(), loopback_server)
+    assert len(found) == 1 and abs(found[0].timestamp - closed) < 0.3
+
+
+def test_ordinary_bulk_work_raises_no_alarm(config, bus):
+    """Unpacking an archive is on record, but it is not an alert."""
+    from aegis.events import EventType
+
+    engine = BehaviorEngine(config, bus)
+    for number in range(60):
+        engine.observe(
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_CREATE, path=f"/dom/{number}.txt", size=100, entropy=4.0,
+                pid=77, process="unzip2",
+            )
+        )
+    assert {d.rule for d in engine.verdict_for(77).detections} == {"mass_file_modify"}
+    assert not bus.history(types={EventType.BEHAVIOR_ALERT})
