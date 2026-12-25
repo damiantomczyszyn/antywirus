@@ -555,34 +555,33 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         controller.config.realtime_paths = [str(p) for p in args.paths]
 
     token, events = controller.bus.listen()
-    if not controller.set_realtime(True):
-        controller.bus.unsubscribe(token)
-        _err("Nie udało się włączyć ochrony w czasie rzeczywistym.")
-        return EXIT_ERROR
-
-    status = controller.realtime_status()
-    if not args.json:
-        _out("Ochrona w czasie rzeczywistym — włączona")
-        _out(
-            _table(
-                ["pozycja", "wartość"],
-                [
-                    ["mechanizm", status.get("backend", "?")],
-                    ["pilnowane katalogi", ", ".join(status.get("paths", [])) or "(brak)"],
-                    ["akcja przy wykryciu", status.get("action_label", "?")],
-                    ["analiza behawioralna", "tak" if controller.behavior_status()["available"] else "nie"],
-                    ["monitor procesów", controller.procmon_status().get("backend", "?")],
-                ],
-            )
-        )
-        _out("Naciśnij Ctrl+C, aby zakończyć.")
-        _out()
-
+    status: dict[str, Any] = {}
     threats_seen = 0
     alerts_seen = 0
-    deadline = time.monotonic() + args.duration if args.duration else None
-    next_update = time.monotonic()
     try:
+        if not controller.set_realtime(True):
+            _err("Nie udało się włączyć ochrony w czasie rzeczywistym.")
+            return EXIT_ERROR
+        status = controller.realtime_status()
+        if not args.json:
+            _out("Ochrona w czasie rzeczywistym — włączona")
+            _out(
+                _table(
+                    ["pozycja", "wartość"],
+                    [
+                        ["mechanizm", status.get("backend", "?")],
+                        ["pilnowane katalogi", ", ".join(status.get("paths", [])) or "(brak)"],
+                        ["akcja przy wykryciu", status.get("action_label", "?")],
+                        ["analiza behawioralna", "tak" if controller.behavior_status()["available"] else "nie"],
+                        ["monitor procesów", controller.procmon_status().get("backend", "?")],
+                    ],
+                )
+            )
+            _out("Naciśnij Ctrl+C, aby zakończyć.")
+            _out()
+
+        deadline = time.monotonic() + args.duration if args.duration else None
+        next_update = time.monotonic()
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 break
@@ -944,9 +943,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             return EXIT_CLEAN
 
-    # `systemctl stop` and the like: leave as tidily as after Ctrl+C.
+    # `systemctl stop`, `kill` or a closed terminal: leave as tidily as after Ctrl+C, but
+    # not by way of SIGINT, which is ignored in whatever a script starts with "&".
     if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+            signal.signal(signal.SIGHUP, signal.default_int_handler)       # else: nohup
 
     json_mode = bool(getattr(args, "json", False))
     controller: AegisController | None = None

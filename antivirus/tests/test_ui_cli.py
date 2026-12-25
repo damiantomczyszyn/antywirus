@@ -13,6 +13,7 @@ import io
 import json
 import os
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -614,6 +615,42 @@ def test_ctrl_c_shows_no_traceback(run_cli, monkeypatch, command):
     code, out, _err = run_cli(command)
     assert code == (cli.EXIT_CLEAN if command == "realtime" else cli.EXIT_ERROR)
     assert "Przerwano przez użytkownika." in out
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="wymaga sygnałów POSIX")
+@pytest.mark.parametrize(
+    "ignored, sent, ends",
+    [
+        (signal.SIGINT, "SIGTERM", True),        # "&" in a script, then kill
+        (None, "SIGHUP", True),                  # the terminal is closed
+        (signal.SIGHUP if hasattr(signal, "SIGHUP") else None, "SIGHUP", False),      # nohup
+    ],
+    ids=["skrypt", "zamknięty-terminal", "nohup"],
+)
+def test_protection_ends_tidily_when_told_to(run_cli, tmp_path, ignored, sent, ends):
+    """Started from a script it could only be ended with SIGKILL, which leaves programs
+    that are merely on trial standing still, and nobody to let them go."""
+    watched = tmp_path / "pilnowane"
+    watched.mkdir()
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(run_cli.data_dir), "realtime",
+         "--paths", str(watched), "--duration", "60"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+        preexec_fn=lambda: ignored and signal.signal(ignored, signal.SIG_IGN),
+    )
+    try:
+        assert any("Ctrl+C" in line for line in process.stdout)
+        process.send_signal(getattr(signal, sent))
+        if ends:
+            rest = process.communicate(timeout=10)[0]
+            assert process.returncode == cli.EXIT_CLEAN and "alerty behawioralne" in rest
+        else:
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(0.7)
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
 
 
 def test_unexpected_error_becomes_exit_code_two(run_cli, monkeypatch):
