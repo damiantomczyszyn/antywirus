@@ -217,7 +217,7 @@ class Scanner:
 
             cached = self._cache_get(str(path_obj), stat_result)
             if cached is not None:
-                if self._is_trusted(cached.sha256):
+                if self.config.is_trusted(cached.sha256):
                     cached.detections, cached.trusted = [], True
                     apply_to_file_verdict(cached)
                 cached.duration_ms = (time.perf_counter() - started) * 1000
@@ -246,7 +246,7 @@ class Scanner:
         verdict.size = hashes.size
         verdict.sha256 = hashes.sha256
         verdict.md5 = hashes.md5
-        verdict.trusted = self._is_trusted(hashes.sha256)
+        verdict.trusted = self.config.is_trusted(hashes.sha256)
         if not verdict.trusted:
             self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
@@ -260,9 +260,6 @@ class Scanner:
             self._cache_put(str(path_obj), stat_result, verdict, stamp)
         self._announce(verdict, job=token is not None)
         return verdict
-
-    def _is_trusted(self, sha256: str) -> bool:
-        return bool(sha256) and sha256 in self.config.trusted_files
 
     def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
         """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""

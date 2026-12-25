@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -92,7 +92,8 @@ Trzy rzeczy, których nie wolno zepsuć:
    wstrzymać program na próbę.
 3. **Najpierw zapis, potem działanie.** Decyzja o wznowieniu trafia do
    `suspended.json`, zanim program się obudzi, bo patrzy na niego także inny
-   proces Aegis.
+   proces Aegis. Tak samo zaufanie trafia do `config.json`, zanim plik wróci
+   z kwarantanny.
 
 ## `aegis/gui/` — okno
 

@@ -191,6 +191,11 @@ w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeks
 decyzje o wstrzymanych programach w `suspended.json`, znacznik działającej ochrony
 w `realtime.json`. Program wstrzymany przez terminal można więc wznowić w oknie.
 
+To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
+które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
+więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
+Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
+
 ## Okno — `aegis/gui/`
 
 `controller.py` nie importuje Tkintera, dlatego całą logikę da się testować bez

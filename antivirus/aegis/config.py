@@ -3,6 +3,12 @@
 Everything the product writes at runtime lives under :attr:`Config.data_dir`
 (``~/.aegis`` by default), so the product never pollutes the directories it
 is asked to protect.
+
+The window, ``aegis realtime`` and a command in a terminal each have a
+:class:`Config` of their own, read from the same file.  Two rules keep them from
+working against each other: :meth:`Config.save` writes down only what was changed
+here, and what the user has decided about files (:data:`DECISIONS`) counts in all
+of them at once, not after the next start.
 """
 
 from __future__ import annotations
@@ -12,14 +18,24 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from .locking import SharedLock
 from .models import ActionKind
 
-__all__ = ["Config", "default_data_dir", "default_scan_roots"]
+__all__ = ["Config", "DECISIONS", "default_data_dir", "default_scan_roots"]
+
+#: Settings that are decisions about files: "Przywróć" and "Ignoruj".
+DECISIONS = ("trusted_files", "excluded_paths")
+
+#: Guards what a Config remembers about its file.  One for all of them will do: it is
+#: only ever held for a moment, and never while waiting for another process.
+_MEMORY = threading.RLock()
 
 # Directory names that are pointless or dangerous to walk.
 DEFAULT_EXCLUDED_NAMES: tuple[str, ...] = (
@@ -39,7 +55,7 @@ DEFAULT_PRIORITY_EXTENSIONS: tuple[str, ...] = (
 
 
 # --------------------------------------------------------------------------
-# Reading stored settings
+# Reading stored settings, and bringing two versions of them together
 # --------------------------------------------------------------------------
 def _one_of(value: Any, *kinds: type) -> Any:
     if type(value) not in kinds:               # True is an int, but not a number of threads
@@ -70,15 +86,32 @@ _READERS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-def _read_settings(path: Path) -> dict[str, Any]:
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_mtime_ns, info.st_ino, info.st_size)
+
+
+def _read_settings(path: Path) -> tuple[dict[str, Any], tuple[int, ...]]:
+    """What the file says, and the stamp of exactly this version of it."""
     with open(path, encoding="utf-8") as fh:
+        stamp = _stamp(os.fstat(fh.fileno()))
         try:
             data = json.load(fh)
         except RecursionError as exc:
             raise ValueError("nested without end") from exc
     if not isinstance(data, dict):
         raise ValueError("not a set of settings")
-    return data
+    return data, stamp
+
+
+def _merge(before: Any, mine: Any, theirs: Any) -> Any:
+    """*theirs*, with the change from *before* to *mine* made to it as well."""
+    if isinstance(mine, list):
+        kept = [item for item in theirs if item in mine or item not in before]
+        return kept + [item for item in mine if item not in before and item not in kept]
+    if isinstance(mine, dict):
+        kept = {key: item for key, item in theirs.items() if key in mine or key not in before}
+        return {**kept, **{key: item for key, item in mine.items() if before.get(key) != item}}
+    return theirs if mine == before else mine
 
 
 def _home() -> Path | None:
@@ -245,6 +278,10 @@ class Config:
         self.data_dir = Path(self.data_dir).expanduser()
         self.realtime_action = ActionKind(self.realtime_action)
         self.behavior_action = ActionKind(self.behavior_action)
+        # What the file said when we last read or wrote it, to tell what has been changed
+        # here from what has been changed there.
+        self._known: dict[str, Any] | None = None
+        self._stamp: tuple[int, ...] | None = None
 
     @property
     def config_path(self) -> Path:
@@ -326,10 +363,82 @@ class Config:
 
     def exclusions(self) -> tuple[set[str], list[str]]:
         """``(names, absolute places)``; the lists in the settings mix both."""
+        self.refresh()
         names = {name for name in self.excluded_names if name and not name.startswith("/")}
         places = [name for name in self.excluded_names if name.startswith("/")]
         places += [os.path.abspath(os.path.expanduser(str(p))) for p in self.excluded_paths if p]
         return names, [place.replace("\\", "/").rstrip("/") for place in places]
+
+    # ------------------------------------------------------------------
+    # Decisions shared with other Aegis processes
+    # ------------------------------------------------------------------
+    def is_trusted(self, sha256: str) -> bool:
+        """Has the user vouched for exactly this content, in whichever process?"""
+        self.refresh()
+        return bool(sha256) and sha256 in self.trusted_files
+
+    def decide(self, name: str, *, add: Iterable[str] = (), drop: Iterable[str] = ()) -> bool:
+        """Change one of :data:`DECISIONS`; False if that is how it already was.
+
+        The others hear about it with the next :meth:`save`.
+        """
+        with _MEMORY:
+            self.refresh()
+            before = list(getattr(self, name))
+            self._follow(name, list(drop), list(add))
+            return getattr(self, name) != before
+
+    def refresh(self) -> None:
+        """Take over what another process has decided about files since we last looked.
+
+        The scanner asks about every single file, so this costs one ``stat`` as long as
+        nothing has changed.
+        """
+        try:
+            stamp = _stamp(os.stat(self.config_path))
+        except OSError:
+            stamp = None
+        if stamp == self._stamp:
+            return
+        with _MEMORY:
+            if stamp is not None:
+                # Not being able to read it does not mean that anything was withdrawn.
+                try:
+                    stored, stamp = _read_settings(self.config_path)
+                except OSError:
+                    return                # perhaps next time
+                except ValueError:
+                    stored = None         # not before it changes again
+                if stored is not None:
+                    theirs = self.from_dict(stored).to_dict()
+                    known = self._known or self._defaults()
+                    for name in DECISIONS:
+                        mine = list(getattr(self, name))
+                        self._follow(name, mine, _merge(known[name], mine, theirs[name]))
+                        known[name] = theirs[name]
+                    self._known = known
+            # Last, or somebody else asking right now would think that we are done.
+            self._stamp = stamp
+
+    def _follow(self, name: str, before: Any, after: Any) -> None:
+        """Make the change from *before* to *after* to a setting in memory.
+
+        In place, one item at a time: somebody may be adding another one at this moment.
+        """
+        value = getattr(self, name)
+        if isinstance(value, list):
+            for item in [item for item in value if item in before and item not in after]:
+                value.remove(item)
+            value.extend(item for item in after if item not in before and item not in value)
+        elif isinstance(value, dict):
+            for key in before.keys() - after.keys():
+                value.pop(key, None)
+            value.update({key: item for key, item in after.items() if before.get(key) != item})
+        elif before != after:
+            setattr(self, name, ActionKind(after) if isinstance(value, ActionKind) else after)
+
+    def _defaults(self) -> dict[str, Any]:
+        return type(self)(data_dir=self.data_dir).to_dict()
 
     # ------------------------------------------------------------------
     # Serialisation
@@ -342,6 +451,8 @@ class Config:
                 value = str(value)
             elif isinstance(value, ActionKind):
                 value = value.value
+            elif isinstance(value, (list, dict)):
+                value = value.copy()
             out[f.name] = value
         return out
 
@@ -366,25 +477,59 @@ class Config:
         """Load settings, falling back to defaults for whatever cannot be used."""
         cfg_path = Path(path).expanduser() if path else default_data_dir() / "config.json"
         try:
-            stored = _read_settings(cfg_path)
+            stored, stamp = _read_settings(cfg_path)
         except (OSError, ValueError):
             return cls(data_dir=cfg_path.parent)
         if not path or not isinstance(stored.get("data_dir"), str):
             stored["data_dir"] = str(cfg_path.parent)
-        return cls.from_dict(stored)
+        cfg = cls.from_dict(stored)
+        cfg._known, cfg._stamp = cfg.to_dict(), stamp
+        return cfg
 
     def save(self, path: str | os.PathLike[str] | None = None) -> Path:
-        """Atomically persist settings."""
+        """Atomically persist what has been changed here.
+
+        Settings that another process has changed since we last looked stay as it left
+        them, and are taken over.  *path* is for a copy, which simply gets everything.
+        """
         target = Path(path).expanduser() if path else self.config_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        # With escapes, because an excluded name need not be valid UTF-8.
-        payload = json.dumps(self.to_dict(), indent=2)
-        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cfg-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        shared = target == self.config_path
+        with SharedLock(f"{target}.lock") if shared else nullcontext(), _MEMORY:
+            stored: dict[str, Any] = {}
+            mine = settings = self.to_dict()
+            illegible = False
+            if shared:
+                try:
+                    stored, _ = _read_settings(target)
+                except FileNotFoundError:
+                    pass
+                except (ValueError, PermissionError):
+                    illegible = True
+                else:
+                    known, theirs = self._known or self._defaults(), self.from_dict(stored).to_dict()
+                    settings = {
+                        name: _merge(known[name], value, theirs[name]) for name, value in mine.items()
+                    }
+                    settings["data_dir"] = mine["data_dir"]     # the same place, spelt differently
+            # With escapes, because an excluded name need not be valid UTF-8.  What a newer
+            # version may have added is kept.
+            payload = json.dumps({**stored, **settings}, indent=2)
+            fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cfg-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    stamp = _stamp(os.fstat(fh.fileno()))
+                if illegible:
+                    # Whoever made a slip while editing it will want to see what was there.
+                    os.replace(target, f"{target}.broken")
+                os.replace(tmp, target)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            if shared:
+                for name, value in settings.items():
+                    self._follow(name, mine[name], value)
+                self._known, self._stamp = settings, stamp
         return target

@@ -32,7 +32,7 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
-from ..config import Config
+from ..config import DECISIONS, Config
 from ..engine.verdict import LAYER_LABELS_PL, SEVERITY_LABELS_PL, explain
 from ..events import Event, EventBus, EventType
 from ..models import (
@@ -269,6 +269,11 @@ def _fmt_size(size: int | float | None) -> str:
     return f"{value:.1f} TB"
 
 
+def _lines(text: str) -> list[str]:
+    """The entries of a list that is typed in one per line."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def detection_from_dict(data: dict[str, Any]) -> Detection | None:
     """Rebuild a :class:`Detection` from its ``to_dict()`` form, or None.
 
@@ -360,6 +365,7 @@ class AegisController:
         self._marked_running = False
         self._stopped: set[str] = set()
         self._quarantine_cache: list[QuarantineEntry] | None = None
+        self._lists_shown: dict[str, list[str]] = {}
         self._db_stats_cache: tuple[float, dict[str, Any]] | None = None
         self._db_stats_refresh: threading.Thread | None = None
         self._errors: dict[str, str] = {}
@@ -1204,8 +1210,7 @@ class AegisController:
     def ignore_path(self, path: str) -> ActionResult:
         """Whitelist a path: it is excluded from future scans."""
         target = str(path)
-        if target not in self.config.excluded_paths:
-            self.config.excluded_paths.append(target)
+        if self.config.decide("excluded_paths", add=[target]):
             self._persist()
         result = ActionResult(
             kind=ActionKind.NONE, target=target, ok=True, detail="Dodano do wykluczeń."
@@ -1316,10 +1321,13 @@ class AegisController:
             return ActionResult(kind=ActionKind.RESTORE, target=str(entry_id), ok=False, detail=detail)
         entry = self.quarantine_entry(entry_id)
         sha256 = entry.sha256 if entry is not None else ""
-        newly_trusted = bool(trust and sha256 and sha256 not in self.config.trusted_files)
+        newly_trusted = bool(trust and sha256) and self.config.decide(
+            "trusted_files", add=[sha256]
+        )
         if newly_trusted:
-            # Before the file appears, or protection would be faster than us.
-            self.config.trusted_files.append(sha256)
+            # Written down before the file appears: protection may be running in another
+            # process, and it is faster than we are.
+            self._persist()
         try:
             result = self.quarantine.restore(entry_id)
         except Exception as exc:  # noqa: BLE001
@@ -1328,11 +1336,9 @@ class AegisController:
             result = ActionResult(
                 kind=ActionKind.RESTORE, target=str(entry_id), ok=False, detail=detail
             )
-        if newly_trusted:
-            if result.ok:
-                self._persist()
-            else:
-                self.config.trusted_files.remove(sha256)
+        if newly_trusted and not result.ok:
+            self.config.decide("trusted_files", drop=[sha256])
+            self._persist()
         self._after_action(result, result.target or str(entry_id))
         return result
 
@@ -2119,6 +2125,7 @@ class AegisController:
 
     def form_values(self) -> dict[str, Any]:
         """Current config rendered as form-ready values (strings / bools)."""
+        self.config.refresh()
         values: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
             key = field["key"]
@@ -2127,7 +2134,8 @@ class AegisController:
             if kind == "bool":
                 values[key] = bool(raw)
             elif kind == "list":
-                values[key] = "\n".join(str(item) for item in (raw or []))
+                self._lists_shown[key] = [str(item) for item in (raw or [])]
+                values[key] = "\n".join(self._lists_shown[key])
             elif kind == "int":
                 scale = int(field.get("scale", 1) or 1)
                 values[key] = str(int(raw or 0) // scale)
@@ -2138,7 +2146,12 @@ class AegisController:
         return values
 
     def apply_settings(self, values: dict[str, Any]) -> tuple[bool, list[str]]:
-        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``."""
+        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``.
+
+        Of a list of decisions about files only the lines are changed that differ from
+        what :meth:`form_values` last gave out: while the form was open, "Przywróć" or
+        another Aegis process may have added some that the user has never seen.
+        """
         errors: list[str] = []
         staged: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
@@ -2155,10 +2168,8 @@ class AegisController:
                     staged[key] = str(raw).strip()
                 elif kind == "list":
                     if isinstance(raw, (list, tuple)):
-                        items = [str(item).strip() for item in raw]
-                    else:
-                        items = [line.strip() for line in str(raw).splitlines()]
-                    staged[key] = [item for item in items if item]
+                        raw = "\n".join(str(item) for item in raw)
+                    staged[key] = _lines(str(raw))
                 elif kind == "int":
                     scale = int(field.get("scale", 1) or 1)
                     number = int(float(str(raw).strip().replace(",", ".")))
@@ -2194,7 +2205,16 @@ class AegisController:
             self._warn("Nie zapisano ustawień: " + " ".join(errors))
             return False, errors
         for key, value in staged.items():
-            setattr(self.config, key, value)
+            shown = self._lists_shown.get(key)
+            if key in DECISIONS and shown is not None:
+                seen = _lines("\n".join(shown))
+                self.config.decide(
+                    key,
+                    add=[line for line in value if line not in seen],
+                    drop=[item for item in shown if not set(_lines(item)) <= set(value)],
+                )
+            else:
+                setattr(self.config, key, value)
         # The process monitor is the one part that has to be switched on and off.
         if self.realtime_running and self.procmon is not None:
             running = _safe_bool(getattr(self.procmon, "is_running", False))

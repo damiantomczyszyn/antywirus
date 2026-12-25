@@ -602,6 +602,31 @@ def test_save_and_reset_settings(ctrl, config):
     assert ctrl.config.data_dir == config.data_dir  # the data dir must survive
 
 
+def test_the_form_changes_only_the_lines_the_user_has_changed(ctrl, config):
+    """Saving anything used to erase whatever had been decided since the form was filled."""
+    config.trusted_files += ["a" * 64, "b" * 64]
+    config.excluded_paths += ["/dom/stare", "/dom/ze spacją "]
+    assert ctrl.save_config()
+    form = ctrl.form_values()
+
+    terminal = Config.load(config.config_path)          # another process, meanwhile
+    terminal.trusted_files += ["c" * 64]
+    terminal.trusted_files.remove("b" * 64)
+    terminal.excluded_paths += ["/dom/z terminala"]
+    terminal.save()
+    ctrl.ignore_path("/dom/zignorowane")                # and this one
+
+    form["excluded_paths"] = form["excluded_paths"].replace("/dom/stare", "/dom/nowe")
+    assert ctrl.apply_settings(form) == (True, [])
+    assert ctrl.save_config()
+    saved = Config.load(config.config_path)
+    assert saved.trusted_files == ["a" * 64, "c" * 64]
+    assert set(saved.excluded_paths) == {
+        "/dom/nowe", "/dom/ze spacją ", "/dom/z terminala", "/dom/zignorowane"
+    }
+    assert "/dom/z terminala" in ctrl.form_values()["excluded_paths"]
+
+
 # --------------------------------------------------------------------------
 # Log helpers
 # --------------------------------------------------------------------------
@@ -746,6 +771,23 @@ def test_a_failed_restore_leaves_no_trust_behind(ctrl, config, samples, monkeypa
     result = ctrl.restore(entry.entry_id)
     assert not result.ok and "dysk pełny" in result.detail
     assert config.trusted_files == []
+    assert Config.load(config.config_path).trusted_files == []
+
+
+def test_trust_is_written_down_before_the_file_is_back(ctrl, config, samples, monkeypatch):
+    """Protection in another process would otherwise be faster."""
+    _needs_quarantine(ctrl)
+    ctrl.quarantine_path(str(samples / "eicar.com"))
+    entry = ctrl.quarantine_items()[0]
+    genuine, known = ctrl.quarantine.restore, []
+
+    def restore(entry_id):
+        known.extend(Config.load(config.config_path).trusted_files)
+        return genuine(entry_id)
+
+    monkeypatch.setattr(ctrl.quarantine, "restore", restore)
+    assert ctrl.restore(entry.entry_id).ok
+    assert known == [entry.sha256] == Config.load(config.config_path).trusted_files
 
 
 # --------------------------------------------------------------------------
@@ -784,6 +826,33 @@ def test_protection_running_elsewhere_counts(ctrl, config, keeper):
     assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
     (config.data_dir / "realtime.json").write_text("nie json")
     assert ctrl.guarded_by() is None
+
+
+def test_protection_running_elsewhere_honours_a_decision_made_here(
+    ctrl, config, keeper, eicar_bytes
+):
+    """It took a restored file away again within a second, every time."""
+    _needs_quarantine(ctrl)
+    target = Path(config.realtime_paths[0]) / "moje.com"
+
+    def taken_away(within: float) -> bool:
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline and target.exists():
+            time.sleep(0.02)
+        return not target.exists()
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not (config.data_dir / "realtime.json").exists():
+        time.sleep(0.02)
+    target.write_bytes(eicar_bytes)
+    assert taken_away(within=10)
+    assert ctrl.restore(ctrl.quarantine.list()[0].entry_id).ok
+    assert not taken_away(within=1.5)
+
+    form = ctrl.form_values()
+    assert ctrl.apply_settings({**form, "trusted_files": ""})[0] and ctrl.save_config()
+    target.write_bytes(eicar_bytes)
+    assert taken_away(within=10), "zaufanie cofnięto, więc plik jest znów szkodliwy"
 
 
 # --------------------------------------------------------------------------
