@@ -124,11 +124,15 @@ cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab
 cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm
 ```
 
-Po ułamku sekundy atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ ATRAPĘ`.
-Zdecyduj w oknie albo z terminala:
+Po kilkunastu dokumentach atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ
+ATRAPĘ`. Zdecyduj w oknie albo z terminala (`PID` podaje pierwsze polecenie):
 
 ```bash
 cd antivirus && python3 -m aegis suspended list
+```
+
+```bash
+cd antivirus && python3 -m aegis suspended end PID
 ```
 
 Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
