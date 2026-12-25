@@ -308,6 +308,17 @@ def test_a_folder_that_stayed_shut_is_named_and_reported(run_cli, clean_dir, mon
 
 
 @requires_scanner
+def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clean_dir):
+    for number in range(25):
+        (clean_dir / f"kopia{number:02}.7z").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(99))
+    code, out, _err = run_cli("scan", str(clean_dir))
+    assert code == cli.EXIT_CLEAN
+    assert "Sprawdzono tylko częściowo: 25" in out
+    assert "kopia00.7z" in out and "w formacie 7z" in out and "i jeszcze 5" in out
+    assert "Obiekty czyste" not in out
+
+
+@requires_scanner
 def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")

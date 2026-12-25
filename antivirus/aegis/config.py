@@ -115,8 +115,8 @@ def _merge(before: Any, mine: Any, theirs: Any) -> Any:
         kept = [item for item in theirs if item in mine or item not in before]
         return kept + [item for item in mine if item not in before and item not in kept]
     if isinstance(mine, dict):
-        kept = {key: item for key, item in theirs.items() if key in mine or key not in before}
-        return {**kept, **{key: item for key, item in mine.items() if before.get(key) != item}}
+        left = {key: item for key, item in theirs.items() if key in mine or key not in before}
+        return {**left, **{key: item for key, item in mine.items() if before.get(key) != item}}
     return theirs if mine == before else mine
 
 

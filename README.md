@@ -98,7 +98,8 @@ To samo z terminala:
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
 zagrożenia lub ktoś czeka na decyzję, `2` błąd albo pliki lub foldery, których
-nie dało się odczytać.
+nie dało się odczytać. Pliki sprawdzone tylko częściowo, na przykład archiwa
+z hasłem, są wymienione w podsumowaniu, ale kodu nie zmieniają.
 
 ## Pokaz: antywirus kontra atrapa
 

@@ -71,7 +71,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 3
+CACHE_REVISION = 4
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -530,7 +530,7 @@ class Scanner:
         thing on disk the user can act on); the member name goes into
         ``Detection.detail``.
         """
-        if archives.archive_kind(content) is None:
+        if archives.archive_kind(content, name) is None:
             return
         if depth >= max(0, self.config.archive_max_depth):
             budget.notes.add(archives.NOTE_DEPTH)

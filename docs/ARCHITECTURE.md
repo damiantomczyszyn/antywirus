@@ -67,12 +67,19 @@ widać *dlaczego*, a nie samo „wykryto zagrożenie”.
 ## Skanowanie — `aegis/core/`
 
 Plik jest czytany raz: powstają trzy skróty, dopasowywane są wzorce (szesnastkowe,
-z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głębokości,
-liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
+z maskami `??`), potem heurystyka, a archiwa (zip, tar, gzip, bzip2, xz i lzma) są
+otwierane z limitami głębokości, liczby plików i rozmiaru, żeby bomba dekompresyjna
+nie zapchała pamięci.
 
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
-  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. Folder,
-  którego nie da się otworzyć, liczy się tak samo.
+  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. To samo
+  dotyczy folderu, którego nie da się otworzyć, archiwum z hasłem i formatów, których
+  nie zna biblioteka standardowa Pythona: 7z, RAR, deb, RPM, CAB, LZ4, lzip, a przed
+  Pythonem 3.14 także Zstandard.
+* **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
+  jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
+  do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.
+  Uszkodzony fragment nie zasłania tego, co leży za nim.
 * **Kto wskazuje miejsce, wie, co robi.** Skan całego systemu omija `/proc`, `/sys`,
   `/dev`, `/run` i `/snap`, a z nich zagląda tylko do `/run/media`, gdzie wiele
   dystrybucji montuje pendrive'y. Folder podany wprost jest sprawdzany i pilnowany

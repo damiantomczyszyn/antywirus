@@ -410,19 +410,25 @@ def _print_scan_summary(
     )
     _out()
 
-    if unread:
-        _out(f"Nie sprawdzono, bo nie dało się odczytać: {len(unread)}")
-        shown = [[v.path, v.error] for v in unread[:20]]
-        if len(unread) > len(shown):
-            shown.append(["...", f"i jeszcze {len(unread) - len(shown)}"])
-        _out(_table(["ścieżka", "powód"], shown))
-        _out()
+    partly = [v for v in getattr(result, "verdicts", None) or [] if v.incomplete]
+    for heading, reasons in (
+        ("Nie sprawdzono, bo nie dało się odczytać", [[v.path, v.error] for v in unread]),
+        ("Sprawdzono tylko częściowo", [[v.path, v.incomplete] for v in partly]),
+    ):
+        if reasons:
+            _out(f"{heading}: {len(reasons)}")
+            if len(reasons) > 20:
+                reasons[20:] = [["...", f"i jeszcze {len(reasons) - 20}"]]
+            _out(_table(["ścieżka", "powód"], reasons))
+            _out()
 
     if not threats:
         if not int(getattr(stats, "files_scanned", 0) or 0):
             _out("Nie sprawdzono żadnego pliku.")
         elif unread:
             _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
+        elif partly:
+            _out("Nie znaleziono zagrożeń, ale nie wszystko dało się sprawdzić.")
         else:
             _out("Nie znaleziono zagrożeń. Obiekty czyste.")
         return

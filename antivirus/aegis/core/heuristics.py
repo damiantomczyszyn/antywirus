@@ -22,7 +22,6 @@ import math
 import os
 import re
 import struct
-import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -36,7 +35,7 @@ from ..models import (
     Detection,
     DetectionLayer,
 )
-from .archives import zip_directory
+from .archives import ZipEntry, zip_directory
 
 __all__ = [
     "shannon_entropy",
@@ -479,7 +478,7 @@ class _FileFacts:
         return _parse_pe(self.data)
 
     @cached_property
-    def zip_entries(self) -> list[zipfile.ZipInfo]:
+    def zip_entries(self) -> list[ZipEntry]:
         if self.file_type != "zip":
             return []
         return zip_directory(self.source if self.source is not None else self.data)

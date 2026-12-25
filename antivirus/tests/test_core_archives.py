@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import bz2
 import gzip
+import hashlib
 import io
 import lzma
 import os
 import struct
 import tarfile
 import time
+import tracemalloc
 import zipfile
 import zlib
 
@@ -20,13 +22,23 @@ from aegis.core.scanner import Scanner
 from aegis.core.signatures import SignatureDB
 from aegis.models import Indicator, IndicatorKind, Severity
 
+#: Known by its checksum only, so it is found if every single byte of it was read.
+SECRET = b"".join(b"%d nieznany nikomu " % n for n in range(2000))
+
 
 @pytest.fixture()
 def scanner(config, eicar_bytes) -> Scanner:
     config.use_scan_cache = False
     db = SignatureDB(None)
     db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Eicar"))
+    db.add(Indicator(IndicatorKind.SHA256, hashlib.sha256(SECRET).hexdigest(), "Tylko.Skrot"))
     return Scanner(db, config)
+
+
+def look(scanner: Scanner, data: bytes, name: str = "a") -> tuple[int, str | None]:
+    """How many times SECRET was found, and what was not examined."""
+    verdict = scanner.scan_bytes(data, name)
+    return sum(d.threat_name == "Tylko.Skrot" for d in verdict.detections), verdict.incomplete
 
 
 def make_tar(items: dict[str, bytes], mode: str = "w") -> bytes:
@@ -170,3 +182,350 @@ def test_zip_with_a_gigantic_directory_is_refused() -> None:
 @pytest.mark.parametrize("data", [b"", b"PK", b"PK\x03\x04", b"\x1f\x8b\x08", b"BZh91AY&SY", b"\xfd7zXZ\x00"])
 def test_fragments_never_raise(scanner, data) -> None:
     assert scanner.scan_bytes(data, "x").error is None
+
+
+# --------------------------------------------------------------------------
+# zips that lie about themselves
+# --------------------------------------------------------------------------
+def forge(data: bytes, *changes: tuple[str, int, str, int]) -> bytes:
+    """Overwrite numbers in the first ``local`` header or in the ``directory``."""
+    out = bytearray(data)
+    for where, offset, kind, value in changes:
+        header = out.rfind(b"PK\x01\x02") if where == "directory" else 0
+        struct.pack_into(kind, out, header + offset, value)
+    return bytes(out)
+
+
+PACKED, SIZE = 20, 24                         # where they are in the directory
+LOCAL_PACKED, LOCAL_SIZE = 18, 22             # and in front of the data
+
+
+@pytest.mark.parametrize(
+    "changes, note",
+    [
+        ([("directory", SIZE, "<L", 0)], archives.NOTE_BROKEN),
+        ([("directory", SIZE, "<L", 5)], archives.NOTE_BROKEN),
+        ([("directory", SIZE, "<L", 10**6)], archives.NOTE_BROKEN),
+        ([("directory", SIZE, "<L", 0), ("local", LOCAL_SIZE, "<L", 0)], archives.NOTE_BROKEN),
+        ([("directory", PACKED, "<L", 0)], None),
+        ([("directory", PACKED, "<L", 5)], None),
+        ([("directory", PACKED, "<L", 10**6)], None),
+        ([("directory", PACKED, "<LL", 0)], archives.NOTE_BROKEN),
+        ([("directory", 10, "<H", 0)], archives.NOTE_BROKEN),
+        ([("local", 8, "<H", 0)], archives.NOTE_BROKEN),
+        ([("directory", 6, "<H", 99)], None),
+        ([("local", 30, "<H", 0x4141)], None),
+        ([("directory", 8, "<H", 0x800), ("directory", 46, "<H", 0xFFFF)], None),
+    ],
+    ids=[
+        "rozmiar-0", "rozmiar-5", "rozmiar-za-duzy", "rozmiar-w-obu", "spakowany-0",
+        "spakowany-5", "spakowany-za-duzy", "oba-rozmiary", "metoda", "metoda-przy-danych",
+        "wymagana-wersja", "inna-nazwa", "nazwa-nie-utf8",
+    ],
+)
+def test_a_zip_cannot_talk_itself_out_of_it(scanner, changes, note) -> None:
+    """unzip takes no notice of these numbers, and used to get more out of it than we."""
+    if changes[0][2] == "<LL":
+        changes = [("directory", PACKED, "<L", 0), ("directory", SIZE, "<L", 0)]
+    data = forge(make_zip({"zly.bin": SECRET}), *changes)
+    found, incomplete = look(scanner, data)
+    assert found == 1
+    assert incomplete == (archives.NOTE_LIES if note else None)
+
+
+def test_a_stored_member_is_read_with_both_sizes(scanner) -> None:
+    """Nothing in the data shows where it ends, and extractors differ in whom they believe."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("zly.bin", SECRET)
+    data = buffer.getvalue()
+    short = ("directory", PACKED, "<L", 7)
+    for change in (short, ("local", LOCAL_PACKED, "<L", 7)):
+        assert look(scanner, forge(data, change)) == (1, archives.NOTE_LIES)
+    # "Too big for this field, see elsewhere", but there is nothing elsewhere.
+    consistent = (short, ("directory", SIZE, "<L", 7))
+    _, incomplete = look(scanner, forge(data, *consistent, ("local", LOCAL_PACKED, "<L", 0xFFFFFFFF)))
+    assert incomplete and archives.NOTE_LIES in incomplete
+
+
+def test_a_directory_that_is_not_where_it_should_be(scanner) -> None:
+    """The size in the end record is wrong, but the offset is right.  unzip finds it."""
+    data = bytearray(make_zip({"zly.bin": SECRET}))
+    struct.pack_into("<L", data, data.rfind(b"PK\x05\x06") + 12, 9)
+    assert look(scanner, bytes(data)) == (1, None)
+
+
+class _Unseekable(io.BytesIO):
+    """As when a zip is written to a pipe: the sizes come after the data."""
+
+    def seekable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        raise io.UnsupportedOperation
+
+    seek = tell
+
+
+@pytest.mark.parametrize(
+    "method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA]
+)
+@pytest.mark.parametrize("how", ["zwykły", "do-potoku", "zip64", "doklejony", "z-komentarzem"])
+def test_honest_zips_are_read_completely(scanner, method, how) -> None:
+    buffer = _Unseekable() if how == "do-potoku" else io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", method) as archive:
+        archive.writestr("katalog/", b"")
+        with archive.open("a.txt", "w", force_zip64=how == "zip64") as member:
+            member.write(b"nic " * 500)
+        with archive.open("b/zly.bin", "w", force_zip64=how == "zip64") as member:
+            member.write(SECRET)
+        if how == "z-komentarzem":
+            archive.comment = b"PK\x01\x02 komentarz " * 99
+    data = buffer.getvalue()
+    if how == "doklejony":
+        data = b"\x89PNG\r\n\x1a\n" + os.urandom(3000) + data
+    assert look(scanner, data) == (1, None)
+
+
+def test_lzma_that_does_not_say_where_it_ends(scanner) -> None:
+    """7-Zip writes such members; there the size in the directory is all there is to go by."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_LZMA) as archive:
+        archive.writestr("zly.bin", SECRET)
+    data = bytearray(buffer.getvalue())
+    end = data.rfind(b"PK\x01\x02")
+    data[end - 7 : end] = b"PK\x03\x04\x14\0\0"           # instead of the mark at the end
+    for flags in (6, end + 8):
+        data[flags] &= ~2
+    assert look(scanner, bytes(data)) == (1, None)
+
+
+# --------------------------------------------------------------------------
+# tars and compressed files that are not what they seem
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["tar", "tar.gz"])
+@pytest.mark.parametrize("damaged", [0, 1024], ids=["na-początku", "w-środku"])
+def test_a_damaged_header_does_not_hide_what_follows(scanner, pack, damaged) -> None:
+    """tar says "Skipping to next header" and goes on."""
+    data = bytearray(make_tar({"a.txt": b"x", "b.txt": b"y", "zly.bin": SECRET}))
+    data[damaged + 3] ^= 0xFF
+    assert look(scanner, pack(bytes(data))) == (1, archives.NOTE_BROKEN)
+
+
+@pytest.mark.parametrize("name", ["a.tar", "a.tar.gz", "a.TGZ", "a.txz"])
+def test_a_tar_whose_beginning_is_gone(scanner, name) -> None:
+    """Only its name still tells what it is.  tar skips to the next header here as well."""
+    pack = {".tar": bytes, ".txz": lzma.compress}.get(name[-4:], gzip.compress)
+    data = os.urandom(1024) + make_tar({"b.txt": b"y", "zly.bin": SECRET})[512:]
+    assert look(scanner, pack(data), name) == (1, archives.NOTE_BROKEN)
+    # An empty one is nothing but zeros, and nothing is wrong with it.
+    assert look(scanner, pack(bytes(10240)), name) == (0, None)
+
+
+def test_damage_right_after_an_extended_header(scanner) -> None:
+    long_name = "b" * 150
+    data = bytearray(make_tar({"a.txt": b"x", long_name: b"y", "zly.bin": SECRET}))
+    header = data.find(long_name[:99].encode(), 2048)      # the ordinary one after it
+    data[header + 3] ^= 0xFF
+    assert look(scanner, gzip.compress(bytes(data))) == (1, archives.NOTE_BROKEN)
+
+
+def test_what_follows_the_end_of_a_tar(scanner) -> None:
+    harmless, evil = make_tar({"a.txt": b"x"}), make_tar({"zly.bin": SECRET})
+    assert look(scanner, gzip.compress(harmless + evil)) == (1, None)      # tar -i
+    assert look(scanner, gzip.compress(evil + b"smieci" * 999)) == (1, None)
+    assert look(scanner, gzip.compress(evil[:-len(evil) % 10240 or None])) == (1, None)
+    assert look(scanner, gzip.compress(evil[:9000])) == (0, archives.NOTE_BROKEN)
+
+
+@pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["tar", "tar.gz"])
+def test_the_oldest_kind_of_tar_is_recognised(scanner, pack) -> None:
+    """``tar --format=v7`` puts no mark in, only a checksum."""
+    data = bytearray(make_tar({"zly.bin": SECRET}))
+    header = data[:257] + bytes(255)
+    header[148:156] = b"%06o\0 " % (sum(header[:148]) + 8 * 32 + sum(header[156:]))
+    data[:512] = header
+    assert b"ustar" not in data
+    assert look(scanner, pack(bytes(data))) == (1, None)
+
+
+def test_an_unknown_kind_of_member_is_an_ordinary_file(scanner) -> None:
+    """That is what tar makes of it."""
+    data = bytearray(make_tar({"zly.bin": SECRET}))
+    data[156:157] = b"Z"
+    data[148:156] = b"%06o\0 " % (sum(data[:148]) + 8 * 32 + sum(data[156:512]))
+    assert look(scanner, gzip.compress(bytes(data))) == (1, None)
+
+
+def tar_header(kind: bytes, size: int, name: str = "x", **sparse: int) -> bytes:
+    """One header with a right checksum, whatever nonsense it says."""
+    info = tarfile.TarInfo(name)
+    info.type, info.size = kind, size
+    block = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    if sparse:                                 # one piece of data, the rest is a hole
+        for offset, value in ((386, sparse["at"]), (398, sparse["length"]), (483, sparse["real"])):
+            block[offset : offset + 12] = b"\x80" + value.to_bytes(11, "big")
+    block[148:156] = b"%06o\0 " % (sum(block[:148]) + 8 * 32 + sum(block[156:]))
+    return bytes(block)
+
+
+def padded(data: bytes) -> bytes:
+    return data + bytes(-len(data) % 512)
+
+
+def test_an_endless_chain_of_headers_is_no_way_out(scanner, eicar_bytes) -> None:
+    """tarfile calls itself for each of them.  What was found besides must not be lost."""
+    chain = (tar_header(b"x", 512) + padded(b"13 comment=a\n")) * 1500
+    for pack in (bytes, gzip.compress):
+        verdict = scanner.scan_bytes(pack(make_tar({"e.com": eicar_bytes})[:1024] + chain), "a")
+        assert verdict.is_threat
+        assert verdict.incomplete == archives.NOTE_BROKEN
+
+
+def test_a_header_as_long_as_a_file_is_not_swallowed_whole(scanner) -> None:
+    """Names and attributes fit on a page.  Taking the claim at its word costs memory."""
+    long = 64 << 20
+    data = gzip.compress(tar_header(b"L", long, "././@LongLink") + bytes(long), 1)
+    evil = gzip.compress(make_tar({"zly.bin": SECRET}))
+    tracemalloc.start()
+    try:
+        assert look(scanner, data + evil) == (1, archives.NOTE_BROKEN)
+        assert tracemalloc.get_traced_memory()[1] < 16 << 20
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["tar", "tar.gz"])
+def test_holes_are_paid_for_like_everything_else(scanner, config, pack) -> None:
+    """A sparse file of any size takes up one block in the archive."""
+    config.archive_max_uncompressed = 5 << 20
+    hole = tar_header(b"S", 0, at=0, length=0, real=1 << 20)
+    budget = archives.ArchiveBudget(1000, 5 << 20)
+    unpacked = [len(c) for _, c in archives.iter_members(pack(hole * 50), budget, member_cap=1 << 30)]
+    assert sum(unpacked) <= 5 << 20
+    assert archives.NOTE_SIZE in budget.notes
+
+
+def test_a_sparse_file_is_unpacked_with_its_holes(scanner) -> None:
+    """GNU tar -S.  The checksum of the file is that of the data and the holes together."""
+    whole = bytes(4096) + SECRET + bytes(9000)
+    scanner.db.add(Indicator(IndicatorKind.SHA256, hashlib.sha256(whole).hexdigest(), "Tylko.Skrot"))
+    member = tar_header(b"S", len(SECRET), at=4096, length=len(SECRET), real=len(whole))
+    data = member + padded(SECRET) + make_tar({"zly.bin": SECRET})
+    assert look(scanner, gzip.compress(data)) == (2, None)
+
+
+def test_a_sparse_file_does_not_reach_into_its_neighbours(scanner) -> None:
+    """It claims to have more data than there is, all of it belonging to the next member."""
+    member = tar_header(b"S", 512, at=0, length=9999, real=9999)
+    data = member + bytes(512) + make_tar({"zly.bin": SECRET, "b.bin": b"b", "c.bin": SECRET})
+    found, incomplete = look(scanner, gzip.compress(data))
+    assert found and incomplete == archives.NOTE_BROKEN
+
+
+def test_a_sparse_file_that_admits_to_less_than_there_is(scanner) -> None:
+    data = tar_header(b"S", len(SECRET), at=0, length=0, real=0) + padded(SECRET) + bytes(1024)
+    assert look(scanner, gzip.compress(data)) == (0, archives.NOTE_LIES)
+
+
+def test_a_size_given_for_all_members_at_once(scanner) -> None:
+    """Some programs go by it, others by what is written next to each member."""
+    data = tar_header(b"g", 512) + padded(b"9 size=0\n") + make_tar({"zly.bin": SECRET})
+    assert look(scanner, gzip.compress(data)) == (1, None)
+
+
+PACKERS = {
+    "gzip": gzip.compress, "bzip2": bz2.compress, "xz": lzma.compress,
+    "lzma": lambda data: lzma.compress(data, format=lzma.FORMAT_ALONE),
+}
+
+
+@pytest.mark.parametrize("kind", ["tar", *PACKERS, "7z"])
+def test_a_zip_glued_to_another_archive(scanner, kind) -> None:
+    front = {
+        "tar": make_tar({"a.txt": b"x"}), "7z": b"7z\xbc\xaf\x27\x1c\x00\x04" + os.urandom(900),
+        **{name: pack(b"nic takiego") for name, pack in PACKERS.items()},
+    }[kind]
+    expected = archives.note_foreign("7z") if kind == "7z" else None
+    assert look(scanner, front + make_zip({"zly.bin": SECRET})) == (1, expected)
+
+
+@pytest.mark.parametrize("pack", ["tar", "gzip", "xz"])
+def test_a_zip_inside_an_archive_is_not_taken_for_one_glued_on(scanner, pack) -> None:
+    """Data that does not compress is stored as it is, directory of the zip and all."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("zly.bin", SECRET)
+        archive.writestr("szum.bin", os.urandom(200_000))
+    data = make_tar({"dokumenty.zip": buffer.getvalue()})
+    if pack != "tar":
+        data = data[: 512 + -(-len(buffer.getvalue()) // 512) * 512]       # no empty blocks
+        data = gzip.compress(data, 0) if pack == "gzip" else lzma.compress(data, preset=0)
+    assert b"PK\x05\x06" in data[-(1 << 16):], "test niczego nie sprawdza"
+    assert look(scanner, data) == (1, None)
+
+
+def test_several_streams_in_one_file(scanner) -> None:
+    """Written by tools that use all cores.  With zeros in between, too."""
+    evil = SECRET
+    for kind, gap in (("gzip", b""), ("gzip", bytes(9000)), ("bzip2", b""), ("xz", bytes(4))):
+        pack = PACKERS[kind]
+        parts = [pack(evil[:700]), pack(b""), pack(evil[700:])]
+        assert look(scanner, gap.join(parts)) == (1, None), (kind, gap[:4])
+
+
+def test_all_parts_of_a_gzip_header(scanner) -> None:
+    body = gzip.compress(SECRET)[10:]
+    head = b"\x1f\x8b\x08\x1e" + bytes(6) + struct.pack("<H", 5) + b"extra"
+    head += b"n" * 9000 + b"\0" + b"komentarz\0" + b"\0\0"
+    assert look(scanner, head + body) == (1, None)
+    assert look(scanner, head[:5000]) == (0, archives.NOTE_BROKEN)
+
+
+@pytest.mark.parametrize("kind", ["gzip", "bzip2", "xz", "zip"])
+def test_the_readable_part_of_a_damaged_file_is_not_lost(scanner, eicar_bytes, kind) -> None:
+    content = eicar_bytes + b"".join(b"%d " % n for n in range(60_000))
+    if kind == "zip":
+        damaged = bytearray(make_zip({"a.bin": content}))
+        damaged[len(damaged) // 2] ^= 0xFF
+        data = bytes(damaged)
+    else:
+        pack = {
+            "gzip": lambda: gzip.compress(content, 1), "bzip2": lambda: bz2.compress(content, 1),
+            "xz": lambda: lzma.compress(content, preset=0),
+        }[kind]
+        data = pack()[:-300]
+    verdict = scanner.scan_bytes(data, "a")
+    assert eicar_bytes not in data and verdict.is_threat
+    assert verdict.incomplete in (archives.NOTE_BROKEN, archives.NOTE_LIES)
+
+
+@pytest.mark.parametrize("where", [-8, -4], ids=["suma", "długość"])
+def test_wrong_numbers_at_the_end_do_not_hide_the_content(scanner, where) -> None:
+    data = bytearray(gzip.compress(SECRET))
+    data[where] ^= 0xFF
+    assert look(scanner, bytes(data)) == (1, archives.NOTE_BROKEN)
+
+
+@pytest.mark.parametrize(
+    "start, name",
+    [
+        (b"7z\xbc\xaf\x27\x1c\x00\x04", "7z"), (b"Rar!\x1a\x07\x01\x00", "RAR"),
+        (b"Rar!\x1a\x07\x00", "RAR"), (b"MSCF\0\0\0\0", "CAB"),
+        (b"\x04\x22\x4d\x18", "LZ4"), (b"!<arch>\ndebian-binary   ", "deb"),
+    ],
+)
+def test_formats_that_are_not_opened_are_named(scanner, start, name) -> None:
+    """They passed for clean, although nobody had looked inside."""
+    data = start + os.urandom(900)
+    for file, where in ((data, name), (make_zip({"w-srodku": data}), name)):
+        verdict = scanner.scan_bytes(file, "a")
+        assert not verdict.is_threat
+        assert verdict.incomplete == archives.note_foreign(where)
+
+
+def test_data_that_looks_a_little_like_lzma(scanner) -> None:
+    """That format has no magic number."""
+    for data in (b"]\0\0" + os.urandom(500), b"]" + bytes(500), b"]\0\0\x80\0" + os.urandom(500)):
+        assert archives.archive_kind(data) is None
+        assert scanner.scan_bytes(data, "a.bin").incomplete is None

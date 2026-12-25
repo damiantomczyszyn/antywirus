@@ -1,16 +1,21 @@
 """Bounded, in-memory access to what is inside an archive.
 
 Supported: zip (also appended to another file, as in self-extracting
-installers), tar, and gzip / bzip2 / xz with either a tar or a single file
+installers), tar, and gzip / bzip2 / xz / lzma with either a tar or a single file
 inside.  Nothing is ever written to disk, so member names cannot be used for
 path traversal - they are only ever shown to the user.
 
-Two rules shape this module:
+Three rules shape this module:
 
 * **An archive is hostile input.**  Every byte produced and every member
   visited is paid for from an :class:`ArchiveBudget`, including the bytes that
   are only skipped over, so a decompression bomb runs out of budget instead of
   taking the machine down.
+* **What an archive says about itself is a claim.**  Programs differ in which one
+  they believe, and changing a few bytes must not make us see less than any of
+  them.  So compressed data is read to where it really ends, and where two
+  headers contradict each other, both versions are looked at.  That is why the
+  readers in ``zipfile`` and ``gzip`` are not used: they believe what they are told.
 * **Never pretend to have looked.**  Whatever could not be examined leaves a
   note in the budget.  The scanner passes those on, because "part of this was
   not checked" and "clean" are different answers.
@@ -19,27 +24,38 @@ Two rules shape this module:
 from __future__ import annotations
 
 import bz2
-import gzip
 import io
 import lzma
+import math
+import os
 import struct
 import tarfile
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import IO, BinaryIO
+from typing import Any, BinaryIO
+
+try:  # pragma: no cover - part of Python since 3.14
+    from compression.zstd import ZstdDecompressor
+except ImportError:  # pragma: no cover
+    ZstdDecompressor = None
 
 __all__ = [
     "ArchiveBudget",
+    "ZipEntry",
     "archive_kind",
     "iter_members",
+    "note_foreign",
     "zip_directory",
     "NOTE_BROKEN",
     "NOTE_DEPTH",
     "NOTE_ENCRYPTED",
     "NOTE_INTERRUPTED",
+    "NOTE_LIES",
     "NOTE_MEMBERS",
     "NOTE_SIZE",
     "NOTE_UNSUPPORTED",
@@ -51,22 +67,48 @@ NOTE_SIZE = "zawartość archiwum przekracza limit rozmiaru po rozpakowaniu"
 NOTE_DEPTH = "archiwa zagnieżdżone głębiej, niż wynosi limit"
 NOTE_ENCRYPTED = "archiwum zawiera pliki chronione hasłem"
 NOTE_BROKEN = "część archiwum jest uszkodzona"
+NOTE_LIES = "opis archiwum nie zgadza się z jego zawartością"
 NOTE_UNSUPPORTED = "archiwum używa nieobsługiwanej metody kompresji"
 NOTE_INTERRUPTED = "skanowanie przerwane"
+
+
+def note_foreign(kind: str) -> str:
+    """The note for an archive of a kind that is not opened at all."""
+    return f"archiwum w formacie {kind}, którego Aegis nie otwiera"
+
 
 #: A zip's directory is parsed into Python objects before a single member can
 #: be looked at, costing far more memory than its size on disk.  8 MiB is room
 #: for roughly 80 000 ordinary files.
 MAX_ZIP_DIRECTORY = 8 << 20
 
-_READ_CHUNK = 1 << 20
-_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-_BZ2_BLOCK = b"\x31\x41\x59\x26\x53\x59"
+#: More of a dictionary than this can only be of use past every limit.
+_MAX_DICTIONARY = 1 << 28
 
-#: What the standard library raises on damaged input.
+#: What one member of a tar may have in headers: a long name, attributes, a list of holes.
+_MAX_HEADERS = 1 << 20
+
+_BLOCK = 512                         # of a tar
+_READ_CHUNK = 1 << 20
+_FEED = 1 << 13                      # compressed bytes taken at a time...
+_PIECE = 1 << 12                     # ...and decompressed ones: all that an error can cost
+
+_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_BZ2_START = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")      # data, or none
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+#: Formats that are recognised, but not opened.
+_FOREIGN = (
+    (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "RAR"), (_ZSTD_MAGIC, "Zstandard"),
+    (b"\x04\x22\x4d\x18", "LZ4"), (b"LZIP\x01", "lzip"), (b"MSCF\0\0\0\0", "CAB"),
+    (b"!<arch>\ndebian-binary", "deb"), (b"\xed\xab\xee\xdb", "RPM"),
+)
+
+#: What the standard library raises on damaged input.  ``tarfile`` calls itself for a
+#: header that describes the next one, and there can be thousands of those in a row.
 _BROKEN = (
     zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, EOFError,
-    OSError, ValueError, struct.error, OverflowError, KeyError, IndexError,
+    OSError, ValueError, struct.error, OverflowError, KeyError, IndexError, RecursionError,
 )
 
 
@@ -94,54 +136,288 @@ class ArchiveBudget:
         return True
 
 
-class _CappedReader(io.RawIOBase):
-    """Decompressed view of a stream that charges every byte to a budget."""
-
-    def __init__(self, raw: IO[bytes], budget: ArchiveBudget) -> None:
-        super().__init__()
-        self._raw = raw
-        self._budget = budget
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer) -> int:  # type: ignore[override]
-        if self._budget.bytes_left <= 0:
-            raise _BudgetExceeded
-        chunk = self._raw.read(min(len(buffer), self._budget.bytes_left))
-        self._budget.bytes_left -= len(chunk)
-        buffer[: len(chunk)] = chunk
-        return len(chunk)
+@contextmanager
+def _noting(budget: ArchiveBudget) -> Iterator[None]:
+    """Hostile input raises nothing.  Whatever it did is written down."""
+    try:
+        yield
+    except _BudgetExceeded:
+        budget.notes.add(NOTE_SIZE)
+    except NotImplementedError:
+        budget.notes.add(NOTE_UNSUPPORTED)
+    except _BROKEN:
+        budget.notes.add(NOTE_BROKEN)
 
 
+# --------------------------------------------------------------------------
+# What is it?
+# --------------------------------------------------------------------------
 def _open(source: bytes | Path) -> BinaryIO:
     return io.BytesIO(source) if isinstance(source, bytes) else open(source, "rb")
 
 
-def archive_kind(source: bytes | Path) -> str | None:
-    """``"zip"``, ``"tar"``, ``"gzip"``, ``"bzip2"``, ``"xz"`` or ``None``."""
+def archive_kind(source: bytes | Path, name: str = "") -> str | None:
+    """``"zip"``, ``"tar"``, ``"gzip"``, ``"bzip2"``, ``"xz"``, ``"lzma"``, ``"zstd"``, the
+    name of a format that is not opened here, or ``None``."""
     try:
         with _open(source) as fh:
-            head = fh.read(512)
+            head = fh.read(_BLOCK)
             if head[:4] in _ZIP_MAGIC:
                 return "zip"
-            if head[257:262] == b"ustar":
+            if _is_tar(head):
                 return "tar"
-            if head[:3] == b"\x1f\x8b\x08":
-                return "gzip"
-            if head[:3] == b"BZh" and head[4:10] == _BZ2_BLOCK:
-                return "bzip2"
-            if head[:6] == b"\xfd7zXZ\x00":
-                return "xz"
+            kind = _compressed_kind(head)
+            if kind is None and _is_lzma(head):
+                kind = "lzma"
+            if kind is not None:
+                return kind
+            for magic, foreign in _FOREIGN:
+                if head.startswith(magic):
+                    return foreign
             # A zip is read from its end, so one glued to a program or a
             # picture opens normally in every archiver.
-            return "zip" if _ends_with_zip(fh) else None
+            if _find_directory(fh) is not None:
+                return "zip"
+            # A tar can be damaged so badly that only its name still tells.  Its
+            # program passes over whatever is in front of the first good header.
+            return "tar" if name.lower().endswith(".tar") else None
     except _BROKEN:
         return None
 
 
-def _zip_directory(fh: BinaryIO) -> tuple[int, int] | None:
-    """``(offset, size)`` of the central directory, as the end record claims."""
+def _is_tar(block: bytes) -> bool:
+    return block[257:262] == b"ustar" or _is_tar_header(block)
+
+
+def _is_tar_header(block: bytes) -> bool:
+    """Is the checksum right?  The oldest tar format has no other mark."""
+    try:
+        tarfile.TarInfo.frombuf(block, "utf-8", "surrogateescape")
+    except (tarfile.HeaderError, ValueError):
+        return False
+    return True
+
+
+def _compressed_kind(head: bytes) -> str | None:
+    if head[:3] == b"\x1f\x8b\x08":
+        return "gzip"
+    if head[:3] == b"BZh" and head[4:10] in _BZ2_START:
+        return "bzip2"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if ZstdDecompressor is not None and head[:4] == _ZSTD_MAGIC:  # pragma: no cover
+        return "zstd"
+    return None
+
+
+def _is_lzma(head: bytes) -> bool:
+    """The predecessor of xz has no magic number, so all of its header has to make sense."""
+    if head[:1] != b"\x5d" or len(head) < 14:
+        return False
+    dictionary, size = struct.unpack_from("<LQ", head, 1)
+    if dictionary not in _DICTIONARIES or not (size == (1 << 64) - 1 or size < 1 << 38):
+        return False
+    try:
+        lzma.LZMADecompressor(lzma.FORMAT_ALONE).decompress(head, 1)
+    except lzma.LZMAError:
+        return False
+    return True
+
+
+#: Sizes that programs writing .lzma files choose from.
+_DICTIONARIES = {1 << n for n in range(12, 32)} | {3 << n for n in range(11, 31)}
+
+
+# --------------------------------------------------------------------------
+# Compressed data
+# --------------------------------------------------------------------------
+class _Inflate:
+    """``zlib`` with the manners of the decompressors in ``bz2`` and ``lzma``."""
+
+    def __init__(self) -> None:
+        self._zlib = zlib.decompressobj(-zlib.MAX_WBITS)
+
+    @property
+    def eof(self) -> bool:
+        return self._zlib.eof
+
+    @property
+    def unused_data(self) -> bytes:
+        return self._zlib.unused_data
+
+    @property
+    def needs_input(self) -> bool:
+        return not self._zlib.unconsumed_tail
+
+    def decompress(self, data: bytes, max_length: int) -> bytes:
+        return self._zlib.decompress(self._zlib.unconsumed_tail + data, max_length)
+
+
+_UNPACKERS: dict[str, Callable[[], Any]] = {
+    "gzip": _Inflate,
+    "bzip2": bz2.BZ2Decompressor,
+    "xz": partial(lzma.LZMADecompressor, lzma.FORMAT_XZ),
+    "lzma": partial(lzma.LZMADecompressor, lzma.FORMAT_ALONE),
+}
+if ZstdDecompressor is not None:  # pragma: no cover
+    _UNPACKERS["zstd"] = ZstdDecompressor
+
+
+def _unpack(fh: BinaryIO, unpacker: Any) -> Iterator[bytes]:
+    """One compressed stream from where *fh* stands.  Leaves it right behind the end."""
+    while not unpacker.eof:
+        yield from _some(fh, unpacker, _PIECE)
+    fh.seek(-len(unpacker.unused_data), io.SEEK_CUR)
+
+
+def _some(fh: BinaryIO, unpacker: Any, most: int) -> Iterator[bytes]:
+    hungry = unpacker.needs_input
+    feed = fh.read(_FEED) if hungry else b""
+    piece = unpacker.decompress(feed, most)
+    if piece:
+        yield piece
+    elif hungry and not feed and not unpacker.eof:
+        raise EOFError("cut off")
+
+
+def _streams(fh: BinaryIO, kind: str) -> Iterator[bytes]:
+    """What a compressed file contains.  Leaves *fh* right behind it.
+
+    There may be several streams, one after another, with zeros in between: tools that
+    keep all cores busy write such files, and everybody unpacks all of them.
+    """
+    while True:
+        checksum = length = 0
+        if kind == "gzip":
+            _skip_gzip_header(fh)
+        for piece in _unpack(fh, _UNPACKERS[kind]()):
+            if kind == "gzip":
+                checksum = zlib.crc32(piece, checksum)
+                length = (length + len(piece)) & 0xFFFFFFFF
+            yield piece
+        if kind == "gzip" and struct.unpack("<LL", fh.read(8)) != (checksum, length):
+            raise zlib.error("wrong checksum")
+        end = fh.tell()
+        while (block := fh.read(_READ_CHUNK)) and not block.strip(b"\0"):
+            pass
+        following = fh.tell() - len(block.lstrip(b"\0"))
+        fh.seek(following)
+        another = _compressed_kind(fh.read(16)) == kind
+        fh.seek(following if another else end)
+        if not another:
+            return
+
+
+def _skip_gzip_header(fh: BinaryIO) -> None:
+    flags = fh.read(10)[3]
+    if flags & 4:                                            # extra field
+        fh.seek(struct.unpack("<H", fh.read(2))[0], io.SEEK_CUR)
+    for flag in (8, 16):                                     # name, comment
+        while flags & flag:
+            text = fh.read(_FEED)
+            if not text:
+                raise EOFError("cut off")
+            _, ends, rest = text.partition(b"\0")
+            if ends:
+                fh.seek(-len(rest), io.SEEK_CUR)
+                break
+    if flags & 2:                                            # checksum of the header
+        fh.seek(2, io.SEEK_CUR)
+
+
+class _Tape:
+    """Data read front to back, every byte of it paid for from a budget.
+
+    Trouble is only raised once everything before it has been handed out: extractors that
+    ignore errors still put the readable part on the user's disk.
+    """
+
+    def __init__(self, pieces: Iterator[bytes], budget: ArchiveBudget) -> None:
+        self._pieces = pieces
+        self._budget = budget
+        self._ready = bytearray()
+        self._at = 0
+        self.trouble: Exception | None = None
+        self.last = b""                                      # what was read last
+        self.fence: float = math.inf                         # for readers, the tape ends here
+
+    def _load(self, size: int) -> None:
+        while len(self._ready) < size and self.trouble is None:
+            try:
+                piece = next(self._pieces, b"")
+            except Exception as exc:  # noqa: BLE001 - for whoever reads on
+                self.trouble = exc
+                return
+            if not piece:
+                return
+            if len(piece) > self._budget.bytes_left:
+                self.trouble = _BudgetExceeded()
+                piece = piece[: max(0, self._budget.bytes_left)]
+            self._budget.bytes_left -= len(piece)
+            self._ready += piece
+
+    def peek(self, size: int) -> bytes:
+        self._load(size)
+        if size and not self._ready and self.trouble is not None:
+            raise self.trouble
+        return bytes(self._ready[:size])
+
+    def read(self, size: int) -> bytes:
+        self.last = self.peek(int(min(size, max(0, self.fence - self._at))))
+        del self._ready[: len(self.last)]
+        self._at += len(self.last)
+        return self.last
+
+    def tell(self) -> int:
+        return self._at
+
+    def seek(self, position: int, _whence: int = 0) -> int:
+        """Forward only, which is all ``tarfile`` needs if the archive is honest."""
+        if position < self._at:
+            raise tarfile.StreamError("seeking backwards is not allowed")
+        while self._at < position and self.read(min(position - self._at, _READ_CHUNK)):
+            pass
+        return self._at
+
+
+def _collect(
+    read: Callable[[int], bytes], budget: ArchiveBudget, cap: int
+) -> tuple[bytes, bool]:
+    """Up to *cap* bytes of one member, and whether that was all of it."""
+    parts: list[bytes] = []
+    left, whole = cap + 1, False
+    with _noting(budget):
+        while left and (block := read(min(_READ_CHUNK, left))):
+            parts.append(block)
+            left -= len(block)
+        whole = left > 0
+        if not whole:
+            raise _BudgetExceeded
+    return b"".join(parts)[:cap], whole
+
+
+# --------------------------------------------------------------------------
+# Zip
+# --------------------------------------------------------------------------
+@dataclass(slots=True)
+class ZipEntry:
+    """What the directory of a zip says about one member."""
+
+    filename: str
+    file_size: int
+    compress_size: int
+    compress_type: int
+    flag_bits: int
+    header_offsets: tuple[int, ...]           # where its own header may be
+
+
+def _find_directory(fh: BinaryIO) -> tuple[int, int, int] | None:
+    """``(position, length, shift)`` of the central directory, if there is one.
+
+    Offsets in it are wrong by *shift* if something was glued in front of the zip.
+    Finding the end record is not enough: every program that can read zips contains
+    those four bytes as a constant.
+    """
     fh.seek(0, io.SEEK_END)
     start = max(0, fh.tell() - (1 << 16) - 100)
     fh.seek(start)
@@ -149,49 +425,276 @@ def _zip_directory(fh: BinaryIO) -> tuple[int, int] | None:
     end = tail.rfind(b"PK\x05\x06")
     if end < 0 or len(tail) - end < 22:
         return None
-    (size,) = struct.unpack_from("<I", tail, end + 12)
-    if size == 0xFFFFFFFF:
-        # "See the zip64 record", which sits right before its 20-byte locator.
-        record = end - 20 - 56
-        if record >= 0 and tail[record : record + 4] == b"PK\x06\x06":
-            (size,) = struct.unpack_from("<Q", tail, record + 40)
+    size, offset = struct.unpack_from("<LL", tail, end + 12)
+    if end >= 20 and tail[end - 20 : end - 16] == b"PK\x06\x07":
+        # "See the zip64 record", which has room for bigger numbers.
+        record = tail.rfind(b"PK\x06\x06", 0, end)
+        if record >= 0 and end - record >= 56:
+            size, offset = struct.unpack_from("<QQ", tail, record + 40)
             end = record
-    return start + end - size, size
+    end += start
+    # Either of the two may be a lie, and programs that notice go by the other.
+    for position in (end - size, offset):
+        if 0 <= position < end:
+            fh.seek(position)
+            if fh.read(4) == b"PK\x01\x02":
+                return position, end - position, position - offset
+    return None
 
 
-def _ends_with_zip(fh: BinaryIO) -> bool:
-    """Is a complete zip glued to the end of this file?
-
-    Finding the end record is not enough: every program that can read zips
-    contains those four bytes as a constant.
-    """
-    found = _zip_directory(fh)
-    if found is None or found[0] < 0:
-        return False
-    fh.seek(found[0])
-    return fh.read(4) == b"PK\x01\x02"
-
-
-def open_zip(fh: BinaryIO) -> zipfile.ZipFile:
-    """Open a zip, refusing one whose directory would exhaust memory.
-
-    Raises :class:`zipfile.BadZipFile` for a damaged file and
-    :class:`_BudgetExceeded` for an oversized directory.
-    """
-    found = _zip_directory(fh)
-    if found is not None and found[1] > MAX_ZIP_DIRECTORY:
+def _read_directory(fh: BinaryIO, notes: set[str]) -> list[ZipEntry]:
+    """Raises :class:`_BudgetExceeded` for a directory that would exhaust memory."""
+    found = _find_directory(fh)
+    if found is None:
+        fh.seek(0)
+        if fh.read(4) != b"PK\x05\x06":           # an empty zip is nothing but an end record
+            notes.add(NOTE_BROKEN)
+        return []
+    position, length, shift = found
+    if length > MAX_ZIP_DIRECTORY:
         raise _BudgetExceeded
-    fh.seek(0)
-    return zipfile.ZipFile(fh)
+    fh.seek(position)
+    data = fh.read(length)
+    entries: list[ZipEntry] = []
+    at = 0
+    while data[at : at + 4] == b"PK\x01\x02" and len(data) - at >= 46:
+        flags, method = struct.unpack_from("<HH", data, at + 8)
+        packed, size, name_len, extra_len, comment_len = struct.unpack_from("<LLHHH", data, at + 20)
+        (offset,) = struct.unpack_from("<L", data, at + 42)
+        name = data[at + 46 : at + 46 + name_len]
+        extra = data[at + 46 + name_len : at + 46 + name_len + extra_len]
+        size, packed, offset = _zip64(extra, size, packed, offset)
+        entries.append(
+            ZipEntry(
+                filename=name.decode("utf-8" if flags & 0x800 else "cp437", "surrogateescape"),
+                file_size=size, compress_size=packed, compress_type=method, flag_bits=flags,
+                header_offsets=(offset + shift, offset) if shift else (offset,),
+            )
+        )
+        at += 46 + name_len + extra_len + comment_len
+    if at < len(data) and data[at : at + 4] != b"PK\x05\x05":              # a digital signature
+        notes.add(NOTE_BROKEN)
+    return entries
 
 
-def zip_directory(source: bytes | Path) -> list[zipfile.ZipInfo]:
+def _zip64(extra: bytes, *values: int) -> tuple[int, ...]:
+    """Numbers that did not fit into their field are in an extra one, in the same order."""
+    missing = [value == 0xFFFFFFFF for value in values]
+    at = 0
+    while any(missing) and at + 4 <= len(extra):
+        tag, length = struct.unpack_from("<HH", extra, at)
+        if tag == 1 and length >= 8 * sum(missing):
+            real = iter(struct.unpack_from(f"<{sum(missing)}Q", extra, at + 4))
+            return tuple(next(real) if value == 0xFFFFFFFF else value for value in values)
+        at += 4 + length
+    return values
+
+
+def zip_directory(source: bytes | Path) -> list[ZipEntry]:
     """The member list of a zip; empty when it cannot or should not be read."""
     try:
-        with _open(source) as fh, open_zip(fh) as archive:
-            return archive.infolist()
+        with _open(source) as fh:
+            return _read_directory(fh, set())
     except (*_BROKEN, _BudgetExceeded):
         return []
+
+
+def _zip_versions(fh: BinaryIO, entry: ZipEntry) -> list[tuple[int, int, int]]:
+    """``(start, method, stored size)`` of a member: first as the directory has it, then
+    as the header in front of the data does, should that be something else.
+
+    ``unzip`` goes by the header, others by the directory.
+    """
+    for offset in entry.header_offsets:
+        fh.seek(max(0, offset))
+        head = fh.read(30)
+        if head[:4] == b"PK\x03\x04":
+            break
+    else:
+        raise zipfile.BadZipFile("nothing there")
+    flags, method = struct.unpack_from("<HH", head, 6)
+    packed, size, name_len, extra_len = struct.unpack_from("<LLHH", head, 18)
+    _, packed = _zip64(fh.read(name_len + extra_len)[name_len:], size, packed)
+    start = fh.tell()
+    if flags & 0x8:                                  # not known when this was written
+        packed = entry.compress_size
+    versions = [(start, entry.compress_type, entry.compress_size)]
+    # Everything but stored data shows where it ends.
+    if method != entry.compress_type or (
+        method == zipfile.ZIP_STORED and packed != entry.compress_size
+    ):
+        versions.append((start, method, packed))
+    return versions
+
+
+def _zip_data(
+    fh: BinaryIO, entry: ZipEntry, start: int, method: int, size: int
+) -> Iterator[bytes]:
+    fh.seek(start)
+    if method == zipfile.ZIP_STORED:
+        while size > 0:
+            piece = fh.read(min(size, _READ_CHUNK))
+            if not piece:
+                raise EOFError("cut off")
+            size -= len(piece)
+            yield piece
+    elif method == zipfile.ZIP_DEFLATED:
+        yield from _unpack(fh, _Inflate())
+    elif method == zipfile.ZIP_BZIP2:
+        yield from _unpack(fh, bz2.BZ2Decompressor())
+    elif method == zipfile.ZIP_LZMA:
+        _version, length = struct.unpack("<HH", fh.read(4))
+        packed, dictionary = struct.unpack_from("<BL", fh.read(length))
+        rest, lc = divmod(packed, 9)
+        pb, lp = divmod(rest, 5)
+        lzma1 = {
+            "id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb,
+            "dict_size": max(4096, min(dictionary, _MAX_DICTIONARY)),
+        }
+        unpacker = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma1])
+        if entry.flag_bits & 0x2:
+            yield from _unpack(fh, unpacker)
+            return
+        # The one method whose data need not say where it ends.  Then everybody has to
+        # believe the directory, for behind the end there is only nonsense.
+        left = entry.file_size
+        while left > 0 and not unpacker.eof:
+            for piece in _some(fh, unpacker, min(left, _PIECE)):
+                left -= len(piece)
+                yield piece
+    elif method == 93 and ZstdDecompressor is not None:  # pragma: no cover
+        yield from _unpack(fh, ZstdDecompressor())
+    else:
+        raise NotImplementedError(method)
+
+
+def _zip_members(
+    fh: BinaryIO, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool]
+) -> Iterator[tuple[str, bytes]]:
+    for entry in _read_directory(fh, budget.notes):
+        if _stopped(budget, cancelled):
+            return
+        if entry.filename.endswith("/"):
+            continue
+        if not budget.take_member():
+            return
+        if entry.flag_bits & 0x1:
+            budget.notes.add(NOTE_ENCRYPTED)
+            continue
+        versions: list[tuple[int, int, int]] = []
+        with _noting(budget):
+            versions = _zip_versions(fh, entry)
+        if len(versions) > 1:
+            budget.notes.add(NOTE_LIES)
+        for version in versions:
+            tape = _Tape(_zip_data(fh, entry, *version), budget)
+            payload, whole = _collect(tape.read, budget, cap)
+            if whole and len(payload) != entry.file_size:
+                budget.notes.add(NOTE_LIES)
+            yield entry.filename, payload
+
+
+# --------------------------------------------------------------------------
+# Tar
+# --------------------------------------------------------------------------
+class _Unshared(dict[str, str]):
+    """Where ``tarfile`` keeps what a tar says about all of its members at once.
+
+    It is not kept.  Some programs go by it and others do not, and a size given that way
+    would make the next member look shorter than it is.
+    """
+
+    def __setitem__(self, key: str, value: str) -> None:
+        pass
+
+
+def _tar_members(
+    tape: _Tape, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool]
+) -> Generator[tuple[str, bytes], None, int | None]:
+    """Returns where the last member ends, unless there was no getting that far.
+
+    ``tarfile`` stops at the first header that is damaged, exactly as it does at the end.
+    Other programs go on with the next good one, so its place is taken by a new reader.
+    """
+    ends_at, over = 0, False                    # over: past the empty blocks at the end
+    while block := tape.peek(_BLOCK):
+        if _stopped(budget, cancelled):
+            return None
+        if not block.strip(b"\0") or not _is_tar_header(block):
+            tape.read(_BLOCK)
+        else:
+            over = False
+            tape.fence = tape.tell() + _MAX_HEADERS
+            try:
+                with tarfile.open(  # type: ignore[call-overload]
+                    fileobj=tape, mode="r:", pax_headers=_Unshared()
+                ) as archive:
+                    while (info := archive.next()) is not None:
+                        # tarfile remembers every header it has seen; a stream of
+                        # millions of empty entries would otherwise only grow.
+                        archive.members = []
+                        # Links, devices and directories cost a header each, so they count.
+                        if _stopped(budget, cancelled) or not budget.take_member():
+                            return None
+                        # All the rest, known or not, is unpacked as an ordinary file.
+                        if not (info.isdir() or info.issym() or info.islnk() or info.isdev()):
+                            tape.fence = archive.offset        # what follows is not its own
+                            yield info.name, _tar_content(tape, archive, info, budget, cap)
+                        tape.fence = archive.offset + _MAX_HEADERS
+                block = tape.last                       # where the reader has given up
+                ends_at = tape.tell() - len(block)
+            except _BROKEN:
+                budget.notes.add(NOTE_BROKEN)
+                ends_at = tape.tell()
+                if not budget.take_member():
+                    return None
+                continue
+            finally:
+                tape.fence = math.inf
+        if not block.strip(b"\0"):
+            over = True
+        elif not over:
+            budget.notes.add(NOTE_BROKEN)
+    return ends_at
+
+
+def _tar_content(
+    tape: _Tape, archive: tarfile.TarFile, info: tarfile.TarInfo, budget: ArchiveBudget, cap: int
+) -> bytes:
+    handle = archive.extractfile(info)
+    if handle is None:
+        return b""
+    read = handle.read1  # type: ignore[attr-defined]
+    if info.issparse():
+        # Holes take up no room in the archive, but whoever looks at them has to pay.
+        read = _Tape(iter(partial(read, _READ_CHUNK), b""), budget).read
+    content, whole = _collect(read, budget, cap)
+    if whole and tape.tell() <= archive.offset - _BLOCK:
+        budget.notes.add(NOTE_LIES)                         # there is more than it admits to
+    return content
+
+
+# --------------------------------------------------------------------------
+# All of them
+# --------------------------------------------------------------------------
+#: What is left of a name once the file has been unpacked, as gunzip does it.
+_SUFFIXES = {
+    ".gz": "", ".bz2": "", ".xz": "", ".lzma": "", ".zst": "", ".tgz": ".tar", ".tbz": ".tar",
+    ".tbz2": ".tar", ".txz": ".tar", ".tlz": ".tar", ".tzst": ".tar",
+}
+
+
+def _compressed_members(
+    tape: _Tape, budget: ArchiveBudget, cap: int, name: str, cancelled: Callable[[], bool]
+) -> Iterator[tuple[str, bytes]]:
+    if _is_tar(tape.peek(_BLOCK)):
+        yield from _tar_members(tape, budget, cap, cancelled)
+        return
+    if _stopped(budget, cancelled) or not budget.take_member():
+        return
+    base, suffix = os.path.splitext(name.rsplit("/", 1)[-1])
+    base += _SUFFIXES.get(suffix.lower(), suffix)
+    yield base or "zawartość", _collect(tape.read, budget, cap)[0]
 
 
 def iter_members(
@@ -208,21 +711,35 @@ def iter_members(
     *name* is the container's own name, used to label the single file inside a
     bare ``.gz``.  Never raises on hostile input.
     """
-    kind = archive_kind(source)
+    kind = archive_kind(source, name)
     if kind is None:
         return
-    try:
-        with _open(source) as fh:
-            if kind == "zip":
-                yield from _zip_members(fh, budget, member_cap, cancelled)
-            elif kind == "tar":
-                yield from _tar_members(fh, "r:", budget, member_cap, cancelled, charge=True)
-            else:
-                yield from _compressed_members(fh, kind, budget, member_cap, name, cancelled)
-    except _BudgetExceeded:
-        budget.notes.add(NOTE_SIZE)
-    except _BROKEN:
-        budget.notes.add(NOTE_BROKEN)
+    with _noting(budget), _open(source) as fh:
+        zipped = kind == "zip"
+        directory = _find_directory(fh)
+        fh.seek(0)
+        if kind == "tar":
+            tape = _Tape(iter(partial(fh.read, _READ_CHUNK), b""), budget)
+            ends_at = None
+            with _noting(budget):
+                ends_at = yield from _tar_members(tape, budget, member_cap, cancelled)
+            zipped = directory is not None and ends_at is not None and directory[0] >= ends_at
+        elif kind in _UNPACKERS:
+            tape = _Tape(_streams(fh, kind), budget)
+            with _noting(budget):
+                yield from _compressed_members(tape, budget, member_cap, name, cancelled)
+            if directory is not None:
+                # Data that does not compress is stored as it is.  So this may be a zip
+                # that was packed, and has been looked at, rather than one glued on.
+                with _noting(budget):
+                    while tape.read(_READ_CHUNK):
+                        pass
+                zipped = tape.trouble is not None or directory[0] >= fh.tell()
+        elif not zipped:
+            budget.notes.add(note_foreign(kind))
+            zipped = directory is not None
+        if zipped:
+            yield from _zip_members(fh, budget, member_cap, cancelled)
 
 
 def _stopped(budget: ArchiveBudget, cancelled: Callable[[], bool]) -> bool:
@@ -230,124 +747,3 @@ def _stopped(budget: ArchiveBudget, cancelled: Callable[[], bool]) -> bool:
         budget.notes.add(NOTE_INTERRUPTED)
         return True
     return False
-
-
-def _read_member(handle: IO[bytes], budget: ArchiveBudget, cap: int, charge: bool) -> bytes:
-    """Up to *cap* bytes, keeping what was readable when the rest is damaged.
-
-    A corrupted tail must not hide the head: extractors that ignore errors
-    would still put the readable part on the user's disk.
-    """
-    limit = min(cap, budget.bytes_left) if charge else cap
-    parts: list[bytes] = []
-    total = 0
-    try:
-        while total <= limit:
-            block = handle.read(min(_READ_CHUNK, limit + 1 - total))
-            if not block:
-                break
-            parts.append(block)
-            total += len(block)
-    except _BudgetExceeded:
-        budget.notes.add(NOTE_SIZE)
-    except _BROKEN:
-        budget.notes.add(NOTE_BROKEN)
-    payload = b"".join(parts)
-    if len(payload) > limit:
-        budget.notes.add(NOTE_SIZE)
-        payload = payload[:limit]
-    if charge:
-        budget.bytes_left -= len(payload)
-    return payload
-
-
-def _zip_members(
-    fh: BinaryIO, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool]
-) -> Iterator[tuple[str, bytes]]:
-    with open_zip(fh) as archive:
-        for info in archive.infolist():
-            if _stopped(budget, cancelled):
-                return
-            if info.is_dir():
-                continue
-            if not budget.take_member():
-                return
-            if info.flag_bits & 0x1:
-                budget.notes.add(NOTE_ENCRYPTED)
-                continue
-            try:
-                member = archive.open(info)
-            except NotImplementedError:
-                budget.notes.add(NOTE_UNSUPPORTED)
-                continue
-            except (*_BROKEN, RuntimeError):
-                budget.notes.add(NOTE_BROKEN)
-                continue
-            with member:
-                # Python drops a member's last block when the checksum is
-                # wrong, while common extractors only warn and write the file.
-                # Trusting the checksum would let one flipped byte hide a threat.
-                if hasattr(member, "_expected_crc"):
-                    member._expected_crc = None
-                yield info.filename, _read_member(member, budget, cap, charge=True)
-
-
-def _tar_members(
-    fh: IO[bytes],
-    mode: str,
-    budget: ArchiveBudget,
-    cap: int,
-    cancelled: Callable[[], bool],
-    *,
-    charge: bool,
-) -> Iterator[tuple[str, bytes]]:
-    with tarfile.open(fileobj=fh, mode=mode) as archive:  # type: ignore[call-overload]
-        while not _stopped(budget, cancelled):
-            info = archive.next()
-            # tarfile remembers every header it has seen; a stream of millions
-            # of empty entries would otherwise only grow.
-            archive.members = []
-            if info is None:
-                return
-            # Links, devices and directories cost a header each, so they count.
-            if not budget.take_member():
-                return
-            if not info.isreg():
-                continue
-            handle = archive.extractfile(info)
-            if handle is not None:
-                yield info.name, _read_member(handle, budget, cap, charge)
-
-
-_SUFFIXES = {"gzip": (".gz", ".tgz"), "bzip2": (".bz2", ".tbz2"), "xz": (".xz", ".txz")}
-
-
-def _compressed_members(
-    fh: BinaryIO,
-    kind: str,
-    budget: ArchiveBudget,
-    cap: int,
-    name: str,
-    cancelled: Callable[[], bool],
-) -> Iterator[tuple[str, bytes]]:
-    if kind == "gzip":
-        raw: IO[bytes] = gzip.GzipFile(fileobj=fh)
-    elif kind == "bzip2":
-        raw = bz2.BZ2File(fh)
-    else:
-        raw = lzma.LZMAFile(fh)
-    with raw:
-        stream = io.BufferedReader(_CappedReader(raw, budget), buffer_size=1 << 16)
-        if stream.peek(512)[257:262] == b"ustar":
-            # The reader above already charges every decompressed byte, headers
-            # and skipped members included.
-            yield from _tar_members(stream, "r|", budget, cap, cancelled, charge=False)
-            return
-        if _stopped(budget, cancelled) or not budget.take_member():
-            return
-        base = name.rsplit("/", 1)[-1]
-        for suffix in _SUFFIXES[kind]:
-            if base.lower().endswith(suffix):
-                base = base[: -len(suffix)]
-                break
-        yield base or "zawartość", _read_member(stream, budget, cap, charge=False)
