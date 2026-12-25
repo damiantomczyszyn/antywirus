@@ -587,6 +587,7 @@ def test_a_helper_and_what_he_started_stand_for_themselves(court, programs):
     court.trial.accuse_next(now)
     assert court.waiting() == {album.pid: True}
     court.documents_lost(4, now + 0.05, by=culprit)
+    court.tracker.written[culprit.pid] = 60_000
     helped(court, album, helper, culprit)
     assert court.waiting() == {who.pid: True for who in programs}
 
@@ -602,6 +603,29 @@ def test_a_helper_and_what_he_started_stand_for_themselves(court, programs):
     assert any("szum" in reason for reason in waiting[0].reasons), "wiadomo, co zrobił"
     assert any("wznawiał" in reason for reason in waiting[0].reasons), "i kto mu pomagał"
     assert court.stopped() == [False, True, True]
+
+
+def test_whoever_has_written_nothing_need_not_wait(court, programs, bus):
+    """A terminal is suspected, and all the jobs in it are stopped along with it.  Those that
+    have not written anything cannot have destroyed anything either."""
+    terminal, idle, busy = programs
+    responder = court.responder
+    now = court.attack()
+    court.trial.accuse_next(now)
+    with responder._lock:                                            # noqa: SLF001
+        [suspect] = responder.suspended()
+        responder._try_as_well(                                      # noqa: SLF001
+            [responder._freeze(who.pid) for who in (idle, busy)], suspect, "test"        # noqa: SLF001
+        )
+    court.tracker.written = {terminal.pid: 50_000, busy.pid: 50_000}
+    now = time.time()
+    assert court.trial.review(now + 0.1) == [], "wieści mogą być jeszcze w drodze"
+    results = court.trial.review(now + 0.35)
+    assert [r.target for r in results] == [f"pid:{idle.pid}"]
+    assert "niczego nie zapisał" in results[0].detail
+    # That says nothing about the others, and does not start their waiting anew.
+    quiet = court.trial._quiet_for(now + 0.4)                        # noqa: SLF001
+    assert quiet > 0.2 and court.waiting() == {terminal.pid: True, busy.pid: True}
 
 
 @pytest.mark.parametrize("guilty", ["podejrzany", "pomocnik"])

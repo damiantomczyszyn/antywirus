@@ -427,6 +427,9 @@ class Trial:
             if self._came_back_with_it():     # one document or two, and then the next pause
                 return self._caught(who, now)
             self._harmless.add(who)
+        results = self._excuse_the_idle(held, now)
+        if results:
+            return results
         suspect = min(held, key=self._suspicion())
         helpers = self._helpers(suspect, held)
         others = len(held) - 1 - len(helpers)
@@ -448,6 +451,21 @@ class Trial:
         return not self._harm_since(self._first_stop - QUIET_LONGEST, time.time()) and all(
             self._responder.is_examined_elsewhere(record) for record in held
         )
+
+    def _excuse_the_idle(
+        self, held: Iterable[SuspendedProcess], now: float
+    ) -> list[ActionResult]:
+        """Of those who were only stopped along with somebody, most have not done anything:
+        the jobs in a terminal, say.  They need not wait for what comes of all this."""
+        if self._quiet_for(now) < HAS_STOPPED:
+            return []                         # what they have written may still be coming in
+        results = []
+        for record in held:
+            if record.companion and not record.wakes and not self._could_be_the_one(record):
+                self._behavior.disown(record.pid)
+                self._seen.pop(_who(record), None)
+                results.append(self._responder.release(record.pid, "sam niczego nie zapisał"))
+        return results
 
     def _it_goes_on(self, held: Sequence[SuspendedProcess], now: float) -> list[ActionResult]:
         """In spite of everybody who stands still: somebody else has to join them."""
