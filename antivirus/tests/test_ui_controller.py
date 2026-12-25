@@ -634,17 +634,59 @@ def test_apply_settings_rejects_bad_values_without_changing_config(ctrl):
     assert ok is False and "nieznana wartość" in errors[0]
 
 
-def test_save_and_reset_settings(ctrl, config):
+@pytest.mark.parametrize(
+    "key, typed",
+    [
+        ("behavior_entropy_threshold", "nan"), ("behavior_entropy_threshold", "inf"),
+        ("max_file_size", "1e999"), ("max_file_size", "nan"), ("max_file_size", "-inf"),
+        ("update_interval_hours", "1e999"),
+    ],
+)
+def test_what_only_looks_like_a_number_is_refused(ctrl, key, typed):
+    """With "nan" as the threshold nothing counts as noise any more, so encryption would
+    go unnoticed.  "1e999" raised an exception, and the button did nothing."""
+    before = getattr(ctrl.config, key)
+    ok, errors = ctrl.apply_settings({key: typed})
+    assert ok is False and len(errors) == 1
+    assert getattr(ctrl.config, key) == before
+
+
+def test_only_what_was_edited_in_the_form_is_applied(ctrl, config):
+    """The rest may have changed since the form was filled in: restoring a file adds to the
+    trusted ones, "Ignoruj" to the exclusions.  Saving a new colour undid both."""
+    config.max_file_size = 1_500_000                                 # "1" in the form
+    shown = ctrl.form_values()
+    config.trusted_files.append("a" * 64)
+    config.excluded_paths.append("/x/projekt")
+    ok, errors = ctrl.apply_settings({**shown, "theme": "light"}, shown=shown)
+    assert (ok, errors, config.theme) == (True, [], "light")
+    assert config.trusted_files == ["a" * 64] and config.excluded_paths == ["/x/projekt"]
+    assert config.max_file_size == 1_500_000, "zaokrąglenie w formularzu to nie zmiana"
+
+
+def test_editing_a_list_keeps_what_has_been_added_meanwhile(ctrl, config):
+    config.excluded_paths = ["/stare", "/zostaje", "/ze spacja ", "/z\nwierszem"]
+    shown = ctrl.form_values()
+    config.excluded_paths.append("/dodane-przez-ignoruj")
+    typed = "/zostaje\n/nowe\n\n/nowe\n"
+    ctrl.apply_settings({**shown, "excluded_paths": typed}, shown=shown)
+    assert config.excluded_paths == ["/zostaje", "/dodane-przez-ignoruj", "/nowe"]
+
+
+def test_saved_settings_are_there_the_next_time(ctrl, config):
     ctrl.apply_settings({"scan_threads": "11"})
     assert ctrl.save_config() is True
-    assert config.config_path.is_file()
-    saved = json.loads(config.config_path.read_text(encoding="utf-8"))
-    assert saved["scan_threads"] == 11
+    assert Config.load(config.config_path).scan_threads == 11
 
-    values = ctrl.reset_settings()
-    assert ctrl.config.scan_threads == Config().scan_threads
-    assert values["scan_threads"] == str(Config().scan_threads)
-    assert ctrl.config.data_dir == config.data_dir  # the data dir must survive
+
+def test_defaults_are_only_a_proposal(ctrl, config):
+    """Nothing applies before it is saved - and what the user vouches for, or has got from
+    abuse.ch, is no mere preference."""
+    ctrl.apply_settings({"scan_threads": "11", "trusted_files": "b" * 64, "abuse_ch_key": "k"})
+    proposed = ctrl.default_form_values()
+    assert proposed["scan_threads"] == str(Config().scan_threads)
+    assert (proposed["trusted_files"], proposed["abuse_ch_key"]) == ("b" * 64, "k")
+    assert config.scan_threads == 11
 
 
 # --------------------------------------------------------------------------

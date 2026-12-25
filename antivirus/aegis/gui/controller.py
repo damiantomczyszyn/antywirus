@@ -253,6 +253,19 @@ def one_line(text: Any) -> str:
     return str(text).translate(_COMMANDS)
 
 
+def _lines(raw: Any) -> list[str]:
+    """The entries of a list field, which is edited as text with one on each line."""
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).splitlines()
+    return [item for item in (str(item).strip() for item in items) if item]
+
+
+def _with_edits(current: Iterable[str], shown: list[str], edited: list[str]) -> list[str]:
+    """*current* after the edits that lead from *shown* to *edited*."""
+    removed = set(shown) - set(edited)
+    kept = [item for item in current if removed.isdisjoint(_lines(item))]
+    return list(dict.fromkeys([*kept, *(item for item in edited if item not in shown)]))
+
+
 def _safe_bool(value: Any) -> bool:
     """Read a possibly-property-backed flag without ever raising."""
     try:
@@ -2170,10 +2183,21 @@ class AegisController:
 
     def form_values(self) -> dict[str, Any]:
         """Current config rendered as form-ready values (strings / bools)."""
+        return self._form_values_of(self.config)
+
+    def default_form_values(self) -> dict[str, Any]:
+        """The form with everything back to normal.  Nothing applies before it is saved."""
+        values = self._form_values_of(Config(data_dir=self.config.data_dir))
+        now = self.form_values()
+        # Not mere preferences: files the user vouches for, and a key they applied for.
+        return {**values, **{key: now[key] for key in ("trusted_files", "abuse_ch_key")}}
+
+    @staticmethod
+    def _form_values_of(config: Config) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
             key = field["key"]
-            raw = getattr(self.config, key, None)
+            raw = getattr(config, key, None)
             kind = field["kind"]
             if kind == "bool":
                 values[key] = bool(raw)
@@ -2188,13 +2212,20 @@ class AegisController:
                 values[key] = str(getattr(raw, "value", raw) or "")
         return values
 
-    def apply_settings(self, values: dict[str, Any]) -> tuple[bool, list[str]]:
-        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``."""
+    def apply_settings(
+        self, values: dict[str, Any], *, shown: dict[str, Any] | None = None
+    ) -> tuple[bool, list[str]]:
+        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``.
+
+        *shown* is what the form said before anybody touched it.  Then only the edits
+        count: the rest may have changed meanwhile, for instance by restoring a file from
+        quarantine, and must not be undone by a form that does not know.
+        """
         errors: list[str] = []
         staged: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
             key = field["key"]
-            if key not in values:
+            if key not in values or (shown is not None and values[key] == shown.get(key)):
                 continue
             raw = values[key]
             label = field["label"]
@@ -2205,11 +2236,9 @@ class AegisController:
                 elif kind == "secret":
                     staged[key] = str(raw).strip()
                 elif kind == "list":
-                    if isinstance(raw, (list, tuple)):
-                        items = [str(item).strip() for item in raw]
-                    else:
-                        items = [line.strip() for line in str(raw).splitlines()]
-                    staged[key] = [item for item in items if item]
+                    staged[key] = _lines(raw) if shown is None else _with_edits(
+                        getattr(self.config, key), _lines(shown.get(key, "")), _lines(raw)
+                    )
                 elif kind == "int":
                     scale = int(field.get("scale", 1) or 1)
                     number = int(float(str(raw).strip().replace(",", ".")))
@@ -2222,7 +2251,8 @@ class AegisController:
                     staged[key] = number * scale
                 elif kind == "float":
                     number = float(str(raw).strip().replace(",", "."))
-                    if number < float(field.get("min", 0.0)) or number > float(field.get("max", 1e9)):
+                    # The other way round, "nan" would pass: it is not outside either.
+                    if not float(field.get("min", 0.0)) <= number <= float(field.get("max", 1e9)):
                         errors.append(
                             f"{label}: wartość musi być w zakresie "
                             f"{field.get('min', 0)}-{field.get('max', '?')}."
@@ -2239,7 +2269,7 @@ class AegisController:
                         staged[key] = ActionKind(text)
                     else:
                         staged[key] = text
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 errors.append(f"{label}: '{raw}' nie jest poprawną wartością.")
         if errors:
             self._warn("Nie zapisano ustawień: " + " ".join(errors))
@@ -2264,16 +2294,6 @@ class AegisController:
             return False
         self.bus.publish(EventType.LOG, "Ustawienia zapisane.", level="success")
         return True
-
-    def reset_settings(self) -> dict[str, Any]:
-        """Restore defaults (keeping the data directory) and return the form."""
-        defaults = Config(data_dir=self.config.data_dir)
-        for field in SETTINGS_FIELDS:
-            key = field["key"]
-            if key not in ("trusted_files", "abuse_ch_key"):   # not mere preferences
-                setattr(self.config, key, getattr(defaults, key))
-        self.bus.publish(EventType.LOG, "Przywrócono ustawienia domyślne.", level="info")
-        return self.form_values()
 
     # ------------------------------------------------------------------
     # Log helpers

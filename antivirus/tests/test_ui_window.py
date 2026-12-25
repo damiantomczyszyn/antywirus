@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from aegis.config import Config
 from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
@@ -110,6 +111,64 @@ def test_settings_can_be_saved_as_they_are(window):
     window.on_save_settings()
     assert window.answers == [], "formularz odrzucił własne wartości domyślne"
     assert window.controller.config.config_path.is_file()
+
+
+def field(window, key: str):
+    return window._setting_widgets[key][1]                           # noqa: SLF001
+
+
+def test_saving_the_settings_does_not_undo_what_was_done_meanwhile(window, tmp_path, eicar_bytes):
+    """Restore a file, ignore another, change the colours: the first two were forgotten,
+    and protection took the file away again."""
+    controller = window.controller
+    mine = tmp_path / "moje.com"
+    mine.write_bytes(eicar_bytes)
+    controller.quarantine_path(str(mine))
+    window._refresh_quarantine()                                     # noqa: SLF001
+    window.quarantine_tree.selection_set(window.quarantine_tree.get_children()[0])
+    window.on_quarantine_restore()
+    settle(window, lambda: controller.config.trusted_files and mine.exists())
+    controller.ignore_path("/x/projekt")
+    field(window, "theme").set("jasny")
+    window.on_save_settings()
+    saved = Config.load(controller.config.config_path)
+    assert (len(saved.trusted_files), saved.excluded_paths, saved.theme) == (1, ["/x/projekt"], "light")
+
+
+def test_the_form_follows_what_happens_elsewhere_unless_it_is_being_edited(window):
+    controller, trusted = window.controller, field(window, "trusted_files")
+    excluded = field(window, "excluded_paths")
+    excluded.insert("1.0", "/wpisane\n")
+    controller.config.trusted_files.append("a" * 64)
+    controller.ignore_path("/x/projekt")
+    settle(window, lambda: trusted.get("1.0", "end-1c") == "a" * 64)
+    assert excluded.get("1.0", "end-1c") == "/wpisane\n", "ktoś tu właśnie pisze"
+    window.on_save_settings()
+    assert controller.config.excluded_paths == ["/x/projekt", "/wpisane"]
+    assert excluded.get("1.0", "end-1c") == "/x/projekt\n/wpisane"
+
+
+def test_nothing_in_the_settings_applies_before_it_is_saved(window):
+    """The tab said it did, and "Przywróć domyślne" really did - until the next start."""
+    config = window.controller.config
+    config.scan_threads = 11
+    window._refresh_settings()                                       # noqa: SLF001
+    window.on_reset_settings()
+    settle(window)
+    assert (field(window, "scan_threads").get(), config.scan_threads) == ("4", 11)
+    window.on_save_settings()
+    assert config.scan_threads == 4
+    assert "od razu" not in texts(window.tab_settings)
+
+
+def test_a_damaged_setting_is_not_an_error_every_second(window):
+    """``config.json`` edited by hand: the form stays empty, but the log must not fill up."""
+    window.controller.config.max_file_size = "duzo"
+    window._refresh_all()                                            # noqa: SLF001
+    for _ in range(3):
+        window._tick_refresh()                                       # noqa: SLF001
+    errors, window.ui_errors = window.ui_errors, []
+    assert len(errors) == 1 and "refresh_settings" in errors[0]
 
 
 def test_what_needs_attention_is_on_top_of_the_results(window, tmp_path, eicar_bytes):

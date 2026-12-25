@@ -164,9 +164,8 @@ sprawdzony na żywo **2026-12-24**:
 
 **Warto zdobyć klucz.** Od kiedy abuse.ch zamknęło anonimowe pobieranie, bez
 klucza przybywają tylko adresy z Feodo. Darmowy klucz z
-[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Baza
-wirusów* albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech
-źródeł.
+[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Ustawienia*
+albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech źródeł.
 
 Czego nie udało się sprawdzić: źródeł z kluczem (nie mieliśmy go, adresy są
 z dokumentacji abuse.ch) oraz odczytu prawdziwego pliku ClamAV (tylko plik

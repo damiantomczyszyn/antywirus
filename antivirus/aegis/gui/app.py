@@ -171,6 +171,7 @@ class AegisApp:
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
+        self._settings_shown: dict[str, Any] = {}    # the form as it was filled in, unedited
         self._trees: list[Any] = []                  # repainted when the theme changes
         self._texts: list[Any] = []
         self._asked_about: set[tuple[int, float]] = set()
@@ -770,7 +771,7 @@ class AegisApp:
         parent = self.tab_settings
         ttk.Label(
             parent,
-            text="Zmiany obowiązują od razu; „Zapisz” utrwala je w pliku konfiguracyjnym.",
+            text="Zmiany zaczną obowiązywać po naciśnięciu „Zapisz”.",
             font=FONT_BODY,
             anchor="w",
         ).pack(fill="x", pady=(0, 10))
@@ -852,6 +853,7 @@ class AegisApp:
         self._guard("refresh_dashboard", self._refresh_dashboard)
         self._guard("refresh_progress", self._refresh_progress)
         self._guard("refresh_realtime_status", self._refresh_realtime_status)
+        self._guard("follow_settings", self._follow_settings)
         self._schedule(REFRESH_MS, self._tick_refresh)
 
     def _tick_update(self) -> None:
@@ -1134,9 +1136,28 @@ class AegisApp:
         )
 
     def _refresh_settings(self) -> None:
-        values = self.controller.form_values()
-        for key, (kind, widget) in self._setting_widgets.items():
-            value = values.get(key, "")
+        self._settings_shown = {}                    # in case the configuration is damaged
+        self._settings_shown = self.controller.form_values()
+        self._fill_settings(self._settings_shown)
+
+    def _follow_settings(self) -> None:
+        """Take over what has changed elsewhere, but not where the user is editing.
+
+        "Przywróć" adds to the trusted files, "Ignoruj" to the exclusions.
+        """
+        if not self._settings_shown:
+            return
+        typed, shown = self._collect_settings(), self._settings_shown
+        news = {
+            key: value for key, value in self.controller.form_values().items()
+            if value != shown[key] and typed[key] == shown[key]
+        }
+        shown.update(news)
+        self._fill_settings(news)
+
+    def _fill_settings(self, values: dict[str, Any]) -> None:
+        for key, value in values.items():
+            kind, widget = self._setting_widgets[key]
             if kind == "bool":
                 widget.set(bool(value))
             elif kind == "choice":
@@ -1156,7 +1177,7 @@ class AegisApp:
                 label = str(widget.get())
                 out[key] = self._choice_values.get(key, {}).get(label, label)
             elif kind == "list":
-                out[key] = str(widget.get("1.0", "end"))
+                out[key] = str(widget.get("1.0", "end-1c"))      # Tk adds a line break
             else:
                 out[key] = str(widget.get())
         return out
@@ -1605,7 +1626,9 @@ class AegisApp:
             messagebox.showerror("Dziennik", "Nie udało się zapisać dziennika.")
 
     def on_save_settings(self) -> None:
-        ok, errors = self.controller.apply_settings(self._collect_settings())
+        ok, errors = self.controller.apply_settings(
+            self._collect_settings(), shown=self._settings_shown
+        )
         if not ok:
             self.var_settings_hint.set("Popraw błędy i spróbuj ponownie.")
             messagebox.showerror("Ustawienia", "\n".join(errors))
@@ -1621,9 +1644,8 @@ class AegisApp:
     def on_reset_settings(self) -> None:
         if not messagebox.askyesno("Ustawienia", "Przywrócić ustawienia domyślne?"):
             return
-        self.controller.reset_settings()
-        self._refresh_settings()
-        self.var_settings_hint.set("Przywrócono domyślne (pamiętaj zapisać).")
+        self._fill_settings(self.controller.default_form_values())
+        self.var_settings_hint.set("Wpisano wartości domyślne. Naciśnij „Zapisz”, aby je zastosować.")
 
     # ==================================================================
     # Lifecycle
