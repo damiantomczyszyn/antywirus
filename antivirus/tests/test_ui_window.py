@@ -83,7 +83,57 @@ def buttons(widget) -> dict[str, object]:
     return out
 
 
+def everything_in(widget):
+    for child in widget.winfo_children():
+        if child.winfo_manager():            # else it is hidden on purpose
+            yield child
+            yield from everything_in(child)
+
+
+def out_of_sight(area) -> list[str]:
+    """What cannot be used in *area* because there is no room for it."""
+    right, bottom = area.winfo_rootx() + area.winfo_width(), area.winfo_rooty() + area.winfo_height()
+    missing = []
+    for widget in everything_in(area):
+        kind = widget.winfo_class()
+        if kind not in ("TButton", "Treeview", "TCheckbutton", "TLabel"):
+            continue
+        name = f"{kind} {widget.cget('text') if kind != 'Treeview' else widget.cget('columns')}"
+        if not widget.winfo_ismapped():
+            missing.append(f"nie widać: {name}")
+        elif (
+            widget.winfo_rootx() + widget.winfo_width() > right
+            or widget.winfo_rooty() + widget.winfo_height() > bottom
+            or widget.winfo_height() < min(widget.winfo_reqheight(), 27 + 2 * 24)     # two rows
+        ):
+            missing.append(f"nie mieści się: {name}")
+        elif kind == "TLabel" and widget.winfo_width() < widget.winfo_reqwidth():
+            missing.append(f"ucięty tekst: {name}")
+        elif kind == "Treeview":
+            columns = sum(int(widget.column(c, "width")) for c in widget.cget("columns"))
+            if columns > widget.winfo_width():
+                missing.append(f"kolumny poza oknem: {name}")
+    return missing
+
+
 # --------------------------------------------------------------------------
+def test_everything_can_be_reached_at_the_smallest_size(window):
+    """The buttons below the results had gone: the table took all the room there was."""
+    window.root.geometry("{}x{}".format(*window.root.minsize()))
+    notes = window._feed_notes                                       # noqa: SLF001
+    window.feeds_tree.selection_set(max(notes, key=lambda feed: len(notes[feed])))
+    for tab in window.notebook.tabs():
+        window.notebook.select(tab)
+        settle(window)
+        settle(window)                       # texts are broken once the width is known
+        assert out_of_sight(window.root.nametowidget(tab)) == [], window.notebook.tab(tab, "text")
+    details = window.show_details("Analiza", "/x", "wiersz\n" * 100)
+    details.geometry("500x300")
+    settle(window)
+    settle(window)
+    assert out_of_sight(details) == []
+
+
 def test_every_tab_opens(window):
     for tab in window.notebook.tabs():
         window.notebook.select(tab)
@@ -250,6 +300,14 @@ def test_the_user_is_asked_what_to_do(window, suspended):
     }
     assert window.banner.cget("text") == "ZAGROŻENIE"
     assert rows(window.suspended_tree)[0][0] == "sleep"
+
+
+def test_a_question_does_not_push_the_rest_out_of_the_window(window, suspended):
+    window.root.geometry("{}x{}".format(*window.root.minsize()))
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    settle(window)
+    assert out_of_sight(window.tab_dashboard) == []
 
 
 @pytest.mark.parametrize("decision", ["Zakończ program", "Wznów — znam ten program"])

@@ -363,6 +363,13 @@ class AegisApp:
         self._paint_text(widget)
         return widget
 
+    @staticmethod
+    def _wrapped(parent: Any, **options: Any) -> Any:
+        """A label that breaks its text to fit, however wide the window is."""
+        label = ttk.Label(parent, justify="left", anchor="w", font=FONT_BODY, **options)
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
+        return label
+
     def _make_tree(
         self,
         parent: Any,
@@ -372,7 +379,12 @@ class AegisApp:
         *,
         height: int = 12,
     ) -> Any:
-        """A Treeview plus its scrollbar, packed into its own frame."""
+        """A Treeview plus its scrollbar, packed into its own frame.
+
+        It takes all the room there is, so whatever is to stay visible below it has to be
+        packed first.  *widths* should add up to what fits into the smallest window; the
+        columns grow with it, but they never shrink.
+        """
         holder = ttk.Frame(parent)
         holder.pack(fill="both", expand=True)
         tree = ttk.Treeview(
@@ -420,10 +432,7 @@ class AegisApp:
         self.banner.pack(fill="x")
 
         self.var_banner_detail = tk.StringVar(value="")
-        self.banner_detail = ttk.Label(
-            parent, textvariable=self.var_banner_detail, font=FONT_BODY, wraplength=1040,
-            justify="left", anchor="w",
-        )
+        self.banner_detail = self._wrapped(parent, textvariable=self.var_banner_detail)
         self.banner_detail.pack(fill="x", pady=(8, 12))
 
         # Only there when there is something to decide.
@@ -434,7 +443,7 @@ class AegisApp:
             self.suspended_box,
             ("name", "threat", "since", "state", "path"),
             ("Program", "Rozpoznanie", "Od", "Stan", "Położenie"),
-            (170, 220, 150, 130, 330),
+            (140, 215, 165, 130, 230),
             height=3,
         )
         self.suspended_tree.bind("<Double-1>", self.on_suspended_details)
@@ -460,12 +469,12 @@ class AegisApp:
         )
         self.chk_realtime.pack(side="left")
         self.var_realtime_detail = tk.StringVar(value="")
-        ttk.Label(switch_box, textvariable=self.var_realtime_detail, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(switch_box, textvariable=self.var_realtime_detail).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
         db_box = ttk.LabelFrame(parent, text="Baza wirusów", padding=10)
-        db_box.pack(fill="x", pady=12)
+        self.db_box = db_box
         self.var_db_version = tk.StringVar(value="-")
         self.var_db_count = tk.StringVar(value="-")
         self.var_db_updated = tk.StringVar(value="-")
@@ -484,7 +493,7 @@ class AegisApp:
             )
 
         counters = ttk.LabelFrame(parent, text="Licznik tej sesji", padding=10)
-        counters.pack(fill="x")
+        self.counters_box = counters
         self.var_count_scanned = tk.StringVar(value="0")
         self.var_count_threats = tk.StringVar(value="0")
         self.var_count_quarantined = tk.StringVar(value="0")
@@ -504,6 +513,8 @@ class AegisApp:
 
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(16, 0))
+        self.scan_actions = actions
+        self._arrange_dashboard(deciding=False)
         self.btn_quick = ttk.Button(
             actions, text="Szybkie skanowanie", command=self.on_quick_scan, width=24
         )
@@ -516,6 +527,21 @@ class AegisApp:
             actions, text="Aktualizuj bazę", command=self.on_update_all, width=24
         )
         self.btn_update.pack(side="left")
+
+    def _arrange_dashboard(self, *, deciding: bool) -> None:
+        """Make room for the programs that wait for a decision.
+
+        The numbers give way: the status bar has the ones that matter, and there is no
+        room for everything at once.
+        """
+        if deciding:
+            self.db_box.pack_forget()
+            self.counters_box.pack_forget()
+            self.suspended_box.pack(fill="x", pady=(0, 12), before=self.switch_box)
+        else:
+            self.suspended_box.pack_forget()
+            self.db_box.pack(fill="x", pady=12, before=self.scan_actions)
+            self.counters_box.pack(fill="x", before=self.scan_actions)
 
     # ==================================================================
     # Tab 2 - Skanowanie
@@ -552,19 +578,26 @@ class AegisApp:
             progress_box, textvariable=self.var_scan_current, font=FONT_BODY, anchor="w"
         ).pack(fill="x", pady=(6, 0))
 
-        ttk.Label(parent, text="Wyniki", font=FONT_H2, anchor="w").pack(fill="x")
+        title = ttk.Frame(parent)
+        title.pack(fill="x", pady=(0, 4))
+        ttk.Label(title, text="Wyniki", font=FONT_H2).pack(side="left")
+        ttk.Label(
+            title,
+            text="Podwójne kliknięcie wiersza pokazuje, dlaczego plik został oznaczony.",
+            font=FONT_BODY,
+        ).pack(side="right")
+        row_actions = ttk.Frame(parent)
+        row_actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.scan_tree = self._make_tree(
             parent,
             ("name", "result", "threat", "layers", "severity", "folder"),
             ("Plik", "Wynik", "Zagrożenie", "Warstwa", "Poziom", "Folder"),
-            (230, 160, 230, 170, 80, 280),
+            (175, 145, 175, 175, 80, 170),
             height=14,
         )
         self.scan_tree.bind("<Double-1>", self.on_scan_details)
         self.scan_tree.bind("<Return>", self.on_scan_details)
 
-        row_actions = ttk.Frame(parent)
-        row_actions.pack(fill="x", pady=(10, 0))
         ttk.Button(row_actions, text="Szczegóły", command=self.on_scan_details).pack(
             side="left", padx=(0, 8)
         )
@@ -575,11 +608,6 @@ class AegisApp:
             side="left", padx=(0, 8)
         )
         ttk.Button(row_actions, text="Ignoruj", command=self.on_row_ignore).pack(side="left")
-        ttk.Label(
-            row_actions,
-            text="Podwójne kliknięcie wiersza pokazuje, dlaczego plik został oznaczony.",
-            font=FONT_BODY,
-        ).pack(side="right")
 
     # ==================================================================
     # Tab 3 - Kwarantanna
@@ -593,17 +621,17 @@ class AegisApp:
             anchor="w",
         ).pack(fill="x", pady=(0, 10))
 
+        actions = ttk.Frame(parent)
+        actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.quarantine_tree = self._make_tree(
             parent,
             ("path", "threat", "severity", "date", "size"),
             ("Plik", "Zagrożenie", "Poziom", "Data", "Rozmiar"),
-            (430, 230, 100, 170, 100),
+            (385, 190, 90, 165, 90),
             height=16,
         )
         self.quarantine_tree.bind("<Double-1>", self.on_quarantine_details)
 
-        actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(10, 0))
         ttk.Button(actions, text="Przywróć", command=self.on_quarantine_restore).pack(
             side="left", padx=(0, 8)
         )
@@ -636,36 +664,34 @@ class AegisApp:
             command=self.on_toggle_realtime_tab,
         ).pack(side="left")
         self.var_realtime_backend = tk.StringVar(value="")
-        ttk.Label(top, textvariable=self.var_realtime_backend, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(top, textvariable=self.var_realtime_backend).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
         self.var_behavior_status = tk.StringVar(value="")
-        ttk.Label(
-            parent, textvariable=self.var_behavior_status, font=FONT_BODY, anchor="w",
-            wraplength=1040, justify="left",
-        ).pack(fill="x", pady=(8, 12))
+        self._wrapped(parent, textvariable=self.var_behavior_status).pack(fill="x", pady=(8, 12))
 
+        # The three tables share the room there is, so none is lost in a small window.
         paths_box = ttk.LabelFrame(parent, text="Pilnowane katalogi", padding=10)
-        paths_box.pack(fill="x")
-        self.paths_tree = self._make_tree(
-            paths_box, ("path",), ("Katalog",), (820,), height=3
-        )
+        paths_box.pack(fill="both", expand=True)
         path_actions = ttk.Frame(paths_box)
-        path_actions.pack(fill="x", pady=(8, 0))
+        path_actions.pack(side="bottom", fill="x", pady=(8, 0))
+        self.paths_tree = self._make_tree(
+            paths_box, ("path",), ("Katalog",), (820,), height=2
+        )
         ttk.Button(path_actions, text="Dodaj katalog...", command=self.on_add_path).pack(
             side="left", padx=(0, 8)
         )
         ttk.Button(path_actions, text="Usuń katalog", command=self.on_remove_path).pack(side="left")
 
         rules_box = ttk.LabelFrame(parent, text="Uzbrojone reguły behawioralne", padding=10)
-        rules_box.pack(fill="x", pady=12)
+        rules_box.pack(fill="both", expand=True, pady=12)
         self.rules_tree = self._make_tree(
             rules_box,
             ("rule", "name", "score", "description"),
             ("Reguła", "Nazwa", "Waga", "Opis"),
-            (180, 220, 70, 520),
-            height=4,
+            (180, 220, 60, 410),
+            height=2,
         )
 
         alerts_box = ttk.LabelFrame(parent, text="Alerty behawioralne (na żywo)", padding=10)
@@ -674,8 +700,8 @@ class AegisApp:
             alerts_box,
             ("time", "process", "rule", "message"),
             ("Czas", "Proces", "Reguła", "Opis"),
-            (90, 180, 160, 560),
-            height=6,
+            (165, 160, 160, 385),
+            height=3,
         )
 
     # ==================================================================
@@ -688,17 +714,15 @@ class AegisApp:
             parent,
             ("enabled", "name", "status", "indicators", "updated", "source"),
             ("Włączone", "Nazwa", "Stan", "Wskaźniki", "Ostatnia aktualizacja", "Źródło"),
-            (90, 260, 210, 90, 160, 280),
-            height=10,
+            (90, 235, 195, 95, 165, 140),
+            height=8,
         )
         self.feeds_tree.bind("<Button-1>", self.on_feed_click)
         self.feeds_tree.bind("<space>", self.on_feed_toggle)
         self.feeds_tree.bind("<<TreeviewSelect>>", self.on_feed_select)
         self._feed_notes: dict[str, str] = {}
         self.var_feed_note = tk.StringVar(value="Zaznacz źródło, aby zobaczyć, co zawiera.")
-        ttk.Label(
-            parent, textvariable=self.var_feed_note, wraplength=1120, justify="left", anchor="nw"
-        ).pack(fill="x", pady=(8, 0))
+        self._wrapped(parent, textvariable=self.var_feed_note).pack(fill="x", pady=(8, 0))
 
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(10, 0))
@@ -719,21 +743,19 @@ class AegisApp:
         self.update_progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.update_progress.pack(fill="x", pady=(10, 0))
         self.var_db_summary = tk.StringVar(value="")
-        ttk.Label(parent, textvariable=self.var_db_summary, font=FONT_BODY, anchor="w").pack(
-            fill="x", pady=(6, 12)
-        )
+        self._wrapped(parent, textvariable=self.var_db_summary).pack(fill="x", pady=(6, 12))
 
         stats = ttk.Frame(parent)
         stats.pack(fill="both", expand=True)
         kinds = ttk.LabelFrame(stats, text="Wskaźniki według rodzaju", padding=8)
         kinds.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.kinds_tree = self._make_tree(
-            kinds, ("kind", "count"), ("Rodzaj", "Liczba"), (220, 110), height=7
+            kinds, ("kind", "count"), ("Rodzaj", "Liczba"), (220, 110), height=3
         )
         sources = ttk.LabelFrame(stats, text="Wskaźniki według źródła", padding=8)
         sources.pack(side="left", fill="both", expand=True)
         self.sources_tree = self._make_tree(
-            sources, ("source", "count"), ("Źródło", "Liczba"), (220, 110), height=7
+            sources, ("source", "count"), ("Źródło", "Liczba"), (220, 110), height=3
         )
 
     # ==================================================================
@@ -790,6 +812,8 @@ class AegisApp:
             widget = self._build_setting_widget(grid, field)
             widget.grid(row=row, column=base + 1, sticky="w", padx=(0, 28), pady=4)
 
+        buttons = ttk.Frame(parent)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
         holder = ttk.Frame(parent)
         holder.pack(fill="both", expand=True, pady=10)
         for index, field in enumerate(lists):
@@ -799,8 +823,6 @@ class AegisApp:
             text.pack(fill="both", expand=True)
             self._setting_widgets[field["key"]] = ("list", text)
 
-        buttons = ttk.Frame(parent)
-        buttons.pack(fill="x", pady=(12, 0))
         ttk.Button(buttons, text="Zapisz", command=self.on_save_settings).pack(
             side="left", padx=(0, 8)
         )
@@ -939,9 +961,7 @@ class AegisApp:
             if rows:
                 known = [str(row["pid"]) for row in rows]
                 self.suspended_tree.selection_set(chosen if chosen in known else known[0])
-                self.suspended_box.pack(fill="x", pady=(0, 12), before=self.switch_box)
-            else:
-                self.suspended_box.pack_forget()
+            self._arrange_dashboard(deciding=bool(rows))
         for row in rows:
             who = (row["pid"], row["created"])
             if not row["on_trial"] and who not in self._asked_about:
@@ -965,9 +985,9 @@ class AegisApp:
         buttons = ttk.Frame(frame)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
         # Not among the details, where it could be scrolled out of sight.
-        ttk.Label(
-            frame, text=self.controller.advise_suspended(row), wraplength=740, justify="left",
-        ).pack(side="bottom", fill="x", pady=(10, 0))
+        self._wrapped(frame, text=self.controller.advise_suspended(row)).pack(
+            side="bottom", fill="x", pady=(10, 0)
+        )
         box = self._text_box(frame, wrap="word", height=12)
         box.pack(fill="both", expand=True)
         box.insert("1.0", self.controller.explain_suspended(row, advice=False))
@@ -1421,23 +1441,19 @@ class AegisApp:
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=title, font=FONT_H1, anchor="w").pack(fill="x")
-        ttk.Label(
+        self._wrapped(
             frame,
             text="Każda warstwa analizy hybrydowej wnosi własne punkty; zgodność "
             "kilku warstw podnosi ocenę.",
-            font=FONT_BODY,
-            anchor="w",
-            wraplength=800,
-            justify="left",
         ).pack(fill="x", pady=(2, 10))
 
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
         box = self._text_box(frame, wrap="word", height=22)
         box.pack(fill="both", expand=True)
         box.insert("1.0", text)
         box.configure(state="disabled")
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(10, 0))
         if path is not None:
             ttk.Button(
                 buttons,
