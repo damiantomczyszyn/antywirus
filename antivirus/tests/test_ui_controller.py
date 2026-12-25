@@ -1028,6 +1028,38 @@ def test_the_database_updates_itself_when_due(ctrl, config, age_hours, enabled, 
     assert ctrl.updater.calls == expected
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+def test_an_update_from_the_future_does_not_count(config, bus, published, restarted):
+    """The clock was five years ahead and has been put right: no automatic update, no
+    warning, and "up to date" for five years to come."""
+    ahead = 5 * 365 * 86400
+    controller = AegisController(config, bus)
+    try:
+        assert controller.update_if_due() and controller.wait_for_update(30)
+        assert controller.db_last_update() and controller.update_if_due() is False
+        state = json.loads(config.feed_state_path.read_text())
+        state["last_update"] += ahead
+        for entry in state["feeds"].values():
+            entry.update({key: entry[key] + ahead for key in ("last_success", "last_attempt")})
+        config.feed_state_path.write_text(json.dumps(state))
+        controller._last_auto_update += ahead                          # noqa: SLF001
+        if restarted:
+            controller.shutdown()
+            controller = AegisController(config, bus)
+
+        assert controller.db_last_update() is None
+        row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
+        assert (row["status"], row["indicators"], row["last_update"]) == ("nieaktualne", 2, None)
+        assert any("nie była jeszcze" in reason for reason in controller.dashboard()["status_reasons"])
+        assert controller.update_if_due() is True and controller.wait_for_update(30)
+        assert abs(controller.db_last_update() - time.time()) < 60
+        assert controller.update_if_due() is False
+        row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
+        assert row["status"] == "aktualne"
+    finally:
+        controller.shutdown()
+
+
 # --------------------------------------------------------------------------
 # Programs waiting for a decision
 # --------------------------------------------------------------------------

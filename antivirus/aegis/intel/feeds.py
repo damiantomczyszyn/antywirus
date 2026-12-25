@@ -1331,6 +1331,18 @@ def _save_state(path: Path, state: dict[str, Any]) -> None:
         pass
 
 
+def _in_the_past(moment: Any) -> float | None:
+    """*moment*, unless it has yet to come.
+
+    Then the clock was wrong when it was written down, and nobody knows how long ago
+    that is.  Taken at its word, it would make the database pass for fresh for years.
+    """
+    try:
+        return float(moment) if 0 < float(moment) <= time.time() else None
+    except (TypeError, ValueError):
+        return None
+
+
 # ==========================================================================
 # The updater
 # ==========================================================================
@@ -1393,8 +1405,8 @@ class IntelUpdater:
                     "enabled": spec.id in enabled,
                     "enabled_by_default": spec.enabled_by_default,
                     "homepage": spec.homepage,
-                    "last_success": entry.get("last_success"),
-                    "last_attempt": entry.get("last_attempt"),
+                    "last_success": _in_the_past(entry.get("last_success")),
+                    "last_attempt": _in_the_past(entry.get("last_attempt")),
                     "last_count": entry.get("count"),
                     "last_error": entry.get("error") or "",
                 }
@@ -1404,11 +1416,7 @@ class IntelUpdater:
     def last_update(self) -> float | None:
         """When something new was last fetched, or confirmed to be current."""
         self._sync_state()
-        value = self._state.get("last_update")
-        try:
-            return float(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
+        return _in_the_past(self._state.get("last_update"))
 
     def update(
         self, feed_ids: Sequence[str] | None = None, *, force: bool = False

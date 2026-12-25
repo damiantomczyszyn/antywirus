@@ -1837,7 +1837,7 @@ class AegisController:
         if row.get("last_error"):
             return f"błąd: {row['last_error']}", "high"
         if not last:
-            return "jeszcze nie pobrane", "low"
+            return ("nieaktualne" if row.get("indicators") else "jeszcze nie pobrane"), "low"
         if time.time() - last > max(1.0, float(self.config.update_interval_hours)) * 2 * 3600:
             return "nieaktualne", "low"
         return "aktualne", "clean"
@@ -1944,8 +1944,9 @@ class AegisController:
         now = time.time()
         if now - (self.db_last_update() or 0.0) < interval:
             return False
-        # Without a connection, trying every few minutes would only fill the log.
-        if now - self._last_auto_update < min(interval, 3600.0):
+        # Without a connection, trying every few minutes would only fill the log.  (Less
+        # than nothing means that the clock has been put back since.)
+        if 0 <= now - self._last_auto_update < min(interval, 3600.0):
             return False
         self._last_auto_update = now
         return self.update_database()
