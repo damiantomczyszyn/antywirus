@@ -9,6 +9,7 @@ network either (the intel updater is monkeypatched).
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import random
@@ -418,6 +419,42 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+class Keyboard(io.StringIO):
+    """Somebody sits at the terminal and has typed this."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+@requires_scanner
+@pytest.mark.parametrize("answer, left", [("n\n", 1), ("", 1), ("\n", 1), ("tak\n", 0)])
+@pytest.mark.parametrize("output", [[], ["--json"]], ids=["tekst", "json"])
+def test_the_quarantine_is_not_emptied_without_asking(
+    run_cli, eicar_dir, monkeypatch, answer, left, output
+):
+    """It asked only if the *output* was a terminal, so ``purge | tee log`` destroyed the
+    only copy of every file.  Ctrl+D is no "yes" either."""
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    monkeypatch.setattr(sys, "stdin", Keyboard(answer))
+    code, out, err = run_cli("quarantine", "purge", *output)
+    assert code == cli.EXIT_CLEAN
+    assert "Usunąć trwale całą zawartość kwarantanny?" in err, "stdout może iść do pliku"
+    if output:
+        assert json.loads(out) == {"removed": 1 - left}
+    assert len(json.loads(run_cli("quarantine", "list", "--json")[1])) == left
+
+
+@requires_scanner
+def test_the_quarantine_is_not_emptied_when_nobody_can_be_asked(run_cli, eicar_dir, monkeypatch):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("tak\n"))
+    code, out, err = run_cli("quarantine", "purge")
+    assert (code, out) == (cli.EXIT_ERROR, "") and "--yes" in err
+    monkeypatch.setattr(sys, "stdin", None)              # how a service may be started
+    assert run_cli("quarantine", "purge")[0] == cli.EXIT_ERROR
+    assert len(json.loads(run_cli("quarantine", "list", "--json")[1])) == 1
 
 
 @requires_scanner

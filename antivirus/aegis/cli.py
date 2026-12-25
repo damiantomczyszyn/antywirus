@@ -141,6 +141,21 @@ def _interactive() -> bool:
         return False
 
 
+def _confirmed(question: str) -> bool | None:
+    """The user's answer, or ``None`` if there is nobody to ask.
+
+    Only the keyboard counts.  stdout may well lead to a file while the user sits in
+    front of the terminal, which is why the question goes to stderr.
+    """
+    try:
+        if not sys.stdin.isatty():
+            return None
+    except (AttributeError, ValueError):          # started without stdin, or it is closed
+        return None
+    print(f"{question} [t/N]", end=" ", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() in ("t", "tak", "y", "yes")
+
+
 def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]], indent: str = "  ") -> str:
     """Render a fixed width table; empty input renders as a dash."""
     if not rows:
@@ -836,16 +851,15 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
         return EXIT_CLEAN if result.ok else EXIT_ERROR
 
     if command == "purge":
-        if not args.yes and _interactive():
-            answer = input("Usunąć trwale całą zawartość kwarantanny? [t/N] ").strip().lower()
-            if answer not in ("t", "tak", "y", "yes"):
-                _out("Anulowano.")
-                return EXIT_CLEAN
-        removed = controller.purge_quarantine()
+        sure = args.yes or _confirmed("Usunąć trwale całą zawartość kwarantanny?")
+        if sure is None:
+            _err("Niczego nie usunięto, bo nie ma kogo zapytać. Dodaj --yes, aby potwierdzić.")
+            return EXIT_ERROR
+        removed = controller.purge_quarantine() if sure else 0
         if args.json:
             _dump_json({"removed": removed})
         else:
-            _out(f"Usunięto wpisów: {removed}.")
+            _out(f"Usunięto wpisów: {removed}." if sure else "Anulowano.")
         return EXIT_CLEAN
 
     _err(f"Nieznane podpolecenie: {command}")
