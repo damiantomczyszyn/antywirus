@@ -358,17 +358,44 @@ def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
         scanned(button, "1.com")
         settle(window, lambda: any("1.com" in t and "No such file" in t for t in told))
 
-    del told[:]
-    controller.config.realtime_paths = []
-    window.var_realtime.set(True)
-    window.on_toggle_realtime()
-    settle(window, lambda: any("katalog" in text for text in told))
+    for folders, reason in (([], "dodaj katalog"), ([str(controller.config.data_dir)], "brak katalogów")):
+        del told[:]
+        controller.config.realtime_paths = folders
+        window.var_realtime.set(True)
+        window.on_toggle_realtime()
+        settle(window, lambda: any(reason in text for text in told))
 
     del told[:]
     monkeypatch.setattr(controller, "resume_suspended", lambda pid: 1 / 0)
     monkeypatch.setattr(window, "_chosen_suspended", lambda: {"pid": 1, "name": "x"})
     window.on_suspended_resume()
     settle(window, lambda: any("ZeroDivisionError" in text for text in told))
+
+
+@pytest.mark.parametrize(
+    "button, dialog, method",
+    [("Eksport bazy...", "asksaveasfilename", "export_database"),
+     ("Import bazy...", "askopenfilename", "import_database")],
+)
+def test_the_user_is_told_why_the_database_could_not_be_copied(
+    window, monkeypatch, button, dialog, method
+):
+    """``None`` stands for a failure, and the log says why."""
+    controller = window.controller
+
+    def failing(path):
+        controller.bus.publish(EventType.LOG, f"{path}: brak miejsca na dysku", level="warning")
+
+    monkeypatch.setattr(controller, method, failing)
+    monkeypatch.setattr(app_mod.filedialog, dialog, lambda **options: "/dom/baza.json")
+    buttons(window.tab_database)[button].invoke()
+    settle(window, lambda: any("/dom/baza.json: brak miejsca" in text for text in window.answers))
+    del window.answers[:]
+    monkeypatch.setattr(controller, method, lambda path: 0)          # an empty one is none
+    buttons(window.tab_database)[button].invoke()
+    settle(window, lambda: not window._under_way)                    # noqa: SLF001
+    settle(window)
+    assert window.answers == []
 
 
 def test_a_double_click_is_no_failure(window, scanned, suspended):

@@ -2317,9 +2317,7 @@ class AegisController:
                 elif kind == "secret":
                     staged[key] = str(raw).strip()
                 elif kind == "list":
-                    staged[key] = _lines(raw) if shown is None else _with_edits(
-                        getattr(self.config, key), _lines(shown.get(key, "")), _lines(raw)
-                    )
+                    staged[key] = _lines(raw)
                 elif kind == "int":
                     scale = int(field.get("scale", 1) or 1)
                     number = int(float(str(raw).strip().replace(",", ".")))
@@ -2356,6 +2354,8 @@ class AegisController:
             self._warn("Nie zapisano ustawień: " + " ".join(errors))
             return False, errors
         for key, value in staged.items():
+            if shown is not None and isinstance(value, list):
+                value = _with_edits(getattr(self.config, key), _lines(shown[key]), value)
             setattr(self.config, key, value)
         # The process monitor is the one part that has to be switched on and off.
         if self.realtime_running and self.procmon is not None:

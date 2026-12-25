@@ -913,13 +913,17 @@ def keep_watch(config):
         process.stdout.close()
 
 
+@pytest.fixture()
+def keeper(keep_watch):
+    return keep_watch()
+
+
 needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
 
 
 @needs_proc
-def test_protection_running_elsewhere_counts(ctrl, config, keep_watch):
+def test_protection_running_elsewhere_counts(ctrl, config, keeper):
     """The window called the computer unprotected while the terminal guarded it."""
-    keeper = keep_watch()
     assert ctrl.guarded_by() == keeper.pid
     assert ctrl.realtime_status()["guarded_by"] == keeper.pid
     assert "wyłączona" not in str(ctrl.dashboard())

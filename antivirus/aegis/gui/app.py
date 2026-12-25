@@ -255,8 +255,9 @@ class AegisApp:
     def _carry_out(self, label: str, func: Callable[..., Any], *args: Any) -> None:
         """Do what the user has asked for off the UI thread, and tell them if it fails.
 
-        What has worked shows in the window by itself.  The worker must not touch a widget,
-        so a failure is left for :meth:`_pump` to announce.
+        What has worked shows in the window by itself.  A failed :class:`ActionResult` or a
+        sentence that *func* returns does not; the worker must not touch a widget, so it is
+        left for :meth:`_pump` to announce.
         """
         request = (label, *args)
         if request in self._under_way:
@@ -273,7 +274,9 @@ class AegisApp:
                 self._under_way.discard(request)
             for result in outcome if isinstance(outcome, list) else [outcome]:
                 if isinstance(result, ActionResult) and not result.ok:
-                    self._failures.put((label, result.describe()))
+                    result = result.describe()
+                if isinstance(result, str):
+                    self._failures.put((label, result))
 
         self.controller.run_background(work, label=label)
 
@@ -1396,17 +1399,17 @@ class AegisApp:
         # Runs off the UI thread: starting watchdog can touch the filesystem.
         self._carry_out("przełączenie ochrony", self._switch_realtime, enabled)
 
-    def _switch_realtime(self, enabled: bool) -> None:
+    def _switch_realtime(self, enabled: bool) -> str | None:
         if self.controller.set_realtime(enabled, remember=True):
-            return
-        self._failures.put(
-            (
-                "przełączenie ochrony",
-                "Powód jest w zakładce Dziennik." if self.controller.config.realtime_paths
-                else "Nie ma czego pilnować: dodaj katalog w zakładce „Ochrona w czasie "
-                "rzeczywistym”.",
-            )
-        )
+            return None
+        if self.controller.config.realtime_paths:
+            return self._last_warning()
+        return "Nie ma czego pilnować: dodaj katalog w zakładce „Ochrona w czasie rzeczywistym”."
+
+    def _last_warning(self) -> str:
+        """Why something has just failed.  The controller leaves that in the log."""
+        warnings = self.controller.log_history(1, min_level="warning")
+        return warnings[-1].message if warnings else "Powód jest nieznany."
 
     def on_quick_scan(self) -> None:
         self._start_scan(self.controller.quick_scan_paths())
@@ -1714,7 +1717,7 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self.controller.run_background(self.controller.export_database, path, label="eksport bazy")
+            self._carry_out("eksport bazy", self._copy_database, self.controller.export_database, path)
 
     def on_import_db(self) -> None:
         path = filedialog.askopenfilename(
@@ -1722,7 +1725,11 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self.controller.run_background(self.controller.import_database, path, label="import bazy")
+            self._carry_out("import bazy", self._copy_database, self.controller.import_database, path)
+
+    def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
+        """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
+        return self._last_warning() if copy(path) is None else None
 
     # ==================================================================
     # Commands - log / settings
