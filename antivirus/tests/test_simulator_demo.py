@@ -10,6 +10,7 @@ import os
 import py_compile
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -64,6 +65,12 @@ def simulate(what: str, folder: Path, *options: str) -> str:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout
+
+
+def free_port() -> str:
+    """Of one's own, because somebody else may be running these tests at the same time."""
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        return str(probe.getsockname()[1])
 
 
 class Terminal:
@@ -216,7 +223,7 @@ def test_beaconing_is_recognised(lab, config, bus):
         # Quicker than the demonstration, but still at a steady pace.
         simulate(
             "run", lab.folder, "c2-beacon", "--confirm", "--rate", "0.9", "--count", "7",
-            "--port", "18473",
+            "--port", free_port(),
         )
         time.sleep(0.5)
     finally:
@@ -255,7 +262,7 @@ def full_demo(tmp_path_factory):
         patch.setenv("AEGIS_SIM_SANDBOX_ROOT", str(root))
         said = simulate(
             "run", root / "sbx", "full-demo", "--confirm", "--count", "6", "--rate", "0",
-            "--port", "18474",
+            "--port", free_port(),
         )
     return root / "sbx", said
 

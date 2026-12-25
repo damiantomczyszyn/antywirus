@@ -20,7 +20,7 @@ intencje:
 | nie niszczy danych użytkownika | rusza wyłącznie pliki, które sam utworzył w piaskownicy i zapisał w rejestrze |
 | nie utrwala się w systemie | „autostart” to katalog `fake-autostart/` w piaskownicy, a „rejestr” to plik JSON; prawdziwych miejsc nikt nie otwiera do zapisu |
 | nie szyfruje nieodwracalnie | to XOR z kluczem leżącym obok; `restore` sprawdza sumę kontrolną każdego pliku |
-| nie łączy się z internetem | tylko pętla zwrotna (`127.0.0.1`): łączy się z adresem, który sprawdził, bez przekierowań i bez serwerów proxy |
+| nie łączy się z internetem | tylko pętla zwrotna (`127.0.0.1`): łączy się z adresem, który sprawdził, bez przekierowań i bez serwerów proxy, i tylko z własną atrapą serwera. Jeśli na tym porcie słucha ktoś inny, choćby tunel do innego komputera, usłyszy najwyżej pytanie, kim jest |
 | nie podnosi uprawnień i nie wstrzykuje się w procesy | nie ma takiego kodu |
 | nie ukrywa się i nie przeszkadza antywirusowi | ma być **łatwy** do wykrycia, bo po to istnieje |
 | nie rozprzestrzenia się | „rozsiewanie” to kopie plików tekstowych w podkatalogach piaskownicy |
