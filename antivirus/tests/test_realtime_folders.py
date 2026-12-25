@@ -94,19 +94,17 @@ def test_a_missing_folder_is_reported(guard, backend):
 
 
 @pytest.mark.parametrize("backend", BOTH)
-def test_a_folder_that_does_not_exist_yet_is_waited_for(guard, eicar_bytes, backend, monkeypatch):
+def test_a_folder_that_does_not_exist_yet_is_waited_for(guard, eicar_bytes, backend):
     """A disk that is not plugged in.  With no other folder, protection promised to start
     guarding it when it appears, and did not start at all."""
-    monkeypatch.setattr("aegis.realtime.watcher._ROOT_CHECK_SEC", 0.1)
     disk = guard.folder / "media" / "dysk"
-    monitor = guard(backend, path=disk)
+    monitor = guard(backend, path=disk, background=False)
     assert monitor.is_running and monitor.missing_paths == [str(disk)]
     disk.mkdir(parents=True)
-    (disk / "zaraz.com").write_bytes(eicar_bytes)
-    assert wait(lambda: not (disk / "zaraz.com").exists())
-    assert wait(lambda: monitor.missing_paths == [])
-    (disk / "pozniej.com").write_bytes(eicar_bytes)
-    assert wait(lambda: not (disk / "pozniej.com").exists())
+    for name in ("zaraz.com", "pozniej.com"):
+        (disk / name).write_bytes(eicar_bytes)
+        assert wait(lambda: monitor.drain_once() >= 0 and not (disk / name).exists())
+        assert monitor.missing_paths == []
 
 
 @pytest.mark.parametrize("backend", BOTH)

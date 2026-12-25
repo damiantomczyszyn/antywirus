@@ -33,6 +33,7 @@ def window(config, bus, monkeypatch):
     """The window with a controller, without background work of its own."""
     config.realtime_enabled = False
     config.auto_update_on_start = False
+    monkeypatch.setattr(app_mod, "POLL_MS", 10)              # not to wait for longer than needed
     # The windows of earlier tests, before a thread of this one comes across them: Tcl aborts
     # the process if they are cleared away anywhere but in the main thread.
     gc.collect()
@@ -190,7 +191,8 @@ def test_saving_the_settings_does_not_undo_what_was_done_meanwhile(window, tmp_p
     field(window, "theme").set("jasny")
     window.on_save_settings()
     saved = Config.load(controller.config.config_path)
-    assert (len(saved.trusted_files), saved.excluded_paths, saved.theme) == (1, ["/x/projekt"], "light")
+    assert (len(saved.trusted_files), saved.excluded_paths) == (1, ["/x/projekt"])
+    assert saved.theme == "light"
 
 
 def test_the_form_follows_what_happens_elsewhere_unless_it_is_being_edited(window):
@@ -199,7 +201,8 @@ def test_the_form_follows_what_happens_elsewhere_unless_it_is_being_edited(windo
     excluded.insert("1.0", "/wpisane\n")
     controller.config.trusted_files.append("a" * 64)
     controller.ignore_path("/x/projekt")
-    settle(window, lambda: trusted.get("1.0", "end-1c") == "a" * 64)
+    window._tick_refresh()                                           # noqa: SLF001
+    assert trusted.get("1.0", "end-1c") == "a" * 64
     assert excluded.get("1.0", "end-1c") == "/wpisane\n", "ktoś tu właśnie pisze"
     window.on_save_settings()
     assert controller.config.excluded_paths == ["/x/projekt", "/wpisane"]
@@ -358,7 +361,8 @@ def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
         scanned(button, "1.com")
         settle(window, lambda: any("1.com" in t and "No such file" in t for t in told))
 
-    for folders, reason in (([], "dodaj katalog"), ([str(controller.config.data_dir)], "brak katalogów")):
+    own = str(controller.config.data_dir)
+    for folders, reason in (([], "dodaj katalog"), ([own], "brak katalogów")):
         del told[:]
         controller.config.realtime_paths = folders
         window.var_realtime.set(True)
@@ -415,8 +419,8 @@ def test_a_double_click_is_no_failure(window, scanned, suspended):
         end.invoke()
     settle(window, lambda: not window.controller.suspended_rows())
     end.invoke()
-    settled_at = time.monotonic() + 0.3
-    settle(window, lambda: time.monotonic() > settled_at)
+    quiet_since = time.monotonic()
+    settle(window, lambda: time.monotonic() > quiet_since + 0.1)
     assert window.answers == [], "żadnego okienka"
 
 

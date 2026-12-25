@@ -1717,7 +1717,9 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self._carry_out("eksport bazy", self._copy_database, self.controller.export_database, path)
+            self._carry_out(
+                "eksport bazy", self._copy_database, self.controller.export_database, path
+            )
 
     def on_import_db(self) -> None:
         path = filedialog.askopenfilename(
@@ -1725,7 +1727,9 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self._carry_out("import bazy", self._copy_database, self.controller.import_database, path)
+            self._carry_out(
+                "import bazy", self._copy_database, self.controller.import_database, path
+            )
 
     def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
         """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
@@ -1780,7 +1784,9 @@ class AegisApp:
         if not messagebox.askyesno("Ustawienia", "Przywrócić ustawienia domyślne?"):
             return
         self._fill_settings(self.controller.default_form_values())
-        self.var_settings_hint.set("Wpisano wartości domyślne. Naciśnij „Zapisz”, aby je zastosować.")
+        self.var_settings_hint.set(
+            "Wpisano wartości domyślne. Naciśnij „Zapisz”, aby je zastosować."
+        )
 
     # ==================================================================
     # Lifecycle

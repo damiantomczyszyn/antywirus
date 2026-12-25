@@ -573,6 +573,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                 f"{path} (jeszcze nie istnieje)" if path in missing else path
                 for path in status.get("paths", [])
             ]
+            behavior = "tak" if controller.behavior_status()["available"] else "nie"
             _out("Ochrona w czasie rzeczywistym — włączona")
             _out(
                 _table(
@@ -581,7 +582,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                         ["mechanizm", status.get("backend", "?")],
                         ["pilnowane katalogi", ", ".join(folders)],
                         ["akcja przy wykryciu", status.get("action_label", "?")],
-                        ["analiza behawioralna", "tak" if controller.behavior_status()["available"] else "nie"],
+                        ["analiza behawioralna", behavior],
                         ["monitor procesów", controller.procmon_status().get("backend", "?")],
                     ],
                 )

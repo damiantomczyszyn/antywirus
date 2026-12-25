@@ -110,7 +110,9 @@ To samo z terminala:
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
 zagrożenia lub ktoś czeka na decyzję, `2` błąd, przerwane skanowanie albo pliki,
-których nie dało się odczytać.
+których nie dało się odczytać. Nazwa, która nie jest poprawnym UTF-8, jest
+rozpisana: `\udcb3` to bajt `b3`. Z wyniku `--json` odtworzy ją w Pythonie
+`os.fsencode`.
 
 ## Pokaz: antywirus kontra atrapa
 

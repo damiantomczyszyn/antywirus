@@ -938,8 +938,8 @@ class AegisController:
                 known = path in self._row_index
             if known:
                 return (
-                    f"Plik: {one_line(path)}\n\nNic podejrzanego nie znaleziono: ani w bazie sygnatur, "
-                    "ani w budowie pliku."
+                    f"Plik: {one_line(path)}\n\n"
+                    "Nic podejrzanego nie znaleziono: ani w bazie sygnatur, ani w budowie pliku."
                 )
             return (
                 "Brak szczegółów dla tego obiektu — nie zachowano wykryć.\n"

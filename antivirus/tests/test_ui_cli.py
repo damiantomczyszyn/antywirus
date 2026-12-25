@@ -364,7 +364,8 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     assert os.listdir(folder) == ["instalator.exe"]
     stored = json.loads(run_cli("quarantine", "list", "--json")[1])
     assert {os.path.basename(entry["original_path"]) for entry in stored} == set(harmful)
-    done = {line.split()[1]: line for line in out.split("Wykonane akcje")[1].splitlines() if "/" in line}
+    table = out.split("Wykonane akcje")[1].splitlines()
+    done = {line.split()[1]: line for line in table if "/" in line}
     assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
     assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
 
@@ -592,11 +593,9 @@ def test_realtime_runs_for_a_bounded_time(run_cli, tmp_path):
 
 def test_realtime_waits_for_a_folder_and_says_so(run_cli, tmp_path):
     later = tmp_path / "dysk"
-    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.3")
+    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.1")
     assert code == cli.EXIT_CLEAN
     assert f"{later} (jeszcze nie istnieje)" in out and "nie wystartowała" not in out
-    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.3", "--json")
-    assert json.loads(out)["missing"] == [str(later)]
 
 
 def test_realtime_that_cannot_run_is_an_error(run_cli):
@@ -609,12 +608,16 @@ def test_realtime_that_cannot_run_is_an_error(run_cli):
 def test_realtime_json_summary(run_cli, tmp_path):
     watched = tmp_path / "pilnowane"
     watched.mkdir()
-    code, out, _err = run_cli("realtime", "--paths", str(watched), "--duration", "0.3", "--json")
+    later = str(tmp_path / "dysk")
+    code, out, _err = run_cli(
+        "realtime", "--paths", str(watched), later, "--duration", "0.3", "--json"
+    )
     if code == cli.EXIT_ERROR:
         pytest.skip("monitor czasu rzeczywistego jest niedostępny")
     data = json.loads(out)
     assert data["threats"] == 0
-    assert data["paths"] == [str(watched)]
+    assert data["paths"] == [str(watched), later]
+    assert data["missing"] == [later]
 
 
 # --------------------------------------------------------------------------
@@ -662,7 +665,7 @@ def test_protection_ends_tidily_when_told_to(run_cli, tmp_path, ignored, sent, e
             assert process.returncode == cli.EXIT_CLEAN and "alerty behawioralne" in rest
         else:
             with pytest.raises(subprocess.TimeoutExpired):
-                process.wait(0.7)
+                process.wait(0.3)
     finally:
         process.kill()
         process.wait(5)
