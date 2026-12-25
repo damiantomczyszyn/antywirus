@@ -34,6 +34,7 @@ anything that just needs a scratch store.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -49,10 +50,12 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from ..events import EventBus, EventType
-from ..models import SEVERITY_ORDER, Indicator, IndicatorKind, Severity
+from ..models import HASH_KINDS, SEVERITY_ORDER, Indicator, IndicatorKind, Severity
+from .hashing import hash_bytes
 
 __all__ = [
     "SignatureDB",
+    "acceptable",
     "compile_pattern",
     "pattern_literal",
     "PatternError",
@@ -130,6 +133,55 @@ def _not_shipped(row: str) -> str:
         f"({row}.source = '{_BUILTIN}' OR ({row}.kind, {row}.value) NOT IN "
         f"(SELECT kind, value FROM indicators WHERE source = '{_BUILTIN}'))"
     )
+
+
+#: Services where the path, not the host, says whose content it is.  URLhaus is
+#: full of malware kept on these; blocking the host would mean raising the alarm
+#: about everybody who uses GitHub or Dropbox.
+_SHARED_HOSTS = (
+    "github.com", "githubusercontent.com", "gitlab.com", "bitbucket.org", "sourceforge.net",
+    "drive.google.com", "docs.google.com", "drive.usercontent.google.com",
+    "storage.googleapis.com", "firebasestorage.googleapis.com", "dropbox.com",
+    "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "s3.amazonaws.com",
+    "discord.com", "discordapp.com", "discordapp.net", "t.me", "telegram.org",
+    "pastebin.com", "mediafire.com", "mega.nz", "archive.org", "ipfs.io",
+)
+
+#: The digests of no bytes at all.
+_NOTHING = hash_bytes(b"")
+
+_DIGEST_LENGTH = {IndicatorKind.SHA256: 64, IndicatorKind.SHA1: 40, IndicatorKind.MD5: 32}
+
+
+def _is_shared_host(host: str) -> bool:
+    return any(host == known or host.endswith(f".{known}") for known in _SHARED_HOSTS)
+
+
+def acceptable(indicator: Indicator) -> bool:
+    """Leave out what would do more harm than good, whoever publishes it.
+
+    Everything from outside has to pass here, downloaded or imported by hand.
+    """
+    if indicator.is_too_generic or not indicator.value:
+        return False
+    if indicator.kind in HASH_KINDS:
+        # Listed by mistake now and then, and half of all source trees would be
+        # infected: __init__.py, .gitkeep and every other empty file.
+        if _NOTHING.matches(indicator.value):
+            return False
+        return bool(
+            re.fullmatch(rf"[0-9a-f]{{{_DIGEST_LENGTH[indicator.kind]}}}", indicator.value)
+        )
+    if indicator.kind is IndicatorKind.IPV4:
+        try:
+            address = ipaddress.ip_address(indicator.value)
+        except ValueError:
+            return False
+        # A router at 192.168.1.1 or this very computer is nobody's C2 server.
+        return address.is_global and not address.is_multicast
+    if indicator.kind is IndicatorKind.DOMAIN:
+        return "." in indicator.value and not _is_shared_host(indicator.value)
+    return True
 
 
 class PatternError(ValueError):
@@ -639,7 +691,10 @@ class SignatureDB:
         sha1: str | None = None,
         md5: str | None = None,
     ) -> Indicator | None:
-        """Find a known-bad hash.  Strongest digest wins when several match."""
+        """Find a known-bad hash.  Strongest digest wins when several match.
+
+        An empty file is never one, even if a row that says so was stored long ago.
+        """
         candidates = [
             (IndicatorKind.SHA256, sha256),
             (IndicatorKind.SHA1, sha1),
@@ -648,7 +703,9 @@ class SignatureDB:
         with self._lock:
             self._check_open()
             for kind, digest in candidates:
-                found = self._lookup_one(kind, digest.strip().lower()) if digest else None
+                if not digest or _NOTHING.matches(digest):
+                    continue
+                found = self._lookup_one(kind, digest.strip().lower())
                 if found is not None:
                     return found
         return None

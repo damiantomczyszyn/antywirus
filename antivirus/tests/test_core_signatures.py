@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -572,6 +573,14 @@ def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB
     rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
     (tmp_path / "x.json").write_text(json.dumps(rows), encoding="utf-8")
     assert db.import_json(tmp_path / "x.json") == (1, 0)
+
+
+@pytest.mark.parametrize("digest", ["md5", "sha1", "sha256"])
+def test_an_empty_file_is_never_a_known_threat(db: SignatureDB, digest: str) -> None:
+    """Even if a row that says so was stored before anybody refused it."""
+    value = hashlib.new(digest).hexdigest()
+    db.add(ind(IndicatorKind(digest), value, name="Kazdy.Pusty.Plik"))
+    assert db.lookup_hash(**{digest: value}) is None
 
 
 def test_malformed_pattern_rows_do_not_break_matching(db: SignatureDB) -> None:

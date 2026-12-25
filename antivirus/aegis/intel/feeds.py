@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
+from ..core.signatures import acceptable
 from ..events import EventBus, EventType
 from ..models import FeedResult, Indicator, IndicatorKind, Severity
 
@@ -322,39 +323,6 @@ def _is_ip(value: str) -> bool:
 def host_indicator_kind(host: str) -> IndicatorKind:
     """Classify a bare host: an IPv4 literal is an IP, anything else a domain."""
     return IndicatorKind.IPV4 if _is_ipv4(host) else IndicatorKind.DOMAIN
-
-
-#: Services where the path, not the host, says whose content it is.  URLhaus is
-#: full of malware kept on these; blocking the host would mean raising the alarm
-#: about everybody who uses GitHub or Dropbox.
-_SHARED_HOSTS = (
-    "github.com", "githubusercontent.com", "gitlab.com", "bitbucket.org", "sourceforge.net",
-    "drive.google.com", "docs.google.com", "drive.usercontent.google.com",
-    "storage.googleapis.com", "firebasestorage.googleapis.com", "dropbox.com",
-    "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "s3.amazonaws.com",
-    "discord.com", "discordapp.com", "discordapp.net", "t.me", "telegram.org",
-    "pastebin.com", "mediafire.com", "mega.nz", "archive.org", "ipfs.io",
-)
-
-
-def _is_shared_host(host: str) -> bool:
-    return any(host == known or host.endswith(f".{known}") for known in _SHARED_HOSTS)
-
-
-def _acceptable(indicator: Indicator) -> bool:
-    """Leave out what would do more harm than good, whoever publishes it."""
-    if indicator.is_too_generic or not indicator.value:
-        return False
-    if indicator.kind is IndicatorKind.IPV4:
-        try:
-            address = ipaddress.ip_address(indicator.value)
-        except ValueError:
-            return False
-        # A router at 192.168.1.1 or this very computer is nobody's C2 server.
-        return address.is_global and not address.is_multicast
-    if indicator.kind is IndicatorKind.DOMAIN:
-        return "." in indicator.value and not _is_shared_host(indicator.value)
-    return True
 
 
 def _normalise_host(host: str) -> str:
@@ -993,7 +961,7 @@ def _wanted(spec: FeedSpec, indicators: list[Indicator]) -> list[Indicator]:
     # Every indicator must carry the feed id so clear_source() can roll it back.
     return [
         ind if ind.source == spec.id else _retag(ind, spec.id)
-        for ind in indicators if _acceptable(ind)
+        for ind in indicators if acceptable(ind)
     ]
 
 

@@ -115,6 +115,15 @@ def test_benign_file_is_clean(scanner: Scanner, samples) -> None:
     assert verdict.is_threat is False
 
 
+def test_an_empty_file_is_clean_whatever_a_list_says(scanner: Scanner, db, tmp_path) -> None:
+    """One careless row, and every __init__.py would end up in quarantine."""
+    for name in ("sha256", "sha1", "md5"):
+        db.add(Indicator(kind=IndicatorKind(name), value=hashlib.new(name).hexdigest(), source="x"))
+    (tmp_path / "__init__.py").touch()
+    assert scanner.scan_file(tmp_path / "__init__.py").severity is Severity.CLEAN
+    assert scanner.scan_bytes(b"").severity is Severity.CLEAN
+
+
 def test_scan_bytes(scanner: Scanner, eicar_bytes) -> None:
     verdict = scanner.scan_bytes(eicar_bytes, "probka-w-pamieci")
     assert verdict.path == "probka-w-pamieci"

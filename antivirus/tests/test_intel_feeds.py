@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import socket
@@ -1051,6 +1052,30 @@ def test_patterns_that_match_anything_are_refused() -> None:
         ]}
     ).encode()
     assert values("github_curated", body) == {"a" * 64}
+
+
+@pytest.mark.parametrize("packing", ["bazaar", "list", "clamav", "curated"])
+def test_no_list_may_call_every_empty_file_a_threat(packing: str) -> None:
+    """An empty __init__.py, a .gitkeep, a new note: all of them in quarantine."""
+    digests = [hashlib.new(name).hexdigest() for name in ("sha256", "md5", "sha1")]
+    good = "ab" * 32
+    if packing == "bazaar":
+        row = '"2026-12-24 10:00:00","{}","{}","{}","anon","x.exe","exe","","AgentTesla"\n'
+        out = values("malwarebazaar_recent", (row.format(*digests) + row.format(good, "", "")).encode())
+    elif packing == "list":
+        spec = FeedSpec("inne", "Inne źródło", "", "", IndicatorKind.SHA256, "Inne")
+        out = {i.value for i in parse_feed(spec, "\n".join([*digests, good]).encode())}
+    elif packing == "clamav":
+        lines = "".join(f"{digest}:0:Win.Test.Empty-1\n" for digest in [*digests, good])
+        out = values("clamav_daily", _make_cvd({"daily.hsb": lines.encode()}))
+    else:
+        rows = [{"kind": hash_kind(d), "value": d.upper()} for d in [*digests, good]]
+        out = values("github_curated", json.dumps({"indicators": rows}).encode())
+    assert out == {good}
+
+
+def hash_kind(digest: str) -> str:
+    return {32: "md5", 40: "sha1", 64: "sha256"}[len(digest)]
 
 
 @pytest.mark.parametrize(
