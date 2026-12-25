@@ -514,7 +514,8 @@ class AegisController:
             self._errors.setdefault("scanner", "brak bazy sygnatur")
 
         self.quarantine = self._make(
-            "quarantine", quarantine_mod, "Quarantine", lambda cls: cls(self.config, bus=self.bus)
+            "quarantine", quarantine_mod, "Quarantine",
+            lambda cls: cls(self.config, bus=self.bus, scanner=self.scanner),
         )
         self.behavior = self._make(
             "behavior",

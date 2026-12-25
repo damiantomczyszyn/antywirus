@@ -589,7 +589,7 @@ class ActionResult:
         }
         if self.ok and self.kind in done and not self.detail.startswith("["):   # [próba]
             return f"{done[self.kind]}. {self.note}" if self.note else done[self.kind]
-        return f"{subject}: {self.detail}" if self.detail else subject
+        return f"{subject}: {self.detail or self.note}" if self.detail or self.note else subject
 
     def to_dict(self) -> dict[str, Any]:
         return {

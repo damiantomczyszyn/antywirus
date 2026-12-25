@@ -51,12 +51,22 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from ..config import Config, is_own_program
 from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
-from ..models import ActionKind, ActionResult, FileVerdict, QuarantineEntry, Severity
+from ..models import (
+    ActionKind,
+    ActionResult,
+    DetectionLayer,
+    FileVerdict,
+    QuarantineEntry,
+    Severity,
+)
+
+if TYPE_CHECKING:
+    from .scanner import Scanner
 
 __all__ = ["delete_file", "ENTRY_SUFFIX", "META_SUFFIX", "Quarantine"]
 
@@ -127,6 +137,10 @@ class _Refused(Exception):
 
 class _Unsettled(Exception):
     """Somebody has just written to the file that is being taken away."""
+
+
+class _Harmless(Exception):
+    """Why a file is not taken away after all, in words meant for the user."""
 
 
 def _reason(exc: Exception) -> str:
@@ -325,6 +339,11 @@ class _Record:
     folder: str | None = None
 
 
+def _is_certain(verdict: FileVerdict) -> bool:
+    """Is there more against the file than hints in the way it is built?"""
+    return any(found.layer is not DetectionLayer.HEURISTIC for found in verdict.detections)
+
+
 @dataclass(slots=True)
 class _Suspect:
     """A file that is to be taken away."""
@@ -332,17 +351,26 @@ class _Suspect:
     known_as: Path                  # what the user calls it
     real: Path                      # where it is, with all links followed
     makers: set[int]                # whose links those are, see _resolve()
-    verdict: FileVerdict | None
+    verdict: FileVerdict | None     # a new one, if the file has changed since
     threat_name: str
 
 
 class Quarantine:
-    """Vault manager.  Safe across threads and across processes."""
+    """Vault manager.  Safe across threads and across processes.
 
-    def __init__(self, config: Config, bus: EventBus | None = None) -> None:
+    With a *scanner* it can judge a file again that has changed since it was scanned.
+    """
+
+    def __init__(
+        self, config: Config, bus: EventBus | None = None, scanner: Scanner | None = None
+    ) -> None:
         self.config = config
+        self.scanner = scanner
         self._bus = bus
         self._lock = threading.RLock()
+        # One file at a time.  Not the lock above, which whoever shows what is in here needs:
+        # scanning a file again may take long.
+        self._taking = threading.RLock()
         # Mirror of the vault directory.  Description files never change once
         # written, so it is refreshed by comparing names only.
         self._records: dict[str, _Record] = {}
@@ -504,10 +532,16 @@ class Quarantine:
         verdict: FileVerdict | None = None,
         threat_name: str = "",
     ) -> ActionResult:
-        """Move *path* into the vault.  ``ActionResult.detail`` holds the entry id."""
+        """Move *path* into the vault.  ``ActionResult.detail`` holds the entry id.
+
+        Only what has been judged is taken.  Between a scan and this there may be hours, and
+        the user may have put a sound version in place.  So if the content is not the one
+        that *verdict* is about, it is scanned again; if it is harmless by now, it stays, and
+        the result is a mere report.
+        """
         source = Path(path)
         name = threat_name or (verdict.threat_name if verdict else "") or "Nieznane.Zagrozenie"
-        with self._lock:
+        with self._taking:
             try:
                 with _saying("Nie można odczytać pliku: {}"):
                     real, makers = _resolve(source)
@@ -525,14 +559,17 @@ class Quarantine:
                     raise _Refused("Plik należy do danych roboczych Aegis - nie poddaję kwarantannie.")
                 if is_own_program(real):
                     raise _Refused(f"Plik zostaje na miejscu: {_OURS}.")
-                entry_id, others = self._take_when_settled(
-                    _Suspect(source, Path(real), makers, verdict, name)
-                )
+                suspect = _Suspect(source, Path(real), makers, verdict, name)
+                entry_id, others = self._take_when_settled(suspect)
             except _Refused as exc:
                 return ActionResult(
                     kind=ActionKind.QUARANTINE, target=str(source), ok=False, detail=str(exc)
                 )
-            count = len(self._refresh())
+            except _Harmless as exc:
+                return ActionResult(
+                    kind=ActionKind.REPORT, target=str(source), ok=True, note=str(exc)
+                )
+        name, count = suspect.threat_name, len(self)
 
         self._changed(
             count, f"Do kwarantanny trafił plik {source.name} ({name}).",
@@ -570,7 +607,7 @@ class Quarantine:
 
         Returns the entry id and the number of other names the file has.
         """
-        real, verdict = suspect.real, suspect.verdict
+        real = suspect.real
         entry_id, key = secrets.token_hex(8), secrets.token_bytes(32)
         payload = self._payload_path(entry_id)
         try:
@@ -590,6 +627,9 @@ class Quarantine:
                 with _saying("Zapis do skarbca nie udał się: {}"):
                     self._ensure_vault()
                     digest, size = self._store(src, payload, key)
+                if suspect.verdict is not None and suspect.verdict.sha256 not in ("", digest):
+                    self._judge_again(suspect, payload, key, size)
+                verdict = suspect.verdict
                 record = _Record(
                     entry=QuarantineEntry(
                         entry_id=entry_id,
@@ -610,6 +650,7 @@ class Quarantine:
                     owner=(info.st_uid, info.st_gid) if hasattr(os, "chown") else None,
                     folder=str(real.parent),
                 )
+            with self._lock:                      # nobody empties the vault in between
                 with _saying(
                     "Nie udało się zapisać opisu kwarantanny ({}); oryginał pozostawiony nietknięty."
                 ):
@@ -627,13 +668,34 @@ class Quarantine:
                         )
                     if not insist:
                         raise _Unsettled
-            with _saying("Nie można usunąć oryginału: {}"):
-                os.unlink(_name(real, at), dir_fd=at)
+                with _saying("Nie można usunąć oryginału: {}"):
+                    os.unlink(_name(real, at), dir_fd=at)
         except Exception:
             _remove(self._meta_path(entry_id))
             _remove(payload)
             raise
         return entry_id, now.st_nlink - 1
+
+    def _judge_again(self, suspect: _Suspect, payload: Path, key: bytes, size: int) -> None:
+        """What was stored is not what the verdict is about, so have it scanned.
+
+        The copy, that is: the file may be changing at this very moment.
+        """
+        stays = "Plik zmienił się od czasu, gdy był sprawdzany"
+        if self.scanner is None:
+            raise _Refused(f"{stays} - przeskanuj go ponownie.")
+        if size > int(self.config.max_file_size):
+            raise _Refused(f"{stays}, i jest teraz za duży, żeby zrobić to ponownie.")
+        old = suspect.verdict
+        try:
+            new = self.scanner.scan_file(old.path, data=self._read(payload, key))
+        except Exception as exc:  # noqa: BLE001 - then nothing is known about it
+            raise _Refused(f"{stays}, a teraz to się nie udało: {_reason(exc)}.") from exc
+        if not new.is_threat:
+            raise _Harmless(f"{stays}. Nie ma w nim teraz zagrożenia, więc zostaje na miejscu.")
+        if _is_certain(old) and not _is_certain(new):
+            raise _Harmless(f"{stays}. Teraz są przeciw niemu same poszlaki, więc zostaje na miejscu.")
+        suspect.verdict, suspect.threat_name = new, new.threat_name
 
     def _store(self, src: IO[bytes], payload: Path, key: bytes) -> tuple[str, int]:
         """Copy *src* into the vault, obfuscated.  ``(sha256, size)`` of the original."""
@@ -820,11 +882,15 @@ class Quarantine:
             record = self._refresh().get(entry_id)
             if record is None:
                 raise KeyError(entry_id)
-            out = bytearray()
-            with open(self._payload_path(entry_id), "rb") as fh:
-                while chunk := fh.read(_CHUNK):
-                    out += _xor_at(record.key, len(out), chunk)
-            return bytes(out)
+            return self._read(self._payload_path(entry_id), record.key)
+
+    @staticmethod
+    def _read(payload: Path, key: bytes) -> bytes:
+        out = bytearray()
+        with open(payload, "rb") as fh:
+            while chunk := fh.read(_CHUNK):
+                out += _xor_at(key, len(out), chunk)
+        return bytes(out)
 
     def stats(self) -> dict[str, Any]:
         """Summary for the dashboard."""

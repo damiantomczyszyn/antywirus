@@ -32,7 +32,7 @@ SignatureDB(path=None, bus=None)                       # None = baza w pamięci
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
-Quarantine(config, bus=None)
+Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmienionych od oceny
     .quarantine(path, verdict=None) / .restore(id) / .delete(id) -> ActionResult
     .list() -> list[QuarantineEntry]
 ```
@@ -45,6 +45,8 @@ Quarantine(config, bus=None)
   przechodzi też przez `signatures.acceptable()`.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
+* `quarantine()` zabiera tylko to, czego dotyczy werdykt. Inną treść skanuje ponownie,
+  a jeśli nie jest groźna, zostawia plik i zwraca `REPORT` zamiast `QUARANTINE`.
 * `ActionResult.note` mówi, o czym użytkownik powinien wiedzieć, choć się udało, na
   przykład że plik ma jeszcze inną nazwę (twarde dowiązanie).
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji
