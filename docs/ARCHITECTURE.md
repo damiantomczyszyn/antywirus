@@ -67,15 +67,28 @@ widać *dlaczego*, a nie samo „wykryto zagrożenie”.
 ## Skanowanie — `aegis/core/`
 
 Plik jest czytany raz: powstają trzy skróty, dopasowywane są wzorce (szesnastkowe,
-z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głębokości,
-liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
+z maskami `??`), potem heurystyka, a archiwa (zip, tar, gzip, bzip2, xz i lzma) są
+otwierane z limitami głębokości, liczby plików i rozmiaru, żeby bomba dekompresyjna
+nie zapchała pamięci.
 
 * **Adresy z listy zagrożeń** są szukane tylko w tym, co da się uruchomić: w skryptach
   i programach, także w archiwach. Liczy się dokładnie ten adres, a nie jego serwer,
   bo ten może należeć do szkoły, na której stronę ktoś się kiedyś włamał. Plik, który
   wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
-  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty.
+  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. To samo
+  dotyczy folderu, którego nie da się otworzyć, archiwum z hasłem i formatów, których
+  Aegis nie otwiera: 7z, RAR, Zstandard, LZ4, lzip, CAB, deb i RPM.
+* **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
+  jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
+  do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.
+  To samo spotyka pliki, o których milczy spis treści. Uszkodzony fragment nie zasłania
+  tego, co leży za nim.
+* **Kto wskazuje miejsce, wie, co robi.** Skan całego systemu omija `/proc`, `/sys`,
+  `/dev`, `/run` i `/snap`, a z nich zagląda tylko do `/run/media`, gdzie wiele
+  dystrybucji montuje pendrive'y. Folder podany wprost jest sprawdzany i pilnowany
+  także tam, chyba że wykluczył go sam użytkownik. Widoku jądra (`/proc`, `/sys`)
+  Aegis nie czyta nigdy, bo nie ma tam plików, a czytanie niektórych się nie kończy.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie.
@@ -83,6 +96,10 @@ liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
   uszkodzenie jednego wpisu nie szkodzi innym, a okno i terminal mogą odkładać
   pliki jednocześnie. Zawartość jest zaciemniona XOR-em: nie dla tajności (klucz
   leży obok), tylko żeby próbki nie dało się uruchomić dwuklikiem.
+* **Tylko ten plik i tylko to miejsce.** Oryginał znika dopiero wtedy, gdy jego kopia
+  leży w skarbcu; wersja zapisana w międzyczasie zostaje na miejscu. Przywrócony plik
+  wraca tam, skąd go zabrano. Jeśli ktoś inny podstawił po drodze dowiązanie, Aegis
+  odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu.
 
 ## Baza wirusów — `aegis/intel/`
 
@@ -250,6 +267,11 @@ w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal mo
 więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
 zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
 chwili gdzie indziej.
+
+To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
+które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
+więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
+Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
 
 ## Okno — `aegis/gui/`
 

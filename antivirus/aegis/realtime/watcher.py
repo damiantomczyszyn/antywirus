@@ -1319,9 +1319,11 @@ class RealtimeMonitor:
                     try:
                         path = entry.path
                         if entry.is_dir(follow_symlinks=follow):
-                            if recursive and path not in found.listed and not (
-                                config.is_internal(path) or config.is_excluded(path, below=root)
-                            ):
+                            if not recursive or path in found.listed or config.is_internal(path):
+                                continue
+                            if config.is_excluded(path, below=root):
+                                stack.extend(config.mount_points(path))
+                            else:
                                 stack.append(path)
                             continue
                         if not entry.is_file(follow_symlinks=follow):

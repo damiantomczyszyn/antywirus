@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
+import shutil
+import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -628,6 +632,58 @@ def test_unreadable_cache_file_is_ignored(db, config, samples) -> None:
     assert Scanner(db, config).scan_paths([samples]).stats.files_scanned == 3
 
 
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_name_that_is_not_utf8_does_not_cost_the_scan_its_result(
+    db, config, bus, samples
+) -> None:
+    """One photo from an old disk was enough for every scan to end with nothing."""
+    config.use_scan_cache = True
+    photo = os.fsencode(samples) + "/zdjęcie.jpg".encode("iso-8859-2")
+    with open(photo, "wb") as fh:
+        fh.write(b"wakacje")
+    for remembered in (False, True):
+        bus.clear_history()
+        result = Scanner(db, config, bus).scan_paths([samples])
+        assert len(result.threats) == 2 and result.stats.files_scanned == 4
+        seen = {e.payload["path"]: e.payload["cached"] for e in bus.history()
+                if e.type.value == "scan_file_done"}
+        assert seen[os.fsdecode(photo)] is remembered, "ta sama nazwa, co do bajtu"
+
+
+@pytest.mark.parametrize(
+    "trouble", [OSError(28, "brak miejsca"), ValueError("nie da się zapisać"), RecursionError()],
+    ids=["dysk", "wartość", "co-innego"],
+)
+def test_a_cache_that_cannot_be_saved_does_not_cost_the_scan_its_result(
+    db, config, samples, monkeypatch, trouble
+) -> None:
+    from aegis.core import scanner as module
+
+    config.use_scan_cache = True
+
+    def refuse(*_args, **_kwargs):
+        raise trouble
+
+    monkeypatch.setattr(module.json, "dumps", refuse)
+    scanner = Scanner(db, config)
+    for _ in range(2):
+        assert len(scanner.scan_paths([samples]).threats) == 2
+
+
+@pytest.mark.parametrize("entry", [None, "tekst", [], {}, {"file": None}, {"verdict": 5}])
+def test_nonsense_in_the_cache_file_is_ignored(db, config, samples, entry) -> None:
+    config.use_scan_cache = True
+    Scanner(db, config).scan_paths([samples])
+    saved = json.loads(config.cache_path.read_text())
+    assert len(saved["entries"]) == 3
+    for path, record in saved["entries"].items():
+        saved["entries"][path] = {**record, **entry} if isinstance(entry, dict) and entry else entry
+    config.cache_path.write_text(json.dumps(saved))
+    result = Scanner(db, config).scan_paths([samples])
+    assert (result.stats.files_scanned, result.stats.errors) == (3, 0)
+    assert len(result.threats) == 2
+
+
 # --------------------------------------------------------------------------
 # robustness
 # --------------------------------------------------------------------------
@@ -838,3 +894,122 @@ def test_a_folder_asked_for_by_name_is_scanned(scanner: Scanner, tmp_path, eicar
     assert len(scanner.scan_paths([tmp_path / "venv"]).threats) == 1
     assert len(scanner.scan_paths([folder]).threats) == 1
     assert scanner.scan_paths([tmp_path]).verdicts == [], "a przy okazji nadal pomijany"
+
+
+@pytest.fixture()
+def in_dev_shm(eicar_bytes):
+    """A folder with a threat in it, in a place of the system that anybody may write to."""
+    if not os.access("/dev/shm", os.W_OK):
+        pytest.skip("brak /dev/shm")
+    folder = tempfile.mkdtemp(dir="/dev/shm", prefix="aegis-test-")
+    with open(os.path.join(folder, "e.com"), "wb") as fh:
+        fh.write(eicar_bytes)
+    yield folder
+    shutil.rmtree(folder)
+
+
+def test_a_place_named_explicitly_is_scanned_wherever_it_lies(scanner: Scanner, in_dev_shm) -> None:
+    """``aegis scan /run/media/ja/PENDRIVE`` said nothing, and that all was well."""
+    for named in (in_dev_shm, os.path.join(in_dev_shm, "e.com")):
+        assert len(scanner.scan_paths([named]).threats) == 1
+    # Unless the user has said so.
+    scanner.config.excluded_paths = ["/dev/shm"]
+    result = scanner.scan_paths([in_dev_shm])
+    assert [v.skipped for v in result.verdicts] == ["wykluczony ze skanowania"]
+    assert (result.stats.files_scanned, result.stats.files_skipped) == (0, 1)
+
+
+def test_places_of_the_system_and_what_is_plugged_in(config) -> None:
+    config.excluded_names += ["/opt/cudze"]
+    for path, start, expected in (
+        ("/run/lock", "/", True), ("/dev/sda", "/", True), ("/snap/x", "/", True),
+        ("/run/user/1000/a", "/run/user/1000", False), ("/dev/shm/a", "/dev/shm", False),
+        ("/run/media", "/", False), ("/run/media/ja/PENDRIVE/a.exe", "/", False),
+        ("/run/media/ja/PENDRIVE/a.exe", "", False), ("/run/mediana", "/", True),
+        ("/run/media/ja/PENDRIVE/.git", "/run/media/ja/PENDRIVE", True),
+        ("/opt/cudze/a", "/", True), ("/opt/cudze/a", "/opt/cudze", True),
+    ):
+        assert config.is_excluded(path, below=start) is expected, (path, start)
+    for own in ("/run", "/run/media/ja"):
+        config.excluded_paths = [own]
+        assert config.is_excluded("/run/media/ja/a", below="/run/media/ja/a"), own
+
+
+def test_a_scan_of_everything_includes_what_is_plugged_in(
+    scanner: Scanner, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    run = tmp_path / "run"
+    (run / "media" / "ja" / "PENDRIVE").mkdir(parents=True)
+    (run / "media" / "ja" / "PENDRIVE" / "e.com").write_bytes(eicar_bytes)
+    (run / "inne.com").write_bytes(eicar_bytes)
+    monkeypatch.setattr("aegis.config.SYSTEM_PLACES", (str(run),), raising=False)
+    monkeypatch.setattr("aegis.config.MOUNT_POINTS", (str(run / "media"),), raising=False)
+    scanner.config.excluded_names = [str(run)]
+    assert [v.path for v in scanner.scan_paths([tmp_path]).threats] == [
+        str(run / "media" / "ja" / "PENDRIVE" / "e.com")
+    ]
+    scanner.config.excluded_paths = [str(run)]
+    assert scanner.scan_paths([tmp_path]).threats == []
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_folder_that_cannot_be_opened_is_reported(
+    scanner: Scanner, samples, monkeypatch, threads
+) -> None:
+    """A cron job took it for clean."""
+    scanner.config.scan_threads = threads
+    shut, scandir = str(samples / "sub"), os.scandir
+
+    def refusing(path="."):
+        if os.fspath(path) == shut or str(path) == shut:
+            raise PermissionError(13, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    for start, scanned in ((samples, 1), (shut, 0)):
+        result = scanner.scan_paths([start], keep_clean=False)
+        assert (result.stats.files_scanned, result.stats.errors) == (scanned, 1)
+        (verdict,) = [v for v in result.verdicts if v.error]
+        assert verdict.path == shut and "katalogu" in verdict.error
+        assert not verdict.was_checked and not verdict.is_threat
+
+
+linux_only = pytest.mark.skipif(not os.path.ismount("/proc"), reason="wymaga /proc")
+
+
+@linux_only
+def test_what_the_kernel_shows_is_not_read(scanner: Scanner, tmp_path, monkeypatch) -> None:
+    """Some of it never ends.  Whoever asks for it is told so."""
+    opened: list[str] = []
+    real = open
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: opened.append(str(path)) or real(path, *a, **k))
+    for named in ("/proc", "/proc/self/maps", "/proc/sys/kernel", "/sys", "/sys/kernel"):
+        result = scanner.scan_paths([named])
+        assert (result.stats.files_scanned, result.stats.errors) == (0, 1), named
+        assert [v.path for v in result.verdicts] == [named]
+        assert "jądr" in result.verdicts[0].error
+    # Come across on the way, under whatever name, it is passed over.
+    (tmp_path / "chroot").mkdir()
+    (tmp_path / "chroot" / "proc").symlink_to("/proc")
+    scanner.config.follow_symlinks = True
+    assert scanner.scan_paths([tmp_path / "chroot"]).stats.files_scanned == 0
+    assert not [
+        path for path in opened
+        if path.startswith(("/proc", "/sys", str(tmp_path))) and path != "/proc/self/mountinfo"
+    ]
+
+
+@linux_only
+def test_a_container_can_be_scanned_from_outside(scanner: Scanner, samples) -> None:
+    """``/proc/PID/root`` leads out of /proc again, to the files another process sees."""
+    assert len(scanner.scan_paths([f"/proc/self/root{samples}"]).threats) == 2
+
+
+@linux_only
+def test_a_device_is_not_read(scanner: Scanner, tmp_path) -> None:
+    result = scanner.scan_paths(["/dev/zero"])
+    assert (result.stats.files_scanned, result.stats.errors) == (0, 1)
+    assert "urządzenie" in result.verdicts[0].error
+    os.mkfifo(tmp_path / "potok")                    # nobody will ever write to it
+    assert scanner.scan_paths([tmp_path / "potok"]).stats.files_skipped == 1
+    assert scanner.scan_paths([tmp_path]).stats.errors == 0

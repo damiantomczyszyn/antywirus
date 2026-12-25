@@ -136,6 +136,43 @@ def test_data_dir_picks_up_a_saved_config(run_cli, tmp_path):
     assert str(run_cli.data_dir) in out
 
 
+@requires_scanner
+@pytest.mark.parametrize(
+    "content",
+    ["[]", "null", '{"trusted_files": null}', '{"max_file_size": null}', '{"excluded_names": null}'],
+)
+def test_a_damaged_settings_file_does_not_stop_a_scan(run_cli, eicar_dir, content):
+    run_cli.data_dir.mkdir()
+    (run_cli.data_dir / "config.json").write_text(content)
+    code, out, _err = run_cli("scan", str(eicar_dir))
+    assert code == cli.EXIT_THREATS and "eicar.com" in out
+
+
+@pytest.fixture()
+def homeless(monkeypatch):
+    """A user the system knows nothing about, as in ``docker run --user 4321``."""
+    pwd = pytest.importorskip("pwd")
+    for name in ("HOME", "XDG_DATA_HOME", "AEGIS_DATA_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: (_ for _ in ()).throw(KeyError(uid)))
+
+
+@requires_scanner
+def test_no_home_directory_is_needed(run_cli, eicar_dir, homeless):
+    for _ in range(2):                                    # without a settings file, and with one
+        assert run_cli("scan", str(eicar_dir))[0] == cli.EXIT_THREATS
+        assert run_cli("status")[0] == cli.EXIT_CLEAN
+        Config(data_dir=run_cli.data_dir).save()
+    code, _out, err = run_cli("scan", "--quick")
+    assert code == cli.EXIT_ERROR and "ścieżkę" in err
+
+
+def test_without_a_home_directory_the_user_is_told_what_to_do(capsys, homeless):
+    assert cli.main(["status"]) == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "--data-dir" in err and "AEGIS_DATA_DIR" in err
+
+
 # --------------------------------------------------------------------------
 # status
 # --------------------------------------------------------------------------
@@ -283,6 +320,34 @@ def test_unreadable_files_are_named_and_reported(run_cli, tmp_path, monkeypatch)
 
 
 @requires_scanner
+def test_a_folder_that_stayed_shut_is_named_and_reported(run_cli, clean_dir, monkeypatch):
+    shut, scandir = clean_dir / "prywatne", os.scandir
+    shut.mkdir()
+
+    def refusing(path="."):
+        if str(path) == str(shut):
+            raise PermissionError(13, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    for start in (clean_dir, shut):
+        code, out, _err = run_cli("scan", str(start))
+        assert code == cli.EXIT_ERROR
+        assert str(shut) in out and "Obiekty czyste" not in out
+
+
+@requires_scanner
+def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clean_dir):
+    for number in range(25):
+        (clean_dir / f"kopia{number:02}.7z").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(99))
+    code, out, _err = run_cli("scan", str(clean_dir))
+    assert code == cli.EXIT_CLEAN
+    assert "Sprawdzono tylko częściowo: 25" in out
+    assert "kopia00.7z" in out and "w formacie 7z" in out and "i jeszcze 5" in out
+    assert "Obiekty czyste" not in out
+
+
+@requires_scanner
 def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
@@ -393,6 +458,15 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     done = {line.split()[1]: line for line in table if "/" in line}
     assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
     assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
+
+
+@requires_scanner
+def test_another_name_of_a_quarantined_file_is_mentioned(run_cli, eicar_dir, tmp_path):
+    os.link(eicar_dir / "eicar.com", tmp_path / "kopia-zapasowa.com")
+    _code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert "nadal na dysku pod 1 inną nazwą" in out
+    _code, out, _err = run_cli("scan", str(tmp_path / "kopia-zapasowa.com"), "--quarantine")
+    assert "Wykonane akcje" in out and "nadal na dysku" not in out
 
 
 # --------------------------------------------------------------------------

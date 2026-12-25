@@ -25,6 +25,7 @@ sequence of :meth:`iter_scan`.
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
@@ -79,8 +80,15 @@ _SKIP_INTERNAL = "dane robocze Aegis"
 _SKIP_EXCLUDED = "wykluczony ze skanowania"
 _SKIP_TOO_BIG = "plik zbyt duży"
 _SKIP_NOT_FILE = "nie jest zwykłym plikiem"
+_SKIP_KERNEL = "widok jądra systemu"
 _SKIP_ERROR = "błąd odczytu"
 _KEEP_SKIPPED = 1000
+
+# What to say to somebody who has asked for just that.
+_NOTHING_IN_KERNEL = "To nie są pliki, tylko widok jądra systemu - nie ma tu czego skanować"
+_NOTHING_IN_DEVICE = (
+    "To urządzenie, a nie plik. Jeśli to dysk, wskaż katalog, w którym jest zamontowany"
+)
 
 
 class CancellationToken:
@@ -135,6 +143,33 @@ class _Walked:
     skipped: str | None = None
     stat_result: os.stat_result | None = None
     error: str | None = None
+
+
+#: File systems that look like files, while in truth the kernel is answering.  There is
+#: nothing in them that could be infected, and reading some of it never ends.
+_KERNEL_FILE_SYSTEMS = frozenset(
+    {
+        b"proc", b"sysfs", b"cgroup", b"cgroup2", b"debugfs", b"tracefs", b"securityfs",
+        b"configfs", b"pstore", b"bpf", b"efivarfs", b"fusectl", b"binfmt_misc", b"nsfs",
+        b"selinuxfs", b"smackfs", b"rpc_pipefs", b"nfsd",
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel_devices() -> frozenset[int]:
+    """Device numbers of those, wherever they are mounted.  A chroot has its own /proc."""
+    found: set[int] = set()
+    try:
+        with open("/proc/self/mountinfo", "rb") as fh:
+            for line in fh:
+                mount, _, system = line.partition(b" - ")
+                if system.split()[0] in _KERNEL_FILE_SYSTEMS:
+                    major, minor = mount.split()[2].split(b":")
+                    found.add(os.makedev(int(major), int(minor)))
+    except (OSError, ValueError, IndexError):
+        pass                                     # not Linux
+    return frozenset(found)
 
 
 class Scanner:
@@ -217,7 +252,7 @@ class Scanner:
 
             cached = self._cache_get(str(path_obj), stat_result)
             if cached is not None:
-                if self._is_trusted(cached.sha256):
+                if self.config.is_trusted(cached.sha256):
                     cached.detections, cached.trusted = [], True
                     apply_to_file_verdict(cached)
                 cached.duration_ms = (time.perf_counter() - started) * 1000
@@ -246,7 +281,7 @@ class Scanner:
         verdict.size = hashes.size
         verdict.sha256 = hashes.sha256
         verdict.md5 = hashes.md5
-        verdict.trusted = self._is_trusted(hashes.sha256)
+        verdict.trusted = self.config.is_trusted(hashes.sha256)
         if not verdict.trusted:
             self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
@@ -260,9 +295,6 @@ class Scanner:
             self._cache_put(str(path_obj), stat_result, verdict, stamp)
         self._announce(verdict, job=token is not None)
         return verdict
-
-    def _is_trusted(self, sha256: str) -> bool:
-        return bool(sha256) and sha256 in self.config.trusted_files
 
     def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
         """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""
@@ -348,6 +380,8 @@ class Scanner:
                     error=f"Zepsuty link symboliczny: {exc.strerror or exc}",
                 )
 
+        if lstat.st_dev in _kernel_devices():
+            return _Walked(path, skipped=_SKIP_KERNEL, stat_result=lstat)
         if not stat_module.S_ISREG(lstat.st_mode):
             return _Walked(path, skipped=_SKIP_NOT_FILE, stat_result=lstat)
         if self.config.is_internal(path):
@@ -516,7 +550,7 @@ class Scanner:
         thing on disk the user can act on); the member name goes into
         ``Detection.detail``.
         """
-        if archives.archive_kind(content) is None:
+        if archives.archive_kind(content, name) is None:
             return
         if depth >= max(0, self.config.archive_max_depth):
             budget.notes.add(archives.NOTE_DEPTH)
@@ -563,70 +597,85 @@ class Scanner:
         paths: Iterable[str | os.PathLike[str]],
         recursive: bool,
         token: CancellationToken | None,
-    ) -> Iterator[Path]:
+    ) -> Iterator[Path | FileVerdict]:
+        """The files to look at, and a verdict on whatever cannot be gone through.
+
+        A place asked for by name is not passed over without a word.
+        """
         for raw in paths:
             if token is not None and token.cancelled:
                 return
             root = Path(raw)
             try:
-                is_dir = root.is_dir()
-            except OSError:
-                is_dir = False
-            if not is_dir:
+                info = os.stat(root)
+            except (OSError, ValueError):
+                yield root                       # what is wrong with it will show
+                continue
+            is_dir = stat_module.S_ISDIR(info.st_mode)
+            if stat_module.S_ISCHR(info.st_mode) or stat_module.S_ISBLK(info.st_mode):
+                yield FileVerdict(str(root), skipped=_SKIP_NOT_FILE, error=_NOTHING_IN_DEVICE)
+            elif not is_dir and root.is_symlink():
                 yield root
-                continue
-            if self.config.is_internal(root) or self.config.is_excluded(root):
-                continue
-            yield from self._walk_dir(root, recursive, token)
+            elif info.st_dev in _kernel_devices():
+                yield FileVerdict(str(root), skipped=_SKIP_KERNEL, error=_NOTHING_IN_KERNEL)
+            elif not is_dir:
+                yield root
+            elif self.config.is_internal(root):
+                yield FileVerdict(str(root), skipped=_SKIP_INTERNAL)
+            elif self.config.is_excluded(root, below=str(root)):
+                yield FileVerdict(str(root), skipped=_SKIP_EXCLUDED)
+            else:
+                yield from self._walk_dir(root, recursive, token)
 
     def _walk_dir(
         self, root: Path, recursive: bool, token: CancellationToken | None
-    ) -> Iterator[Path]:
+    ) -> Iterator[Path | FileVerdict]:
         stack: list[Path] = [root]
         visited: set[tuple[int, int]] = set()
         while stack:
             if token is not None and token.cancelled:
                 return
             current = stack.pop()
-            if self.config.follow_symlinks:
-                # A link back to a parent directory would otherwise be walked
-                # again and again until the path gets too long.
-                try:
-                    info = current.stat()
-                except OSError:
-                    continue
-                if (info.st_dev, info.st_ino) in visited:
-                    continue
-                visited.add((info.st_dev, info.st_ino))
+            entries: list[os.DirEntry[str]] = []
             try:
+                info = os.stat(current)
+                if info.st_dev in _kernel_devices():
+                    continue
+                if self.config.follow_symlinks:
+                    # A link back to a parent directory would otherwise be walked
+                    # again and again until the path gets too long.
+                    if (info.st_dev, info.st_ino) in visited:
+                        continue
+                    visited.add((info.st_dev, info.st_ino))
                 with os.scandir(current) as scan:
-                    entries = list(scan)
+                    entries.extend(scan)
             except OSError as exc:
-                self._publish(
-                    EventType.LOG,
-                    f"Nie można otworzyć katalogu {current}: {exc.strerror or exc}",
-                    level="warning",
-                    path=str(current),
-                )
-                continue
+                if current is root or not isinstance(exc, FileNotFoundError):    # not just gone
+                    yield self._unopened(current, exc)
             for entry in entries:
                 if token is not None and token.cancelled:
                     return
                 child = Path(entry.path)
                 try:
                     entry_is_dir = entry.is_dir(follow_symlinks=self.config.follow_symlinks)
-                except OSError:  # pragma: no cover - racing filesystem
-                    continue
-                if entry_is_dir:
-                    if not recursive:
-                        continue
-                    if self.config.is_excluded(child, below=str(current)):
-                        continue
-                    if self.config.is_internal(child):
-                        continue
-                    stack.append(child)
-                else:
+                except OSError:
+                    entry_is_dir = False         # what is wrong with it will show
+                if not entry_is_dir:
                     yield child
+                elif not recursive:
+                    continue
+                elif self.config.is_excluded(child, below=str(current)):
+                    stack.extend(map(Path, self.config.mount_points(child)))
+                elif not self.config.is_internal(child):
+                    stack.append(child)
+
+    def _unopened(self, folder: Path, exc: OSError) -> FileVerdict:
+        """Nobody knows what is in there, which is not the same as nothing."""
+        error = f"Nie można otworzyć katalogu: {exc.strerror or exc}"
+        self._publish(
+            EventType.LOG, f"Pomijam {folder}: {error}", level="warning", path=str(folder)
+        )
+        return FileVerdict(str(folder), skipped=_SKIP_ERROR, error=error)
 
     # ------------------------------------------------------------------
     # jobs
@@ -683,6 +732,7 @@ class Scanner:
         else:
             targets = list(paths)
         token = token if token is not None else CancellationToken()
+        _kernel_devices.cache_clear()            # something may have been mounted since
 
         self._publish(
             EventType.SCAN_STARTED,
@@ -696,11 +746,14 @@ class Scanner:
             walker = self._walk(targets, recursive, token)
             threads = max(1, int(self.config.scan_threads or 1))
             if threads == 1:
-                for path in walker:
+                for found in walker:
                     if token is not None and token.cancelled:
                         cancelled = True
                         break
-                    verdict = self._safe_scan_file(path, token)
+                    verdict = (
+                        found if isinstance(found, FileVerdict)
+                        else self._safe_scan_file(found, token)
+                    )
                     self._account(stats, verdict)
                     self._maybe_progress(stats, verdict.path)
                     yield verdict
@@ -732,7 +785,7 @@ class Scanner:
 
     def _run_pool(
         self,
-        walker: Iterator[Path],
+        walker: Iterator[Path | FileVerdict],
         token: CancellationToken | None,
         stats: ScanStats,
         threads: int,
@@ -748,11 +801,15 @@ class Scanner:
                             exhausted = True
                             break
                         try:
-                            path = next(walker)
+                            found = next(walker)
                         except StopIteration:
                             exhausted = True
                             break
-                        pending.add(pool.submit(self._safe_scan_file, path, token))
+                        if isinstance(found, FileVerdict):
+                            self._account(stats, found)
+                            yield found
+                        else:
+                            pending.add(pool.submit(self._safe_scan_file, found, token))
                     if not pending:
                         break
                     done, pending = futures.wait(
@@ -819,7 +876,7 @@ class Scanner:
                 stored = raw.get("entries") if isinstance(raw, dict) else None
                 if isinstance(stored, dict) and raw.get("stamp") == stamp:
                     entries = stored
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 pass
         self._cache = entries
         self._cache_stamp = stamp
@@ -831,12 +888,12 @@ class Scanner:
             return None
         with self._cache_lock:
             record = self._cache_entries().get(path)
-            if not record or record.get("file") != _fingerprint(stat_result):
-                return None
             try:
+                if not record or record["file"] != _fingerprint(stat_result):
+                    return None
                 return _verdict_from_cache(path, record)
-            except (KeyError, TypeError, ValueError):
-                return None
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return None               # not something we have written
 
     def _cache_put(
         self, path: str, stat_result: os.stat_result, verdict: FileVerdict, stamp: str
@@ -858,31 +915,38 @@ class Scanner:
             self._cache_dirty = True
 
     def _cache_save(self) -> None:
+        """Spare the next scan some work, if possible.
+
+        Called when a scan is over and has its results, which must not be lost over
+        a full disk, a read-only data directory or anything else that happens here.
+        """
         if not self._cache_enabled():
             return
         with self._cache_lock:
             if not self._cache_dirty or self._cache is None:
                 return
-            payload = {
-                "stamp": self._cache_stamp,
-                "saved_at": time.time(),
-                "entries": self._cache,
-            }
+            self._cache_dirty = False
             try:
+                # With escapes, because a file name need not be valid UTF-8.
+                payload = json.dumps(
+                    {
+                        "stamp": self._cache_stamp,
+                        "saved_at": time.time(),
+                        "entries": self._cache,
+                    }
+                )
                 target = self.config.cache_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cache-", suffix=".tmp")
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(json.dumps(payload, ensure_ascii=False))
+                        fh.write(payload)
                     os.replace(tmp, target)
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
-                self._cache_dirty = False
-            except OSError:
-                # A read-only data directory must not break scanning.
-                self._cache_dirty = False
+            except Exception:  # noqa: BLE001
+                pass
 
     def clear_cache(self) -> None:
         """Forget cached verdicts (used after a database update)."""

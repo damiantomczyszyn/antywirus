@@ -112,10 +112,11 @@ To samo z terminala:
 | `python3 -m aegis status` | stan ochrony |
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
-zagrożenia lub ktoś czeka na decyzję, `2` błąd, przerwane skanowanie albo pliki,
-których nie dało się odczytać. Nazwa, która nie jest poprawnym UTF-8, jest
-rozpisana: `\udcb3` to bajt `b3`. Z wyniku `--json` odtworzy ją w Pythonie
-`os.fsencode`.
+zagrożenia lub ktoś czeka na decyzję, `2` błąd, przerwane skanowanie albo pliki
+lub foldery, których nie dało się odczytać. Pliki sprawdzone tylko częściowo, na
+przykład archiwa z hasłem, są wymienione w podsumowaniu, ale kodu nie zmieniają.
+Nazwa, która nie jest poprawnym UTF-8, jest rozpisana: `\udcb3` to bajt `b3`.
+Z wyniku `--json` odtworzy ją w Pythonie `os.fsencode`.
 
 ## Pokaz: antywirus kontra atrapa
 

@@ -448,6 +448,20 @@ def test_hints_alone_move_no_file_even_without_the_responder(ctrl, samples, monk
     assert [path.name for path in samples.iterdir()] == ["czysty.txt"]
 
 
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_file_whose_name_is_not_utf8_can_be_ignored(ctrl, config, samples, capfd):
+    target = os.fsdecode(os.fsencode(samples) + "/zdjęcie.jpg".encode("iso-8859-2"))
+    Path(target).write_bytes(b"wakacje")
+    assert ctrl.ignore_path(target).ok
+    assert Config.load(config.config_path).excluded_paths == [target]
+    # The log on disk cannot hold such a name as it is, but it has to be told apart.
+    exported = config.data_dir.parent / "dziennik.log"
+    assert ctrl.export_log(str(exported))
+    for log in (config.log_path, exported):
+        assert r"zdj\udceacie.jpg" in log.read_text(encoding="utf-8")
+    assert "Traceback" not in capfd.readouterr().err
+
+
 def test_actions_publish_action_taken(ctrl, samples):
     ctrl.ignore_path(str(samples / "czysty.txt"))
     kinds = [
@@ -954,6 +968,32 @@ def test_defaults_are_only_a_proposal(ctrl, config):
     assert config.scan_threads == 11
 
 
+def test_the_form_changes_only_the_lines_the_user_has_changed(ctrl, config):
+    """Saving anything used to erase whatever had been decided since the form was filled."""
+    config.trusted_files += ["a" * 64, "b" * 64]
+    config.excluded_paths += ["/dom/stare", "/dom/ze spacją "]
+    assert ctrl.save_config()
+    shown = ctrl.form_values()
+    form = dict(shown)
+
+    terminal = Config.load(config.config_path)          # another process, meanwhile
+    terminal.trusted_files += ["c" * 64]
+    terminal.trusted_files.remove("b" * 64)
+    terminal.excluded_paths += ["/dom/z terminala"]
+    terminal.save()
+    ctrl.ignore_path("/dom/zignorowane")                # and this one
+
+    form["excluded_paths"] = form["excluded_paths"].replace("/dom/stare", "/dom/nowe")
+    assert ctrl.apply_settings(form, shown=shown) == (True, [])
+    assert ctrl.save_config()
+    saved = Config.load(config.config_path)
+    assert saved.trusted_files == ["a" * 64, "c" * 64]
+    assert set(saved.excluded_paths) == {
+        "/dom/nowe", "/dom/ze spacją ", "/dom/z terminala", "/dom/zignorowane"
+    }
+    assert "/dom/z terminala" in ctrl.form_values()["excluded_paths"]
+
+
 # --------------------------------------------------------------------------
 # Log helpers
 # --------------------------------------------------------------------------
@@ -1105,6 +1145,23 @@ def test_a_failed_restore_leaves_no_trust_behind(ctrl, config, samples, monkeypa
     result = ctrl.restore(entry.entry_id)
     assert not result.ok and "dysk pełny" in result.detail
     assert config.trusted_files == []
+    assert Config.load(config.config_path).trusted_files == []
+
+
+def test_trust_is_written_down_before_the_file_is_back(ctrl, config, samples, monkeypatch):
+    """Protection in another process would otherwise be faster."""
+    _needs_quarantine(ctrl)
+    ctrl.quarantine_path(str(samples / "eicar.com"))
+    entry = ctrl.quarantine_items()[0]
+    genuine, known = ctrl.quarantine.restore, []
+
+    def restore(entry_id):
+        known.extend(Config.load(config.config_path).trusted_files)
+        return genuine(entry_id)
+
+    monkeypatch.setattr(ctrl.quarantine, "restore", restore)
+    assert ctrl.restore(entry.entry_id).ok
+    assert known == [entry.sha256] == Config.load(config.config_path).trusted_files
 
 
 # --------------------------------------------------------------------------
@@ -1176,6 +1233,31 @@ def test_ending_one_protection_does_not_hide_the_other(ctrl, config, keep_watch)
     assert first.wait(10) == 0
     assert ctrl.guarded_by() is None
     assert list(config.data_dir.glob("realtime*.json")) == [], "znaczniki mają po sobie znikać"
+
+
+@needs_proc
+def test_protection_running_elsewhere_honours_a_decision_made_here(
+    ctrl, config, keeper, eicar_bytes
+):
+    """It took a restored file away again within a second, every time."""
+    _needs_quarantine(ctrl)
+    target = Path(config.realtime_paths[0]) / "moje.com"
+
+    def taken_away(within: float) -> bool:
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline and target.exists():
+            time.sleep(0.02)
+        return not target.exists()
+
+    target.write_bytes(eicar_bytes)
+    assert taken_away(within=10)
+    assert ctrl.restore(ctrl.quarantine.list()[0].entry_id).ok
+    assert not taken_away(within=1.5)
+
+    form = ctrl.form_values()
+    assert ctrl.apply_settings({**form, "trusted_files": ""}, shown=form)[0] and ctrl.save_config()
+    target.write_bytes(eicar_bytes)
+    assert taken_away(within=10), "zaufanie cofnięto, więc plik jest znów szkodliwy"
 
 
 # --------------------------------------------------------------------------

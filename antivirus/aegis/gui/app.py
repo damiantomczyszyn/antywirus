@@ -183,6 +183,7 @@ class AegisApp:
         self._under_way: set[tuple[Any, ...]] = set()            # what the user has asked for
         self._protection_wanted = True               # by the last click on the switch
         self._failures: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
+        self._remarks: queue.SimpleQueue[tuple[str, list[str]]] = queue.SimpleQueue()
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
@@ -258,9 +259,9 @@ class AegisApp:
     ) -> None:
         """Do what the user has asked for off the UI thread, and tell them if it fails.
 
-        What has worked shows in the window by itself.  A failed :class:`ActionResult` or a
-        sentence that *func* returns does not; the worker must not touch a widget, so it is
-        left for :meth:`_pump` to announce.
+        What has worked shows in the window by itself.  A failed :class:`ActionResult`, a
+        sentence that *func* returns, or a remark about something that did work does not; the
+        worker must not touch a widget, so it is left for :meth:`_pump` to announce.
 
         The same request while the first is under way is a double click, unless *again*
         says that it is meant.
@@ -278,13 +279,27 @@ class AegisApp:
                 raise                                # the controller writes it down
             finally:
                 self._under_way.discard(request)
+            remarks = []
             for result in outcome if isinstance(outcome, list) else [outcome]:
-                if isinstance(result, ActionResult) and not result.ok:
-                    result = result.describe()
+                if isinstance(result, ActionResult):
+                    if result.ok and result.note:
+                        remarks.append(f"{one_line(result.target)}\n{result.note}")
+                    result = None if result.ok else result.describe()
                 if isinstance(result, str):
                     self._failures.put((label, result))
+            if remarks:
+                self._remarks.put((label, remarks))
 
         self.controller.run_background(work, label=label)
+
+    def _announce_remarks(self) -> None:
+        while not self._remarks.empty():
+            label, remarks = self._remarks.get()
+            more = len(remarks) - 5                  # there may be hundreds
+            text = "\n\n".join([*remarks[:5], *([f"...i jeszcze {more}"] if more > 0 else [])])
+            self.root.after_idle(
+                self._guard, "messagebox", messagebox.showwarning, f"Uwaga: {label}", text
+            )
 
     def _announce_failures(self) -> None:
         while not self._failures.empty():
@@ -1311,6 +1326,7 @@ class AegisApp:
         for refresh in stale:
             self._guard(refresh.__name__, refresh)
         self._guard("failures", self._announce_failures)
+        self._guard("remarks", self._announce_remarks)
         self._schedule(POLL_MS, self._pump)
 
     def _drain_rows(self) -> None:

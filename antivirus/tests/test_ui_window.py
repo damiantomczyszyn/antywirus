@@ -8,9 +8,7 @@ Skipped on a machine without Tk or without a screen.  To run it there anyway::
 from __future__ import annotations
 
 import gc
-import json
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -411,6 +409,21 @@ def test_the_user_is_told_why_the_database_could_not_be_copied(
     assert window.answers == []
 
 
+def test_a_file_that_has_another_name_is_not_gone(window, tmp_path, eicar_bytes):
+    """It worked, and yet the same file is still there.  Only the terminal used to say so."""
+    for number in range(7):
+        (tmp_path / f"wirus{number}.com").write_bytes(eicar_bytes)
+        os.link(tmp_path / f"wirus{number}.com", tmp_path / f"kopia{number}.com")
+    paths = [str(tmp_path / f"wirus{number}.com") for number in range(7)]
+    window._carry_out(                                               # noqa: SLF001
+        "kwarantanna", lambda: [window.controller.quarantine_path(path) for path in paths]
+    )
+    settle(window, lambda: window.answers)
+    [said] = window.answers
+    assert "wirus0.com" in said and "nadal na dysku pod 1 inną nazwą" in said
+    assert "wirus5.com" not in said and "i jeszcze 2" in said
+
+
 def test_a_double_click_is_no_failure(window, scanned, suspended):
     """The second one finds the work done, or under way.  That is nothing to complain about."""
     for _ in range(2):
@@ -648,7 +661,10 @@ def test_a_window_that_is_told_to_end_does_so_tidily(config, bus):
             detections=[Detection(DetectionLayer.BEHAVIOR, "mass_file_modify", "Test", 90.0)],
         )
         responder = Responder(config, bus, None)
-        assert responder.handle_process_threat(verdict)[0].ok and state(suspect) == "T"
+        assert responder.handle_process_threat(verdict)[0].ok
+        while state(suspect) != "T":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
         # Whoever wanted to find out about it has ended meanwhile.
         responder.suspended()[0].examiner = (2**22 + 7, 1.0)
         responder._save_suspended()                                  # noqa: SLF001

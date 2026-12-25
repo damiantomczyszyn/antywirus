@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -45,6 +45,8 @@ Quarantine(config, bus=None)
   przechodzi też przez `signatures.acceptable()`.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
+* `ActionResult.note` mówi, o czym użytkownik powinien wiedzieć, choć się udało, na
+  przykład że plik ma jeszcze inną nazwę (twarde dowiązanie).
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji
   przez ochronę, którego nie należy liczyć do trwającego skanowania.
 
@@ -108,7 +110,8 @@ Trzy rzeczy, których nie wolno zepsuć:
    dowiedziona (`SuspendedProcess.proven`).
 3. **Najpierw zapis, potem działanie.** Zarówno wstrzymanie, jak i wznowienie trafia
    do `suspended.json`, zanim cokolwiek się stanie: Aegis może zostać zamknięty w każdej
-   chwili, a na ten sam program patrzy też inny jego proces.
+   chwili, a na ten sam program patrzy też inny jego proces. Tak samo zaufanie trafia do
+   `config.json`, zanim plik wróci z kwarantanny.
 
 ## `aegis/gui/` — okno
 

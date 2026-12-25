@@ -32,7 +32,7 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
-from ..config import Config
+from ..config import DECISIONS, Config
 from ..engine.verdict import LAYER_LABELS_PL, SEVERITY_LABELS_PL, explain
 from ..events import Event, EventBus, EventType
 from ..models import (
@@ -41,7 +41,6 @@ from ..models import (
     Detection,
     DetectionLayer,
     FileVerdict,
-    Indicator,
     QuarantineEntry,
     Severity,
 )
@@ -275,13 +274,6 @@ def _lines(raw: Any) -> list[str]:
     """The entries of a list field, which is edited as text with one on each line."""
     items = raw if isinstance(raw, (list, tuple)) else str(raw).splitlines()
     return [item for item in (str(item).strip() for item in items) if item]
-
-
-def _with_edits(current: Iterable[str], shown: list[str], edited: list[str]) -> list[str]:
-    """*current* after the edits that lead from *shown* to *edited*."""
-    removed = set(shown) - set(edited)
-    kept = [item for item in current if removed.isdisjoint(_lines(item))]
-    return list(dict.fromkeys([*kept, *(item for item in edited if item not in shown)]))
 
 
 def _safe_bool(value: Any) -> bool:
@@ -1014,8 +1006,10 @@ class AegisController:
         """Directories a quick scan covers: the protected user folders."""
         paths = [p for p in (self.config.realtime_paths or []) if p and os.path.isdir(p)]
         if not paths:
-            home = str(Path.home())
-            paths = [home]
+            try:
+                paths = [str(Path.home())]
+            except RuntimeError:
+                pass                     # no home directory: nothing to choose from
         return paths
 
     def full_scan_paths(self) -> list[str]:
@@ -1302,8 +1296,7 @@ class AegisController:
     def ignore_path(self, path: str) -> ActionResult:
         """Whitelist a path: it is excluded from future scans."""
         target = str(path)
-        if target not in self.config.excluded_paths:
-            self.config.excluded_paths.append(target)
+        if self.config.decide("excluded_paths", add=[target]):
             self._persist()
         result = ActionResult(
             kind=ActionKind.NONE, target=target, ok=True, detail="Dodano do wykluczeń."
@@ -1424,10 +1417,13 @@ class AegisController:
             return ActionResult(kind=ActionKind.RESTORE, target=str(entry_id), ok=False, detail=detail)
         entry = self.quarantine_entry(entry_id)
         sha256 = entry.sha256 if entry is not None else ""
-        newly_trusted = bool(trust and sha256 and sha256 not in self.config.trusted_files)
+        newly_trusted = bool(trust and sha256) and self.config.decide(
+            "trusted_files", add=[sha256]
+        )
         if newly_trusted:
-            # Before the file appears, or protection would be faster than us.
-            self.config.trusted_files.append(sha256)
+            # Written down before the file appears: protection may be running in another
+            # process, and it is faster than we are.
+            self._persist()
         try:
             result = self.quarantine.restore(entry_id)
         except Exception as exc:  # noqa: BLE001
@@ -1436,11 +1432,9 @@ class AegisController:
             result = ActionResult(
                 kind=ActionKind.RESTORE, target=str(entry_id), ok=False, detail=detail
             )
-        if newly_trusted:
-            if result.ok:
-                self._persist()
-            else:
-                self.config.trusted_files.remove(sha256)
+        if newly_trusted and not result.ok:
+            self.config.decide("trusted_files", drop=[sha256])
+            self._persist()
         self._after_action(result, result.target or str(entry_id))
         return result
 
@@ -2342,6 +2336,7 @@ class AegisController:
 
     def form_values(self) -> dict[str, Any]:
         """Current config rendered as form-ready values (strings / bools)."""
+        self.config.refresh()
         return self._form_values_of(self.config)
 
     def default_form_values(self) -> dict[str, Any]:
@@ -2432,9 +2427,19 @@ class AegisController:
             self._warn("Nie zapisano ustawień: " + " ".join(errors))
             return False, errors
         for key, value in staged.items():
-            if shown is not None and isinstance(value, list):
-                value = _with_edits(getattr(self.config, key), _lines(shown[key]), value)
-            setattr(self.config, key, value)
+            if shown is not None and key in DECISIONS:
+                seen = _lines(shown[key])
+                removed = set(seen) - set(value)
+                self.config.decide(
+                    key,
+                    add=[line for line in value if line not in seen],
+                    drop=[
+                        item for item in getattr(self.config, key)
+                        if not removed.isdisjoint(_lines(item))
+                    ],
+                )
+            else:
+                setattr(self.config, key, value)
         # The process monitor is the one part that has to be switched on and off.
         if self.realtime_running and self.procmon is not None:
             running = _safe_bool(getattr(self.procmon, "is_running", False))
