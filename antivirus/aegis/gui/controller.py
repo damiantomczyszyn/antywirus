@@ -1718,6 +1718,8 @@ class AegisController:
                 "severity_label": SEVERITY_LABELS_PL.get(Severity(record.severity), record.severity),
                 "reasons": list(record.reasons),
                 "since": _fmt_timestamp(record.since),
+                "lost": list(record.lost),
+                "lost_in_all": record.lost_in_all,
                 "on_trial": record.presumed,
                 "running": running,
                 "state": (
@@ -1758,19 +1760,31 @@ class AegisController:
             *(f"  • {one_line(reason)}" for reason in row["reasons"]),
             "",
         ]
-        lost = self.lost_files(row["pid"])
+        lost, number, rest = self.lost_to(row)
         if lost:
-            lines.append(f"Zniszczone pliki ({len(lost)}), do odtworzenia z kopii zapasowej:")
-            lines += [f"  • {one_line(path)}" for path in lost[:8]]
-            if len(lost) > 8:
-                lines.append(f"  • ...i jeszcze {len(lost) - 8} (pełna lista trafi do Dziennika)")
+            lines.append(f"Zniszczone pliki ({number}), do odtworzenia z kopii zapasowej:")
+            lines += [f"  • {one_line(path)}" for path in lost]
+            if rest:
+                lines.append(f"  • {rest}")
             lines.append("")
         if advice:
             lines.append(self.advise_suspended(row))
         return "\n".join(lines).rstrip()
 
+    def lost_to(self, row: dict[str, Any], show: int = 8) -> tuple[list[str], int, str]:
+        """Some of the documents a stopped program has destroyed, how many there are in all,
+        and where to find those that are not among the first ones."""
+        known = sorted({*row["lost"], *self.lost_files(row["pid"])})
+        number = max(len(known), row["lost_in_all"])
+        rest = ""
+        if number > show:
+            # As long as somebody is on trial, it is not settled whose doing it was.
+            where = "trafią do dziennika" if row["on_trial"] else "wymienia dziennik"
+            rest = f"...i jeszcze {number - show}; wszystkie {where}: {self.config.log_path}"
+        return known[:show], number, rest
+
     def lost_files(self, pid: int) -> list[str]:
-        """Documents this program has destroyed."""
+        """Documents this program has destroyed, as far as this process has been watching."""
         if self.behavior is None:
             return []
         try:
@@ -1783,9 +1797,6 @@ class AegisController:
         if self.responder is None:
             self._warn(self._unavailable("responder", "zakończyć programu"))
             return []
-        lost = self.lost_files(int(pid))
-        if lost:
-            self._warn(f"Zniszczone pliki ({len(lost)}): " + "; ".join(lost), files=lost)
         results = list(self.responder.end_suspended(int(pid)))
         if results and results[0].ok and self.behavior is not None:
             self.behavior.forget(int(pid))

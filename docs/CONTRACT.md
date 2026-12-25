@@ -105,6 +105,8 @@ Responder(config, bus, quarantine)
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
     .left_behind() -> list[SuspendedProcess]  # winni, którzy już nie działają; został plik
     .end_suspended(pid) / .resume_process(pid)
+    .take_stock(verdicts)                  # spisuje, co zniszczono; woła RealtimeMonitor,
+                                           # gdy już ucichnie
 ```
 
 Trzy rzeczy, których nie wolno zepsuć:

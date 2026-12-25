@@ -25,6 +25,8 @@ from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController, _FallbackToken, detection_from_dict
 from aegis.models import (
     ActionKind,
+    BehaviorEvent,
+    BehaviorKind,
     Detection,
     DetectionLayer,
     FileVerdict,
@@ -1353,3 +1355,124 @@ def test_the_user_is_told_why_a_program_was_stopped(ctrl, monkeypatch, on_trial)
     assert "Zniszczone pliki (12)" in said and "i jeszcze 4" in said
     assert ("poszlaki" in said) is on_trial
     assert row["state"] == ("sprawdzany" if on_trial else "czeka na decyzję")
+
+
+@pytest.fixture()
+def program(tmp_path):
+    """Programs of the user, each a script of its own that waits until it is ended."""
+    started = []
+
+    def start(name: str = "zly.py", body: str = "time.sleep(60)") -> subprocess.Popen:
+        script = tmp_path / name
+        script.write_text(f"import time\nprint(flush=True)\n{body}\n")
+        process = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE)
+        process.stdout.readline()                      # it is Python by now, and not our copy
+        process.script = script
+        started.append(process)
+        return process
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
+def destroy(controller: AegisController, by: subprocess.Popen | None, names) -> list[str]:
+    """Let the controller see documents being turned into noise, by *by* or by nobody knows whom."""
+    info = controller.monitor._tracker.info(by.pid) if by else None    # noqa: SLF001
+    if info is not None:
+        controller.monitor._tracker._people[by.pid] = info             # noqa: SLF001
+    paths = [f"/dom/{name}" for name in names]
+    for path in paths:
+        controller.behavior.observe(BehaviorEvent(
+            BehaviorKind.FILE_MODIFY, path=path, size=5000, entropy=7.95,
+            pid=info.pid if info else None, process=info.name if info else "",
+            extra={"fits_name": False, "create_time": info.created if info else 0.0},
+        ))
+    return paths
+
+
+BILLS = [f"faktura{number:02}.pdf" for number in range(23)]
+
+
+def names_in(text: str) -> set[str]:
+    return {name for name in BILLS if name in text}
+
+
+@needs_proc
+def test_the_destroyed_files_can_be_named_wherever_the_decision_is_made(
+    ctrl, config, program, capsys
+):
+    """Encrypted in place they keep their names, so nobody could tell what to restore from a
+    backup.  Only the window that had been watching knew, for as long as it was open, and
+    wrote it down if the program was ended right there."""
+    from aegis import cli
+
+    culprit = program()
+    lost = destroy(ctrl, culprit, BILLS)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program, verdict.circumstantial = str(culprit.script), True
+    assert ctrl.responder.handle_process_threat(verdict)[0].ok
+    assert names_in(told(ctrl)) == set(), "może to wcale nie on"
+    ctrl.responder.confirm(culprit.pid, beyond_doubt=False)            # as the trial does
+    assert names_in(told(ctrl)) == set(BILLS)
+    said = told(ctrl).count(BILLS[0])
+    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    assert told(ctrl).count(BILLS[0]) == said == 1, "raz, a nie przy każdym spojrzeniu"
+
+    # In a terminal, in the window after the next start.
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        row = later.suspended_rows()[0]
+        said = later.explain_suspended(row)
+        assert "Zniszczone pliki (23)" in said and "i jeszcze 15" in said
+        assert str(config.log_path) in said
+    assert names_in(config.log_path.read_text(encoding="utf-8")) == set(BILLS)
+    assert cli.main(["--data-dir", str(config.data_dir), "suspended", "list"]) == cli.EXIT_THREATS
+    out = capsys.readouterr().out
+    assert len(names_in(out)) == 8 and "i jeszcze 15" in out and str(config.log_path) in out
+    assert cli.main(["--data-dir", str(config.data_dir), "suspended", "list", "--json"]) == 1
+    [row] = json.loads(capsys.readouterr().out)
+    assert (sorted(row["lost"]), row["lost_in_all"]) == (sorted(lost), 23)
+
+    # And whatever becomes known only now is not forgotten either.
+    destroy(ctrl, culprit, ["umowa.docx"])
+    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    assert "umowa.docx" in told(ctrl).splitlines()[-1] and told(ctrl).count(BILLS[0]) == 1
+
+
+@needs_proc
+def test_the_destroyed_files_are_named_if_aegis_ends_the_program_by_itself(ctrl, config, program):
+    config.behavior_action = ActionKind.KILL_PROCESS
+    culprit = program()
+    destroy(ctrl, culprit, BILLS)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program = str(culprit.script)
+    ctrl.monitor._note_results(ctrl.responder.handle_process_threat(verdict))  # noqa: SLF001
+    assert culprit.wait(5) is not None and not culprit.script.exists()
+    assert names_in(told(ctrl)) == set(BILLS)
+
+
+def test_the_destroyed_files_are_named_even_if_nobody_knows_who_it_was(ctrl):
+    destroy(ctrl, None, BILLS)
+    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    assert names_in(told(ctrl)) == set(BILLS) and "sprawca nieznany" in told(ctrl)
+    before = len(ctrl.log_history())
+    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    assert len(ctrl.log_history()) == before
+
+
+@needs_proc
+def test_the_list_of_destroyed_files_does_not_grow_without_limit(ctrl, config, program):
+    """``suspended.json`` is read and written all the time.  The log has room for all."""
+    culprit = program()
+    many = [f"plik{number:04}.pdf" for number in range(1200)]
+    destroy(ctrl, culprit, many)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    assert ctrl.responder.handle_process_threat(verdict)[0].ok
+    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    [row] = AegisController(Config(data_dir=config.data_dir)).suspended_rows()
+    assert row["lost_in_all"] == 1200 and len(row["lost"]) == 500
+    log = [line for line in told(ctrl).splitlines() if "Zniszczone pliki" in line]
+    assert sum(line.count(".pdf") for line in log) == 1200
+    assert max(map(len, log)) < 10_000, "okno ma to jeszcze narysować"

@@ -575,6 +575,16 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
     status: dict[str, Any] = {}
     threats_seen = 0
     alerts_seen = 0
+
+    def take_note(event: Event) -> None:
+        nonlocal threats_seen, alerts_seen
+        if event.type is EventType.THREAT_FOUND:
+            threats_seen += 1
+        elif event.type is EventType.BEHAVIOR_ALERT:
+            alerts_seen += 1
+        if not args.json and event.type in REALTIME_EVENTS:
+            _out(_format_event(event))
+
     try:
         if not controller.set_realtime(True):
             _err("Nie udało się włączyć ochrony w czasie rzeczywistym.")
@@ -616,22 +626,18 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                 next_update = time.monotonic() + 600.0
                 controller.update_if_due()
             try:
-                event = events.get(timeout=0.25)
+                take_note(events.get(timeout=0.25))
             except queue.Empty:
                 continue
-            if event.type is EventType.THREAT_FOUND:
-                threats_seen += 1
-            elif event.type is EventType.BEHAVIOR_ALERT:
-                alerts_seen += 1
-            if not args.json and event.type in REALTIME_EVENTS:
-                _out(_format_event(event))
     except KeyboardInterrupt:
         if not args.json:
             _out()
             _out("Zatrzymywanie ochrony...")
     finally:
-        controller.bus.unsubscribe(token)
         controller.set_realtime(False)
+        controller.bus.unsubscribe(token)
+    while not events.empty():                # some things are only settled at the very end
+        take_note(events.get())
 
     waiting = controller.suspended_rows()
     missing = controller.realtime_status().get("missing") or []
@@ -659,7 +665,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         )
         if waiting:
             _out()
-            _print_suspended(waiting)
+            _print_suspended(controller, waiting)
             _out()
             _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
     return EXIT_THREATS if threats_seen or waiting else EXIT_CLEAN
@@ -668,7 +674,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 # suspended programs
 # --------------------------------------------------------------------------
-def _print_suspended(rows: Sequence[dict[str, Any]]) -> None:
+def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]) -> None:
     _out(f"Wstrzymane programy: {len(rows)}")
     _out(
         _table(
@@ -683,6 +689,12 @@ def _print_suspended(rows: Sequence[dict[str, Any]]) -> None:
         _out()
         for line in row["reasons"]:
             _out(f"  [{row['pid']}] {_shown(line)}")
+        lost, number, rest = controller.lost_to(row)
+        if lost:
+            _out(f"  [{row['pid']}] Zniszczone pliki ({number}):")
+            for line in [*lost, rest]:
+                if line:
+                    _out(f"      {_shown(line)}")
     if rows:
         _out()
         _out(f"  Zakończ:  {PROG} suspended end PID")
@@ -698,7 +710,7 @@ def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int
         if getattr(args, "json", False):
             _dump_json(rows)
         elif rows:
-            _print_suspended(rows)
+            _print_suspended(controller, rows)
         else:
             _out("Żaden program nie czeka na decyzję.")
         return EXIT_THREATS if rows else EXIT_CLEAN

@@ -283,6 +283,11 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   samej treści: te, z których był uruchamiany, i te, które leżą obok.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
   na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
+* **Zniszczone dokumenty są spisane.** Plik zaszyfrowany w miejscu zachowuje nazwę, więc
+  bez listy nikt by nie wiedział, co odtworzyć z kopii. Wszystkie wymienia dziennik
+  (`aegis.log`), gdy tylko zapadnie wyrok albo okaże się, że sprawcy nie widać. Pierwsze
+  500 leży też w `suspended.json`, żeby zobaczyło je i okno, i terminal, także po
+  ponownym uruchomieniu.
 
 ### Procesy i sieć (`procmon.py`)
 

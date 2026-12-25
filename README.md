@@ -154,7 +154,8 @@ cd antivirus && python3 -m aegis suspended end PID
 ```
 
 Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
-Na koniec odzyskaj je i posprzątaj:
+Które to były, mówi `suspended list`, a wszystkie wymienia dziennik,
+`~/.aegis/aegis.log`. Na koniec odzyskaj je i posprzątaj:
 
 ```bash
 cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab

@@ -112,6 +112,10 @@ _HOLD_DOWN_SEC = 1.0
 _MOST_LEFT_BEHIND = 32
 #: How many times to go after a program that is always gone by the time we arrive.
 _CHASES = 40
+#: So many of the documents a program has destroyed are kept with it.  That is read and
+#: written all the time, so the rest is only in the log - where a window has to draw it.
+_MOST_LOST = 500
+_LOST_PER_LINE = 50
 
 
 @dataclass(slots=True)
@@ -147,6 +151,9 @@ class SuspendedProcess:
     copies: list[str] = field(default_factory=list)
     # The Aegis that wants to find out whether it was this one; there may be several.
     examiner: tuple[int, float] | None = None
+    # Documents it has destroyed, up to _MOST_LOST of them, and how many there are in all.
+    lost: list[str] = field(default_factory=list)
+    lost_in_all: int = 0
 
     @property
     def label(self) -> str:
@@ -177,6 +184,7 @@ class SuspendedProcess:
         record.wakes = [(int(pid), float(created)) for pid, created in record.wakes]
         if record.examiner is not None:
             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
+        record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
         return record
 
 
@@ -204,6 +212,8 @@ class Responder:
         self._counters: dict[str, int] = {}
         self._members: Callable[[int], list[int]] = lambda pid: [pid]
         self._files: Callable[[int], list[str]] = lambda pid: []
+        self._lost_files: Callable[[int | None], list[str]] = lambda pid: []
+        self._written_down: dict[tuple[int, float] | None, set[str]] = {}     # in the log
         # Shared, through a file, with every other Aegis of this user: a decision
         # made on the command line has to reach the window and the other way round.
         self._lock = SharedLock(config.data_dir / "suspended.lock")
@@ -245,6 +255,14 @@ class Responder:
         """
         self._members = members
         self._files = files or (lambda pid: [])
+
+    def set_witness(self, lost_files: Callable[[int | None], list[str]]) -> None:
+        """Tell the responder who knows which documents a process has destroyed.
+
+        See :meth:`aegis.realtime.behavior.BehaviorEngine.lost_files`.  Only the Aegis that
+        is watching has the list, and it may be gone by the time somebody asks for it.
+        """
+        self._lost_files = lost_files
 
     @property
     def file_min_severity(self) -> Severity:
@@ -439,6 +457,7 @@ class Responder:
 
         action = ActionKind(self._config.behavior_action)
         results: list[ActionResult] = []
+        lost: list[str] = []
         cleared = verdict.pid is not None and self.is_let_go(verdict.pid, verdict.created)
 
         if action in (ActionKind.SUSPEND_PROCESS, ActionKind.KILL_PROCESS) and not cleared:
@@ -468,6 +487,8 @@ class Responder:
                 results.append(kill)
                 if kill.ok:
                     results.extend(self._clean_after_kill(verdict, dry=dry))
+                    with self._lock:
+                        lost = self._not_yet_written((verdict.pid, verdict.created))
         elif action in (ActionKind.QUARANTINE, ActionKind.DELETE):
             results.extend(self._quarantine_touched(verdict, dry=dry))
             if not results:
@@ -495,6 +516,7 @@ class Responder:
                 result, verdict.threat_name, severity=verdict.severity, pid=verdict.pid,
                 presumed=verdict.circumstantial,
             )
+        self._write_down(lost, os.path.basename(verdict.program or "") or verdict.process)
         return results
 
     # ------------------------------------------------------------------
@@ -962,7 +984,9 @@ class Responder:
                 record.reasons = [*_in_words(evidence), *record.remarks]
                 record.threat_name, record.score = evidence.threat_name, evidence.score
                 record.severity = evidence.severity.value
+            lost = self._note_losses(record)
             self._save_suspended()
+        self._write_down(lost, record.label)
         end = self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask
         if end and beyond_doubt:
             return self.end_suspended(pid)
@@ -1049,7 +1073,9 @@ class Responder:
         self._note_copies(record)
         with self._lock:                     # or the others would wonder where it has gone
             record.decided = True
+            lost = self._note_losses(record)
             self._save_suspended()
+        self._write_down(lost, record.label)
         # This may take a second, and another Aegis cannot wait that long.
         kill = self._kill_tree(
             pid, dry=self.dry_run, force=True, created=record.created,
@@ -1097,6 +1123,69 @@ class Responder:
         for result in results:
             self._publish(result, record.threat_name, pid=pid)
         return results
+
+    # ------------------------------------------------------------------
+    # What has been destroyed
+    # ------------------------------------------------------------------
+    def take_stock(self, verdicts: Iterable[ProcessVerdict]) -> None:
+        """Put on record which documents are lost, now that it has become quiet.
+
+        A file encrypted in place keeps its name.  Unless they are written down, nobody can
+        tell afterwards which ones to restore from a backup.  *verdicts* are the serious ones.
+        """
+        lost: list[tuple[str, list[str]]] = []
+        with self._lock:
+            self._read_decisions()
+            for record in self._suspended.values():
+                if not record.presumed and (files := self._note_losses(record)):
+                    lost.append((record.label, files))
+            if lost:
+                self._save_suspended()
+            held = {member for record in self._suspended.values() for member in record.tree}
+            for verdict in verdicts:
+                if verdict.pid is None:
+                    lost.append(("", self._not_yet_written(None)))
+                elif verdict.pid not in held and not self.is_let_go(verdict.pid, verdict.created):
+                    # Only to be reported, if that is what the settings say.
+                    label = os.path.basename(verdict.program or "") or verdict.process
+                    lost.append((label, self._not_yet_written((verdict.pid, verdict.created))))
+        for label, files in lost:
+            self._write_down(files, label)
+
+    def _not_yet_written(self, who: tuple[int, float] | None) -> list[str]:
+        """Documents that are known to be lost to *who* and not in the log yet."""
+        if len(self._written_down) > 512:
+            self._written_down.clear()
+        known = self._written_down.setdefault(who, set())
+        news = [path for path in self._lost_files(who and who[0]) if path not in known]
+        known.update(news)
+        return news
+
+    def _note_losses(self, record: SuspendedProcess) -> list[str]:
+        """Bring its list up to date.  What another Aegis has put there is in the log."""
+        who, listed = (record.pid, record.created), set(record.lost)
+        first = who not in self._written_down
+        more = [path for path in self._not_yet_written(who) if path not in listed]
+        if first:
+            # Of theirs not all need be listed, and then ours are among the others.
+            more = more[max(0, record.lost_in_all - len(listed)) :]
+        record.lost = [*record.lost, *more][:_MOST_LOST]
+        record.lost_in_all += len(more)
+        return more
+
+    def _write_down(self, files: Sequence[str], label: str) -> None:
+        """All of them, in the log."""
+        whose = f"program {label}" if label else "sprawca nieznany"
+        files = sorted(files)
+        for start in range(0, len(files), _LOST_PER_LINE):
+            part = files[start : start + _LOST_PER_LINE]
+            number = f"{len(files)}" if len(part) == len(files) else (
+                f"{start + 1}-{start + len(part)} z {len(files)}"
+            )
+            self._say(
+                f"Zniszczone pliki ({number}), {whose}: " + "; ".join(part), level="warning",
+                files=part,
+            )
 
     @property
     def _suspended_file(self) -> str:
@@ -1686,9 +1775,9 @@ class Responder:
         self._bump(result)
         return result
 
-    def _say(self, message: str, *, level: str) -> None:
+    def _say(self, message: str, *, level: str, **payload: Any) -> None:
         if self._bus is not None:
-            self._bus.publish(EventType.LOG, message, level=level)
+            self._bus.publish(EventType.LOG, message, level=level, **payload)
 
     def _publish(
         self,
