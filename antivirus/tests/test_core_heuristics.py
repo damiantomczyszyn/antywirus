@@ -10,6 +10,7 @@ import base64
 import io
 import os
 import struct
+import tarfile
 import zipfile
 
 import pytest
@@ -145,6 +146,38 @@ def packed_pe() -> bytes:
         ],
         entry_rva=0x90000,
     )
+
+
+LOADED, COMPRESSED = 0x2, 0x800              # flags of a section
+OBJECT_FILE, PROGRAM = 1, 2                  # kinds of ELF file
+
+
+def build_elf(
+    *sections: tuple[int, bytes], kind: int = PROGRAM, wide: bool = True, order: str = "<"
+) -> bytes:
+    """An ELF file of ``(flags, content)`` sections, with its table of them at the end."""
+    start = 64 if wide else 52
+    content = b"".join(body for _, body in sections)
+    header = bytes((0x7F, *b"ELF", 2 if wide else 1, 1 if order == "<" else 2, 1)) + bytes(9)
+    header += struct.pack(
+        order + ("HHLQQQLHHHHHH" if wide else "HHLLLLLHHHHHH"), kind, 62, 1, 0, 0,
+        start + len(content), 0, start, 0, 0, 64 if wide else 40, len(sections) + 1, 0,
+    )
+    table = [struct.pack(order + ("LLQQQQLLQQ" if wide else "10L"), *[0] * 10)]
+    for flags, body in sections:
+        numbers = (0, 1, flags, 0, start, len(body), 0, 0, 1, 0)
+        table.append(struct.pack(order + ("LLQQQQLLQQ" if wide else "10L"), *numbers))
+        start += len(body)
+    return header + content + b"".join(table)
+
+
+def build_ar(*members: bytes) -> bytes:
+    """A static library."""
+    out = b"!<arch>\n"
+    for number, body in enumerate(members):
+        out += b"%-16s%-12d%-6d%-6d%-8d%-10d`\n" % (b"%d.o/" % number, 0, 0, 0, 644, len(body))
+        out += body + b"\n" * (len(body) % 2)
+    return out
 
 
 def make_zip(items: dict[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
@@ -388,6 +421,54 @@ def test_high_entropy_blob_inside_a_calm_file() -> None:
     assert entropy.threat_name == "Heur.Packed.EncryptedBlob"
 
 
+@pytest.mark.parametrize("wide, order", [(True, "<"), (True, ">"), (False, "<"), (False, ">")])
+@pytest.mark.parametrize("code", [2, 60], ids=["prawie-sam-opis", "głównie-kod"])
+@pytest.mark.parametrize(
+    "flags, start", [(COMPRESSED, b""), (0, b"ZLIB"), (0, b"\xfd7zXZ\0")], ids=["flaga", "zdebug", "xz"]
+)
+def test_debug_information_packed_by_the_compiler_says_nothing(
+    wide, order, code, flags, start
+) -> None:
+    """Most of what distributions build with debug information looks like this inside."""
+    sections = (LOADED, BENIGN_CODE * code), (flags, start + os.urandom(40_000)), (0, bytes(999))
+    data = build_elf(*sections, wide=wide, order=order)
+    assert "high_entropy" not in rules_of(H.analyze("/t/date_core.so", data))
+    # In a section that the program loads, the same bytes are something else.
+    loaded = build_elf(sections[0], (LOADED | flags, sections[1][1]), wide=wide, order=order)
+    assert "high_entropy" in rules_of(H.analyze("/t/date_core.so", loaded))
+
+
+def test_a_packed_elf_is_noticed_wherever_the_payload_is() -> None:
+    code, payload = (LOADED, BENIGN_CODE * 2), os.urandom(40_000)
+    plain = build_elf(code, (0, payload))
+    lying = bytearray(plain)
+    struct.pack_into("<Q", lying, 40, 1 << 60)                    # the table is "out there"
+    for data in (plain, build_elf(code) + payload, bytes(lying), plain[:-64], plain[:30_000]):
+        assert "high_entropy" in rules_of(H.analyze("/t/a", data))
+    # Exactly where it begins, although something in front of it was passed over.
+    data = build_elf(code, (COMPRESSED, os.urandom(8192))) + bytes(100_000) + payload
+    detection = next(d for d in H.analyze("/t/a", data) if d.rule == "high_entropy")
+    offset = int(detection.detail.split("pozycji ")[1].split()[0])
+    assert 0 <= offset - (len(data) - len(payload)) < 4096
+
+
+def test_the_sections_of_a_big_elf_are_looked_up_on_disk(tmp_path) -> None:
+    """The table is at the very end, and only the beginning was read."""
+    data = build_elf((LOADED, BENIGN_CODE), (COMPRESSED, os.urandom(40_000)))
+    path = tmp_path / "duzy.so"
+    path.write_bytes(data)
+    assert "high_entropy" in rules_of(H.analyze(path, data[:30_000]))
+    assert "high_entropy" not in rules_of(H.analyze(path, data[:30_000], source=path))
+
+
+def test_tables_of_numbers_are_not_noise() -> None:
+    """All bytes are equally frequent, but nothing in it looks random: character sets, filters."""
+    table = struct.pack(">65536H", *range(65536))
+    data = build_elf((LOADED, BENIGN_CODE), (LOADED, table))
+    assert H.shannon_entropy(data) > H.ENTROPY_PACKED
+    assert "high_entropy" not in rules_of(H.analyze("/t/GB18030.so", data))
+
+
 def test_compressed_containers_are_not_flagged_for_entropy() -> None:
     for payload in (
         b"\x1f\x8b" + os.urandom(50000),            # gzip
@@ -571,6 +652,32 @@ def test_stray_mz_text_is_not_an_embedded_executable() -> None:
 def test_executable_inside_a_zip_is_left_to_the_scanner() -> None:
     data = make_zip({"tool.exe": clean_pe()}, compression=zipfile.ZIP_STORED)
     assert "embedded_executable" not in rules_of(H.analyze("/t/paczka.zip", data))
+
+
+def test_executables_inside_a_tar_are_left_to_the_scanner() -> None:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, body in {"a.exe": clean_pe(), "b": build_elf((LOADED, BENIGN_CODE))}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body))
+    data = buffer.getvalue()
+    assert "embedded_executable" not in rules_of(H.analyze("/t/paczka.tar", data))
+    assert "embedded_executable" in rules_of(H.analyze("/t/paczka.tar", b"x" * 512 + data))
+
+
+@pytest.mark.parametrize("order", ["<", ">"])
+def test_object_files_are_what_a_static_library_is_for(order) -> None:
+    objects = [build_elf((LOADED, BENIGN_CODE), kind=OBJECT_FILE, order=order) for _ in range(6)]
+    # The C library compares files with this before loading them.
+    loader = build_elf((LOADED, BENIGN_CODE + b"\x7fELF\x02\x01\x01" + bytes(20)), kind=OBJECT_FILE)
+    library = build_ar(*objects, loader)
+    assert "embedded_executable" not in rules_of(H.analyze("/t/libx.a", library))
+    # Something that can be started does not belong there...
+    odd = build_ar(*objects, build_elf((LOADED, BENIGN_CODE), order=order))
+    assert "embedded_executable" in rules_of(H.analyze("/t/libx.a", odd))
+    # ...and anywhere else an object file can be a kernel module.
+    assert "embedded_executable" in rules_of(H.analyze("/t/dane.bin", bytes(5000) + objects[0]))
 
 
 # --------------------------------------------------------------------------

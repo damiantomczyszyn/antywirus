@@ -35,7 +35,7 @@ from ..models import (
     Detection,
     DetectionLayer,
 )
-from .archives import ZipEntry, zip_directory
+from .archives import ZipEntry, archive_kind, zip_directory
 
 __all__ = [
     "shannon_entropy",
@@ -327,6 +327,34 @@ def analyze(
 # --------------------------------------------------------------------------
 # shared, lazily computed facts
 # --------------------------------------------------------------------------
+def _compressed_debug_info(data: bytes, source: Path | None) -> list[tuple[int, int]]:
+    """Where an ELF file has sections that are compressed and never loaded.
+
+    They are marked as such or, in older files, begin with ``ZLIB``.  Fedora adds a
+    list of functions that is an xz file.
+    """
+    wide, order = data[4:5] == b"\x02", ">" if data[5:6] == b"\x02" else "<"
+    found = []
+    try:
+        (table,) = struct.unpack_from(order + ("Q" if wide else "L"), data, 40 if wide else 32)
+        size, count = struct.unpack_from(order + "HH", data, 58 if wide else 46)
+        headers = data[table : table + size * count]
+        if source is not None:                              # it is at the end, as a rule
+            with open(source, "rb") as fh:
+                fh.seek(table)
+                headers = fh.read(size * count)
+        for at in range(4, size * count, size):
+            _kind, flags, _address, start, length = struct.unpack_from(
+                order + ("LQQQQ" if wide else "5L"), headers, at
+            )
+            packed = flags & 0x800 or data.startswith((b"ZLIB", b"\xfd7zXZ"), start)
+            if packed and not flags & 0x2:
+                found.append((start, start + length))
+    except (struct.error, OSError, ValueError, OverflowError):
+        return []
+    return sorted(found)
+
+
 @dataclass
 class _Section:
     name: str
@@ -408,14 +436,27 @@ class _FileFacts:
 
     # -- entropy -------------------------------------------------------
     @cached_property
+    def debug_info(self) -> list[tuple[int, int]]:
+        """``(start, end)`` of what a compiler has compressed, in the order of the file.
+
+        That can be nine tenths of a library.  It is never loaded when the program
+        runs, so it looks random without saying anything about the program.
+        """
+        return _compressed_debug_info(self.data, self.source) if self.file_type == "elf" else []
+
+    @cached_property
     def entropy(self) -> float:
         """Whole-file entropy, computed on a bounded sample of big files."""
-        if self.size <= _ENTROPY_SAMPLE:
-            return shannon_entropy(self.data)
+        data = self.data
+        if self.debug_info:
+            starts = [0, *(end for _, end in self.debug_info)]
+            ends = [*(start for start, _ in self.debug_info), self.size]
+            data = b"".join(data[start:end] for start, end in zip(starts, ends, strict=True))
+        if len(data) <= _ENTROPY_SAMPLE:
+            return shannon_entropy(data)
         third = _ENTROPY_SAMPLE // 3
-        middle = (self.size - third) // 2
-        sample = self.data[:third] + self.data[middle : middle + third] + self.data[-third:]
-        return shannon_entropy(sample)
+        middle = (len(data) - third) // 2
+        return shannon_entropy(data[:third] + data[middle : middle + third] + data[-third:])
 
     @cached_property
     def window_entropies(self) -> list[tuple[int, float]]:
@@ -425,9 +466,10 @@ class _FileFacts:
         count = self.size // _WINDOW_SIZE
         step = max(1, count // _MAX_WINDOWS)
         out: list[tuple[int, float]] = []
-        for index in range(0, count, step):
-            offset = index * _WINDOW_SIZE
-            out.append((offset, shannon_entropy(self.data[offset : offset + _WINDOW_SIZE])))
+        for offset in range(0, count * _WINDOW_SIZE, step * _WINDOW_SIZE):
+            end = offset + _WINDOW_SIZE
+            if not any(start < end and offset < stop for start, stop in self.debug_info):
+                out.append((offset, shannon_entropy(self.data[offset:end])))
         return out
 
     # -- text ----------------------------------------------------------
@@ -692,7 +734,16 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
         return []
 
     whole = facts.entropy
-    if kind in ("pe", "elf", "macho") and whole >= ENTROPY_PACKED:
+    program = kind in ("pe", "elf", "macho") and whole >= ENTROPY_PACKED
+    if whole >= ENTROPY_CALM and not program:
+        return []
+    windows = facts.window_entropies
+    hot = [(off, ent) for off, ent in windows if ent >= ENTROPY_WINDOW]
+    # A lot of tables next to each other use all bytes equally often, although not
+    # one of them looks random.  Only a tiny file has no windows to ask.
+    if len(hot) < 0.08 * len(windows):
+        return []
+    if program:
         return [
             facts.detection(
                 "high_entropy",
@@ -703,14 +754,7 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
                 f"(próg {ENTROPY_PACKED}) - plik jest najpewniej upakowany lub zaszyfrowany.",
             )
         ]
-
-    if whole >= ENTROPY_CALM:
-        return []
-    windows = facts.window_entropies
-    if not windows:
-        return []
-    hot = [(off, ent) for off, ent in windows if ent >= ENTROPY_WINDOW]
-    if not hot or len(hot) / len(windows) < 0.08:
+    if not hot:
         return []
     first = hot[0]
     return [
@@ -1030,15 +1074,18 @@ def _rule_embedded_executable(facts: _FileFacts) -> list[Detection]:
             found.append(f"nagłówek MZ/PE na pozycji {position}")
         position = facts.data.find(b"MZ", position + 2)
 
+    library = facts.data.startswith(b"!<arch>\n")
     position = facts.data.find(b"\x7fELF", 1024)
     while position != -1 and len(found) < 4:
-        if facts.data[position + 4 : position + 5] in (b"\x01", b"\x02") and facts.data[
-            position + 5 : position + 6
-        ] in (b"\x01", b"\x02"):
+        kind_of_elf = facts.data[position + 4 : position + 6]                # width, byte order
+        if len(kind_of_elf) == 2 and set(kind_of_elf) <= {1, 2} and (
+            not library or _is_program_in_library(facts.data, position)
+        ):
             found.append(f"nagłówek ELF na pozycji {position}")
         position = facts.data.find(b"\x7fELF", position + 4)
 
-    if not found:
+    # Members of a tar are scanned separately, too.
+    if not found or archive_kind(facts.head) == "tar":
         return []
     return [
         facts.detection(
@@ -1049,6 +1096,16 @@ def _rule_embedded_executable(facts: _FileFacts) -> list[Detection]:
             f"Plik typu '{kind}' zawiera osadzony program: " + "; ".join(found) + ".",
         )
     ]
+
+
+def _is_program_in_library(data: bytes, offset: int) -> bool:
+    """A static library consists of object files.  They cannot be started, and some have
+    the magic number among their constants; only the first bytes of a member count.
+
+    Anywhere else an object file can be a kernel module, so it is reported there.
+    """
+    object_file = data[offset + 16 : offset + 18] in (b"\x01\x00", b"\x00\x01")
+    return data[offset - 2 : offset] == b"`\n" and not object_file
 
 
 def _looks_like_pe_at(data: bytes, offset: int) -> bool:
