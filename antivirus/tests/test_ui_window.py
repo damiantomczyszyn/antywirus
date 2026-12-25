@@ -292,6 +292,46 @@ def test_a_threat_is_shown_however_many_files_came_before(window):
     assert rows(window.scan_tree)[0][0] == "zly.exe"
 
 
+def test_a_flood_of_threats_does_not_freeze_the_window(window, monkeypatch):
+    """Every single quarantined file had the whole vault read and the table drawn again.
+    With a thousand of them the window stood still for seconds at a time."""
+    controller = window.controller
+    vault: list[QuarantineEntry] = []
+    drawn: list[int] = []
+    monkeypatch.setattr(controller.quarantine, "list", lambda: list(vault))
+    insert = window.quarantine_tree.insert
+    monkeypatch.setattr(
+        window.quarantine_tree, "insert", lambda *a, **k: drawn.append(1) or insert(*a, **k)
+    )
+    settle(window)
+    for number in range(60):
+        vault.append(QuarantineEntry(f"id{number}", f"/dom/{number}", "x", 1, "", "Zly",
+                                     quarantined_at=1000.0 + number))
+        controller.bus.publish(EventType.QUARANTINE_CHANGED, "")
+        controller.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target="x", ok=True)
+    window._pump()                                                   # noqa: SLF001
+    assert len(drawn) == 60, "każdy wiersz raz, a nie wszystkie przy każdym pliku"
+    assert [row[0] for row in rows(window.quarantine_tree)] == [f"/dom/{n}" for n in range(59, -1, -1)]
+
+    # Later ones find their place, and those that are gone leave it.
+    del drawn[:]
+    vault.append(QuarantineEntry("nowy", "/dom/nowy", "x", 1, "", "Zly", quarantined_at=2000.0))
+    del vault[30]
+    controller.bus.publish(EventType.QUARANTINE_CHANGED, "")
+    window._pump()                                                   # noqa: SLF001
+    assert len(drawn) == 1
+    shown = [row[0] for row in rows(window.quarantine_tree)]
+    assert shown == ["/dom/nowy", *(f"/dom/{n}" for n in range(59, -1, -1) if n != 30)]
+
+
+def test_alerts_that_come_together_are_all_shown(window, bus):
+    """The table repeated the last one as many times as there were."""
+    for number in range(3):
+        bus.publish(EventType.BEHAVIOR_ALERT, f"alert {number}", process="zly", pid=number)
+    settle(window, lambda: len(rows(window.alerts_tree)) == 3)
+    assert [row[3] for row in rows(window.alerts_tree)] == ["alert 2", "alert 1", "alert 0"]
+
+
 def test_the_log_is_not_a_list_of_files(window, tmp_path):
     for number in range(20):
         (tmp_path / f"{number}.txt").write_text("nic")

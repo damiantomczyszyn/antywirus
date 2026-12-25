@@ -677,19 +677,7 @@ class AegisController:
         if etype is EventType.BEHAVIOR_ALERT:
             with self._lock:
                 self._counts["behavior_alerts"] += 1
-                self._alerts.append(
-                    {
-                        "timestamp": event.timestamp,
-                        "time": _fmt_timestamp(event.timestamp),
-                        "message": event.message,
-                        "level": event.level,
-                        "pid": payload.get("pid"),
-                        "process": payload.get("process") or payload.get("name") or "",
-                        "rule": payload.get("rule", ""),
-                        "threat": payload.get("threat_name", "") or event.message,
-                        "severity": str(payload.get("severity", "")),
-                    }
-                )
+                self._alerts.append(self.alert_from_event(event))
             return
 
         if etype is EventType.ACTION_TAKEN:
@@ -721,6 +709,22 @@ class AegisController:
         if etype in (EventType.DB_UPDATE_FINISHED, EventType.DB_LOADED):
             self._expire_db_stats()
             return
+
+    @staticmethod
+    def alert_from_event(event: Event) -> dict[str, Any]:
+        """What the table of alerts shows of one ``BEHAVIOR_ALERT``."""
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        return {
+            "timestamp": event.timestamp,
+            "time": _fmt_timestamp(event.timestamp),
+            "message": event.message,
+            "level": event.level,
+            "pid": payload.get("pid"),
+            "process": payload.get("process") or payload.get("name") or "",
+            "rule": payload.get("rule", ""),
+            "threat": payload.get("threat_name", "") or event.message,
+            "severity": str(payload.get("severity", "")),
+        }
 
     def _expire_db_stats(self) -> None:
         """Have the numbers read again, while the old ones can still be shown."""

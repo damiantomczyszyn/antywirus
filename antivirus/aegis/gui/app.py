@@ -173,6 +173,7 @@ class AegisApp:
         self._progress_indeterminate = False
         self._update_progress_running = False
         self._log_lines = 0
+        self._stale: dict[Callable[[], None], None] = {}         # to be drawn again, in order
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
@@ -1052,11 +1053,21 @@ class AegisApp:
         self.var_progress.set(int(max(0.0, min(100.0, float(percent)))))
 
     def _refresh_quarantine(self) -> None:
-        self._clear_tree(self.quarantine_tree)
-        for row in self.controller.quarantine_rows():
-            self.quarantine_tree.insert(
+        """Entries never change, they only come and go, and there may be thousands."""
+        tree = self.quarantine_tree
+        rows = self.controller.quarantine_rows()
+        shown = set(tree.get_children())
+        gone = shown - {row["entry_id"] for row in rows}
+        if gone:
+            tree.delete(*gone)
+        size = len(shown) - len(gone)
+        for place, row in enumerate(rows):
+            if row["entry_id"] in shown:
+                continue
+            size += 1
+            tree.insert(
                 "",
-                "end",
+                place if place < size - 1 else "end",        # Tk would count its way there
                 iid=row["entry_id"],
                 values=_cells(
                     row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]
@@ -1219,15 +1230,21 @@ class AegisApp:
     def _pump(self) -> None:
         if self._closing:
             return
-        processed = 0
-        while processed < MAX_EVENTS_PER_TICK:
+        batch: list[Event] = []
+        while len(batch) < MAX_EVENTS_PER_TICK:
             try:
-                event = self._events.get_nowait()
+                batch.append(self._events.get_nowait())
             except queue.Empty:
                 break
-            processed += 1
+        for event in batch:
             self._guard("event", self._handle_event, event)
+        self._guard("log", self._append_log, [e for e in batch if e.type not in SIGNALS])
         self._guard("rows", self._drain_rows)
+        # Once, however many events have asked for it.  Hundreds of files may be put into
+        # quarantine at the same time.
+        stale, self._stale = self._stale, {}
+        for refresh in stale:
+            self._guard(refresh.__name__, refresh)
         self._schedule(POLL_MS, self._pump)
 
     def _drain_rows(self) -> None:
@@ -1261,43 +1278,44 @@ class AegisApp:
 
     def _handle_event(self, event: Event) -> None:
         etype = event.type
-        if etype not in SIGNALS:
-            self._append_log(event)
         if etype is EventType.BEHAVIOR_ALERT:
-            alerts = self.controller.recent_alerts(1)
-            if alerts:
-                self._insert_alert(alerts[-1])
+            self._insert_alert(self.controller.alert_from_event(event))
         elif etype is EventType.QUARANTINE_CHANGED:
-            self._refresh_quarantine()
+            self._stale[self._refresh_quarantine] = None
         elif etype in (
             EventType.DB_UPDATE_FEED, EventType.DB_UPDATE_FINISHED, EventType.DB_LOADED
         ):
-            self._refresh_feeds()
+            self._stale[self._refresh_feeds] = None
         elif etype in (EventType.SCAN_FINISHED, EventType.SCAN_CANCELLED):
-            self._refresh_progress()
-            self._refresh_dashboard()
+            self._stale[self._refresh_progress] = None
+            self._stale[self._refresh_dashboard] = None
         elif etype in (EventType.REALTIME_STARTED, EventType.REALTIME_STOPPED):
-            self._refresh_realtime()
+            self._stale[self._refresh_realtime] = None
         elif etype is EventType.ACTION_TAKEN:
-            self._refresh_dashboard()                # a program may be waiting for an answer
+            # A program may be waiting for an answer.
+            self._stale[self._refresh_dashboard] = None
 
-    def _append_log(self, event: Event) -> None:
+    def _append_log(self, events: Sequence[Event]) -> None:
         wanted = dict(LEVEL_FILTERS).get(self.var_log_filter.get(), "")
         order = {"info": 0, "success": 0, "warning": 1, "error": 2}
-        if wanted and order.get(event.level, 0) < order.get(wanted, 0):
+        lines: list[str] = []                        # text and tag by turns, as Tk wants it
+        for event in events:
+            if not wanted or order.get(event.level, 0) >= order.get(wanted, 0):
+                lines += [self.controller.format_event(event) + "\n", event.level]
+        if not lines:
             return
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", self.controller.format_event(event) + "\n", event.level)
-        self._log_lines += 1
+        self.log_text.insert("end", *lines)
+        self._log_lines += len(lines) // 2
         if self._log_lines > MAX_LOG_LINES:
-            self.log_text.delete("1.0", "200.0")
-            self._log_lines -= 199
+            surplus = self._log_lines - MAX_LOG_LINES + 200          # not again for every line
+            self.log_text.delete("1.0", f"{surplus + 1}.0")
+            self._log_lines -= surplus
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
     def _replay_history(self) -> None:
-        for event in self.controller.log_history(200):
-            self._guard("history", self._append_log, event)
+        self._guard("history", self._append_log, self.controller.log_history(200))
 
     # ==================================================================
     # Commands - dashboard / scanning
