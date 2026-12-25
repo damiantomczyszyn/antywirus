@@ -755,6 +755,13 @@ class WriterTracker:
             left = [part for look in span if (part := look.by_children.get(pid))]
             return sum(left) * 2 > written and len(left) < _AGAIN_AND_AGAIN
 
+    def written_by(self, pid: int, since: float) -> int:
+        """Bytes *pid* has written since then, as far as that is remembered."""
+        with self._lock:
+            return sum(
+                max(look.written.get(pid, (0, 0))) for look in self._looks if look.end >= since
+            )
+
     # -- reading the counters ----------------------------------------------
     @staticmethod
     def _growth(

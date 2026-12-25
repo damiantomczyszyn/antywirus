@@ -46,11 +46,16 @@ class World:
         self.named = dice.choice([0.0, 0.0, 0.2, 0.7])               # how often it is clear who
         # A helper wakes up the culprits, or simply everybody.
         self.woken = dice.choices(["nobody", "culprits", "all"], [0.85, 0.12, 0.03])[0]
+        # He may be found out.  Then he is a program of his own, or the one who has started
+        # the culprits, or a culprit himself.
+        self.helper_is = None
         self.alike = False                   # everybody writes exactly like the culprit
         self.kills = False                   # the user wants dangerous programs ended
         for name, value in given.items():
             assert hasattr(self, name), name
             setattr(self, name, value)
+        if self.burst == "any":
+            self.burst = (dice.choice([12, 25, 40]), dice.uniform(0.5, 6.0))
         # How much the numbers of each resemble those of the culprit; lower is likelier.
         self.likeness = {
             p.pid: dice.uniform(0.0, 0.4) if p.pid in self.culprits else dice.uniform(0.0, 4.0)
@@ -58,6 +63,10 @@ class World:
         }
         if self.alike:
             self.likeness = dict.fromkeys(self.likeness, 0.0)
+        self.helper = min(self.culprits) if self.helper_is == "culprit" else 5
+        if self.helper_is:
+            self.people.append(ProcessInfo(5, "pomocnik", "/dom/pomocnik", (), "/", 1.0))
+        self.sharing: dict[int, int] = {}    # helper -> whose fate he shares
         self.records: dict[int, SuspendedProcess] = {}
         self.ended: set[int] = set()
         self.on_the_way: list[tuple[float, str, float, int | None]] = []
@@ -78,7 +87,7 @@ class World:
             while self.next_at[pid] < end and self.left and pid not in self.ended:
                 when = self.next_at[pid]
                 self.next_at[pid] = when + self.pace
-                if pid in self.records and not self._just_woken(pid):
+                if pid in self.sharing or pid in self.records and not self._just_woken(pid):
                     # Stands still; goes on where it was once it is let go.
                     self.next_at[pid] = end
                     break
@@ -92,15 +101,38 @@ class World:
                     when, pid if self.dice.random() < self.named else None,
                 ))
         self.now = end
-        for pid, record in self.records.items():
-            if self._just_woken(pid):
+        protected = [record for pid, record in self.records.items() if self._protected(pid)]
+        for record in protected:
+            if self._just_woken(record.pid):
                 record.since = self.now                              # stopped again, for good
-            if self._protected(pid):
-                record.woken += 1
-                record.woken_at = self.now
+            record.woken += 1
+            record.woken_at = self.now
+        if self.helper_is and any(record.woken > 2 for record in protected):
+            self._helper_found_out(protected)
 
     def _protected(self, pid: int) -> bool:
+        if self.helper_is and not self._is_running(self.helper):
+            return False
         return self.woken == "all" or self.woken == "culprits" and pid in self.culprits
+
+    def _is_running(self, pid: int) -> bool:
+        return pid not in self.records and pid not in self.sharing and pid not in self.ended
+
+    def _helper_found_out(self, woken: list[SuspendedProcess]) -> None:
+        for record in woken:
+            record.since, record.woken, record.woken_at = self.now, 0, 0.0
+        guilty = [record for record in woken if not record.presumed]
+        if guilty:
+            self.sharing[self.helper] = guilty[0].pid
+            return
+        stopped = {self.helper, *(self.culprits if self.helper_is == "boss" else ())}
+        for pid in stopped - self.records.keys() - self.ended - self.sharing.keys():
+            self.records[pid] = SuspendedProcess(
+                pid=pid, created=1.0, name=f"program{pid}", since=self.now, presumed=True
+            )
+        self.records[self.helper].wakes = [
+            (pid, 1.0) for pid in {record.pid for record in woken} | stopped - {self.helper}
+        ]
 
     def _just_woken(self, pid: int) -> bool:
         """The first time comes as a surprise.  From then on it is held down."""
@@ -123,6 +155,9 @@ class World:
 
     def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
         return False
+
+    def written_by(self, pid: int, since: float) -> int:
+        return 0 if pid == 5 else 1_000_000
 
     # -- the behaviour engine ---------------------------------------------
     def adopt(self, who: ProcessInfo, since: float = 0.0) -> None:
@@ -167,13 +202,19 @@ class World:
 
     def release(self, pid: int, why: str) -> ActionResult:
         since = self.records.pop(pid).since
-        if pid not in self.culprits:
+        if pid not in self.culprits and pid != self.helper:
             self.stood.append(self.now - since)
+        self.sharing = {who: whose for who, whose in self.sharing.items() if whose != pid}
         self.orders += 1
         return ActionResult(ActionKind.RESUME_PROCESS, f"pid:{pid}", True, why)
 
+    def share_fate(self, pid: int, helpers) -> None:
+        for helper in helpers:
+            del self.records[helper]
+            self.sharing[helper] = pid
+
     def confirm(
-        self, pid: int, *, ask: bool = False, beyond_doubt: bool = True
+        self, pid: int, *, ask: bool = False, beyond_doubt: bool = True, evidence=None
     ) -> list[ActionResult]:
         self.records[pid].presumed, self.records[pid].proven = False, beyond_doubt
         self.convicted.setdefault(pid, self.now)
@@ -185,7 +226,7 @@ class World:
 
     def end(self, pid: int) -> None:
         del self.records[pid]
-        self.ended.add(pid)
+        self.ended |= {pid, *(who for who, whose in self.sharing.items() if whose == pid)}
 
     def reconsider(self, pid: int, why: str) -> None:
         self.records[pid].presumed, self.records[pid].proven = True, False
@@ -249,7 +290,7 @@ def investigations(monkeypatch):
 
 
 def caught(world: World) -> bool:
-    return world.convicted.keys() | world.ended >= world.culprits
+    return world.convicted.keys() | world.ended | world.sharing.keys() >= world.culprits
 
 
 def wronged(world: World) -> set[int]:
@@ -258,7 +299,8 @@ def wronged(world: World) -> set[int]:
     That it ended by itself at the very moment somebody was suspended is a
     coincidence nobody can see through.
     """
-    return (world.convicted.keys() | world.ended) - world.culprits - world.coincidences
+    accused = world.convicted.keys() | world.ended
+    return accused - world.culprits - world.coincidences - {world.helper}
 
 
 @pytest.mark.parametrize("part", range(4))
@@ -302,6 +344,30 @@ def test_waking_them_up_does_not_help(investigations, woken):
     assert sum(map(caught, worlds)) >= 0.99 * len(worlds)
 
 
+@pytest.mark.parametrize("helper_is", ["alone", "boss", "culprit"])
+def test_a_helper_who_is_found_out_confuses_nobody(investigations, helper_is):
+    """He is stopped along with whoever he wakes up, and maybe with the culprit, whom he has
+    started.  That it becomes quiet then must not be held against the one he woke up."""
+    for woken in ("culprits", "all"):
+        worlds = investigations(
+            range(300), culprits=1, left=100_000, woken=woken, helper_is=helper_is
+        )
+        assert not [world.story for world in worlds if wronged(world)]
+        assert sum(map(caught, worlds)) >= 0.97 * len(worlds), woken
+        assert max(world.orders for world in worlds) <= 60
+
+
+def test_it_became_quiet_when_he_was_first_stopped(investigations):
+    """And not when he was stopped for good, once it was known who kept waking him up.  The
+    one who had gone unnoticed all the while used to look more suspicious than that."""
+    for seeds in (range(2000, 2100), range(2250, 2350), range(2650, 2750)):
+        worlds = investigations(
+            seeds, culprits=1, left=100_000, burst="any", pace=0.01, woken="all",
+            helper_is="boss",
+        )
+        assert not [world.story for world in worlds if wronged(world)]
+
+
 def test_nobody_is_killed_because_an_attack_paused(investigations):
     """With programs being ended without asking there is no going back.  An attack that
     works in bursts looks as if it had been stopped, whoever has just been suspended."""
@@ -310,6 +376,17 @@ def test_nobody_is_killed_because_an_attack_paused(investigations):
     )
     assert not [world.story for world in worlds if world.ended - world.culprits]
     assert sum(map(caught, worlds)) >= 0.95 * len(worlds)
+
+
+def test_the_end_of_a_pause_is_no_proof(investigations):
+    """It ends when it ends, and that may well be right after an innocent program was let
+    go.  This used to be beyond doubt: once in 800 investigations, and four times here."""
+    worlds = investigations(
+        range(8500, 8920), culprits=1, left=100_000, burst="any", pace=0.01, woken="nobody",
+        kills=True,
+    )
+    assert not [world.story for world in worlds if wronged(world)]
+    assert sum(map(caught, worlds)) >= 0.9 * len(worlds)
 
 
 def test_lookalikes(investigations):

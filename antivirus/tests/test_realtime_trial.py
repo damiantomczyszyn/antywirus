@@ -32,6 +32,7 @@ class GuessingTracker:
         self.order = list(suspects)
         self.alike = 1                       # how many the numbers cannot tell apart
         self.only_started: set[int] = set()  # what wrote the files, and ended since
+        self.written: dict[int, int] = {}    # pid -> bytes
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
@@ -41,6 +42,9 @@ class GuessingTracker:
 
     def merely_started_it(self, pid, begin, end):
         return pid in self.only_started
+
+    def written_by(self, pid, since):
+        return self.written.get(pid, 0)
 
 
 @pytest.fixture()
@@ -306,6 +310,31 @@ def test_everybody_is_let_go_when_it_was_none_of_them(court, programs):
     assert court.trial.accuse_next(time.time()) == []
 
 
+def test_an_alibi_is_for_one_attack_only(court, programs):
+    """Nobody was found guilty of the first one, so nothing was ever forgotten.  Whoever had
+    stood still then could not be convicted any more: let go time after time."""
+    first, second, _third = programs
+    court.tracker.order = [first, second]
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.waiting() == {first.pid: True, second.pid: True}
+    for pid in court.waiting():
+        court.responder.release(pid, "atak się skończył")
+    court.trial.review(time.time())
+
+    # An hour later it is the first one after all.
+    court.trial.clock_put_back(3600)
+    court.engine.reset()
+    now = court.attack()
+    court.trial.accuse_next(now)
+    assert court.waiting() == {first.pid: True}
+    for later in (1.0, 2.0, 3.0):
+        court.trial.review(now + later)
+    assert court.waiting() == {first.pid: False}
+
+
 def test_late_news_does_not_turn_on_the_neighbour(court, programs):
     """Files ruined just before the culprit was stopped are looked at just after.
     By then the only program still moving is an innocent one."""
@@ -388,6 +417,16 @@ def test_what_the_user_vouched_for_explains_the_damage(court, programs):
     assert court.stopped() == [False, False, False]
 
 
+def test_vouching_for_one_says_nothing_about_the_others(court, programs):
+    """They used to be let go along with it, as if it had been the culprit."""
+    court.tracker.alike = 3
+    now = court.attack()
+    court.trial.accuse_next(now)
+    assert court.responder.resume_process(programs[0].pid).ok
+    assert court.trial.review(time.time() + 0.1) == []
+    assert court.waiting() == {programs[1].pid: True, programs[2].pid: True}
+
+
 def test_vouching_for_one_does_not_shield_those_just_like_it(court, programs):
     """The user has let an innocent program go on.  That it tops the list by a hair used
     to be taken as the explanation for everything, and the culprit was left alone."""
@@ -414,6 +453,25 @@ def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on
     court.trial.close(time.time())
     assert court.stopped() == [False, not goes_on, False]
     assert court.waiting() == ({} if goes_on else {programs[1].pid: False})
+
+
+def test_an_experiment_is_not_cut_short(court, programs):
+    """One was let go to see what happens.  After the first two documents he used to be
+    stopped again, for the old evidence, and that it had come back with him was lost."""
+    suspect = programs[0]
+    now = court.attack()
+    court.trial.accuse_next(now)
+    # Quiet for longer than it takes, but it had begun before: some other reason.
+    court.responder.suspended()[0].since += 0.5
+    court.trial._stops.clear()                                       # noqa: SLF001
+    results = court.trial.review(now + 2.5)
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    court.documents_lost(1, now + 2.5)       # clocks of files are a little behind
+    court.documents_lost(2, now + 2.55)
+    assert court.trial.accuse_next(now + 2.6) == [] and court.waiting() == {}
+    court.documents_lost(1, now + 2.6)
+    assert court.trial.review(now + 2.7), "wróciło razem z nim"
+    assert court.waiting() == {suspect.pid: True}, "ale za pierwszym razem to może być przypadek"
 
 
 def test_nobody_is_killed_as_long_as_the_verdict_may_be_wrong(court, config, programs):
@@ -444,6 +502,155 @@ def test_whoever_started_the_culprit_is_not_the_culprit(court, programs):
     results = court.trial.review(time.time() + 2.5)
     assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
     assert court.waiting() == {} and court.stopped() == [False, False, False]
+
+
+# --------------------------------------------------------------------------
+# Somebody who does not want them to stand still
+# --------------------------------------------------------------------------
+def helped(court, suspect, helper, *children) -> None:
+    """The responder has found out that *helper* keeps waking *suspect* up."""
+    responder, stopped = court.responder, {}
+    with responder._lock:                                            # noqa: SLF001
+        records = [record for record in responder.suspended() if record.pid == suspect.pid]
+        for who in (helper, *children):
+            stopped |= responder._freeze(who.pid)                    # noqa: SLF001
+        responder._suspect_as_well(helper.pid, stopped, records)     # noqa: SLF001
+
+
+def test_a_helper_and_what_he_started_stand_for_themselves(court, programs):
+    """A program copying photos was suspected first.  The helper of the attack woke it up
+    along with its own, and was stopped with everything he had started: with the
+    culprit, that is.  It became quiet, and the photos program was found guilty."""
+    album, helper, culprit = programs
+    now = court.attack()
+    court.trial.accuse_next(now)
+    assert court.waiting() == {album.pid: True}
+    court.documents_lost(4, now + 0.05, by=culprit)
+    helped(court, album, helper, culprit)
+    assert court.waiting() == {who.pid: True for who in programs}
+
+    now = time.time()
+    results = court.trial.review(now + 0.7)
+    assert [(r.kind, r.target) for r in results] == [
+        (ActionKind.RESUME_PROCESS, f"pid:{album.pid}")
+    ], "pomocnik zaraz obudziłby tego, kto został"
+    court.trial.review(now + 6.0)
+    waiting = court.responder.suspended()
+    assert [(r.pid, r.presumed) for r in waiting] == [(culprit.pid, False)]
+    assert set(waiting[0].tree) == {culprit.pid, helper.pid}, "pomocnik dzieli jego los"
+    assert any("szum" in reason for reason in waiting[0].reasons), "wiadomo, co zrobił"
+    assert any("wznawiał" in reason for reason in waiting[0].reasons), "i kto mu pomagał"
+    assert court.stopped() == [False, True, True]
+
+
+@pytest.mark.parametrize("guilty", ["podejrzany", "pomocnik"])
+def test_a_helper_who_writes_may_be_the_culprit_himself(court, programs, guilty):
+    """With both of them standing still there is no telling.  So the one being woken up
+    is let go, and the other one is not."""
+    suspect, helper, _other = programs
+    now = court.attack()
+    court.trial.accuse_next(now)
+    helped(court, suspect, helper)
+    court.tracker.written[helper.pid] = 60_000
+
+    now = time.time()
+    results = court.trial.review(now + 0.9)
+    assert [(r.kind, r.target) for r in results] == [
+        (ActionKind.RESUME_PROCESS, f"pid:{suspect.pid}")
+    ]
+    assert court.stopped() == [False, True, False]
+    if guilty == "podejrzany":
+        court.documents_lost(3, now + 0.95)
+        court.trial.review(now + 1.0)
+        assert court.waiting() == {suspect.pid: False}, "zniszczenia wróciły razem z nim"
+        assert set(court.responder.suspended()[0].tree) == {suspect.pid, helper.pid}
+    else:
+        for later in (3.0, 6.0, 9.0):
+            court.trial.review(now + later)
+        assert court.waiting() == {helper.pid: False} and court.stopped()[0] is False
+
+
+def test_a_helper_is_not_the_culprit_for_want_of_anybody_else(court, programs):
+    """All he does is wake others.  The user has let go the one he was waking up, and
+    that leaves nobody but him."""
+    suspect, helper, _other = programs
+    now = court.attack()
+    court.trial.accuse_next(now)
+    helped(court, suspect, helper)
+    assert court.responder.resume_process(suspect.pid).ok
+    for later in (2.0, 4.0, 8.0):
+        court.trial.review(time.time() + later)
+    assert court.waiting() == {} and court.stopped() == [False] * 3
+
+
+def test_nothing_follows_from_what_happens_after_a_helper_was_let_go(court, programs):
+    """It may come back with him, because he wakes up somebody else, or by chance."""
+    suspect, helper, other = programs
+    court.tracker.order, court.tracker.alike = [suspect, other], 2
+    now = court.attack()
+    court.trial.accuse_next(now)
+    helped(court, other, helper)
+    assert court.responder.resume_process(other.pid).ok              # says the user
+    court.trial._one_by_one = True                                   # noqa: SLF001
+    now = time.time()
+    results = court.trial.review(now + 0.9)
+    assert [r.target for r in results] == [f"pid:{helper.pid}"]
+    court.documents_lost(3, now + 0.95)
+    court.trial.review(now + 1.1)
+    assert not any(r.pid == helper.pid and not r.presumed for r in court.responder.suspended())
+
+
+def test_it_was_our_doing_even_if_somebody_was_stopped_again_later(court, programs):
+    """It has been quiet since they were suspended.  That one of them was woken up and had
+    to be stopped once more does not make it a pause of the attack."""
+    likelier, culprit, _other = programs
+    court.tracker.alike = 2
+    now = court.attack()
+    court.trial.accuse_next(now)
+    court.trial.review(now + 0.05)
+    next(r for r in court.responder.suspended() if r.pid == likelier.pid).since += 0.5
+    court.trial._one_by_one = True                                   # noqa: SLF001
+    results = court.trial.review(now + 1.2)
+    assert [r.target for r in results] == [f"pid:{culprit.pid}"], "mniej podejrzany pierwszy"
+    court.documents_lost(3, now + 1.25)
+    court.trial.review(now + 1.35)
+    assert court.waiting() == {culprit.pid: False}
+
+
+def test_with_whom_it_came_back_is_the_likeliest(court, programs):
+    """However well the numbers of somebody else fit."""
+    likelier, first, _other = programs
+    court.tracker.alike = 2
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.trial._came_back[(first.pid, first.created)] = time.time()             # noqa: SLF001
+    court.trial.review(time.time() + 0.6)
+    assert court.waiting() == {first.pid: True}, "ten drugi może iść"
+
+
+def test_helpers_do_not_take_up_the_places_of_suspects(court, programs, monkeypatch):
+    """Somebody could start as many of them as it takes for the culprit to go free."""
+    monkeypatch.setattr(module, "MAX_HELD", 2)
+    suspect, helper, culprit = programs
+    now = court.attack()
+    court.trial.accuse_next(now)
+    helped(court, suspect, helper)
+    court.tracker.order = [suspect, culprit]
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.waiting() == {who.pid: True for who in programs}
+
+
+def test_switching_protection_off_keeps_the_helper_as_well(court, programs):
+    """There would be nobody left to stop the culprit again."""
+    suspect, helper, other = programs
+    now = court.attack()
+    court.trial.accuse_next(now)
+    helped(court, suspect, helper, other)
+    court.trial.close(time.time() + 0.5)
+    waiting = court.responder.suspended()
+    assert [(r.pid, set(r.tree)) for r in waiting] == [(suspect.pid, {suspect.pid, helper.pid})]
+    assert court.stopped() == [True, True, False]
 
 
 def test_reporting_only_means_reporting_only(court, config):

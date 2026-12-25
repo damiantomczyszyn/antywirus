@@ -38,6 +38,9 @@ pytestmark = pytest.mark.skipif(
 
 DOCUMENTS = 160
 
+#: Also where nothing but the standard library is installed, and no news from the kernel.
+both_ways = pytest.mark.parametrize("stack", ["powiadomienia", "przegladanie"], indirect=True)
+
 
 class Stack:
     """Aegis as it runs in the window, minus the window."""
@@ -91,8 +94,10 @@ class Stack:
         return max(self.behavior.verdicts(), key=lambda v: v.score, default=None)
 
 
-@pytest.fixture()
-def stack(config, bus, tmp_path):
+@pytest.fixture(params=["powiadomienia"])
+def stack(request, config, bus, tmp_path, monkeypatch):
+    if request.param == "przegladanie":
+        monkeypatch.setattr("aegis.realtime.watcher.HAVE_WATCHDOG", False)
     built = Stack(config, bus, Path(config.realtime_paths[0]))
     yield built
     built.monitor.stop()
@@ -231,6 +236,7 @@ for f in files:
 }
 
 
+@both_ways
 @pytest.mark.parametrize("body", SPREAD.values(), ids=SPREAD.keys())
 def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     before = documents(stack.folder)
@@ -363,6 +369,7 @@ while job.poll() is None:
 """
 
 
+@both_ways
 @pytest.mark.parametrize("pause", ["0.002", "0"], ids=["co-2-ms", "bez-przerwy"])
 def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path, pause):
     before = documents(stack.folder)
@@ -380,6 +387,7 @@ def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path,
     assert not script.exists() and running_in(tmp_path) == []
 
 
+@both_ways
 def test_an_innocent_program_survives_being_woken_up_as_well(stack, tmp_path):
     """The helper wakes whoever it can.  That used to be taken for resistance: a program
     that was merely being checked was ended after ten times, and its file put away."""

@@ -52,7 +52,7 @@ from ..models import (
 from .attribution import _stat, boot_id, describe_process, is_kernel_thread
 from .behavior import parse_severity, severity_at_least
 from .grip import Grip, find_waker
-from .programs import is_system_file
+from .programs import is_system_file, program_of
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -134,6 +134,10 @@ class SuspendedProcess:
     woken_at: float = 0.0
     # What it was known by before: pid and start time of processes that have ended.
     formerly: list[tuple[int, float]] = field(default_factory=list)
+    # Whom it kept waking up, or would, given the chance: the same two of each.
+    wakes: list[tuple[int, float]] = field(default_factory=list)
+    # What there is to say about it besides what it has been seen doing to files.
+    remarks: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -161,7 +165,12 @@ class SuspendedProcess:
         record.woken = int(record.woken)
         record.tree = {int(pid): float(created) for pid, created in dict(record.tree).items()}
         record.formerly = [(int(pid), float(created)) for pid, created in record.formerly]
+        record.wakes = [(int(pid), float(created)) for pid, created in record.wakes]
         return record
+
+
+def _in_words(verdict: ProcessVerdict) -> list[str]:
+    return [detection.detail or detection.rule for detection in verdict.detections]
 
 
 class Responder:
@@ -507,7 +516,7 @@ class Responder:
             threat_name=verdict.threat_name,
             score=verdict.score,
             severity=verdict.severity.value,
-            reasons=[detection.detail or detection.rule for detection in verdict.detections],
+            reasons=_in_words(verdict),
             tree={pid: created},
             presumed=verdict.circumstantial,
             proven=not verdict.circumstantial,
@@ -700,33 +709,92 @@ class Responder:
             self._signal(member, "resume")   # let go by another Aegis, while we held it down
 
     def _stop_the_waker(self) -> None:
-        """Whoever keeps waking a program up shares its fate until the user has decided."""
+        """Whoever keeps waking up a culprit shares its fate until the user has decided.
+
+        If it is a mere suspect that he wakes up, he becomes one himself.
+        """
         woken = [
             record for record in self._suspended.values()
             if record.restless and record.woken >= _WHO_IS_IT
         ]
         if not woken or 0.0 <= time.time() - self._searched_at < _SEARCH_AGAIN_SEC:
             return
-        record = woken[0]
+        record = min(woken, key=lambda record: record.presumed)
         known = {member for other in self._suspended.values() for member in other.tree}
         waker = find_waker(record.pid, known | self._untouchable() | self._grip.workers)
         self._searched_at = time.time()
         if waker is None or self._why_not(waker):
             return
-        name = self._process_name(waker)
-        for pid, created in self._freeze(waker).items():
-            record.tree.setdefault(pid, created)
-        for record in woken:
+        stopped = self._freeze(waker)
+        if record.presumed:
+            outcome = "też stoi - sprawdzam, który z nich niszczy pliki."
+            self._suspect_as_well(waker, stopped, woken)
+        else:
+            outcome = "został wstrzymany razem z nim."
+            for pid, created in stopped.items():
+                record.tree.setdefault(pid, created)
+        for other in woken:
             # From now on there is peace, as soon as they have been stopped for the last time.
-            self._freeze(record.pid)
-            record.since = time.time()
-            record.woken_at = record.since - _HOLD_DOWN_SEC
+            self._freeze(other.pid)
+            other.since = time.time()
+            other.woken_at = other.since - _HOLD_DOWN_SEC
         self._save_suspended()
         self._say(
-            f"Program {name} (PID {waker}) uporczywie wznawiał program {record.label}, więc "
-            "został wstrzymany razem z nim.",
+            f"Program {self._process_name(waker)} (PID {waker}) uporczywie wznawiał program "
+            f"{record.label}, więc {outcome}",
             level="warning",
         )
+
+    def _suspect_as_well(
+        self, waker: int, stopped: dict[int, float], woken: Sequence[SuspendedProcess]
+    ) -> None:
+        """He may be behind it all, merely help, or have started the culprit.
+
+        So he and every program he has started stand trial, each for itself.  As long as
+        they were taken for one with whoever is being woken up, that it became quiet when
+        they were stopped would speak against that one, who may just have been near.
+        """
+        label, name = woken[0].label, self._process_name(waker)
+        held = {member for record in self._suspended.values() for member in record.tree}
+        programs: dict[int, dict[int, float]] = {}
+        for pid in sorted(stopped.keys() - held, key=lambda pid: pid != waker):
+            leader = next(iter(self._members(pid)), pid)
+            programs.setdefault(leader if leader in stopped else pid, {})[pid] = stopped[pid]
+        for leader, tree in programs.items():
+            info = describe_process(leader)
+            remark = (
+                f"uporczywie wznawiał wstrzymany program {label}" if waker in tree else
+                f"uruchomił go {name}, który uporczywie wznawiał wstrzymany program {label}"
+            )
+            self._suspended[leader] = SuspendedProcess(
+                pid=leader, created=stopped[leader],
+                name=info.name if info else self._process_name(leader),
+                cmdline=info.cmdline if info else "",
+                program=program_of(info) if info else None,
+                threat_name=woken[0].threat_name, score=woken[0].score,
+                severity=woken[0].severity, reasons=[remark], remarks=[remark],
+                tree=tree, presumed=True,
+                wakes=[
+                    *((record.pid, record.created) for record in woken),
+                    *((pid, stopped[pid]) for pid in programs if pid != leader),
+                ] if waker in tree else [],
+            )
+
+    def share_fate(self, pid: int, helpers: Iterable[int]) -> None:
+        """*pid* is the culprit, and these are the ones who would not let it stand still."""
+        with self._lock:
+            self._read_decisions()
+            record = self._suspended.get(pid)
+            for helper in helpers:
+                if record is None or helper == pid or helper not in self._suspended:
+                    continue
+                other = self._suspended.pop(helper)
+                record.tree = {**other.tree, **record.tree}
+                record.remarks += [
+                    f"{other.label} (PID {helper}) uporczywie go wznawiał"
+                    for _ in other.wakes[:1]
+                ]
+            self._save_suspended()
 
     def enforce(self) -> list[ActionResult]:
         """Deal with programs that somebody keeps waking up, and nobody knows who.
@@ -768,13 +836,14 @@ class Responder:
             )
 
     def confirm(
-        self, pid: int, *, ask: bool = False, beyond_doubt: bool = True
+        self, pid: int, *, ask: bool = False, beyond_doubt: bool = True,
+        evidence: ProcessVerdict | None = None,
     ) -> list[ActionResult]:
         """It was this one: the files have been safe ever since it was suspended.
 
         With *ask* the decision is left to the user whatever the settings say.  Unless
         it is *beyond_doubt* it may still turn out to be wrong, so nothing is done yet
-        that could not be undone.
+        that could not be undone.  *evidence* is all there is by now, for the user to see.
         """
         with self._lock:
             self._read_decisions()
@@ -782,6 +851,10 @@ class Responder:
             if record is None or record.proven or not (record.presumed or beyond_doubt):
                 return []
             news, record.presumed, record.proven = record.presumed, False, beyond_doubt
+            if evidence is not None and evidence.detections:
+                record.reasons = [*_in_words(evidence), *record.remarks]
+                record.threat_name, record.score = evidence.threat_name, evidence.score
+                record.severity = evidence.severity.value
             self._save_suspended()
         end = self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask
         if end and beyond_doubt:

@@ -146,7 +146,7 @@ program stoi, a giną, gdy działa.**
         ├─ cisza przez 1,5 s ──► to on
         ▼ niszczenie wróciło
 3. wstrzymaj wypuszczonych i wypuszczaj ich pojedynczo
-        └─ wróciło zaraz po wypuszczeniu jednego ──► to on, bez wątpliwości
+        └─ wróciło zaraz po wypuszczeniu jednego ──► to on
 ```
 
 Wstrzymywanie po jednym byłoby prostsze, ale każdy zły strzał kosztował pół sekundy
@@ -156,13 +156,20 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
 
 * **Cisza sama z siebie.** Atak mógł się skończyć, bo nie było już czego niszczyć,
   albo tylko zrobić przerwę. Cisza liczy się wtedy, gdy nastała razem ze
-  wstrzymaniem.
+  wstrzymaniem. Jeśli nastała wcześniej, to i powrót niszczenia zaraz po czyimś
+  wypuszczeniu może być zwykłym końcem przerwy, więc musi się powtórzyć.
 * **Brak wieści.** O zmianie pliku dowiadujemy się z opóźnieniem, więc cisza jest
   liczona tylko do chwili, o której wszystko już wiadomo.
 * **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
   obciążają nikogo innego.
 * **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
-  sprawców jest kilku i brakuje jeszcze któregoś.
+  sprawców jest kilku i brakuje jeszcze któregoś. Alibi dotyczy tylko tego jednego
+  ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą.
+* **Pomocnik.** Ktoś, kto uporczywie budzi podejrzanego, też zostaje wstrzymany, a
+  z nim programy, które uruchomił. Każdy z nich odpowiada za siebie: gdyby uchodzili
+  za jeden, cisza po wstrzymaniu ich wszystkich obciążyłaby tego, kogo budzono, choćby
+  był tylko w pobliżu. Pomocnik stoi, dopóki stoi ktoś, kogo by obudził, a na koniec
+  dzieli los winnego.
 
 Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
 i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
@@ -190,8 +197,8 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu
   terminala), jest zatrzymywany ponownie. Gdy ktoś budzi go uporczywie, Aegis
   przytrzymuje go siłą i doświadczeniem ustala, kto to: zatrzymuje na chwilę
-  podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik dzieli
-  odtąd los tego, komu pomagał.
+  podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik winnego
+  dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`.
 

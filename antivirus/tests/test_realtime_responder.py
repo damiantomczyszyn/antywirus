@@ -27,6 +27,7 @@ from aegis.models import (
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
 from aegis.realtime.attribution import describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
+from conftest import process_state
 
 
 # --------------------------------------------------------------------------
@@ -611,15 +612,13 @@ def test_whoever_wakes_it_up_shares_its_fate(config, bus, spawn, tmp_path):
     proc = spawn((sys.executable, "-c", BUSY, str(counter)))
     waker = spawn((sys.executable, "-c", WAKER, str(proc.pid), "0"))
     responder = Responder(config, bus, FakeQuarantine(config))
-    verdict = process_threat(proc.pid)
-    verdict.circumstantial = True
     time.sleep(0.2)
-    responder.handle_process_threat(verdict)
+    responder.handle_process_threat(process_threat(proc.pid))
     deadline = time.monotonic() + 8
     while waker.pid not in responder.suspended()[0].tree and time.monotonic() < deadline:
         time.sleep(0.1)
     record = responder.suspended()[0]
-    assert record.pid == proc.pid and record.presumed
+    assert record.pid == proc.pid and not record.presumed
     assert settled(waker.pid, "T") and settled(proc.pid, "T")
     before = counter.read_text()
     time.sleep(0.4)
@@ -632,6 +631,46 @@ def test_whoever_wakes_it_up_shares_its_fate(config, bus, spawn, tmp_path):
     while counter.read_text() in ("", before) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert counter.read_text() != before and state(waker.pid) != "T"
+
+
+#: Starts somebody else first.
+WAKER_WITH_A_CHILD = "import subprocess; subprocess.Popen(['sleep', '60'])\n" + WAKER
+
+
+@needs_proc
+def test_whoever_wakes_a_suspect_becomes_one(config, bus, spawn):
+    """Nothing has been proven yet, against either of them.  If they were taken for one,
+    nobody could say any more whose standing still made a difference."""
+    proc = spawn()
+    waker = spawn((sys.executable, "-c", WAKER_WITH_A_CHILD, str(proc.pid), "0.002"))
+    responder = Responder(config, bus, FakeQuarantine(config))
+    verdict = process_threat(proc.pid)
+    verdict.circumstantial = True
+    time.sleep(0.2)
+    responder.handle_process_threat(verdict)
+    deadline = time.monotonic() + 8
+    while len(responder.suspended()) < 3 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    (child,) = _children_of(waker.pid)
+    records = {record.pid: record for record in responder.suspended()}
+    assert records.keys() == {proc.pid, waker.pid, child}
+    assert all(r.presumed and list(r.tree) == [r.pid] for r in records.values())
+    assert all(settled(pid, "T") for pid in records)
+    woken = {pid for pid, _created in records[waker.pid].wakes}
+    assert woken == {proc.pid, child}, "swojego też by obudził"
+    assert "uporczywie wznawiał" in records[waker.pid].reasons[0]
+    assert "uruchomił go" in records[child].reasons[0]
+
+    # Another Aegis knows as much, and once it is clear that they belong together, they do.
+    other = Responder(config, bus, FakeQuarantine(config))
+    assert {r.pid: r.wakes for r in other.suspended()} == {r.pid: r.wakes for r in records.values()}
+    responder.share_fate(proc.pid, [waker.pid])
+    assert {r.pid: set(r.tree) for r in responder.suspended()} == {
+        proc.pid: {proc.pid, waker.pid}, child: {child},
+    }
+    responder.confirm(proc.pid)
+    assert responder.end_suspended(proc.pid)[0].ok
+    assert process_state(waker.pid) in ("", "Z")
 
 
 @needs_proc
@@ -777,7 +816,7 @@ def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
     assert record.woken == 0, "nikt go nie budził"
     assert responder.end_suspended(crew[1].pid)[0].ok is False, "znany jest pod innym numerem"
     assert responder.end_suspended(crew[0].pid)[0].ok
-    assert not any(alive(p.pid) for p in crew)
+    assert {process_state(p.pid) for p in crew} <= {"", "Z"}
 
 
 @needs_proc
