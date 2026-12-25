@@ -927,6 +927,60 @@ def test_asking_many_servers_is_not_more_suspicious_than_asking_one(config, bus,
     assert len(bus.history(types={EventType.BEHAVIOR_ALERT})) <= 1 + 20 * every // 120
 
 
+def restored_backup(engine: BehaviorEngine, pid: int = 81) -> None:
+    """The home folder of somebody who writes programs."""
+    files = [".bashrc", ".profile"]
+    for project in ("czujnik", "bramka", "sklep", "biblioteka"):
+        files += [f"{project}/gradlew.bat", *(f"{project}/Klasa{n}.java" for n in range(12))]
+    for number, name in enumerate(files):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_CREATE, timestamp=1e6 + number * 0.02, pid=pid,
+                          process="kopia", path=f"/home/u/odtworzone/{name}", size=900, entropy=4.8,
+                          extra={"content_hash": name.rpartition("/")[2] * 9})
+        )
+
+
+def test_weak_hints_do_not_vouch_for_each_other(config):
+    engine = BehaviorEngine(config)
+    restored_backup(engine)
+    verdict = engine.verdict_for(81)
+    assert {d.rule for d in verdict.detections} == {AUTOSTART, PROPAGATION, MASS_MODIFY}
+    assert not severity_at_least(verdict.severity, Severity.HIGH), verdict.score
+    bulk = next(d for d in verdict.detections if d.rule == MASS_MODIFY)
+    assert bulk.confidence < 0.6, "nic przekonującego za tym nie stoi"
+
+
+def test_a_convincing_reason_still_raises_the_weak_ones(config):
+    engine = BehaviorEngine(config)
+    restored_backup(engine)
+    for number in range(4):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_MODIFY, timestamp=1e6 + 3 + number, pid=81,
+                          process="kopia", path=f"/home/u/umowa{number}.docx", size=5000,
+                          entropy=7.95, extra={"fits_name": False})
+        )
+    assert severity_at_least(engine.verdict_for(81).severity, Severity.HIGH)
+
+
+def test_many_readme_files_and_one_odd_name_prove_nothing(config):
+    """The sources of some program, unpacked."""
+    engine = BehaviorEngine(config)
+    now = 1e6
+    for number in range(40):
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_CREATE, timestamp=now + number * 0.02, pid=82,
+                          process="pobieracz", path=f"/z/pakiet{number}/README.txt", size=400,
+                          entropy=4.4)
+        )
+    engine.observe(
+        BehaviorEvent(kind=BehaviorKind.FILE_RENAME, timestamp=now + 1, pid=82, process="pobieracz",
+                      old_path="/z/a.txt", path="/z/a.txt.stare", size=400, entropy=4.4)
+    )
+    verdict = engine.verdict_for(82)
+    assert max(d.confidence for d in verdict.detections) < 0.6
+    assert verdict.severity is Severity.LOW
+
+
 def test_counts_are_in_proper_polish():
     from aegis.engine.verdict import count_pl
 

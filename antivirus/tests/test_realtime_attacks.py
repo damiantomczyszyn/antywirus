@@ -291,6 +291,17 @@ def _texts(folder: Path, count: int = 200) -> None:
         (folder / f"t{number}.txt").write_text(f"linia {number} " * 300)
 
 
+def _home(folder: Path) -> None:
+    """The backup of somebody who writes programs."""
+    folder.mkdir()
+    (folder / ".bashrc").write_text("alias ll='ls -l'\n" * 9)
+    for project in ("czujnik", "bramka", "sklep", "biblioteka"):
+        (folder / project).mkdir()
+        (folder / project / "gradlew.bat").write_text("@rem Gradle startup script\r\n" * 20)
+        for number in range(12):
+            (folder / project / f"Klasa{number}.java").write_text(f"class Klasa{number} {{}}\n" * 9)
+
+
 def _photos(folder: Path, count: int = 150) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(count):
@@ -330,6 +341,10 @@ EVERYDAY = {
     "usuwanie-katalogu": (
         lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare")),
         lambda folder, outside: ["rm", "-rf", str(folder / "stare")],
+    ),
+    "odtwarzanie-katalogu-domowego": (
+        lambda folder, outside: _home(outside / "kopia"),
+        lambda folder, outside: ["cp", "-r", str(outside / "kopia"), str(folder / "odtworzone")],
     ),
 }
 

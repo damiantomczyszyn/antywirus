@@ -101,7 +101,8 @@ wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia, archiwa i pl
 `.docx`.
 
 Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
-samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś mocniejszym.
+samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś przekonującym;
+kilka słabych poszlak nie poręcza za siebie nawzajem.
 
 ### Kto to robi? (`attribution.py`)
 

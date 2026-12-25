@@ -30,8 +30,9 @@ its own is deliberately worth little:
    like a document counts; a new photo does not, however random its bytes are.
 2. **Bulk rules need company.**  ``mass_file_modify``, ``mass_delete`` and
    ``self_propagation`` start with a low confidence and only gain weight when a
-   specific rule agrees.  Each rule counts once, no matter how long it keeps
-   firing or how many servers are asked: an hour-long backup is not more
+   specific rule agrees, and only one that is convincing by itself: several weak
+   hints do not vouch for each other.  Each rule counts once, no matter how long it
+   keeps firing or how many servers are asked: an hour-long backup is not more
    suspicious than a short one.
 3. **Actor attribution.** Counters are per pid, so ten processes writing three
    files each never look like one process writing thirty.
@@ -162,7 +163,7 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "description": (
             "Modyfikacja lokalizacji autostartu (usługa systemd, cron, "
             "~/.config/autostart, rejestr Run, LaunchAgents). Sama w sobie "
-            "słaba, zabójcza w połączeniu z innymi regułami."
+            "słaba: robi to też instalator i odtwarzanie kopii zapasowej."
         ),
         "score": _SCORE_AUTOSTART,
     },
@@ -277,7 +278,9 @@ _CORROBORATION_SCALED = frozenset(
     {RULE_MASS_FILE_MODIFY, RULE_MASS_DELETE, RULE_SELF_PROPAGATION, RULE_AUTOSTART_WRITE}
 )
 
-#: Rules specific enough to corroborate a bulk rule.
+#: Rules specific enough to corroborate a bulk rule - if they are sure of themselves.
+#: Not among them: ``.bashrc`` and the same ``gradlew.bat`` in four projects are what any
+#: restored backup of a home folder contains.
 _CORROBORATORS = frozenset(
     {
         RULE_ENCRYPT_IN_PLACE,
@@ -285,10 +288,9 @@ _CORROBORATORS = frozenset(
         RULE_RANSOM_NOTE,
         RULE_SHADOW_COPY_TAMPER,
         RULE_BLOCKLISTED_CONNECTION,
-        RULE_SELF_PROPAGATION,
-        RULE_AUTOSTART_WRITE,
     }
 )
+CONVINCING = 0.75
 
 #: Rules the name allowlist is allowed to suppress.  Everything else stays
 #: armed even for a "trusted" name, because the name proves nothing.
@@ -1445,7 +1447,7 @@ class BehaviorEngine:
             # README.txt in many places is what every source archive looks like;
             # it means something only next to documents that stopped being ones.
             detail = f"pliki typu README/UWAGA utworzone w {len(all_dirs)} katalogach"
-            confidence = 0.75 if state.lost_documents or state.renames else 0.25
+            confidence = 0.75 if state.lost_documents else 0.25
         else:
             return None
         return self._fire(
@@ -1623,9 +1625,8 @@ class BehaviorEngine:
 
     def _scaled_confidence(self, state: _ActorState, rule: str) -> float:
         """Confidence of a bulk rule, as a function of corroborating evidence."""
-        fired = {name for name, _key in state.evidence} & _CORROBORATORS
-        fired.discard(rule)
-        signals = len(fired)
+        convincing = {d.rule for d in state.evidence.values() if d.confidence >= CONVINCING}
+        signals = len(convincing & _CORROBORATORS - {rule})
         if signals >= 2:
             return 1.0
         if signals == 1:
