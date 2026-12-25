@@ -1382,6 +1382,18 @@ def test_a_trickling_download_ends_in_time(monkeypatch, server, before: bytes, d
     assert len(server.left) == 1, "czas się skończył, więc na drugą próbę go nie ma"
 
 
+@pytest.mark.parametrize(
+    "answer", [b"HTTP/1.1 503 Busy\r\nRetry-After: 20\r\n\r\n", CUT_OFF["plain"]],
+    ids=["busy", "cut-off"],
+)
+def test_no_waiting_for_an_attempt_there_is_no_time_for(monkeypatch, server, no_sleep, answer) -> None:
+    """And what went wrong says more than that the time is up."""
+    monkeypatch.setattr(feeds, "MAX_DOWNLOAD_SEC", 0.9)
+    with pytest.raises((urllib.error.HTTPError, ConnectionError), match="503|przerwane"):
+        feeds.fetch(server(answer, reply(ADDRESSES)), timeout=5)
+    assert no_sleep == [] and len(server.left) == 1
+
+
 # ==========================================================================
 # Being honest about how fresh the database is
 # ==========================================================================

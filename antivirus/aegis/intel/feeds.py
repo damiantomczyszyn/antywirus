@@ -1184,6 +1184,12 @@ def fetch(
     last_error: BaseException | None = None
     deadline = time.monotonic() + MAX_DOWNLOAD_SEC
 
+    def pause(seconds: float) -> None:
+        """Before the next attempt, unless there would be no time left for it."""
+        if time.monotonic() + seconds >= deadline and last_error is not None:
+            raise last_error
+        _sleep(seconds)
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         request = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
@@ -1221,7 +1227,7 @@ def fetch(
             if not retryable or attempt >= MAX_ATTEMPTS:
                 raise
             delay = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
-            _sleep(delay if delay is not None else BACKOFF_BASE * (2 ** (attempt - 1)))
+            pause(delay if delay is not None else BACKOFF_BASE * (2 ** (attempt - 1)))
 
         except _OutOfTime:
             raise
@@ -1230,7 +1236,7 @@ def fetch(
             last_error = exc
             if attempt >= MAX_ATTEMPTS:
                 raise
-            _sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
+            pause(BACKOFF_BASE * (2 ** (attempt - 1)))
 
     # Unreachable in practice: the loop either returns or re-raises.
     raise OSError(f"nie udało się pobrać {url}: {last_error}")
