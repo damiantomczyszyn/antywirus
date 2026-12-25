@@ -788,11 +788,13 @@ class WriterTracker:
             left = [part for look in span if (part := look.by_children.get(pid))]
             return sum(left) * 2 > written and len(left) < _AGAIN_AND_AGAIN
 
-    def written_by(self, pid: int, since: float) -> int:
-        """Bytes *pid* has written since then, as far as that is remembered."""
+    def written_by(self, pid: int, since: float, until: float = float("inf")) -> int:
+        """Bytes *pid* has written between these moments, as far as that is remembered."""
         with self._lock:
+            pid = self._now_led_by(pid)
             return sum(
-                max(look.written.get(pid, (0, 0))) for look in self._looks if look.end >= since
+                max(look.written.get(pid, (0, 0))) for look in self._looks
+                if look.end >= since and look.start <= until
             )
 
     # -- reading the counters ----------------------------------------------

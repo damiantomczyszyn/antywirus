@@ -52,6 +52,7 @@ class World:
         # An innocent program has started the culprits, and is suspected before them.
         self.started_by_another = False
         self.alike = False                   # everybody writes exactly like the culprit
+        self.second_after = None             # one of two culprits is only started later on
         self.kills = False                   # the user wants dangerous programs ended
         for name, value in given.items():
             assert hasattr(self, name), name
@@ -79,10 +80,15 @@ class World:
         self.lost: list[tuple[float, int]] = []
         self.orders = 0
         self.next_at = {pid: self.now + dice.uniform(0.0, self.pace) for pid in self.culprits}
+        self.second = max(self.culprits) if self.second_after else None
+        self.starts = {self.second: self.now + self.second_after} if self.second else {}
+        self.next_at |= self.starts
         self.done = {pid: 0 for pid in self.culprits}
         self.charged: dict[int, int] = {}                            # evidence held against
         self.unexplained = 0
         self.convicted: dict[int, float] = {}
+        self.relapses = 0                    # documents lost to somebody who had been convicted
+        self.ever_convicted: set[int] = set()
         self.coincidences: set[int] = set()  # found guilty when there was nothing left
         self.stood: list[float] = []         # how long bystanders had to stand still
 
@@ -102,6 +108,7 @@ class World:
                 if self.burst and self.done[pid] % self.burst[0] == 0:
                     self.next_at[pid] = when + self.burst[1]
                 self.lost.append((when, pid))
+                self.relapses += pid in self.ever_convicted
                 self.on_the_way.append((
                     when + self.delay + self.dice.uniform(0.0, 0.1), f"/dom/{len(self.lost)}",
                     when, pid if self.dice.random() < self.named else None,
@@ -155,15 +162,18 @@ class World:
         return sorted(self.likeness, key=lambda pid: self.likeness[pid])
 
     def suspects(self, exclude=(), topic: str = "") -> list[ProcessInfo]:
-        left = [p for p in self.likelihood(topic) if p not in set(exclude) and p not in self.ended]
+        left = [
+            p for p in self.likelihood(topic)
+            if p not in set(exclude) and p not in self.ended and self.starts.get(p, 0.0) <= self.now
+        ]
         by_pid = {p.pid: p for p in self.people}
         return [by_pid[p] for p in left if self.likeness[p] < self.likeness[left[0]] + 1.0]
 
     def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
         return False
 
-    def written_by(self, pid: int, since: float) -> int:
-        return 0 if pid == 5 else 1_000_000
+    def written_by(self, pid: int, since: float, until: float = float("inf")) -> int:
+        return 0 if pid == 5 or self.starts.get(pid, 0.0) > until else 1_000_000
 
     # -- the behaviour engine ---------------------------------------------
     def adopt(self, who: ProcessInfo, since: float = 0.0) -> None:
@@ -219,6 +229,7 @@ class World:
 
     def release(self, pid: int, why: str) -> ActionResult:
         since = self.records.pop(pid).since
+        self.convicted.pop(pid, None)        # that was a mistake, then
         if pid not in self.culprits and pid != self.helper:
             self.stood.append(self.now - since)
         self.sharing = {who: whose for who, whose in self.sharing.items() if whose != pid}
@@ -235,6 +246,7 @@ class World:
     ) -> list[ActionResult]:
         self.records[pid].presumed, self.records[pid].proven = False, beyond_doubt
         self.convicted.setdefault(pid, self.now)
+        self.ever_convicted.add(pid)
         if not self.left:
             self.coincidences.add(pid)
         if beyond_doubt and self.kills and not ask:
@@ -338,6 +350,17 @@ def test_two_attackers_at_once(investigations):
     worlds = investigations(range(600), culprits=2, left=100_000, woken="nobody")
     assert sum(1 for world in worlds if wronged(world)) <= 3
     assert sum(map(caught, worlds)) >= 0.95 * len(worlds)
+
+
+def test_a_second_attacker_does_not_set_the_first_one_free(investigations):
+    """It goes on although the one found guilty stands still.  Was that a mistake, then?
+    Not if whoever goes on has only just been started: that makes two of them."""
+    worlds = investigations(
+        range(200), seconds=60.0, culprits=2, left=100_000, woken="nobody", second_after=8.0
+    )
+    assert not [world.story for world in worlds if wronged(world)]
+    assert sum(map(caught, worlds)) >= 0.99 * len(worlds)
+    assert not [(world.story, world.relapses) for world in worlds if world.relapses]
 
 
 def test_more_attackers_than_may_be_held_at_once(investigations):

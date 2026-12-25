@@ -21,7 +21,7 @@ from aegis.models import (
 from aegis.realtime import trial as module
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.behavior import BehaviorEngine
-from aegis.realtime.responder import Responder
+from aegis.realtime.responder import Responder, SuspendedProcess
 from aegis.realtime.trial import Trial
 from conftest import process_state
 
@@ -34,6 +34,7 @@ class GuessingTracker:
         self.alike = 1                       # how many the numbers cannot tell apart
         self.only_started: set[int] = set()  # what wrote the files, and ended since
         self.written: dict[int, int] = {}    # pid -> bytes
+        self.was_there: set[int] = set()     # who had written something before, too
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
@@ -44,7 +45,9 @@ class GuessingTracker:
     def merely_started_it(self, pid, begin, end):
         return pid in self.only_started
 
-    def written_by(self, pid, since):
+    def written_by(self, pid, since, until=None):
+        if until is not None:
+            return 50_000 if pid in self.was_there else 0
         return self.written.get(pid, 0)
 
 
@@ -552,6 +555,109 @@ def test_nobody_is_killed_as_long_as_the_verdict_may_be_wrong(court, config, pro
     results = court.trial.review(now + 2.5 + module.REOPEN_SEC)
     assert [(r.kind, r.ok) for r in results] == [(ActionKind.KILL_PROCESS, True)]
     assert process_state(programs[0].pid) in ("", "Z")
+
+
+def goes_on_without_the_culprit(court, programs) -> float:
+    """The first one has been found guilty, and a while later documents are lost again."""
+    first = programs[0]
+    now = court.attack()
+    court.trial.accuse_next(now)
+    court.trial.review(now + 2.0)
+    assert court.waiting() == {first.pid: False}
+    court.documents_lost(3)
+    return time.time()
+
+
+@pytest.mark.parametrize("was_there", [False, True], ids=["nowy", "byl-tam"])
+def test_somebody_else_goes_on(court, programs, was_there):
+    """So there are two of them - or it was a mistake.  A program that had been found guilty
+    was let go on the spot and destroyed the rest, while the window was still saying that
+    it stands still and will not do anything any more."""
+    first, second, _ = programs
+    now = goes_on_without_the_culprit(court, programs)
+    if was_there:
+        court.tracker.was_there = {second.pid}
+    assert court.trial.review(now)
+    assert court.waiting() == {first.pid: True, second.pid: True}, "wyrok jest zawieszony"
+    assert court.stopped() == [True, True, False]
+
+    court.trial.review(now + 1.7)
+    assert court.waiting() == {first.pid: True, second.pid: False}
+    results = court.trial.review(now + 1.8)
+    if was_there:
+        assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+        assert court.waiting() == {second.pid: False} and court.stopped()[0] is False
+    else:
+        assert [r.kind for r in results] == [ActionKind.SUSPEND_PROCESS]
+        assert court.waiting() == {first.pid: False, second.pid: False}
+    assert court.trial.review(now + 9.0) == []
+
+
+def test_what_each_of_two_culprits_did_is_not_mixed_up(court, programs):
+    first, second, _ = programs
+    now = goes_on_without_the_culprit(court, programs)
+    court.trial.review(now)
+    court.trial.review(now + 1.7)
+    court.trial.review(now + 1.8)
+    assert len(court.engine.lost_files(first.pid)) == 12
+    assert len(court.engine.lost_files(second.pid)) == 3
+
+
+def test_he_who_was_let_go_is_watched(court, programs):
+    """The second one could have done it all, so the first is let go.  If it starts again
+    at that very moment, that is as good as proof, and neither is let go any more."""
+    first, second, _ = programs
+    now = goes_on_without_the_culprit(court, programs)
+    court.tracker.was_there = {second.pid}
+    court.trial.review(now)
+    court.trial.review(now + 1.7)
+    released = time.time()
+    assert court.trial.review(released + 1.8)
+    assert court.waiting() == {second.pid: False}
+    court.documents_lost(3, released + 1.85)
+    court.trial.review(released + 1.9)
+    assert court.waiting() == {first.pid: False, second.pid: False}
+    assert {r.pid: r.proven for r in court.responder.suspended()} == {
+        first.pid: True, second.pid: False
+    }
+
+
+def test_nobody_can_be_found_who_goes_on(court, programs):
+    """Another user, say.  He may have been there all along, and we have the wrong one."""
+    first = programs[0]
+    now = goes_on_without_the_culprit(court, programs)
+    court.tracker.order = [first]
+    assert court.trial.review(now) == [] and court.waiting() == {first.pid: True}
+    assert court.trial.review(now + 0.5) == [], "tak szybko nikogo się nie znajdzie"
+    assert [r.kind for r in court.trial.review(now + 1.1)] == [ActionKind.RESUME_PROCESS]
+    assert court.waiting() == {} and first not in court.trial.cleared
+
+
+def test_a_verdict_in_doubt_is_left_to_the_user(court, programs):
+    """When protection is switched off.  It was one, after all."""
+    now = goes_on_without_the_culprit(court, programs)
+    court.tracker.order = programs[:1]
+    court.trial.review(now)
+    court.trial.close(now + 0.1)
+    assert court.waiting() == {programs[0].pid: False} and court.stopped()[0]
+
+
+def test_nobody_is_above_suspicion_for_long(court, programs, monkeypatch):
+    """Whoever was cleared because of what somebody else did could go on undisturbed for a
+    minute.  Again and again, though, nobody has to stand still for nothing."""
+    first = programs[0]
+    court.tracker.order = [first]
+    clock = time.time
+    spans, ahead = [], 0.0
+    monkeypatch.setattr(module.time, "time", lambda: clock() + ahead)
+    for _ in range(6):
+        record = SuspendedProcess(pid=first.pid, created=first.created, name=first.name)
+        court.trial._it_goes_on([record], time.time())               # noqa: SLF001
+        start = ahead
+        while court.trial.cleared:
+            ahead += 0.5
+        spans.append(round(ahead - start))
+    assert spans == [5, 10, 20, 40, 60, 60]
 
 
 def test_whoever_started_the_culprit_is_not_the_culprit(court, programs):

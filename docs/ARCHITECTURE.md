@@ -239,7 +239,11 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   obciążają nikogo innego.
 * **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
   sprawców jest kilku i brakuje jeszcze któregoś. Alibi dotyczy tylko tego jednego
-  ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą.
+  ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą. Może też być pomyłką,
+  więc pierwsze chroni przed podejrzeniem 5 sekund, a każde następne dwa razy dłużej.
+* **Niszczenie wraca po wyroku.** Albo wyrok był pomyłką, albo sprawców jest dwóch.
+  Skazany stoi dalej, dopóki nie wiadomo, kto teraz niszczy pliki. Jeśli ten drugi nie
+  zapisał niczego, zanim pierwszego zatrzymano, to nie on zaczął: winni są obaj.
 * **Kto stał razem z nim.** Podejrzany staje z tym, co uruchomił, więc cisza może być
   zasługą kogoś z nich: program, który rozpakował pliki i włączył szkodnika, zapisał
   przed chwilą równie dużo co on. Dlatego każdy program odpowiada za siebie, także

@@ -19,7 +19,9 @@ this: **documents are safe while it stands still, and not when it is running**.
    which is made to stand still for longer than such a pause this time.
 
 One culprit is found at a time.  Everybody else is let go then, and if there is a
-second one, it will give itself away soon enough.
+second one, it will give itself away soon enough.  So if it starts again, that may have
+been a mistake or somebody else's work.  Whoever was found guilty stands still until it
+is known who that is, and is only let go if that one can have done all of it.
 
 Somebody may keep waking up a suspect (:mod:`aegis.realtime.grip`).  He is stopped as
 well and becomes a suspect himself, but as long as the other one is to stand still, he
@@ -86,10 +88,15 @@ MUCH_SLOWER = 1.5
 MAX_ACCOMPLICES = 12
 #: Whoever has written less than this in all is not the one ruining documents.
 WROTE_NOTHING = 1024
-#: How long somebody cleared is not suspected again on numbers alone.
-CLEARED_SEC = 60.0
+#: How long somebody cleared is not suspected again on numbers alone: this long for the
+#: first time, and twice as long with each time after that.  It may have been a mistake.
+CLEARED_SEC = 5.0
+CLEARED_LONGEST = 60.0
 #: How long after a verdict its reasons may still turn out to be wrong.
 REOPEN_SEC = 60.0
+#: If it goes on for this long without anybody to accuse, whoever was found guilty before
+#: is let go.
+STILL_NOBODY = 1.0
 
 #: The clock that files are stamped with is up to so much behind.
 _TICK = 0.01
@@ -128,6 +135,7 @@ class Trial:
         self._stops: deque[tuple[Who, float]] = deque(maxlen=64)
         self._releases: deque[float] = deque([0.0], maxlen=64)
         self._found_at = 0.0                  # when somebody was last found guilty
+        self._guilty: dict[Who, float] = {}   # everybody who was, and when
         self._seen: dict[Who, bool] = {}      # who stood still last time, and on trial?
         self._charges: dict[Who, ProcessVerdict] = {}
         self._alibi: set[Who] = set()         # stood still while it went on
@@ -139,8 +147,10 @@ class Trial:
         self._came_back: dict[Who, tuple[float, float]] = {}
         self._one_by_one = False              # letting several go at once went wrong
         self._patience = 1.0                  # grows with every coincidence
-        self._cleared: dict[Who, float] = {}
+        self._cleared: dict[Who, tuple[float, float]] = {}     # since when, and for how long
         self._convicted: dict[Who, float] = {}          # because it became quiet
+        # But then it started again without them: when they were convicted, and since when.
+        self._doubted: dict[Who, tuple[float, float]] = {}
 
     # ------------------------------------------------------------------
     # what is known
@@ -179,9 +189,11 @@ class Trial:
         self._found_at -= seconds
         self._releases = deque((when - seconds for when in self._releases), maxlen=64)
         self._stops = deque(((who, when - seconds) for who, when in self._stops), maxlen=64)
-        for known in (self._cleared, self._convicted):
+        for known in (self._convicted, self._guilty):
             for who in known:
                 known[who] -= seconds
+        self._cleared = {who: (t - seconds, span) for who, (t, span) in self._cleared.items()}
+        self._doubted = {w: (t - seconds, d - seconds) for w, (t, d) in self._doubted.items()}
         self._came_back = {who: (t - seconds, gap) for who, (t, gap) in self._came_back.items()}
 
     @property
@@ -192,7 +204,10 @@ class Trial:
     def _on_trial(self) -> list[SuspendedProcess]:
         if not self._responder.holding:
             return []
-        return [record for record in self._responder.suspended() if record.presumed]
+        return [
+            record for record in self._responder.suspended()
+            if record.presumed and _who(record) not in self._doubted
+        ]
 
     def should_join(self, pid: int) -> bool:
         """Does the evidence name *pid* more often than anybody on trial?
@@ -204,11 +219,13 @@ class Trial:
             (self._named(record.pid) for record in held), default=0
         )
 
-    @staticmethod
-    def _places_taken(held: Iterable[SuspendedProcess]) -> int:
+    def _places_taken(self, held: Iterable[SuspendedProcess]) -> int:
         """Whoever was only stopped along with somebody does not count: helpers, and what
         a suspect has started.  There can be as many of them as somebody likes."""
-        return sum(1 for record in held if record.presumed and not record.companion)
+        return sum(
+            1 for record in held
+            if record.presumed and not record.companion and _who(record) not in self._doubted
+        )
 
     @staticmethod
     def _helpers(
@@ -283,8 +300,12 @@ class Trial:
             self._releases.append(time.time())
         elif gone:
             self._last_stop = self._found_at = max(self._last_stop, time.time())
+            self._guilty.update(dict.fromkeys(gone, self._found_at))
         elif any(on_trial and not here[who] for who, on_trial in self._seen.items()):
             self._found_at = time.time()
+        for who, on_trial in here.items():
+            if not on_trial and self._seen.get(who, True):
+                self._guilty[who] = time.time()
         self._seen = here
         for record in records:
             # Again and again, if somebody keeps waking it up.
@@ -304,6 +325,7 @@ class Trial:
         """The process a program was known by has ended, but others carry on."""
         for known in (
             self._seen, self._charges, self._cleared, self._convicted, self._came_back,
+            self._guilty, self._doubted,
         ):
             if former in known:
                 known[now] = known.pop(former)
@@ -322,8 +344,11 @@ class Trial:
     def cleared(self) -> set[Who]:
         """Programs shown not to be behind it."""
         now = time.time()
-        self._cleared = {who: t for who, t in self._cleared.items() if now - t < CLEARED_SEC}
-        return set(self._cleared)
+        self._cleared = {
+            who: (when, span) for who, (when, span) in self._cleared.items()
+            if now - when < span + REOPEN_SEC
+        }
+        return {who for who, (when, span) in self._cleared.items() if now - when < span}
 
     def _pace(self) -> float:
         """Seconds from one document to the next, before anybody was stopped."""
@@ -410,9 +435,13 @@ class Trial:
                 return self._caught(who, now)
             self._patience = min(self._patience * 2, 16.0)       # a pause, perhaps
         if goes_on:
-            self._reconsider(everybody, now)
+            self._doubt(everybody, now)
         held = self._on_trial()
-        if not held or self._is_not_our_case(held):
+        if not held:
+            if self._quiet_for(now) >= self._quiet_needed(PAROLE_SEC):
+                self._parole = None
+            return self._settle_doubts(everybody, goes_on, now)
+        if self._is_not_our_case(held):
             return []
         if self._found_at > max(record.since for record in held):
             # One that kept being woken up, for instance.  If these had a hand in it as
@@ -489,7 +518,8 @@ class Trial:
                 return []
         else:
             for record in held:
-                self._cleared[_who(record)] = now
+                _when, before = self._cleared.get(_who(record), (0.0, CLEARED_SEC / 2))
+                self._cleared[_who(record)] = now, min(before * 2, CLEARED_LONGEST)
         return self._let_go(
             held, "pliki niszczą się dalej, choć ten program stoi - to nie jego sprawka"
         )
@@ -602,7 +632,13 @@ class Trial:
         self, record: SuspendedProcess, *, beyond_doubt: bool = True
     ) -> list[ActionResult]:
         """This is the culprit.  Everybody else is let go."""
-        self._put_down_to(record)
+        self._put_down_to(record, since=max(
+            (
+                other.since + GRACE for other in self._responder.suspended()
+                if _who(other) in self._doubted
+                and not self._could_have_done_it([_who(record)], other)
+            ), default=0.0,
+        ))
         others = self._join_helpers(record, self._on_trial())
         self._start_afresh()
         evidence = self._behavior.verdict_for(record.pid)
@@ -626,24 +662,81 @@ class Trial:
         stay = {_who(record) for record in (culprit, *helpers)}
         return [record for record in held if _who(record) not in stay]
 
-    def _reconsider(self, everybody: Sequence[SuspendedProcess], now: float) -> None:
+    def _doubt(self, everybody: Sequence[SuspendedProcess], now: float) -> None:
         """It became quiet when they were suspended, but now it goes on without them."""
         self._convicted = {w: t for w, t in self._convicted.items() if now - t < REOPEN_SEC}
         for record in everybody:
-            if not record.restless and self._convicted.pop(_who(record), None) is not None:
+            if not record.restless and _who(record) in self._convicted:
+                self._doubted[_who(record)] = self._convicted.pop(_who(record)), now
+                self._behavior.disown(record.pid)        # it counts against whoever is next
                 self._responder.reconsider(
                     record.pid, "pliki niszczą się dalej, choć ten program stoi"
                 )
-                self._one_by_one = True
 
-    def _put_down_to(self, record: SuspendedProcess) -> None:
-        """Whatever anybody else was blamed for was the work of this one, too."""
+    def _settle_doubts(
+        self, everybody: Sequence[SuspendedProcess], goes_on: bool, now: float
+    ) -> list[ActionResult]:
+        """Has somebody been found guilty wrongly, or are there two of them?
+
+        They stay where they are until it is known who went on.  If that one has not
+        written anything before they were stopped, there are two.
+        """
+        doubted = [record for record in everybody if _who(record) in self._doubted]
+        self._doubted = {_who(record): self._doubted[_who(record)] for record in doubted}
+        if not doubted:
+            return []
+        since = min(when for _convicted, when in self._doubted.values())
+        found = [who for who, when in self._guilty.items() if when > since]
+        if not found:
+            if goes_on:
+                results = self.accuse_next(now)
+                if results or now - since < STILL_NOBODY:
+                    return results
+            elif self._quiet_for(now) < self._quiet_needed(QUIET_SEC):
+                return []
+            # Whoever it is, he cannot be seen, and may have been there all along.
+            self._doubted.clear()
+            return self._let_go(doubted, "pliki niszczyły się dalej, choć ten program stał", now)
+        results, wrongly = [], []
+        for record in doubted:
+            if self._could_have_done_it(found, record):
+                del self._doubted[_who(record)]
+                wrongly.append(record)
+            else:
+                results += self._guilty_all_the_same(record)
+        return results + self._let_go(wrongly, "za niszczeniem plików stał inny program", now)
+
+    def _guilty_all_the_same(
+        self, record: SuspendedProcess, *, ask: bool = False
+    ) -> list[ActionResult]:
+        self._convicted[_who(record)], _since = self._doubted.pop(_who(record))
+        self._seen[_who(record)] = False      # this is no news
+        info = describe_process(record.pid)
+        if info is not None:
+            self._behavior.adopt(info)        # what nobody else has been found to have done
+        return self._responder.confirm(record.pid, ask=ask, beyond_doubt=False)
+
+    def _could_have_done_it(self, found: Iterable[Who], record: SuspendedProcess) -> bool:
+        """What this *record* is about, that is: did they write anything before then?"""
+        return any(
+            self._tracker.written_by(pid, record.since - QUIET_LONGEST, record.since)
+            >= WROTE_NOTHING for pid, _created in found
+        )
+
+    def _put_down_to(self, record: SuspendedProcess, *, since: float = 0.0) -> None:
+        """Whatever anybody else was blamed for was the work of this one, too.
+
+        All *since* then, that is, and not what others have been found guilty of.
+        """
+        spared = {pid for pid, _created in self._convicted} - {record.pid}
+        if not since:
+            spared.add(record.pid)
         for pid in self._behavior.suspected_of_ruin():
-            if pid != record.pid:
+            if pid not in spared:
                 self._behavior.disown(pid)
         info = describe_process(record.pid)
         if info is not None:
-            self._behavior.adopt(info)
+            self._behavior.adopt(info, since)
 
     def _suspicion(self) -> Callable[[SuspendedProcess], tuple[object, ...]]:
         """The lower, the likelier: with whom it came back once already; whom the evidence
@@ -661,19 +754,21 @@ class Trial:
         Nobody may be left standing still on mere suspicion once there is nobody to
         clear them.  Only the likeliest one stays, if that did put an end to it.
         """
-        self._standing_still()
+        results: list[ActionResult] = []
+        for record in self._standing_still():
+            if _who(record) in self._doubted:
+                results += self._guilty_all_the_same(record, ask=True)
         held = [
             record for record in self._on_trial()
             if not self._responder.is_examined_elsewhere(record)
         ]
         if not held:
-            return []
+            return results
         guilty = min(held, key=self._suspicion())
         quiet = self._harm_since(self._last_change, now) < ENOUGH_HARM
-        results: list[ActionResult] = []
         if quiet and self._became_quiet_with(guilty):
             held = self._join_helpers(guilty, held)
-            results = self._responder.confirm(guilty.pid, ask=True, beyond_doubt=False)
+            results += self._responder.confirm(guilty.pid, ask=True, beyond_doubt=False)
         return results + self._let_go(
             held, "wyłączono ochronę, a były przeciw niemu tylko poszlaki"
         )
