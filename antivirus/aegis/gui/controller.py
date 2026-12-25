@@ -249,8 +249,17 @@ def _import_module(relative: str) -> Any | None:
 
 
 def one_line(text: Any) -> str:
-    """*text* as harmless characters on a single line: a file can be called anything."""
-    return str(text).translate(_COMMANDS)
+    """*text* as harmless characters on a single line: a file can be called anything.
+
+    What is not even a character is spelled out, like the rest.  Tk would draw nothing at
+    all then, neither the name nor what stands next to it.
+    """
+    return str(text).translate(_COMMANDS).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _readable(text: str) -> str:
+    """The same for a text of several lines."""
+    return "\n".join(one_line(line) for line in text.split("\n"))
 
 
 def _lines(raw: Any) -> list[str]:
@@ -878,7 +887,7 @@ class AegisController:
                 known = path in self._row_index
             if known:
                 return (
-                    f"Plik: {path}\n\nNic podejrzanego nie znaleziono: ani w bazie sygnatur, "
+                    f"Plik: {one_line(path)}\n\nNic podejrzanego nie znaleziono: ani w bazie sygnatur, "
                     "ani w budowie pliku."
                 )
             return (
@@ -886,7 +895,7 @@ class AegisController:
                 "Uruchom skanowanie ponownie, aby odświeżyć analizę."
             )
         header = [
-            f"Plik: {verdict.path}",
+            f"Plik: {one_line(verdict.path)}",
             f"Rozmiar: {_fmt_size(verdict.size)}",
         ]
         if not verdict.was_checked:
@@ -913,17 +922,17 @@ class AegisController:
         if verdict.incomplete:
             header += [f"Uwaga: sprawdzono tylko część pliku ({verdict.incomplete}).", ""]
         header += ["Analiza hybrydowa — wkład poszczególnych warstw:", ""]
-        return "\n".join(header) + explain(verdict.detections)
+        return "\n".join(header) + _readable(explain(verdict.detections))
 
     def explain_detections(self, detections: Iterable[Any]) -> str:
-        return explain(detections_from_dicts(detections))
+        return _readable(explain(detections_from_dicts(detections)))
 
     def explain_quarantine_entry(self, entry_id: str) -> str:
         entry = self.quarantine_entry(entry_id)
         if entry is None:
             return "Nie znaleziono wpisu kwarantanny."
         header = [
-            f"Plik: {entry.original_path}",
+            f"Plik: {one_line(entry.original_path)}",
             f"Zagrożenie: {entry.threat_name or '-'}",
             f"Poziom: {SEVERITY_LABELS_PL.get(entry.severity, entry.severity.value)}",
             f"Rozmiar: {_fmt_size(entry.size)}",
@@ -1657,19 +1666,19 @@ class AegisController:
     def explain_suspended(self, row: dict[str, Any], *, advice: bool = True) -> str:
         """Why a program was stopped, in words meant for the person deciding."""
         lines = [
-            f"Program: {row['program'] or row['process'] or '?'}",
-            f"Polecenie: {row['cmdline'] or '-'}",
+            f"Program: {one_line(row['program'] or row['process'] or '?')}",
+            f"Polecenie: {one_line(row['cmdline'] or '-')}",
             f"PID: {row['pid']}, wstrzymany o {row['since']}",
             f"Rozpoznanie: {row['threat']} (poziom: {row['severity_label']}, {row['score']:.0f}/100)",
             "",
             "Po czym go rozpoznano:",
-            *(f"  • {reason}" for reason in row["reasons"]),
+            *(f"  • {one_line(reason)}" for reason in row["reasons"]),
             "",
         ]
         lost = self.lost_files(row["pid"])
         if lost:
             lines.append(f"Zniszczone pliki ({len(lost)}), do odtworzenia z kopii zapasowej:")
-            lines += [f"  • {path}" for path in lost[:8]]
+            lines += [f"  • {one_line(path)}" for path in lost[:8]]
             if len(lost) > 8:
                 lines.append(f"  • ...i jeszcze {len(lost) - 8} (pełna lista trafi do Dziennika)")
             lines.append("")

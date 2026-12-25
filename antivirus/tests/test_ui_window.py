@@ -17,7 +17,7 @@ from aegis.config import Config
 from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
-from aegis.models import FileVerdict, Severity
+from aegis.models import FileVerdict, QuarantineEntry, Severity
 from aegis.realtime.responder import SuspendedProcess
 
 tk = pytest.importorskip("tkinter")
@@ -235,6 +235,43 @@ def test_what_needs_attention_is_on_top_of_the_results(window, tmp_path, eicar_b
     assert table[0] == ("zly.com", "zagrożenie (100)")
     assert set(table[1:3]) == {("ucieta.zip", "sprawdzono częściowo"), ("link", "nie sprawdzono")}
     assert {result for _name, result in table[3:]} == {"czysty"}
+
+
+def test_a_name_that_cannot_be_drawn_is_spelled_out(window, monkeypatch, bus):
+    """For a name that is not valid UTF-8 Tk draws nothing at all: a threat without a name.
+    Line breaks spill over, and a name turned around passes for another one."""
+    name = os.fsdecode(b"\xb3\xf3d\n") + "\u202emoc.exe"
+    spelled, path = "\\udcb3\\udcf3d\\x0a\\u202emoc.exe", f"/dom/{name}"
+    controller = window.controller
+    verdict = FileVerdict(path=path, score=100, severity=Severity.CRITICAL)
+    controller._verdicts[path] = verdict                             # noqa: SLF001
+    controller._remember_row(controller.row_from_verdict(verdict))   # noqa: SLF001
+    entry = QuarantineEntry("id", path, "id.x", 1, "", "Zly", Severity.HIGH)
+    monkeypatch.setattr(controller.quarantine, "list", lambda: [entry])
+    monkeypatch.setattr(controller.quarantine, "get", lambda _id: entry)
+    controller._quarantine_cache = None                              # noqa: SLF001
+    held = SuspendedProcess(pid=4321, created=1.0, name=name, cmdline=path, program=path)
+    monkeypatch.setattr(controller.responder, "suspended", lambda: [held])
+    controller.config.realtime_paths = [path]
+    bus.publish(EventType.BEHAVIOR_ALERT, f"szum w {path}", process=name, pid=1)
+    window._refresh_all()                                            # noqa: SLF001
+    settle(window, lambda: rows(window.scan_tree) and rows(window.alerts_tree))
+    for tree in (
+        window.scan_tree, window.quarantine_tree, window.suspended_tree, window.paths_tree,
+        window.alerts_tree,
+    ):
+        assert spelled in " ".join(map(str, rows(tree)[0])), tree.cget("columns")
+    assert window.scan_tree.get_children() == (path,), "przyciski działają na prawdziwej nazwie"
+    window._status(path)                                             # noqa: SLF001
+    assert window.var_status.get().endswith(spelled)
+    assert spelled in window.var_banner_detail.get()
+    assert spelled in texts(question(window))
+    for said in (
+        controller.explain_path(path), controller.explain_quarantine_entry("id"),
+        controller.explain_suspended(controller.suspended_rows()[0]),
+    ):
+        assert spelled in said and name not in said
+    assert controller.suspended_rows()[0]["program"] == path, "JSON ma podać nazwę co do bajtu"
 
 
 def test_a_threat_is_shown_however_many_files_came_before(window):

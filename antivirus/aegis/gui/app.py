@@ -35,7 +35,7 @@ from typing import Any, Callable, Sequence
 
 from ..config import Config
 from ..events import Event, EventType
-from .controller import SIGNALS, AegisController
+from .controller import SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
 try:  # pragma: no cover - exercised by whichever branch the host supports
@@ -150,6 +150,11 @@ def tkinter_available() -> bool:
     return tk is not None
 
 
+def _cells(*values: Any) -> tuple[str, ...]:
+    """One row of a table, whatever a file or a program in it is called."""
+    return tuple(one_line(value) for value in values)
+
+
 class AegisApp:
     """The main window: a notebook with seven tabs, in Polish."""
 
@@ -225,7 +230,7 @@ class AegisApp:
             return None
 
     def _status(self, text: str) -> None:
-        self.var_status.set(text)
+        self.var_status.set(one_line(text))
 
     # ==================================================================
     # Window skeleton
@@ -892,7 +897,9 @@ class AegisApp:
             text=data["status_label"].upper(),
             bg=STATUS_COLORS.get(data["status"], STATUS_COLORS["warning"]),
         )
-        self.var_banner_detail.set("\n".join(f"• {line}" for line in data["status_reasons"]))
+        self.var_banner_detail.set(
+            "\n".join(f"• {one_line(line)}" for line in data["status_reasons"])
+        )
 
         self._refresh_suspended(data["suspended"])
 
@@ -952,7 +959,7 @@ class AegisApp:
             for row in rows:
                 self.suspended_tree.insert(
                     "", "end", iid=str(row["pid"]),
-                    values=(
+                    values=_cells(
                         row["name"], row["threat"], row["since"], row["state"],
                         row["program"] or row["cmdline"],
                     ),
@@ -977,7 +984,7 @@ class AegisApp:
         self._guard("question_top", window.attributes, "-topmost", True)
 
         tk.Label(
-            window, text=f"Zatrzymałem program „{row['name']}”", font=FONT_H1,
+            window, text=f"Zatrzymałem program „{one_line(row['name'])}”", font=FONT_H1,
             bg=STATUS_COLORS["threat"], fg="#ffffff", padx=16, pady=12, anchor="w",
         ).pack(fill="x")
         frame = ttk.Frame(window, padding=12)
@@ -1013,7 +1020,7 @@ class AegisApp:
         if progress["running"]:
             total = progress.get("total")
             done = progress.get("done", 0)
-            current = str(progress.get("current", ""))
+            current = one_line(progress.get("current", ""))
             if total:
                 self._set_progress(progress.get("percent", 0.0))
                 self.var_scan_current.set(f"{done}/{total} — {current}")
@@ -1051,7 +1058,9 @@ class AegisApp:
                 "",
                 "end",
                 iid=row["entry_id"],
-                values=(row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]),
+                values=_cells(
+                    row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]
+                ),
                 tags=(row["severity"],),
             )
 
@@ -1063,7 +1072,7 @@ class AegisApp:
             gone = str(path) in missing or not os.path.isdir(path)
             self.paths_tree.insert(
                 "", "end", iid=str(path),
-                values=(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else str(path),),
+                values=_cells(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else path),
                 tags=("medium",) if gone else (),
             )
 
@@ -1116,7 +1125,9 @@ class AegisApp:
         self.alerts_tree.insert(
             "",
             0,
-            values=(alert.get("time", ""), process, alert.get("rule", ""), alert.get("message", "")),
+            values=_cells(
+                alert.get("time", ""), process, alert.get("rule", ""), alert.get("message", "")
+            ),
         )
         children = self.alerts_tree.get_children()
         if len(children) > MAX_ALERT_ROWS:
@@ -1222,7 +1233,7 @@ class AegisApp:
     def _drain_rows(self) -> None:
         for row in self.controller.take_new_rows():
             path = row["path"]
-            values = (
+            values = _cells(
                 row["name"],
                 f"{row['result']} ({row['score']:.0f})" if row["is_threat"] else row["result"],
                 row["threat"],
@@ -1414,7 +1425,7 @@ class AegisApp:
         if path is None:
             messagebox.showinfo("Usuwanie", "Zaznacz wiersz z listy wyników.")
             return
-        if not messagebox.askyesno("Usuwanie", f"Usunąć trwale plik?\n\n{path}"):
+        if not messagebox.askyesno("Usuwanie", f"Usunąć trwale plik?\n\n{one_line(path)}"):
             return
         self._status(f"Usuwanie pliku: {path}")
         self.controller.run_background(self.controller.delete_path, path, label="usunięcie pliku")
@@ -1432,6 +1443,7 @@ class AegisApp:
 
         *path* is the file that can be quarantined from here, if there is one.
         """
+        title = one_line(title)
         window = tk.Toplevel(self.root)
         window.title(title)
         window.configure(bg=THEMES.get(self.controller.config.theme, THEMES["dark"])["window"])
@@ -1637,7 +1649,7 @@ class AegisApp:
         if not path:
             return
         if self.controller.export_log(path):
-            messagebox.showinfo("Dziennik", f"Dziennik zapisany:\n{path}")
+            messagebox.showinfo("Dziennik", f"Dziennik zapisany:\n{one_line(path)}")
         else:
             messagebox.showerror("Dziennik", "Nie udało się zapisać dziennika.")
 
@@ -1675,7 +1687,7 @@ class AegisApp:
             return
         waiting = self.controller.suspended_rows()
         if waiting:
-            names = ", ".join(row["name"] for row in waiting)
+            names = ", ".join(one_line(row["name"]) for row in waiting)
             answer = messagebox.askyesnocancel(
                 "Wstrzymane programy",
                 f"Na Twoją decyzję czeka: {names}.\n\n"
