@@ -55,8 +55,11 @@ nie wczyta też modułu, który ktoś położyłby obok skryptu.
    po przerwaniu w każdym momencie. Nowa wersja klucza, rejestru i raportu
    zastępuje starą w jednym kroku: ani przerwany zapis, ani pełny dysk ich nie
    zniszczy.
-6. Obowiązuje limit liczby plików i bajtów na przebieg.
-7. Uruchomienie wymaga zgody (`--confirm` albo odpowiedzi w terminalu),
+6. **Jeden program naraz.** Dopóki atrapa istnieje, także wstrzymana przez
+   antywirusa, `run`, `prepare` i `clean` odmawiają; `restore` działa. Gdyby ktoś
+   mimo to usunął piaskownicę ręcznie, wznowiona atrapa niczego już nie zapisze.
+7. Obowiązuje limit liczby plików i bajtów na przebieg.
+8. Uruchomienie wymaga zgody (`--confirm` albo odpowiedzi w terminalu),
    a `--dry-run` nie ma nawet możliwości zapisu.
 
 ## Uruchamianie
