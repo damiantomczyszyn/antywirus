@@ -477,10 +477,7 @@ class _FileFacts:
     @cached_property
     def printable_ratio(self) -> float:
         sample = self.data[: 1 << 20]
-        if not sample:
-            return 1.0
-        printable = sum(sample.count(b) for b in _PRINTABLE_BYTES)
-        return printable / len(sample)
+        return (len(sample) - _unprintable(sample)) / len(sample) if sample else 1.0
 
     @cached_property
     def is_texty(self) -> bool:
@@ -557,6 +554,11 @@ class _FileFacts:
 _PRINTABLE_BYTES = bytes(range(0x20, 0x7F)) + b"\t\n\r\f\v"
 
 
+def _unprintable(data: bytes) -> int:
+    """How many bytes there are that do not belong to a plain text."""
+    return len(data.translate(None, _PRINTABLE_BYTES))
+
+
 def _is_texty(head: bytes) -> bool:
     if not head:
         return False
@@ -564,8 +566,7 @@ def _is_texty(head: bytes) -> bool:
         return True
     if b"\x00" in head[:512] and head[:2] not in (b"\xff\xfe", b"\xfe\xff"):
         return False
-    printable = sum(head.count(b) for b in _PRINTABLE_BYTES)
-    return printable / len(head) >= 0.90
+    return (len(head) - _unprintable(head)) / len(head) >= 0.90
 
 
 def _decode_head(data: bytes) -> str:
@@ -734,8 +735,13 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
     if _looks_compressed(facts.head):
         return []
 
+    program = kind in ("pe", "elf", "macho")
+    # The hundred printable characters are too few for a window to look random, even with
+    # one in five of another kind.  That settles it for texts, and costs next to nothing.
+    if not program and _unprintable(facts.data) < _WINDOW_SIZE // 5:
+        return []
     whole = facts.entropy
-    program = kind in ("pe", "elf", "macho") and whole >= ENTROPY_PACKED
+    program = program and whole >= ENTROPY_PACKED
     if whole >= ENTROPY_CALM and not program:
         return []
     windows = facts.window_entropies
@@ -872,8 +878,11 @@ def _rule_suspicious_api_strings(facts: _FileFacts) -> list[Detection]:
     ]
 
 
-_RE_BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{240,}={0,2}")
-_RE_HEX_BLOB = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{240,}(?![0-9A-Za-z])")
+_BLOB = 240                          # so many letters and digits in a row
+_RE_BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % _BLOB)
+_RE_HEX_BLOB = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{%d,}(?![0-9A-Za-z])" % _BLOB)
+#: Makes a dot of whatever a blob may consist of, and a blank of everything else.
+_DOTS = bytes(ord("." if re.match("[A-Za-z0-9+/]", chr(byte)) else " ") for byte in range(256))
 _RE_CHARCODE = re.compile(r"(?:chr|chrw|fromcharcode|char)\s*\(", re.IGNORECASE)
 _RE_ESCAPES = re.compile(r"\\x[0-9a-fA-F]{2}|%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}")
 _DECODE_EXEC = (
@@ -882,6 +891,11 @@ _DECODE_EXEC = (
     "eval(gzinflate(", "eval(str_rot13(", "exec(__import__", "settimeout(atob",
     "new function(", "wscript.shell", "document.write(unescape(",
 )
+
+
+def _may_hold_blob(text: str) -> bool:
+    """Is there a run long enough for one?  Told in a twentieth of the time a search takes."""
+    return b"." * _BLOB in text.encode("latin-1", "replace").translate(_DOTS)
 
 
 def _blob_like(match: "re.Match[str] | None", distinct: int) -> bool:
@@ -911,7 +925,9 @@ def _rule_script_obfuscation(facts: _FileFacts) -> list[Detection]:
     primary: list[str] = []
     supporting: list[str] = []
 
-    if _blob_like(_RE_BASE64_BLOB.search(text), 16):
+    if not _may_hold_blob(text):
+        pass
+    elif _blob_like(_RE_BASE64_BLOB.search(text), 16):
         primary.append("długi blok base64")
     elif _blob_like(_RE_HEX_BLOB.search(text), 8):
         # A hex blob also matches the base64 character class, so only one of the
@@ -920,9 +936,14 @@ def _rule_script_obfuscation(facts: _FileFacts) -> list[Detection]:
     found_exec = [needle for needle in _DECODE_EXEC if needle in low]
     if found_exec:
         primary.append(f"wykonanie zdekodowanego kodu ({found_exec[0]})")
-    if len(_RE_CHARCODE.findall(text)) >= 12 or len(_RE_ESCAPES.findall(text)) >= 80:
+    # Counting what they begin with is far quicker, and as a rule there is not enough of it.
+    codes = low.count("chr") + low.count("char")
+    escapes = text.count("\\x") + text.count("\\u") + text.count("%")
+    if (codes >= 12 and len(_RE_CHARCODE.findall(text)) >= 12) or (
+        escapes >= 80 and len(_RE_ESCAPES.findall(text)) >= 80
+    ):
         primary.append("budowanie tekstu z kodów znaków / sekwencji ucieczki")
-    longest = max((len(line) for line in facts.lines), default=0)
+    longest = max(map(len, facts.lines), default=0)
     if longest >= 2000:
         supporting.append(f"bardzo długa linia ({longest} znaków)")
     if facts.printable_ratio < 0.85:
