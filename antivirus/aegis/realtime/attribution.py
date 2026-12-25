@@ -619,7 +619,9 @@ class WriterTracker:
         self._remember_file(person, identity)
         first = self._now_led_by(self._programs.get(identity, pid))
         if first != pid and self._is_alive(first):
-            return first
+            if not self._ended_just_now(first):
+                return first
+            self._ended.add(first)
         self._programs[identity] = pid
         if first != pid and self._was_there_lately(first):
             self._join(first, pid)           # carries on where that one has left off
@@ -750,13 +752,15 @@ class WriterTracker:
     def _notice_changes(self) -> None:
         """Processes that have ended since the last look, or been started.
 
-        What the new ones have written counts at the next one.
+        What the new ones have written counts at the next one.  But who they are is asked
+        right away, beginning with the latest: some are gone in a moment.
         """
         if self._backend != "procfs":
             return
         here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
         self._ended = self._totals.keys() - here
-        for pid in here - self._totals.keys() - self._not_ours - {self._own}:
+        new = sorted(here - self._totals.keys() - self._not_ours - {self._own})
+        for pid in reversed(new):
             try:
                 name, fields = _stat(pid)
                 if _has_ended(fields):
@@ -770,6 +774,10 @@ class WriterTracker:
                 continue
             if not _is_kernel(fields):
                 self._totals[pid] = _Total(_created_procfs(fields), int(fields[1]), 0, 0, name)
+                self._person(pid)
+        for pid in new:                      # parents before their children
+            if pid in self._totals:
+                self._leader_of(pid)
 
     def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
         """Did *pid* write what it seems to have written then, or did a program it had
@@ -1111,18 +1119,20 @@ class WriterTracker:
     def _find_ever_changing(self) -> list[int]:
         """The same as :meth:`_ever_changing`, after a closer look if it takes one.
 
-        Each look finds such a program changed once at most, however often it does that.
-        At the usual pace it would take a third of a second to be sure, or more.
+        Each look finds such a program changed once at most, however often it does that,
+        and reading everybody's account takes far longer than one of its processes lives.
+        So this one is only about who has just come and gone.
         """
         started = time.monotonic()
         while True:
             with self._lock:
                 found = self._ever_changing()
-            if found or self._thread is None or started < self._rested or (
-                time.monotonic() - started >= CLOSE_WATCH
-            ):
-                break
-            self.look()
+                if found or self._thread is None or started < self._rested or (
+                    time.monotonic() - started >= CLOSE_WATCH
+                ):
+                    break
+                self._notice_changes()
+            time.sleep(0.001)                # others want to know things, too
         if self._thread is not None and started >= self._rested:
             self._rested = time.monotonic() + (time.monotonic() - started) * _CLOSE_WATCH_REST
         return found

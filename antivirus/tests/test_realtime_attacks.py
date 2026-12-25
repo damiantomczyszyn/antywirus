@@ -264,6 +264,27 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     assert list(tmp_path.glob("pobrane.py*")) == [], "każdą kopię można by uruchomić od nowa"
 
 
+def test_nobody_hides_in_a_crowd(stack, tmp_path):
+    """A desktop has some hundreds of processes.  Reading what each has written takes longer
+    than one of these is there, so all of the documents were lost and nobody was stopped."""
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(ALONE + SPREAD["co-plik-inny-numer"])
+    crowd = [subprocess.Popen(["sleep", "60"], start_new_session=True) for _ in range(400)]
+    try:
+        stack.monitor.start([str(stack.folder)])
+        caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
+        assert caught is not None and Path(caught.program) == script
+        survived = len(contents(stack.folder).keys() & before.keys())
+        assert survived >= len(before) // 2, f"ocalało tylko {survived} z {len(before)}"
+        stack.responder.end_suspended(caught.pid)
+    finally:
+        for process in crowd:
+            process.kill()
+        for process in crowd:
+            process.wait()
+
+
 def test_a_script_is_stopped_along_with_the_tool_it_uses(stack, tmp_path):
     """One short-lived process per file, as with openssl or gpg.  Each of them has only
     ever touched one, and stopping any of them would stop nothing."""

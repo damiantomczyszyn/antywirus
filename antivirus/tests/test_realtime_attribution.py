@@ -487,14 +487,17 @@ def test_who_cannot_be_measured_is_a_suspect_all_the_same(machine):
 @needs_proc
 def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, monkeypatch):
     """Where the kernel sends no news, there has been a look or two by then, and each of
-    them finds it changed once.  Waiting for the next ones used to cost half a second."""
+    them finds it changed once.  Waiting for the next ones used to cost half a second -
+    or for ever: this one is gone before everybody else's account has been read."""
     script = tmp_path / "robak.py"
     script.write_text(
         "import os, time\nend = time.time() + 20\nwhile time.time() < end:\n"
         "    with open(__file__ + '.txt', 'w') as fh: fh.write('x' * 600)\n"
-        "    time.sleep(0.005)\n    if os.fork(): os._exit(0)\n"
+        "    time.sleep(0.0002)\n    if os.fork(): os._exit(0)\n"
     )
     monkeypatch.setattr(WriterTracker, "_able_to_pay", classmethod(lambda *_: {}))
+    # As long as it takes: how much there is to see in a moment depends on the machine.
+    monkeypatch.setattr("aegis.realtime.attribution.CLOSE_WATCH", 5.0)
     tracker = WriterTracker()
     tracker.start()
     process = subprocess.Popen([sys.executable, str(script)], start_new_session=True)
@@ -520,7 +523,7 @@ def test_a_closer_look_is_for_when_it_matters(machine, monkeypatch, topic, close
     seen.  With ordinary files that is all there is to say, however long it goes on."""
     machine.look()
     looks = []
-    monkeypatch.setattr(machine.tracker, "look", lambda now=None: looks.append(now))
+    monkeypatch.setattr(machine.tracker, "_notice_changes", lambda: looks.append(1))
     monkeypatch.setattr(machine.tracker, "_thread", object())
     machine.tracker.authors([Change("/d/a", machine.now, machine.now, 50_000)], topic)
     assert bool(looks) is closely

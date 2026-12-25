@@ -201,6 +201,11 @@ wystarczy, nikt nie zostaje wskazany. Zainstalowane programy, które nie mają
 powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
 `openssl` czy `7z` już nie.
 
+Gdy liczby nie pasują do nikogo, podejrzany jest program, który ciągle rodzi się na
+nowo. Kto po każdym pliku zmienia numer, znika, zanim uda się odczytać, ile zapisał —
+odczytanie kilkuset procesów trwa dłużej niż jego życie. Aegis patrzy więc przez ułamek
+sekundy tylko na to, kto się pojawia, a kto znika.
+
 ### Czy to na pewno on? (`trial.py`)
 
 Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
