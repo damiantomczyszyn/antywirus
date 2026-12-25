@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -265,6 +266,34 @@ def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     assert code == cli.EXIT_CLEAN
     assert "eicar.com" in out
     assert "krytyczny" in out
+
+
+@requires_scanner
+@pytest.mark.parametrize("reaction", ["delete", "report", "quarantine"])
+def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, reaction):
+    """What realtime protection should do, and from which level on, is another matter.
+
+    With "delete" in the settings the files were gone for good.
+    """
+    config = Config(data_dir=run_cli.data_dir, realtime_action=reaction)
+    config.realtime_min_severity = "critical"
+    config.save()
+    folder = tmp_path / "zarazone"
+    folder.mkdir()
+    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"AEGIS-SIM-" + b"RANSOM-NOTE"}
+    for name, content in harmful.items():
+        (folder / name).write_bytes(content)
+    # Suspicious for the way it is built, and nothing else speaks against it.
+    (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
+
+    code, out, _err = run_cli("scan", str(folder), "--quarantine")
+    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 3" in out
+    assert os.listdir(folder) == ["instalator.exe"]
+    stored = json.loads(run_cli("quarantine", "list", "--json")[1])
+    assert {os.path.basename(entry["original_path"]) for entry in stored} == set(harmful)
+    done = {line.split()[1]: line for line in out.split("Wykonane akcje")[1].splitlines() if "/" in line}
+    assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
+    assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
 
 
 # --------------------------------------------------------------------------

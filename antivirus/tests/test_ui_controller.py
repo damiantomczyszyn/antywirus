@@ -380,6 +380,26 @@ def test_delete_and_ignore_paths(ctrl, samples):
     assert "Nie można usunąć" in failed.detail
 
 
+@pytest.mark.parametrize("responder", ["brak", "zepsuty"])
+def test_hints_alone_move_no_file_even_without_the_responder(ctrl, samples, monkeypatch, responder):
+    """That promise is part of its job, but the vault works without it."""
+    _needs_quarantine(ctrl)
+    if responder == "brak":
+        ctrl.responder = None
+    else:
+        monkeypatch.setattr(
+            ctrl.responder, "handle_file_threat", lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
+        )
+    known, hinted = _verdict(str(samples / "eicar.com")), _verdict(str(samples / "czysty.txt"))
+    del hinted.detections[0]                 # leaves the heuristic
+    done = ctrl.handle_threats([known, hinted])
+    assert [(result.kind, result.ok) for result in done] == [
+        (ActionKind.QUARANTINE, True), (ActionKind.REPORT, True)
+    ]
+    assert "pozostaje na miejscu" in done[1].detail
+    assert [path.name for path in samples.iterdir()] == ["czysty.txt"]
+
+
 def test_actions_publish_action_taken(ctrl, samples):
     ctrl.ignore_path(str(samples / "czysty.txt"))
     kinds = [

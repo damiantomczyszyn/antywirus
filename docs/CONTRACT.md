@@ -80,7 +80,9 @@ Trial(tracker, behavior, responder)        # czy wstrzymano właściwego?
     .harm(path, when) / .review(now) / .close(now)
 
 Responder(config, bus, quarantine)
-    .handle_file_threat(verdict) / .handle_process_threat(verdict) -> list[ActionResult]
+    .handle_file_threat(verdict, *, action=None) -> list[ActionResult]
+                                           # action: czego użytkownik chce teraz, mimo ustawień
+    .handle_process_threat(verdict) -> list[ActionResult]
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
     .end_suspended(pid) / .resume_process(pid)
 ```

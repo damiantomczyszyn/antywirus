@@ -1244,8 +1244,10 @@ class AegisController:
             **payload,
         )
 
-    def handle_threats(self, verdicts: Sequence[FileVerdict] | None = None) -> list[ActionResult]:
-        """Apply the configured response to every threat of the last scan."""
+    def handle_threats(
+        self, verdicts: Sequence[FileVerdict] | None = None, *, action: ActionKind | None = None
+    ) -> list[ActionResult]:
+        """React to every threat of the last scan: with *action*, or else as configured."""
         if verdicts is None:
             result = self.last_scan()
             verdicts = [
@@ -1257,11 +1259,19 @@ class AegisController:
         for verdict in verdicts:
             if self.responder is not None:
                 try:
-                    actions.extend(self.responder.handle_file_threat(verdict) or [])
+                    actions.extend(self.responder.handle_file_threat(verdict, action=action) or [])
                     continue
                 except Exception as exc:  # noqa: BLE001
                     self._warn(f"Moduł reakcji zawiódł dla {verdict.path}: {exc}")
-            actions.append(self.quarantine_path(verdict.path))
+            if any(d.layer is not DetectionLayer.HEURISTIC for d in verdict.detections):
+                actions.append(self.quarantine_path(verdict.path))
+            else:
+                actions.append(
+                    ActionResult(
+                        kind=ActionKind.REPORT, target=verdict.path, ok=True,
+                        detail="same poszlaki w budowie pliku - plik pozostaje na miejscu",
+                    )
+                )
         return actions
 
     # ------------------------------------------------------------------

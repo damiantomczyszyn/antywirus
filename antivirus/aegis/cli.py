@@ -31,7 +31,7 @@ from .config import Config
 from .engine.verdict import explain
 from .events import Event, EventType
 from .gui.controller import LAYER_LABELS_PL, SEVERITY_LABELS_PL, AegisController, one_line
-from .models import FileVerdict, Severity
+from .models import ActionKind, FileVerdict, Severity
 
 __all__ = ["main", "build_parser"]
 
@@ -46,6 +46,13 @@ LEVEL_MARK: dict[str, str] = {
     "success": "+",
     "warning": "!",
     "error": "x",
+}
+
+#: What was done about a file.
+ACTIONS_PL: dict[ActionKind, str] = {
+    ActionKind.QUARANTINE: "kwarantanna",
+    ActionKind.DELETE: "usunięcie",
+    ActionKind.REPORT: "zgłoszenie",
 }
 
 #: Events worth echoing while realtime protection runs in the foreground.
@@ -237,7 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--full", action="store_true", help="pełne skanowanie całego systemu")
     scan.add_argument("--json", action="store_true", help="wynik w formacie JSON")
     scan.add_argument(
-        "--quarantine", action="store_true", help="przenieś wykryte zagrożenia do kwarantanny"
+        "--quarantine", action="store_true",
+        help="przenieś wykryte zagrożenia do kwarantanny (prócz plików, przeciw którym są "
+        "same poszlaki)",
     )
 
     # -- realtime ------------------------------------------------------
@@ -410,7 +419,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
     exit_code = EXIT_THREATS if threats else EXIT_ERROR if unread or missing else EXIT_CLEAN
     actions: list[Any] = []
     if args.quarantine and threats:
-        actions = controller.handle_threats(threats)
+        actions = controller.handle_threats(threats, action=ActionKind.QUARANTINE)
 
     if args.json:
         _dump_json(
@@ -509,7 +518,7 @@ def _print_scan_summary(
                 ["akcja", "obiekt", "wynik", "szczegóły"],
                 [
                     [
-                        str(getattr(action, "kind", "?")),
+                        ACTIONS_PL.get(action.kind, str(action.kind)),
                         getattr(action, "target", ""),
                         "ok" if getattr(action, "ok", False) else "błąd",
                         getattr(action, "detail", ""),

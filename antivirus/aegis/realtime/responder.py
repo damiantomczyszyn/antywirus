@@ -198,13 +198,18 @@ class Responder:
     # Files
     # ------------------------------------------------------------------
     def handle_file_threat(
-        self, verdict: FileVerdict, *, dry_run: bool | None = None
+        self, verdict: FileVerdict, *, dry_run: bool | None = None,
+        action: ActionKind | None = None,
     ) -> list[ActionResult]:
-        """Quarantine / delete / report one malicious file."""
+        """Quarantine / delete / report one malicious file.
+
+        *action* is what the user is asking for right now.  Neither the reaction nor the
+        level in the settings counts then: those are orders to realtime protection.
+        """
         dry = self.dry_run if dry_run is None else bool(dry_run)
         if verdict is None or not verdict.is_threat:
             return []
-        if not severity_at_least(verdict.severity, self.file_min_severity):
+        if action is None and not severity_at_least(verdict.severity, self.file_min_severity):
             result = self._report(
                 verdict.path,
                 f"poziom: {SEVERITY_LABELS_PL[verdict.severity]}, a reakcja ustawiona jest "
@@ -214,7 +219,7 @@ class Responder:
             self._publish(result, verdict.threat_name, severity=verdict.severity)
             return [result]
 
-        action = ActionKind(self._config.realtime_action)
+        action = ActionKind(action or self._config.realtime_action)
         if self._config.is_internal(verdict.path):
             # Our own vault / cache is never a target: acting on it would make
             # the monitor chase its own tail.
