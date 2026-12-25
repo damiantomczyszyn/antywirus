@@ -268,8 +268,7 @@ def test_rename_is_passed_through_as_a_rename(config, bus, tmp_path):
         harness.monitor.submit(new, BehaviorKind.FILE_RENAME, old_path=old)
         assert harness.monitor.drain_once() == 1
         state = harness.behavior._actors[None]          # noqa: SLF001
-        assert len(state.renames) == 1
-        assert state.renames[0][1] == ".locked"
+        assert [extension for _when, extension in state.renames.values()] == [".locked"]
     finally:
         harness.stop()
 
@@ -671,6 +670,42 @@ def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
         assert harness.monitor.drain_once() == 1
         assert len(actors[1].writes) == 13 and not actors[None].writes
         assert len(actors[os.getppid()].writes) == 1
+    finally:
+        harness.stop()
+
+
+def test_who_changed_a_file_is_asked_before_it_is_clear_what_became_of_it(config, bus):
+    """A document of nothing but zeros may be one that somebody is about to write.  The
+    author is told by how much was written at that moment, together with the other files,
+    so by the time that is settled it would be too late to ask."""
+    asked: list[list[str]] = []
+
+    class Listener(FakeTracker):
+        def authors(self, changes, topic=""):
+            if topic:
+                asked.append(sorted(os.path.basename(change.path) for change in changes))
+            return super().authors(changes, topic)
+
+    config.realtime_debounce_ms = 1
+    tracker = Listener()
+    tracker.by_name["wyzerowany.pdf"] = ProcessInfo(1, "sprawca", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    try:
+        for name in ("wyzerowany.pdf", "zaszyfrowany.pdf"):
+            harness.write(name, b"%PDF-1.7 umowa najmu" * 200)
+        harness.monitor.start(background=False)
+        harness.write("wyzerowany.pdf", bytes(4000))
+        harness.write("zaszyfrowany.pdf", bytes(range(256)) * 16)
+        time.sleep(0.02)
+        harness.monitor.drain_once(force=False)
+        assert asked == [["wyzerowany.pdf", "zaszyfrowany.pdf"]]
+        assert not harness.behavior.lost_files(1), "może ktoś go właśnie zapisuje"
+        deadline = time.monotonic() + 5
+        while not harness.behavior.lost_files(1) and time.monotonic() < deadline:
+            time.sleep(0.02)
+            harness.monitor.drain_once(force=False)
+        assert list(map(os.path.basename, harness.behavior.lost_files(1))) == ["wyzerowany.pdf"]
+        assert len(asked) == 1, "pytanie o to samo później dałoby inną odpowiedź"
     finally:
         harness.stop()
 

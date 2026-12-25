@@ -96,13 +96,44 @@ Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 
 Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,
 `encrypt_in_place`, pyta, czy **dokument zamienił się w szum**: treść przestała
-pasować do rozszerzenia (`filetypes.py`) albo jej losowość gwałtownie wzrosła. Sama
-wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia, archiwa i pliki
-`.docx`.
+pasować do rozszerzenia (`filetypes.py`), jej losowość gwałtownie wzrosła albo
+zostały same zera. Sama wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia,
+archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64)
+udaje tekst, a plik z nietkniętym początkiem zachowuje swoją sygnaturę. Dlatego
+dokument sprawdzany jest także dalej: czy tekst pozostaje tekstem, a kolejne części
+archiwum albo zdjęcia są tam, gdzie powinny.
 
 Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
 samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś przekonującym;
 kilka słabych poszlak nie poręcza za siebie nawzajem.
+
+### Co jest do stracenia? (`documents.py`)
+
+Nowy plik pełen szumu nikomu nie szkodzi: tak wygląda zaszyfrowana kopia pobierana
+z serwera. Ten sam szum w miejscu umowy to umowa stracona. Rejestr pamięta więc,
+które pliki są dokumentami:
+
+* **zastane przy włączeniu ochrony**, jeśli ich rozszerzenie coś obiecuje. Nikt do
+  nich nie zagląda, bo przy stu tysiącach plików trwałoby to za długo;
+* **nowsze**, gdy ich treść okazała się w porządku. Pobierany plik staje się
+  dokumentem dopiero na końcu.
+
+`baza.sql.gpg` niczego nie obiecuje, więc można ją nadpisywać co noc. Zaszyfrowana
+kopia obok oryginału liczy się dopiero wtedy, gdy oryginał zniknie, a przestaje się
+liczyć, gdy znika i ona, bo wtedy ktoś po prostu czyści folder. Dokument zabrany
+z folderu i oddany jako szum to także strata.
+
+Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to poniżej
+sekundy i ok. 10 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
+uchodzi za nowy, a *zmieniony* za zastany.
+
+Tak nie da się zauważyć:
+
+* zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
+  odkąd włączono ochronę — nie wiadomo, co w nim było;
+* szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi, na przykład
+  w filmach, muzyce i obrazach GIF;
+* samego kasowania, bo niczym nie różni się od porządków.
 
 ### Kto to robi? (`attribution.py`)
 
@@ -202,8 +233,8 @@ odbiera je z kolejki.
 ## Fałszywe alarmy
 
 Kompilator, instalator, `git clone` i kopiowanie zdjęć też zapisują setki plików
-w kilka sekund. Testy uruchamiają takie prace naprawdę i sprawdzają, że nikt nie
-został wstrzymany. W symulatorze tę samą rolę pełnią `benign_control` (szybkie,
+w kilka sekund, a klient chmury pobiera zaszyfrowane kopie. Testy uruchamiają takie
+prace naprawdę i sprawdzają, że nikt nie został wstrzymany. W symulatorze tę samą rolę pełnią `benign_control` (szybkie,
 niewinne zapisy) i `entropia.bin` (losowe bajty bez podejrzanego kontekstu).
 
 ## Symulator

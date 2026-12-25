@@ -1059,6 +1059,68 @@ def changed(engine: BehaviorEngine, kind: str, path: str, when: float, pid=None,
     )
 
 
+def alarm(engine: BehaviorEngine, pid=None) -> bool:
+    return bool({ENCRYPT, RENAME_EXT} & rules_fired(engine, pid))
+
+
+@pytest.mark.parametrize("copies_first", [True, False])
+def test_the_copy_is_deleted_as_well(config, copies_first):
+    """``app.js.br`` next to ``app.js`` is no longer all that is left of it."""
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        changed(engine, "create", f"/d/m{number}.js.br", 1e6 + number, noise=True, copy=True)
+    names = [f"/d/m{number}.js" for number in range(12)]
+    doomed = [name + ".br" for name in names] + names if copies_first else names
+    for number, name in enumerate(doomed):
+        changed(engine, "delete", name, 1e6 + 60 + number / 100)
+    assert alarm(engine) is not copies_first
+    for number, name in enumerate(names):
+        changed(engine, "delete", name + ".br", 1e6 + 61 + number / 100)
+    assert engine.lost_files(None) == [] and not alarm(engine), "alarm zostaje odwołany"
+
+
+def test_a_copy_under_a_new_name_is_the_same_copy(config):
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        name = f"/d/umowa{number}.docx"
+        changed(engine, "create", name + ".tmp", 1e6 + number, 83, noise=True, copy=True)
+        changed(engine, "rename", f"/d/{number}.zzz", 1e6 + 30 + number, noise=True, new=True,
+                old_path=name + ".tmp")
+        changed(engine, "delete", name, 1e6 + 60 + number)
+    assert len(engine.lost_files(83)) == 12, "liczy się ten, kto ją zapisał"
+
+
+def test_noise_makes_up_only_for_what_disappears_later(config):
+    """A folder is cleared, and then encrypted backups are put into it."""
+    for noise_first in (True, False):
+        engine = BehaviorEngine(config)
+        steps = [("create", "/d/{}.bak9"), ("delete", "/d/umowa{}.docx")]
+        for turn, (kind, path) in enumerate(steps if noise_first else steps[::-1]):
+            for number in range(12):
+                changed(engine, kind, path.format(number), 1e6 + turn * 5 + number / 10, 84,
+                        **({"noise": True, "copy": False} if kind == "create" else {}))
+        assert alarm(engine, 84) is noise_first
+        assert len(engine.lost_files(84)) == (12 if noise_first else 0)
+
+
+@pytest.mark.parametrize("writer", [85, None], ids=["wiadomo-kto", "nie-wiadomo-kto"])
+def test_the_old_version_put_aside_is_not_a_new_type(config, writer):
+    """exiftool keeps ``zdjecie.jpg_original`` and writes ``zdjecie.jpg`` anew.  It is often
+    clear who did one half of that, but not who did the other."""
+    engine = BehaviorEngine(config)
+    for number in range(40):
+        name, now = f"/z/IMG_{number}.jpg", 1e6 + number * 0.1
+        changed(engine, "rename", name + "_original", now, 85, old_path=name)
+        changed(engine, "rename", name, now + 0.01, writer, old_path=name + "_exiftool_tmp")
+    assert rules_fired(engine, 85) == {MASS_MODIFY}
+    # Without the new version it is what it looks like.
+    engine = BehaviorEngine(config)
+    for number in range(40):
+        name = f"/z/IMG_{number}.jpg"
+        changed(engine, "rename", name + "_original", 1e6 + number * 0.1, 85, old_path=name)
+    assert RENAME_EXT in rules_fired(engine, 85)
+
+
 @pytest.mark.parametrize("extension", [".nef", ".kra", ".webm"])
 def test_a_type_that_is_known_is_not_an_odd_name(config, extension):
     engine = BehaviorEngine(config)
@@ -1066,3 +1128,30 @@ def test_a_type_that_is_known_is_not_an_odd_name(config, extension):
         changed(engine, "rename", f"/z/Wakacje {number}{extension}", 1e6 + number, 86,
                 old_path=f"/z/IMG_{number}.jpg")
     assert RENAME_EXT not in rules_fired(engine, 86)
+
+
+def test_repairing_the_damage_does_not_clear_who_did_it(config):
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        changed(engine, "modify", f"/d/umowa{number}.docx", 1e6 + number, 87, noise=True,
+                fits_name=False)
+    for number in range(12):
+        changed(engine, "modify", f"/d/umowa{number}.docx", 1e6 + 20 + number, 88)
+    assert alarm(engine, 87) and not alarm(engine, 88)
+    # Whoever puts it right himself was only half-way through with writing it.
+    for number in range(12):
+        changed(engine, "modify", f"/d/umowa{number}.docx", 1e6 + 40 + number, 87)
+    assert not alarm(engine, 87)
+
+
+def test_a_document_is_lost_only_once(config):
+    """Copied, overwritten and deleted, as a thorough attack would do."""
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        name, now = f"/d/umowa{number}.docx", 1e6 + number
+        changed(engine, "create", name + ".wncry", now, 89, noise=True, copy=True)
+        changed(engine, "modify", name, now + 0.1, 89, noise=True, wiped=True, fits_name=False)
+        changed(engine, "delete", name, now + 0.2, 89)
+    assert len(engine.lost_files(89)) == 12
+    detail = next(d.detail for d in engine.verdict_for(89).detections if d.rule == ENCRYPT)
+    assert detail == "12 dokumentów wymazanych"
