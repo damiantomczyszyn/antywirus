@@ -103,6 +103,9 @@ Tkintera**, więc testuje się go bez ekranu. Metody nie rzucają wyjątków; b�
 trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 `update_database`, `run_background`) idą na osobnych wątkach.
 
+`apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
+od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
+
 ## Zasady
 
 * Python 3.10+, w głównej ścieżce sama biblioteka standardowa. `watchdog`

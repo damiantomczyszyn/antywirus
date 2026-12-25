@@ -181,6 +181,7 @@ class AegisApp:
         self._log_lines = 0
         self._stale: dict[Callable[[], None], None] = {}         # to be drawn again, in order
         self._under_way: set[tuple[Any, ...]] = set()            # what the user has asked for
+        self._protection_wanted = True               # by the last click on the switch
         self._failures: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
@@ -252,16 +253,21 @@ class AegisApp:
     def _status(self, text: str) -> None:
         self.var_status.set(one_line(text))
 
-    def _carry_out(self, label: str, func: Callable[..., Any], *args: Any) -> None:
+    def _carry_out(
+        self, label: str, func: Callable[..., Any], *args: Any, again: bool = False
+    ) -> None:
         """Do what the user has asked for off the UI thread, and tell them if it fails.
 
         What has worked shows in the window by itself.  A failed :class:`ActionResult` or a
         sentence that *func* returns does not; the worker must not touch a widget, so it is
         left for :meth:`_pump` to announce.
+
+        The same request while the first is under way is a double click, unless *again*
+        says that it is meant.
         """
         request = (label, *args)
-        if request in self._under_way:
-            return                                   # a double click
+        if request in self._under_way and not again:
+            return
         self._under_way.add(request)
 
         def work() -> None:
@@ -1397,10 +1403,17 @@ class AegisApp:
             else "Wyłączanie ochrony w czasie rzeczywistym..."
         )
         # Runs off the UI thread: starting watchdog can touch the filesystem.
-        self._carry_out("przełączenie ochrony", self._switch_realtime, enabled)
+        self._protection_wanted = enabled
+        self._carry_out("przełączenie ochrony", self._switch_realtime, again=True)
 
-    def _switch_realtime(self, enabled: bool) -> str | None:
-        if self.controller.set_realtime(enabled, remember=True):
+    def _switch_realtime(self) -> str | None:
+        """The last click counts.  There may have been several, and each of them is carried
+        out by a thread of its own, so none stops before it has done what is wanted now."""
+        done, worked = None, True
+        while done is not self._protection_wanted:
+            done = self._protection_wanted
+            worked = self.controller.set_realtime(done, remember=True)
+        if worked:
             return None
         if self.controller.config.realtime_paths:
             return self._last_warning()

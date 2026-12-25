@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -422,6 +423,27 @@ def test_a_double_click_is_no_failure(window, scanned, suspended):
     quiet_since = time.monotonic()
     settle(window, lambda: time.monotonic() > quiet_since + 0.1)
     assert window.answers == [], "żadnego okienka"
+
+
+@pytest.mark.parametrize("clicks", [[True, False, True], [True, False, True, False]])
+def test_the_last_click_on_the_protection_switch_counts(window, monkeypatch, clicks):
+    """Switching takes a moment, and the clicks are carried out one after another."""
+    state, one_at_a_time = [], threading.Lock()
+
+    def slowly(enabled, *, remember=False):
+        with one_at_a_time:
+            time.sleep(0.02)
+            state.append(enabled)
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window.controller, "set_realtime", slowly)
+        for wanted in clicks:
+            window.var_realtime.set(wanted)
+            window.on_toggle_realtime()
+        workers = window.controller._tasks                           # noqa: SLF001
+        settle(window, lambda: not any(worker.is_alive() for worker in workers))
+    assert state[-1] is clicks[-1]
 
 
 def test_a_flood_of_threats_does_not_freeze_the_window(window, monkeypatch):
