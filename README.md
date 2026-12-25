@@ -54,8 +54,10 @@ Linuksie**. Kod przewiduje Windows i macOS, ale nikt go tam jeszcze nie
 uruchomił.
 
 ```bash
-git clone https://github.com/damiantomczyszyn/antywirus
+git clone -b claude/keen-galileo-gkrnhj https://github.com/damiantomczyszyn/antywirus
 ```
+
+(Gałąź `main` zawiera na razie tylko licencję; [co jest w której](#gałęzie).)
 
 ```bash
 cd antywirus/antivirus
