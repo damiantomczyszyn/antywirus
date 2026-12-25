@@ -74,10 +74,11 @@ BehaviorEngine(config, bus=None, db=None)
 
 WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]
-    .guess(exclude) -> ProcessInfo | None
+    .suspects(exclude, topic) -> list[ProcessInfo]   # kogo liczby nie odróżniają
+    .members(pid) -> list[int]             # wszystkie procesy tego samego programu
 
 Trial(tracker, behavior, responder)        # czy wstrzymano właściwego?
-    .harm(path, when) / .review(now) / .close(now)
+    .harm(path, when, by=None) / .review(now) / .close(now)
 
 Responder(config, bus, quarantine)
     .handle_file_threat(verdict) / .handle_process_threat(verdict) -> list[ActionResult]
@@ -88,11 +89,14 @@ Responder(config, bus, quarantine)
 Trzy rzeczy, których nie wolno zepsuć:
 
 1. **Proces to `(pid, czas startu)`**, nigdy sam numer, bo numery wracają do obiegu.
+   Czas startu jest na Linuksie liczony od uruchomienia systemu, a nie według zegara,
+   który ktoś może przestawić (`attribution.wall_clock` przelicza jedno na drugie).
 2. **Poszlaka nie zabija.** Werdykt z `circumstantial=True` pozwala najwyżej
-   wstrzymać program na próbę.
-3. **Najpierw zapis, potem działanie.** Decyzja o wznowieniu trafia do
-   `suspended.json`, zanim program się obudzi, bo patrzy na niego także inny
-   proces Aegis.
+   wstrzymać program na próbę, a bez pytania kończony jest tylko ten, czyja wina jest
+   dowiedziona (`SuspendedProcess.proven`).
+3. **Najpierw zapis, potem działanie.** Zarówno wstrzymanie, jak i wznowienie trafia
+   do `suspended.json`, zanim cokolwiek się stanie: Aegis może zostać zamknięty w każdej
+   chwili, a na ten sam program patrzy też inny jego proces.
 
 ## `aegis/gui/` — okno
 

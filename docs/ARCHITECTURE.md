@@ -114,6 +114,18 @@ więc Aegis wnioskuje z dwóch rzeczy dostępnych zwykłemu użytkownikowi:
 * **liczniki zapisu** — kto zmienił 40 plików, musiał zapisać co najmniej tyle
   bajtów, ile one mają, i to dokładnie w chwilach, gdy się zmieniały.
 
+**Winny jest program, a nie proces**, bo nic prostszego niż rozłożyć pracę na wiele
+procesów. Za jeden program uchodzą:
+
+* proces i jego robotnicy, także wtedy, gdy on sam już się zakończył;
+* kopie tego samego programu, choćby nie były spokrewnione, a ich pliki nazywały się
+  różnie;
+* skrypt i narzędzie, którego używa raz za razem, jak `openssl` osobno dla każdego
+  pliku.
+
+Kto natomiast uruchomił coś *raz*, nie odpowiada za to, co ten program zrobił — choć
+system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.
+
 Gdy liczby pasują do kilku programów, rozstrzyga ruch: szkodnik otwiera plik za
 plikiem, a pobieranie czy baza danych trzyma wciąż te same. Jeśli i to nie
 wystarczy, nikt nie zostaje wskazany. Zainstalowane programy, które nie mają
@@ -149,6 +161,11 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   liczona tylko do chwili, o której wszystko już wiadomo.
 * **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
   obciążają nikogo innego.
+* **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
+  sprawców jest kilku i brakuje jeszcze któregoś.
+
+Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
+i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
 
 Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
 wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
@@ -156,8 +173,8 @@ program stoi zwykle poniżej pół sekundy, a w bardzo zawiłych przypadkach kil
 sekund, i to tylko wtedy, gdy właśnie giną dokumenty.
 
 Tę logikę sprawdza symulacja tysięcy losowych śledztw
-(`tests/test_realtime_trial_simulated.py`): z sobowtórami, dwoma sprawcami, atakami
-zrywami i spóźnionymi wieściami. Większość powyższych zasad wzięła się z pomyłek,
+(`tests/test_realtime_trial_simulated.py`): z sobowtórami, wieloma sprawcami naraz,
+atakami zrywami i spóźnionymi wieściami. Większość powyższych zasad wzięła się z pomyłek,
 które w niej wyszły.
 
 ### Reakcja (`responder.py`)
@@ -169,9 +186,12 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Nie da się wstrzymać ani zakończyć PID 1, samego Aegis, jego przodków, wątków
   jądra ani programów, na których opiera się pulpit.
 * Numery procesów wracają do obiegu, więc każdy jest sprawdzany z czasem startu.
+* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią.
 * Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu
-  terminala), jest zatrzymywany ponownie. Udowodniony sprawca, którego ktoś
-  budzi uporczywie, zostaje zakończony.
+  terminala), jest zatrzymywany ponownie. Gdy ktoś budzi go uporczywie, Aegis
+  przytrzymuje go siłą i doświadczeniem ustala, kto to: zatrzymuje na chwilę
+  podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik dzieli
+  odtąd los tego, komu pomagał.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`.
 
@@ -190,6 +210,8 @@ Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny st
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
 decyzje o wstrzymanych programach w `suspended.json`, znacznik działającej ochrony
 w `realtime.json`. Program wstrzymany przez terminal można więc wznowić w oknie.
+Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian
+(`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
 
 ## Okno — `aegis/gui/`
 

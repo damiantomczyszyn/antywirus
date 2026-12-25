@@ -371,6 +371,18 @@ def test_what_the_user_vouched_for_explains_the_damage(court, programs):
     assert court.stopped() == [False, False, False]
 
 
+def test_vouching_for_one_does_not_shield_those_just_like_it(court, programs):
+    """The user has let an innocent program go on.  That it tops the list by a hair used
+    to be taken as the explanation for everything, and the culprit was left alone."""
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.responder.resume_process(programs[0].pid)
+    court.tracker.alike = 3
+    court.documents_lost(12)
+    assert court.trial.accuse_next(time.time())
+    assert court.stopped() == [False, True, True]
+
+
 @pytest.mark.parametrize("goes_on", [False, True], ids=["ustało", "trwa"])
 def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on):
     """Whoever stands still on mere suspicion would do so for good."""
