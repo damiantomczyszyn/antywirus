@@ -246,8 +246,8 @@ i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustaw
 
 Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
 wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
-program stoi zwykle poniżej pół sekundy, a w bardzo zawiłych przypadkach kilka
-sekund, i to tylko wtedy, gdy właśnie giną dokumenty.
+program stoi zwykle poniżej pół sekundy, w zawiłych przypadkach kilka sekund, a przy
+atakach z długimi przerwami kilkanaście — i to tylko wtedy, gdy właśnie giną dokumenty.
 
 Tę logikę sprawdza symulacja tysięcy losowych śledztw
 (`tests/test_realtime_trial_simulated.py`): z sobowtórami, wieloma sprawcami naraz,
@@ -319,8 +319,9 @@ odbiera je z kolejki.
 
 Kompilator, instalator, `git clone` i kopiowanie zdjęć też zapisują setki plików
 w kilka sekund, a klient chmury pobiera zaszyfrowane kopie. Testy uruchamiają takie
-prace naprawdę i sprawdzają, że nikt nie został wstrzymany. W symulatorze tę samą rolę pełnią `benign_control` (szybkie,
-niewinne zapisy) i `entropia.bin` (losowe bajty bez podejrzanego kontekstu).
+prace naprawdę i sprawdzają, że nikt nie został wstrzymany. W symulatorze tę samą rolę
+pełnią `benign_control` (szybkie, niewinne zapisy) i `entropia.bin` (losowe bajty bez
+podejrzanego kontekstu).
 
 ## Symulator
 

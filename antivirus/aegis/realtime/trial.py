@@ -33,9 +33,9 @@ a program that has ended since is no culprit.  Whoever that cannot be shown of i
 go, and watched: see step 4.  And even then the verdict can be revised for a while,
 which is why nothing irreversible is based on quiet alone.
 
-For a bystander this means standing still for a fraction of a second, a few seconds
-at worst, which harms nobody and is what makes the experiment acceptable.  It only
-takes place while documents are being lost.
+For a bystander this means standing still for a fraction of a second, or for some
+seconds if the attack makes long pauses, which harms nobody and is what makes the
+experiment acceptable.  It only takes place while documents are being lost.
 """
 
 from __future__ import annotations
