@@ -592,6 +592,48 @@ def test_what_children_leave_behind_is_measured(tmp_path):
 
 
 @needs_proc
+def test_a_child_answers_for_itself_even_if_it_is_collected_late(tmp_path):
+    """Its writes reach its parent's account only then.  Until that moment nothing can be
+    read about it any more, but it was seen at work before."""
+    child = (
+        "import sys; fh = open(sys.argv[1], 'wb'); fh.write(bytes(80_000)); fh.flush()\n"
+        "print('zapisane', flush=True); input()"
+    )
+    script = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', *sys.argv[1:]], stdin=subprocess.PIPE)\n"
+        "input(); child.stdin.close(); input(); child.wait(); print('odebrane', flush=True); input()"
+    )
+    tracker = WriterTracker()
+    tracker.look()
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, child, str(tmp_path / "plik")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def tell() -> None:
+        process.stdin.write("dalej\n")
+        process.stdin.flush()
+
+    try:
+        assert process.stdout.readline() == "zapisane\n"
+        tracker.look()
+        tell()
+        time.sleep(0.3)                      # the child has ended by now
+        tracker.look()
+        tell()
+        assert process.stdout.readline() == "odebrane\n"
+        tracker.look()
+        accounts = [(look.written, look.by_children) for look in tracker._looks]
+        assert sum(written.get(process.pid, (0, 0))[0] for written, _ in accounts) < 10_000
+        assert not any(process.pid in by_children for _, by_children in accounts)
+        assert sum(sum(w[0] for w in written.values()) for written, _ in accounts) >= 80_000
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@needs_proc
 def test_one_that_has_ended_but_was_not_collected_is_gone(tmp_path):
     process = subprocess.Popen(["sleep", "30"])
     tracker = WriterTracker()

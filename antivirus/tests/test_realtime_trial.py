@@ -241,6 +241,23 @@ def test_the_others_are_let_go_once_somebody_is_found_guilty(court, programs, ho
     assert programs[1].pid not in court.waiting()
 
 
+def test_going_on_while_being_woken_up_is_no_alibi(court, programs):
+    """Suspended, and yet documents are lost - but somebody keeps waking it up, so it may
+    have been at it all the same.  It must not be let go for that, let alone cleared."""
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.tracker.order = programs[:1]
+    court.responder.suspended()[0].woken_at = time.time() + 0.1
+    court.documents_lost(4)
+    assert court.trial.review(time.time()) == []
+    assert court.waiting() == {programs[0].pid: True} and not court.trial.cleared
+    # Without anybody waking it up that would have been the end of the matter.
+    court.responder.suspended()[0].woken_at = 0.0
+    court.documents_lost(4)
+    results = court.trial.review(time.time())
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS] and court.trial.cleared
+
+
 def test_the_evidence_beats_a_guess(court, programs):
     """Named while somebody else is on trial for want of a better idea."""
     first, _, third = programs

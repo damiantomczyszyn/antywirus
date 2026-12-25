@@ -619,7 +619,8 @@ def test_whoever_wakes_it_up_shares_its_fate(config, bus, spawn, tmp_path):
     while waker.pid not in responder.suspended()[0].tree and time.monotonic() < deadline:
         time.sleep(0.1)
     record = responder.suspended()[0]
-    assert record.pid == proc.pid and record.presumed and settled(waker.pid, "T")
+    assert record.pid == proc.pid and record.presumed
+    assert settled(waker.pid, "T") and settled(proc.pid, "T")
     before = counter.read_text()
     time.sleep(0.4)
     assert counter.read_text() == before and responder.suspended()[0].since == record.since

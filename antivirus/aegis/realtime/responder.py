@@ -717,7 +717,8 @@ class Responder:
         for pid, created in self._freeze(waker).items():
             record.tree.setdefault(pid, created)
         for record in woken:
-            # From now on there is peace.
+            # From now on there is peace, as soon as they have been stopped for the last time.
+            self._freeze(record.pid)
             record.since = time.time()
             record.woken_at = record.since - _HOLD_DOWN_SEC
         self._save_suspended()

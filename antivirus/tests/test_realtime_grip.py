@@ -135,6 +135,17 @@ def test_the_waker_is_found_among_others(run, busy, pause):
     assert "T" not in {process_state(other.pid) for other in (*others, waker)}
 
 
+def test_peace_by_chance_is_no_proof(run, busy, monkeypatch):
+    """It has to begin when a program is stopped, and to end when that one goes on."""
+    process, _progress = busy
+    others = [run("while True: pass") for _ in range(2)]
+    os.kill(process.pid, signal.SIGSTOP)
+    answers = iter([40, *[0] * 100])         # often enough at first, and then it stopped
+    monkeypatch.setattr("aegis.realtime.grip._wakings", lambda *_, **__: next(answers))
+    assert find_waker(process.pid, {os.getpid()}) is None
+    assert "T" not in {process_state(other.pid) for other in others}
+
+
 def test_nobody_is_accused_if_nobody_wakes_it(run, busy):
     process, _progress = busy
     run("while True: pass")
