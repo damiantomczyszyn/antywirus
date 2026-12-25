@@ -377,6 +377,7 @@ def test_vouching_for_one_does_not_shield_those_just_like_it(court, programs):
     court.attack()
     court.trial.accuse_next(time.time())
     court.responder.resume_process(programs[0].pid)
+    court.trial.review(time.time())          # takes notice, as it does all the time
     court.tracker.alike = 3
     court.documents_lost(12)
     assert court.trial.accuse_next(time.time())
