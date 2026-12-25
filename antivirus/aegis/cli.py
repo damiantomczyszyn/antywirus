@@ -499,8 +499,10 @@ def _print_scan_summary(
         v for v in getattr(result, "verdicts", None) or []
         if isinstance(v, FileVerdict) and v.incomplete
     ]
+    left_out = getattr(result, "left_out", [])
     for heading, reasons in (
         ("Nie sprawdzono, bo nie dało się odczytać", [[v.path, v.error] for v in unread]),
+        ("Pominięto zgodnie z ustawieniami", [[v.path, v.skipped] for v in left_out]),
         ("Sprawdzono tylko częściowo", [[v.path, v.incomplete] for v in partly]),
     ):
         if reasons:
@@ -519,6 +521,8 @@ def _print_scan_summary(
             _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
         elif partly:
             _out("Nie znaleziono zagrożeń, ale nie wszystko dało się sprawdzić.")
+        elif left_out:
+            _out("Nie znaleziono zagrożeń w tym, czego nie wykluczają ustawienia.")
         else:
             _out("Nie znaleziono zagrożeń. Obiekty czyste.")
         return
@@ -872,6 +876,13 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
     command = getattr(args, "quarantine_command", None)
     if command is None:
         _err("Podaj podpolecenie: list, restore, delete albo purge.")
+        return EXIT_ERROR
+
+    if notice := controller.quarantine_notice():
+        if args.json:
+            _dump_json({"error": notice})
+        else:
+            _err("Nie wiadomo, co jest w kwarantannie.")        # why has already been said
         return EXIT_ERROR
 
     if command == "list":

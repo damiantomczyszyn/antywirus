@@ -10,12 +10,16 @@ import os
 import stat
 import sys
 import tarfile
+import threading
 import time
 
 import pytest
 
 from aegis.core import quarantine as module
 from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine, delete_file
+from aegis.core.scanner import Scanner
+from aegis.core.signatures import SignatureDB
+from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, FileVerdict, Severity
 
 
@@ -291,10 +295,6 @@ def test_an_archive_with_such_a_name_inside_can_be_quarantined(
     vault, config, tmp_path, eicar_bytes
 ) -> None:
     """Whoever packs the archive chooses the names in it."""
-    from aegis.core.scanner import Scanner
-    from aegis.core.signatures import SignatureDB
-    from aegis.intel.baseline import ensure_baseline
-
     target = tmp_path / "faktury.tar.gz"
     member = tarfile.TarInfo(os.fsdecode("wrześniowa.com".encode("iso-8859-2")))
     member.size = len(eicar_bytes)
@@ -563,11 +563,9 @@ def test_failure_to_describe_the_entry_keeps_the_original(vault, victim, monkeyp
 
 
 def test_checksum_describes_what_was_stored(vault, victim) -> None:
-    """The file may change between the scan and the quarantine."""
-    import hashlib
-
-    stale = FileVerdict(path=str(victim), sha256="0" * 64, severity=Severity.HIGH)
-    entry_id = vault.quarantine(victim, stale).detail
+    """Nobody has to have scanned the file: it may be that of a program that was stopped."""
+    unread = FileVerdict(path=str(victim), severity=Severity.HIGH)
+    entry_id = vault.quarantine(victim, unread).detail
     assert vault.get(entry_id).sha256 == hashlib.sha256(vault.read_payload(entry_id)).hexdigest()
     assert vault.restore(entry_id).ok
 
@@ -642,6 +640,108 @@ def test_a_file_that_never_stops_changing_is_taken_nevertheless(vault, victim, m
     started = time.monotonic()
     quarantine_one(vault, victim)
     assert not victim.exists() and time.monotonic() - started < 5
+
+
+# --------------------------------------------------------------------------
+# the file has changed since it was scanned
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def scanner(config, bus):
+    config.use_scan_cache = False
+    with SignatureDB(None) as db:
+        ensure_baseline(db)
+        yield Scanner(db, config, bus)
+
+
+@pytest.fixture()
+def judging(config, bus, scanner) -> Quarantine:
+    """A vault that can have a file scanned again."""
+    return Quarantine(config, bus, scanner)
+
+
+SOUND = "Umowa z kopii zapasowej, zdrowa.\n".encode()
+
+
+@pytest.mark.parametrize("content", [SOUND, b"", b"wget -q; chmod +x a # WScript.Shell"])
+def test_a_file_repaired_since_the_scan_stays(judging, scanner, victim, bus, content) -> None:
+    """It was taken for what it had been, up to hours before, and the sound version lay in
+    quarantine under the name of the virus."""
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(content)
+    result = judging.quarantine(victim, verdict)
+    assert result.ok and result.kind is ActionKind.REPORT, "nic się nie nie udało"
+    assert "zmienił się" in result.note and result.note in result.describe()
+    assert victim.read_bytes() == content
+    assert judging.list() == [] and list(judging.vault_dir.iterdir()) == []
+
+
+def test_another_threat_is_taken_under_its_own_name(judging, scanner, victim) -> None:
+    verdict = scanner.scan_file(victim)
+    other = b"-".join((b"AEGIS-SIM", b"RANSOM-NOTE"))
+    victim.write_bytes(other)
+    entry = judging.get(judging.quarantine(victim, verdict).detail)
+    assert not victim.exists() and judging.read_payload(entry.entry_id) == other
+    assert entry.threat_name == "Sim.Ransom.Marker"
+    assert [d["threat_name"] for d in entry.detections] == ["Sim.Ransom.Marker"]
+    assert entry.sha256 == hashlib.sha256(other).hexdigest()
+
+
+def test_what_the_user_has_vouched_for_meanwhile_stays(judging, scanner, config, victim) -> None:
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(victim.read_bytes() + b" moje")
+    config.trusted_files.append(hashlib.sha256(victim.read_bytes()).hexdigest())
+    assert judging.quarantine(victim, verdict).kind is ActionKind.REPORT and victim.exists()
+
+
+@pytest.mark.parametrize("trouble", ["bez skanera", "za duży"])
+def test_what_cannot_be_judged_again_is_not_taken(vault, judging, scanner, victim, trouble) -> None:
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(b"nowa tresc" * 100)
+    if trouble == "za duży":
+        vault, judging.config.max_file_size = judging, 500
+    result = vault.quarantine(victim, verdict)
+    assert result.ok is False and "zmienił się" in result.detail
+    assert victim.exists() and list(vault.vault_dir.iterdir()) == []
+
+
+def test_a_scanned_file_that_never_stops_changing_is_taken(
+    judging, scanner, victim, monkeypatch
+) -> None:
+    """Every version is judged anew, but not until all eternity."""
+    verdict = scanner.scan_file(victim)
+
+    def write() -> None:
+        with open(victim, "ab") as fh:
+            fh.write(b".")
+
+    write()
+    meanwhile(judging, monkeypatch, write, times=10**6)
+    monkeypatch.setattr(module, "_PATIENCE", 0.2)
+    started = time.monotonic()
+    entry = judging.get(judging.quarantine(victim, verdict).detail)
+    assert not victim.exists() and time.monotonic() - started < 5
+    assert entry.severity is not Severity.CLEAN and entry.detections
+
+
+def test_the_vault_can_be_looked_at_while_a_file_is_scanned_again(
+    judging, scanner, victim, tmp_path, monkeypatch
+) -> None:
+    """A big archive takes many seconds, and the window would stand still all that time."""
+    (tmp_path / "x").write_bytes(b"x")
+    entry_id = quarantine_one(judging, tmp_path / "x")
+    verdict, genuine = scanner.scan_file(victim), scanner.scan_file
+    victim.write_bytes(SOUND)
+    seen = []
+
+    def slow(path, *, data=None):
+        looking = threading.Thread(target=lambda: seen.append(judging.list()))
+        looking.start()
+        looking.join(5)
+        return genuine(path, data=data)
+
+    monkeypatch.setattr(scanner, "scan_file", slow)
+    judging.quarantine(victim, verdict)
+    assert [[entry.entry_id for entry in entries] for entries in seen] == [[entry_id]]
 
 
 def test_other_names_of_the_same_file_are_mentioned(vault, victim, tmp_path) -> None:

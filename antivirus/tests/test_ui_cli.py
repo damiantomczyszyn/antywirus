@@ -24,6 +24,7 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
 
@@ -363,6 +364,19 @@ def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clea
 
 
 @requires_scanner
+def test_what_the_settings_leave_out_is_not_called_clean(run_cli, eicar_dir):
+    settings = run_cli.data_dir / "config.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"excluded_names": ["node_modules"]}))
+    (eicar_dir / "node_modules").mkdir()
+    (eicar_dir / "eicar.com").rename(eicar_dir / "node_modules" / "eicar.com")
+    code, out, _err = run_cli("scan", str(eicar_dir))
+    assert code == cli.EXIT_CLEAN
+    assert str(eicar_dir / "node_modules") in out and "Obiekty czyste" not in out
+    code, out, _err = run_cli("scan", str(eicar_dir / "node_modules"))
+    assert code == cli.EXIT_THREATS, "wskazany wprost jest sprawdzany"
+
+
 def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
@@ -458,7 +472,7 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     config.save()
     folder = tmp_path / "zarazone"
     folder.mkdir()
-    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"AEGIS-SIM-" + b"RANSOM-NOTE"}
+    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"-".join((b"AEGIS-SIM", b"RANSOM-NOTE"))}
     for name, content in harmful.items():
         (folder / name).write_bytes(content)
     # Suspicious for the way it is built, and nothing else speaks against it.
@@ -499,6 +513,28 @@ def test_quarantine_list_is_empty_at_first(run_cli):
     assert "wpisów: 0" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@pytest.mark.parametrize("trouble", ["brak modułu", "nie da się otworzyć"])
+@pytest.mark.parametrize("command", ["list", "purge --yes", "restore abc", "delete abc"])
+def test_a_quarantine_that_cannot_be_opened_is_not_an_empty_one(
+    run_cli, monkeypatch, trouble, command
+):
+    """"Wpisów: 0", and the only copy of the user's file was in there."""
+    if trouble == "brak modułu":
+        genuine = controller_mod._import_module
+        monkeypatch.setattr(
+            controller_mod, "_import_module",
+            lambda name: None if name == "core.quarantine" else genuine(name),
+        )
+    else:
+        run_cli.data_dir.mkdir(parents=True, exist_ok=True)
+        (run_cli.data_dir / "quarantine").write_bytes(b"to nie jest folder")
+    code, out, err = run_cli("quarantine", *command.split())
+    assert code == cli.EXIT_ERROR and out == ""
+    assert "kwarantann" in err
+    code, out, err = run_cli("quarantine", *command.split(), "--json")
+    assert code == cli.EXIT_ERROR and "kwarantann" in out
 
 
 def test_quarantine_restore_of_unknown_id_fails(run_cli):

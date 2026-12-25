@@ -161,7 +161,9 @@ class Helpers:
                     forget(helper.end)
                 self._give_back(helper, fit="verdict" in answer)
                 if "verdict" in answer:
-                    return FileVerdict.from_dict({"path": path, **answer["verdict"]})
+                    verdict = FileVerdict.from_dict({"path": path, **answer["verdict"]})
+                    verdict.let_through = bool(answer.get("let_through"))
+                    return verdict
                 self._none_until = time.monotonic() + RETRY_SEC        # it cannot work here
                 return None
         if self._closed or getattr(token, "cancelled", False):
@@ -274,10 +276,13 @@ def serve(questions: IO[bytes], answers: IO[bytes], database: str) -> None:
                     scanner = Scanner(Shared(database), config)
                 scanner.config = config
             assert scanner is not None
-            verdict = scanner.scan_file(question["path"], data=data).to_dict()
-            del verdict["path"], verdict["duration_ms"]
+            verdict = scanner.scan_file(question["path"], data=data)
+            said = verdict.to_dict()
+            del said["path"], said["duration_ms"]
             # Nothing found, nothing wrong: as a rule there is hardly anything to say.
-            answer = {"verdict": {key: value for key, value in verdict.items() if value}}
+            answer = {"verdict": {key: value for key, value in said.items() if value}}
+            if verdict.let_through:
+                answer["let_through"] = True
         except Exception as exc:  # noqa: BLE001 - whoever asked has to do without
             answer = {"trouble": f"{type(exc).__name__}: {exc}"}
         answers.write(json.dumps(answer).encode("ascii") + b"\n")

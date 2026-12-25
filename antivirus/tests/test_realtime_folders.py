@@ -187,8 +187,7 @@ def test_a_protected_folder_may_be_called_anything(guard, eicar_bytes, backend):
     guard(backend, path=folder)
     (folder / "e.com").write_bytes(eicar_bytes)
     (folder / "node_modules" / "e.com").write_bytes(eicar_bytes)
-    assert wait(lambda: not (folder / "e.com").exists())
-    assert (folder / "node_modules" / "e.com").exists()
+    assert wait(lambda: not list(folder.rglob("e.com")))
 
 
 @pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="brak /dev/shm")

@@ -518,7 +518,8 @@ class AegisController:
             self._errors.setdefault("scanner", "brak bazy sygnatur")
 
         self.quarantine = self._make(
-            "quarantine", quarantine_mod, "Quarantine", lambda cls: cls(self.config, bus=self.bus)
+            "quarantine", quarantine_mod, "Quarantine",
+            lambda cls: cls(self.config, bus=self.bus, scanner=self.scanner),
         )
         self.behavior = self._make(
             "behavior",
@@ -1035,7 +1036,7 @@ class AegisController:
         return paths
 
     def full_scan_paths(self) -> list[str]:
-        """Everything the OS exposes; excluded names keep /proc & co out."""
+        """Everything the OS exposes; /proc & co are left out on the way."""
         if os.name == "nt":  # pragma: no cover - Windows only
             drives = [f"{letter}:\\" for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ"]
             found = [d for d in drives if os.path.isdir(d)]
@@ -1374,6 +1375,12 @@ class AegisController:
     # ------------------------------------------------------------------
     # Quarantine
     # ------------------------------------------------------------------
+    def quarantine_notice(self) -> str:
+        """Why it cannot be said what is in quarantine, if so.  The list is empty then."""
+        if self.quarantine is None:
+            return self._unavailable("quarantine", "otworzyć kwarantanny")
+        return str(getattr(self.quarantine, "notice", "") or "")
+
     def quarantine_items(self) -> list[QuarantineEntry]:
         with self._lock:
             cached = self._quarantine_cache
@@ -1473,8 +1480,8 @@ class AegisController:
         return result
 
     def purge_quarantine(self) -> int:
-        if self.quarantine is None:
-            self._warn(self._unavailable("quarantine", "wyczyścić kwarantanny"))
+        if notice := self.quarantine_notice():
+            self._warn(notice)
             return 0
         try:
             removed = int(self.quarantine.purge_all() or 0)
@@ -1934,7 +1941,8 @@ class AegisController:
 
     def notices(self) -> list[str]:
         """What the user has to know about our own files."""
-        return [notice for notice in (self.config.notice, self.db_notice()) if notice]
+        notices = (self.config.notice, self.db_notice(), self.quarantine_notice())
+        return [notice for notice in notices if notice]
 
     def db_notice(self) -> str:
         """What the user has to know about the file with the database, if anything."""

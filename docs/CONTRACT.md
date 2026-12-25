@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -32,7 +32,7 @@ SignatureDB(path=None, bus=None)                       # None = baza w pamięci
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
-Quarantine(config, bus=None)
+Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmienionych od oceny
     .quarantine(path, verdict=None) / .restore(id) / .delete(id) -> ActionResult
     .list() -> list[QuarantineEntry]
 ```
@@ -45,6 +45,8 @@ Quarantine(config, bus=None)
   przechodzi też przez `signatures.acceptable()`.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
+* `quarantine()` zabiera tylko to, czego dotyczy werdykt. Inną treść skanuje ponownie,
+  a jeśli nie jest groźna, zostawia plik i zwraca `REPORT` zamiast `QUARANTINE`.
 * `ActionResult.note` mówi, o czym użytkownik powinien wiedzieć, choć się udało, na
   przykład że plik ma jeszcze inną nazwę (twarde dowiązanie).
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji

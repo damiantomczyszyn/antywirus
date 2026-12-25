@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import random
 import struct
 import tarfile
 import zipfile
@@ -251,7 +252,9 @@ def _all_samples() -> list[tuple[str, bytes]]:
 
 
 def _eicar() -> bytes:
-    return (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR" + r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*").encode()
+    return "".join(
+        (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR", r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+    ).encode()
 
 
 def _obfuscated_js() -> bytes:
@@ -745,3 +748,43 @@ def test_joined_strings_are_not_mistaken_for_one() -> None:
 
     assert not _FileFacts(b"Create\x00RemoteThread").contains("CreateRemoteThread")
     assert _FileFacts("CreateRemoteThread".encode("utf-16-le")).contains("createremotethread")
+
+
+# --------------------------------------------------------------------------
+# shortcuts must not change an answer
+# --------------------------------------------------------------------------
+def test_a_window_of_text_cannot_look_random() -> None:
+    """So nobody measures it.  The worst case: every fifth byte is none of a text, and all
+    of them are as different as can be."""
+    rare = [byte for byte in range(256) if byte not in H._PRINTABLE_BYTES]
+    others = H._WINDOW_SIZE // 5 - 1
+    window = [rare[n % len(rare)] for n in range(others)]
+    window += [H._PRINTABLE_BYTES[n % 100] for n in range(H._WINDOW_SIZE - others)]
+    assert len(H._PRINTABLE_BYTES) == 100 and H.shannon_entropy(bytes(window)) < H.ENTROPY_WINDOW
+    # And with a little more it is measured again.
+    noise = random.Random(4).randbytes(4 * H._WINDOW_SIZE)
+    data = b"zwykly tekst " * 4000 + noise
+    assert "high_entropy" in rules_of(H.analyze("/t/a.dat", data))
+
+
+def test_a_long_run_of_letters_is_told_like_a_search_does() -> None:
+    chance = random.Random(7)
+    letters = "ABCxyz019+/"
+    seen = set()
+    for around in ("", " ", "\n", "=", "ą", "\u4e2d", "-", "\xff"):
+        for length in (H._BLOB - 1, H._BLOB, H._BLOB + 1):
+            run = "".join(chance.choice(letters) for _ in range(length))
+            for text in (around + run + around, "abc " + run[:100] + around + run[100:], run * 2):
+                expected = H._RE_BASE64_BLOB.search(text) is not None
+                assert H._may_hold_blob(text) is expected, (around, length)
+                seen.add(expected)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize(
+    "piece, enough", [("CHR (65)&", 12), ("String.fromCharCode(1)+", 12), ("%41", 80), ("\\u0041", 80)],
+)
+def test_the_codes_of_characters_are_counted_as_before(piece: str, enough: int) -> None:
+    for number, expected in ((enough, True), (enough - 1, False)):
+        code = "<script> function x() {} var s = 1;\n" + (piece + "\n") * number
+        assert ("script_obfuscation" in rules_of(H.analyze("/t/a.html", code.encode()))) is expected

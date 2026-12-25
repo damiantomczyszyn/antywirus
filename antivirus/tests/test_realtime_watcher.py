@@ -46,10 +46,10 @@ from aegis.realtime.watcher import (
     RealtimeMonitor,
 )
 
-EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR"          # in two pieces, or every
-    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"        # antivirus would take this file away
-).encode()
+EICAR = "".join((
+    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR",         # in two pieces, also once compiled,
+    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
+)).encode()
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
 
@@ -348,6 +348,7 @@ def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
 
 def test_excluded_directory_names_are_skipped(harness):
     monitor = harness.monitor
+    harness.config.excluded_names = ["__pycache__"]
     monitor.start(background=False)
     path = harness.write("__pycache__/mod.pyc", b"skompilowane")
     assert monitor.submit(path, BehaviorKind.FILE_CREATE) is False

@@ -77,13 +77,18 @@ nie zapchała pamięci.
   wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
   sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. To samo
-  dotyczy folderu, którego nie da się otworzyć, archiwum z hasłem i formatów, których
-  Aegis nie otwiera: 7z, RAR, Zstandard, LZ4, lzip, CAB, deb i RPM.
+  dotyczy folderu, którego nie da się otworzyć albo który wykluczono w ustawieniach,
+  archiwum z hasłem i formatów, których Aegis nie otwiera: 7z, RAR, Zstandard, LZ4,
+  lzip, CAB, deb i RPM.
+* **Nazwa folderu nikogo nie zwalnia.** `venv`, `node_modules` czy `.git` może założyć
+  każdy, a paczki to częsta droga na dysk. Kto mimo to chce coś pomijać po nazwie,
+  wpisuje ją w `excluded_names` w pliku `config.json`.
 * **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
   jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
   do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.
-  To samo spotyka pliki, o których milczy spis treści. Uszkodzony fragment nie zasłania
-  tego, co leży za nim.
+  To samo spotyka pliki, o których milczy spis treści, i archiwa sklejone jedno za
+  drugim, bo część programów otwiera ostatnie, a część pierwsze. Uszkodzony fragment nie
+  zasłania tego, co leży za nim.
 * **Kto wskazuje miejsce, wie, co robi.** Skan całego systemu omija `/proc`, `/sys`,
   `/dev`, `/run` i `/snap`, a z nich zagląda tylko do `/run/media`, gdzie wiele
   dystrybucji montuje pendrive'y. Folder podany wprost jest sprawdzany i pilnowany
@@ -91,13 +96,19 @@ nie zapchała pamięci.
   Aegis nie czyta nigdy, bo nie ma tam plików, a czytanie niektórych się nie kończy.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
-  jednego bajtu unieważnia zaufanie.
+  jednego bajtu unieważnia zaufanie. Spakowany jest wciąż tym samym plikiem, więc
+  archiwum nie trafia przez niego do kwarantanny.
+* **Własny program zostaje w całości.** Pliki działającego Aegis są pełne tego, czego
+  szuka, więc poszlaki w ich budowie się nie liczą; sygnatury tak. Do kwarantanny ani do
+  usunięcia i tak nie trafią, bo bez nich nie byłoby czym ich przywrócić.
 * **Kwarantanna** trzyma każdy plik osobno, z własnym opisem i kluczem, więc
   uszkodzenie jednego wpisu nie szkodzi innym, a okno i terminal mogą odkładać
   pliki jednocześnie. Zawartość jest zaciemniona XOR-em: nie dla tajności (klucz
   leży obok), tylko żeby próbki nie dało się uruchomić dwuklikiem.
 * **Tylko ten plik i tylko to miejsce.** Oryginał znika dopiero wtedy, gdy jego kopia
-  leży w skarbcu; wersja zapisana w międzyczasie zostaje na miejscu. Przywrócony plik
+  leży w skarbcu; wersja zapisana w międzyczasie zostaje na miejscu. Jeśli treść zmieniła
+  się od skanowania, jest sprawdzana jeszcze raz i liczy się nowa ocena: umowa odtworzona
+  z kopii zapasowej nie zniknie za to, co było w niej przedtem. Przywrócony plik
   wraca tam, skąd go zabrano. Jeśli ktoś inny podstawił po drodze dowiązanie, Aegis
   odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu.
 

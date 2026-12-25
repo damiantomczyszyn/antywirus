@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import math
 import os
 import shutil
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -168,11 +170,44 @@ def test_internal_paths_are_skipped(scanner: Scanner, config, eicar_bytes) -> No
 
 
 def test_excluded_directory_is_not_walked(scanner: Scanner, samples, eicar_bytes) -> None:
+    scanner.config.excluded_names = ["__pycache__"]
     cache = samples / "__pycache__"
     cache.mkdir()
     (cache / "x.pyc").write_bytes(eicar_bytes)
     paths = {os.path.basename(v.path) for v in scanner.scan_paths([samples]).verdicts}
     assert "x.pyc" not in paths
+
+
+@pytest.mark.parametrize(
+    "folder", ["node_modules/left-pad", "venv/bin", ".git/hooks", "__pycache__", ".cache",
+               ".venv/lib/python3.12/site-packages/zly"],
+)
+def test_no_folder_is_left_out_for_what_it_is_called(
+    scanner: Scanner, tmp_path, eicar_bytes, folder
+) -> None:
+    """Anybody can call one "venv", and packages are a usual way in.  Four viruses in a
+    project, and "Obiekty czyste"."""
+    place = tmp_path / "projekt" / folder
+    place.mkdir(parents=True)
+    (place / "setup.exe").write_bytes(eicar_bytes)
+    for start in (tmp_path / "projekt", tmp_path / "projekt" / folder.split("/")[0], place):
+        assert [v.path for v in scanner.scan_paths([start]).threats] == [str(place / "setup.exe")]
+
+
+def test_what_the_settings_leave_out_is_named(scanner: Scanner, samples, monkeypatch) -> None:
+    """One mention for each folder, however many other things are left out as well."""
+    monkeypatch.setattr("aegis.core.scanner._KEEP_SKIPPED", 0)
+    scanner.config.excluded_names = ["node_modules"]
+    scanner.config.excluded_paths = [str(samples / "archiwum")]
+    folders = [samples / "sub" / "node_modules", samples / "node_modules", samples / "archiwum"]
+    for folder in folders:
+        (folder / "node_modules").mkdir(parents=True)
+        (folder / "a.js").write_text("1")
+    result = scanner.scan_paths([samples], keep_clean=False)
+    assert sorted(v.path for v in result.left_out) == sorted(map(str, folders))
+    assert not any(v.was_checked or v.is_threat for v in result.left_out)
+    assert (result.stats.files_scanned, result.stats.files_skipped) == (3, 3)
+    assert scanner.scan_paths([samples / "sub"], recursive=False).left_out == []
 
 
 def test_excluded_paths_from_config(scanner: Scanner, samples) -> None:
@@ -830,6 +865,85 @@ def test_a_file_the_user_vouched_for_is_left_alone(db, config, bus, samples, eic
     assert scanner.scan_file(target).is_threat
 
 
+def tar(items: dict[str, bytes], mode: str = "w") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
+        for name, payload in items.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def stored(items: dict[str, bytes]) -> bytes:
+    """As zip does it with whatever does not get smaller: it can be seen from outside."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, payload in items.items():
+            archive.writestr(name, payload)
+    return buffer.getvalue()
+
+
+BACKUPS = {
+    "zip": make_zip, "zip-bez-kompresji": stored, "tar": tar, "tar.gz": lambda i: tar(i, "w:gz"),
+    "gz": lambda items: gzip.compress(items["narzedzia/klucz.exe"]),
+    "zip-w-zip": lambda items: stored({"kopia.zip": stored(items), "b.txt": b"nic"}),
+    "tar-w-zip": lambda items: make_zip({"b.txt": b"nic", "kopia.tar": tar(items)}),
+}
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["bez-pamieci", "z-pamiecia"])
+@pytest.mark.parametrize("kind", BACKUPS)
+def test_a_backup_of_a_file_the_user_vouched_for(db, config, tmp_path, eicar_bytes, kind, cached):
+    """It was put away every night, for every new archive has another checksum."""
+    config.use_scan_cache = cached
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known = eicar_bytes + b"\r\nnarzedzie " * 30
+    target = tmp_path / "kopia-zapasowa"
+    target.write_bytes(BACKUPS[kind]({"a.txt": b"notatki", "narzedzia/klucz.exe": known}))
+    scanner = Scanner(db, config)
+    assert scanner.scan_file(target).is_threat              # remembered as a threat, if at all
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    for _ in range(2):
+        verdict = scanner.scan_file(target)
+        assert verdict.detections == [] and verdict.incomplete is None and not verdict.trusted
+        assert not scanner.scan_file(target, data=target.read_bytes()).is_threat, "tak pyta ochrona"
+    config.trusted_files.clear()                                    # it can be withdrawn
+    assert scanner.scan_file(target).is_threat
+
+
+@pytest.mark.parametrize("kind", ["zip", "zip-bez-kompresji", "tar", "zip-w-zip"])
+def test_trust_in_one_file_does_not_cover_what_is_packed_with_it(
+    db, config, tmp_path, eicar_bytes, kind
+) -> None:
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "paczka"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    scanner = Scanner(db, config)
+    vouched = {"narzedzia/klucz.exe": known}
+    for name, more in (("nic", b"nic"), ("to samo inaczej", eicar_bytes), ("wiecej", known + b"!")):
+        target.write_bytes(BACKUPS[kind]({**vouched, "b": more}))
+        assert scanner.scan_file(target).is_threat is (name != "nic"), name
+    # Nor what is in front of the archive, in the program that unpacks it.
+    target.write_bytes(b"MZ" + bytes(99) + eicar_bytes + BACKUPS[kind](vouched))
+    assert scanner.scan_file(target).is_threat
+
+
+def test_a_big_backup_of_a_file_the_user_vouched_for(
+    db, config, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    """It is read from the disk, and only its beginning is held in memory."""
+    monkeypatch.setattr("aegis.core.scanner.ANALYSIS_LIMIT", 1000)
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "duzy.zip"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    noise = os.urandom(3000)
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}))
+    assert Scanner(db, config).scan_file(target).detections == []
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}) + eicar_bytes)
+    assert Scanner(db, config).scan_file(target).is_threat
+
+
 def test_clean_files_need_not_be_kept(scanner: Scanner, samples) -> None:
     """A whole system has a million of them; the counters still know."""
     for number in range(30):
@@ -891,9 +1005,13 @@ def test_a_folder_asked_for_by_name_is_scanned(scanner: Scanner, tmp_path, eicar
     folder = tmp_path / "venv" / "lib"
     folder.mkdir(parents=True)
     (folder / "e.com").write_bytes(eicar_bytes)
+    scanner.config.excluded_names = ["venv"]
     assert len(scanner.scan_paths([tmp_path / "venv"]).threats) == 1
     assert len(scanner.scan_paths([folder]).threats) == 1
-    assert scanner.scan_paths([tmp_path]).verdicts == [], "a przy okazji nadal pomijany"
+    (passed_over,) = scanner.scan_paths([tmp_path]).verdicts
+    assert (passed_over.path, passed_over.skipped) == (
+        str(tmp_path / "venv"), "folder wykluczony ze skanowania"
+    )
 
 
 @pytest.fixture()
@@ -920,7 +1038,7 @@ def test_a_place_named_explicitly_is_scanned_wherever_it_lies(scanner: Scanner, 
 
 
 def test_places_of_the_system_and_what_is_plugged_in(config) -> None:
-    config.excluded_names += ["/opt/cudze"]
+    config.excluded_names += ["/opt/cudze", ".git"]
     for path, start, expected in (
         ("/run/lock", "/", True), ("/dev/sda", "/", True), ("/snap/x", "/", True),
         ("/run/user/1000/a", "/run/user/1000", False), ("/dev/shm/a", "/dev/shm", False),
@@ -928,11 +1046,15 @@ def test_places_of_the_system_and_what_is_plugged_in(config) -> None:
         ("/run/media/ja/PENDRIVE/a.exe", "", False), ("/run/mediana", "/", True),
         ("/run/media/ja/PENDRIVE/.git", "/run/media/ja/PENDRIVE", True),
         ("/opt/cudze/a", "/", True), ("/opt/cudze/a", "/opt/cudze", True),
+        ("/proc", "/", True), ("/sys/kernel", "/", True),
     ):
         assert config.is_excluded(path, below=start) is expected, (path, start)
     for own in ("/run", "/run/media/ja"):
         config.excluded_paths = [own]
         assert config.is_excluded("/run/media/ja/a", below="/run/media/ja/a"), own
+    # They used to be listed one by one, and somebody may have taken one off the list.
+    config.excluded_paths, config.excluded_names = [], ["/proc", "/sys", "/dev", "/run"]
+    assert config.is_excluded("/dev/sda", below="/") and not config.is_excluded("/snap/x", below="/")
 
 
 def test_a_scan_of_everything_includes_what_is_plugged_in(
@@ -944,10 +1066,9 @@ def test_a_scan_of_everything_includes_what_is_plugged_in(
     (run / "inne.com").write_bytes(eicar_bytes)
     monkeypatch.setattr("aegis.config.SYSTEM_PLACES", (str(run),), raising=False)
     monkeypatch.setattr("aegis.config.MOUNT_POINTS", (str(run / "media"),), raising=False)
-    scanner.config.excluded_names = [str(run)]
-    assert [v.path for v in scanner.scan_paths([tmp_path]).threats] == [
-        str(run / "media" / "ja" / "PENDRIVE" / "e.com")
-    ]
+    result = scanner.scan_paths([tmp_path])
+    assert [v.path for v in result.threats] == [str(run / "media" / "ja" / "PENDRIVE" / "e.com")]
+    assert result.left_out == [], "o tym mówi dokumentacja, nie każdy wynik"
     scanner.config.excluded_paths = [str(run)]
     assert scanner.scan_paths([tmp_path]).threats == []
 

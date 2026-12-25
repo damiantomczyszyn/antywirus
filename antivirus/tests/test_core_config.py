@@ -68,6 +68,32 @@ def test_only_what_is_wrong_in_a_list_is_left_out(config) -> None:
     assert Config.load(config.config_path).excluded_paths == ["/a", "/b"]
 
 
+FORMER = [
+    "__pycache__", ".git", ".hg", ".svn", "node_modules", ".venv", "venv", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", "site-packages", "/proc", "/sys", "/dev", "/run", "/snap",
+]
+
+
+def test_folders_nobody_has_excluded_are_not_left_out_any_more(config) -> None:
+    """The former default stands in every settings file there is.  It was no decision."""
+    config.config_path.write_text(json.dumps({"excluded_names": FORMER, "theme": "light"}))
+    loaded = Config.load(config.config_path)
+    assert loaded.excluded_names == [] and loaded.theme == "light"
+    assert not loaded.is_excluded("/dom/projekt/venv/x.py", below="/dom")
+    assert loaded.is_excluded("/proc/1/maps", below="/")
+    loaded.save()
+    assert json.loads(config.config_path.read_text())["excluded_names"] == []
+
+
+@pytest.mark.parametrize("names", [[*FORMER, "build"], FORMER[:-1], ["node_modules"]])
+def test_folders_somebody_has_excluded_still_are(config, names) -> None:
+    config.config_path.write_text(json.dumps({"excluded_names": names}))
+    loaded = Config.load(config.config_path)
+    loaded.save()
+    assert Config.load(config.config_path).excluded_names == names
+    assert loaded.is_excluded("/dom/projekt/node_modules/x.js", below="/dom")
+
+
 # --------------------------------------------------------------------------
 # Several processes: each of them has a Config of its own
 # --------------------------------------------------------------------------
