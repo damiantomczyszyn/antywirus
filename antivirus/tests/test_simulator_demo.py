@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import py_compile
 import re
 import select
 import subprocess
@@ -19,6 +20,7 @@ import pytest
 from aegis.core.heuristics import HEURISTIC_RULES
 from aegis.core.scanner import Scanner
 from aegis.core.signatures import SignatureDB
+from aegis.engine.verdict import explain
 from aegis.events import EventType
 from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, Severity
@@ -245,18 +247,33 @@ FOLDERS = {
 }
 
 
-def test_what_is_announced_is_found_on_the_disk(config, bus, tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def full_demo(tmp_path_factory):
+    """The sandbox after all payloads, with nobody to stop them, and what the simulator said."""
+    root = tmp_path_factory.mktemp("lab")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("AEGIS_SIM_SANDBOX_ROOT", str(root))
+        said = simulate(
+            "run", root / "sbx", "full-demo", "--confirm", "--count", "6", "--rate", "0",
+            "--port", "18474",
+        )
+    return root / "sbx", said
+
+
+@pytest.fixture()
+def scanner(config, bus):
+    db = SignatureDB(None)
+    ensure_baseline(db)
+    yield Scanner(db, config, bus)
+    db.close()
+
+
+def test_what_is_announced_is_found_on_the_disk(scanner, full_demo):
     """The simulator used to announce rules that Aegis never had."""
-    promised = promises()
+    promised, (folder, _said) = promises(), full_demo
     assert promised.keys() == FOLDERS.keys()
     assert set().union(*promised.values()) <= BEHAVIOR | STATIC, "nie ma takich reguł"
 
-    monkeypatch.setenv("AEGIS_SIM_SANDBOX_ROOT", str(tmp_path / "lab"))
-    folder = tmp_path / "lab" / "sbx"
-    simulate("run", folder, "full-demo", "--confirm", "--count", "6", "--rate", "0", "--port", "18474")
-    db = SignatureDB(None)
-    ensure_baseline(db)
-    scanner = Scanner(db, config, bus)
     for payload, name in FOLDERS.items():
         verdicts = scanner.scan_paths([folder / name]).verdicts
         assert verdicts, f"{payload} niczego nie zostawił w {name}"
@@ -267,7 +284,34 @@ def test_what_is_announced_is_found_on_the_disk(config, bus, tmp_path, monkeypat
         if payload == "heuristic_samples":
             harmless = {Path(v.path).name for v in verdicts if not v.is_threat}
             assert harmless == {"entropia.bin", "kopie_w_tle.txt"}
-    db.close()
+
+
+def test_nothing_but_the_samples_is_taken_for_a_threat(scanner, full_demo, tmp_path):
+    """Not what the simulator tells and writes down about them, nor the simulator itself."""
+    folder, said = full_demo
+    kept = tmp_path / "do-sprawozdania"
+    kept.mkdir()
+    for path in folder.iterdir():            # the report, the ledger, the stand-in
+        if path.is_file() and path.name not in ("PRZECZYTAJ_MNIE.txt", "fake-registry.json"):
+            (kept / path.name).write_bytes(path.read_bytes())
+    assert {"aegis-sim-report.json", "atrapa_full-demo.py"} <= {path.name for path in kept.iterdir()}
+    texts = {"przebieg": said}
+    for name, arguments in {
+        "lista": ["list"], "stan": ["status"], "proba": ["run", "full-demo", "--dry-run"],
+    }.items():
+        texts[name] = subprocess.run(
+            command(*arguments), cwd=SIMULATOR, capture_output=True, check=True, timeout=30,
+        ).stdout.decode()
+    for name, text in texts.items():         # without an extension it might be a program
+        (kept / name).write_text(text, encoding="utf-8")
+        (kept / f"{name}.txt").write_text(text, encoding="utf-8")
+    for source in (SIMULATOR / "simulator").rglob("*.py"):
+        name = "-".join(source.relative_to(SIMULATOR).with_suffix("").parts)
+        (kept / f"{name}.py").write_bytes(source.read_bytes())
+        py_compile.compile(str(source), cfile=str(kept / f"{name}.pyc"), doraise=True)
+
+    found = [v for v in scanner.scan_paths([kept]).verdicts if v.is_threat]
+    assert not found, "\n".join(f"{v.path}: {explain(v.detections)}" for v in found)
 
 
 @pytest.mark.parametrize("scenario, payload", [
