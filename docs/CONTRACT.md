@@ -25,8 +25,10 @@ Scanner(db, config, bus=None)
 SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .add_many(indicators) -> (nowe, zmienione)
     .sync_source(source, indicators) -> (nowe, zmienione, wycofane)
+    .clear_source(source) -> int                       # ile wskaźników znikło całkiem
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
+    .listed_addresses(blocks, *, hosts=False) -> [(adres, wskaźnik)]    # w treści programu
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
@@ -35,7 +37,12 @@ Quarantine(config, bus=None)
     .list() -> list[QuarantineEntry]
 ```
 
+* Wiersz bazy to `(rodzaj, wartość, źródło)`. Zapytania i liczby dotyczą
+  wskaźników: to samo z dwóch źródeł liczy się raz i daje jedną odpowiedź.
 * Wzorzec to zapis szesnastkowy, w którym `??` oznacza dowolny bajt.
+* Adres musi być na liście zapisany tak samo jak tam, gdzie go szukamy, więc jedno
+  i drugie przechodzi przez `addresses.normalise_url()`. Wszystko, co z zewnątrz,
+  przechodzi też przez `signatures.acceptable()`.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji
@@ -46,6 +53,7 @@ Quarantine(config, bus=None)
 ```python
 IntelUpdater(db, config, bus=None)
     .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]
 parse_feed(spec, raw, limit=None) -> list[Indicator]
@@ -53,7 +61,8 @@ ensure_baseline(db) -> int                                          # można wo�
 ```
 
 Nowe źródło to wpis `FeedSpec` i parser. Domyślne `snapshot=True` oznacza, że
-lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy.
+lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy,
+a po wyłączeniu źródła znika wszystko, co podawało tylko ono.
 
 ## `aegis/realtime/` — ochrona
 

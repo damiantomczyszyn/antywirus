@@ -28,14 +28,17 @@ from __future__ import annotations
 
 import csv
 import gzip
+import http.client
 import io
 import ipaddress
 import json
 import os
+import queue
 import re
 import socket
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -48,6 +51,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
+from ..core.addresses import normalise_host, normalise_url
+from ..core.signatures import acceptable, respelled
 from ..events import EventBus, EventType
 from ..models import FeedResult, Indicator, IndicatorKind, Severity
 
@@ -84,7 +89,8 @@ CLAMAV_MAX_BYTES = 96 * 1024 * 1024
 #: No feed is bigger than this once unpacked; a compression bomb is.
 MAX_UNPACKED = 256 * 1024 * 1024
 
-#: Longest a single download may take, however steadily it trickles in.
+#: Longest a single download may take, further attempts included, however steadily
+#: it trickles in.
 MAX_DOWNLOAD_SEC = 600.0
 
 #: One key opens every service of abuse.ch.  Name of it in the configuration, and
@@ -93,7 +99,6 @@ ABUSE_CH = "abuse.ch"
 ABUSE_CH_ENV = "AEGIS_ABUSE_CH_KEY"
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
-_HOST_RE = re.compile(r"[\w.:-]+")
 _HASH_KIND_BY_LEN = {
     32: IndicatorKind.MD5,
     40: IndicatorKind.SHA1,
@@ -233,8 +238,8 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv",
         description=(
             "Skróty SHA256/SHA1/MD5 próbek z ostatnich 48 godzin wraz z nazwą "
-            "rodziny. Skróty z kolejnych aktualizacji sumują się. Wymaga "
-            "darmowego klucza z auth.abuse.ch."
+            "rodziny. Skróty z kolejnych aktualizacji sumują się i zostają w bazie "
+            "także po wyłączeniu źródła. Wymaga darmowego klucza z auth.abuse.ch."
         ),
         kind=IndicatorKind.SHA256,
         threat_prefix="MalwareBazaar",
@@ -250,7 +255,10 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv",
         description=(
             "Adresy URL, spod których w ostatnich 30 dniach pobierano malware. "
-            "Wymaga darmowego klucza z auth.abuse.ch."
+            "Szukamy ich w skryptach i programach oraz w poleceniach, którymi "
+            "uruchamia się programy. Połączenia widać tylko po numerze IP, więc "
+            "domen z tej listy w nich nie rozpoznamy. Wymaga darmowego klucza "
+            "z auth.abuse.ch."
         ),
         kind=IndicatorKind.URL,
         threat_prefix="URLhaus",
@@ -265,7 +273,10 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip",
         description=(
             "Adresy IP, domeny, adresy URL i skróty z ostatnich 6 miesięcy, z "
-            "nazwami rodzin. Wymaga darmowego klucza z auth.abuse.ch."
+            "nazwami rodzin. Adresy IP porównujemy z połączeniami, skróty z "
+            "plikami, adresy URL ze skryptami, programami i poleceniami, a domeny "
+            "tylko z poleceniami, bo połączenia widać wyłącznie po numerze IP. "
+            "Wymaga darmowego klucza z auth.abuse.ch."
         ),
         kind=IndicatorKind.DOMAIN,          # mixed; every row carries its type
         threat_prefix="ThreatFox",
@@ -284,7 +295,8 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
             "tar, z którego czytamy sekcje .hdb/.hsb (skróty plików). Duża "
             "(dziesiątki MB), więc domyślnie wyłączona i pobierana "
             "strumieniowo z limitem rozmiaru. Z tego kontenera endpoint "
-            "odpowiada HTTP 403 (blokada Cloudflare)."
+            "odpowiada HTTP 403 (blokada Cloudflare). Pobrane skróty zostają "
+            "w bazie także po wyłączeniu źródła."
         ),
         kind=IndicatorKind.SHA256,          # mixed md5/sha1/sha256
         threat_prefix="ClamAV",
@@ -320,84 +332,6 @@ def host_indicator_kind(host: str) -> IndicatorKind:
     return IndicatorKind.IPV4 if _is_ipv4(host) else IndicatorKind.DOMAIN
 
 
-#: Services where the path, not the host, says whose content it is.  URLhaus is
-#: full of malware kept on these; blocking the host would mean raising the alarm
-#: about everybody who uses GitHub or Dropbox.
-_SHARED_HOSTS = (
-    "github.com", "githubusercontent.com", "gitlab.com", "bitbucket.org", "sourceforge.net",
-    "drive.google.com", "docs.google.com", "drive.usercontent.google.com",
-    "storage.googleapis.com", "firebasestorage.googleapis.com", "dropbox.com",
-    "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "s3.amazonaws.com",
-    "discord.com", "discordapp.com", "discordapp.net", "t.me", "telegram.org",
-    "pastebin.com", "mediafire.com", "mega.nz", "archive.org", "ipfs.io",
-)
-
-
-def _is_shared_host(host: str) -> bool:
-    return any(host == known or host.endswith(f".{known}") for known in _SHARED_HOSTS)
-
-
-def _acceptable(indicator: Indicator) -> bool:
-    """Leave out what would do more harm than good, whoever publishes it."""
-    if indicator.is_too_generic or not indicator.value:
-        return False
-    if indicator.kind is IndicatorKind.IPV4:
-        try:
-            address = ipaddress.ip_address(indicator.value)
-        except ValueError:
-            return False
-        # A router at 192.168.1.1 or this very computer is nobody's C2 server.
-        return address.is_global and not address.is_multicast
-    if indicator.kind is IndicatorKind.DOMAIN:
-        return "." in indicator.value and not _is_shared_host(indicator.value)
-    return True
-
-
-def _normalise_host(host: str) -> str:
-    """Lowercase, strip the trailing root dot and any default port."""
-    host = host.strip().strip(".").lower()
-    if host.startswith("[") and "]" in host:          # [::1]:443
-        host = host[1 : host.index("]")]
-    elif host.count(":") == 1:
-        host = host.rsplit(":", 1)[0]
-    return host.strip(".")
-
-
-def normalise_url(raw: str) -> tuple[str, str]:
-    """Canonicalise a feed URL.
-
-    Returns ``(url, host)``.  The scheme and host are lowercased, the trailing
-    root dot is dropped and a redundant default port (80 for http, 443 for
-    https) is removed; the path, query and fragment are left byte-for-byte
-    intact because malware URLs are case- and parameter-sensitive.
-    Returns ``("", "")`` when *raw* cannot be understood.
-    """
-    raw = raw.strip().strip('"').strip()
-    if not raw:
-        return "", ""
-    candidate = raw if "://" in raw else f"http://{raw}"
-    try:
-        parts = urllib.parse.urlsplit(candidate)
-    except ValueError:
-        return "", ""
-    scheme = (parts.scheme or "http").lower()
-    host = _normalise_host(parts.hostname or "")
-    if not _HOST_RE.fullmatch(host):
-        return "", ""
-    try:
-        port = parts.port
-    except ValueError:                       # "http://host:99999/"
-        return "", ""
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None and not (
-        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
-    ):
-        netloc = f"{netloc}:{port}"
-    path = parts.path or "/"
-    url = urllib.parse.urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
-    return url, host
-
-
 def _clean_name(raw: str, prefix: str, fallback: str) -> str:
     """Build a ``Prefix.Family`` threat name out of a messy feed label."""
     label = re.sub(r"[^0-9A-Za-z]+", ".", (raw or "").strip()).strip(".")
@@ -414,7 +348,12 @@ def _first_token(line: str) -> str:
 
 def _decode(raw: bytes) -> str:
     """Feeds are ASCII/UTF-8 in practice; never raise on a stray byte."""
-    return raw.decode("utf-8", "replace")
+    return raw.decode("utf-8-sig", "replace")
+
+
+def _first_char(raw: bytes) -> str:
+    """What tells JSON, a web page and a plain list apart."""
+    return _decode(raw.lstrip()[:16]).lstrip()[:1]
 
 
 def _iter_lines(raw: bytes) -> Iterator[str]:
@@ -424,6 +363,20 @@ def _iter_lines(raw: bytes) -> Iterator[str]:
         if not line or line.startswith("#"):
             continue
         yield line
+
+
+def _is_empty_list(raw: bytes) -> bool:
+    """A list without entries, as opposed to an answer that is no list at all.
+
+    Such as ``[]``, or nothing but comments.  "Too many requests" is not empty.
+    """
+    if _first_char(raw) in ("[", "{"):
+        try:
+            data = json.loads(_decode(raw))
+        except ValueError:
+            return False
+        return not (data.get("indicators", data) if isinstance(data, dict) else data)
+    return next(_iter_lines(raw), None) is None
 
 
 def _csv_rows(raw: bytes) -> Iterator[list[str]]:
@@ -568,8 +521,8 @@ def _parse_sslbl_certs_csv(spec: FeedSpec, raw: bytes, *, now: float) -> list[In
                 name=_clean_name(family, spec.threat_prefix, "C2"),
                 severity=spec.severity,
                 source=spec.id,
-                # Tagged so a future TLS-inspection layer can tell these apart
-                # from genuine file hashes.
+                # With this tag no file is compared with it, and a future TLS-inspection
+                # layer can tell these apart from genuine file hashes.
                 tags=("ssl-cert", "c2", "not-a-file-hash"),
                 description=f"Odcisk SHA1 certyfikatu TLS serwera C2 ({reason or 'C&C'})",
                 added_at=now,
@@ -589,8 +542,9 @@ def _url_indicators(
 ) -> list[Indicator]:
     """Build the URL indicator plus the derived host indicator.
 
-    The behaviour monitor sees connections to *hosts*, not full URLs, so every
-    URL also contributes a DOMAIN (or IPV4, for a bare-IP host) indicator.
+    A connection is only seen by number, and what a command names may be another file
+    on the same server.  So every URL also contributes a DOMAIN (or IPV4, for a bare-IP
+    host) indicator.
     """
     canonical, host = normalise_url(url)
     if not canonical:
@@ -629,6 +583,8 @@ def _parse_urlhaus_text(spec: FeedSpec, raw: bytes, *, now: float) -> list[Indic
     """URLhaus plain text: one URL per line."""
     out: list[Indicator] = []
     for line in _iter_lines(raw):
+        if "://" not in line and "." not in line.split("/", 1)[0]:
+            continue                                     # "Forbidden" is no address
         out.extend(
             _url_indicators(spec, line, name=f"{spec.threat_prefix}.MalwareURL", now=now)
         )
@@ -777,7 +733,7 @@ def _threatfox_indicators(
             out.extend(_url_indicators(spec, value, name=name, now=now))
             continue
         if kind is IndicatorKind.IPV4 or ioc_type == "ip:port":
-            host = _normalise_host(value)
+            host = normalise_host(value)
             if not _is_ipv4(host):
                 continue
             kind = IndicatorKind.IPV4
@@ -787,7 +743,7 @@ def _threatfox_indicators(
             if not _HEX_RE.match(value):
                 continue
         elif kind is IndicatorKind.DOMAIN:
-            value = _normalise_host(value)
+            value = normalise_host(value)
             if not value:
                 continue
         else:
@@ -842,7 +798,7 @@ def _parse_curated_json(spec: FeedSpec, raw: bytes, *, now: float) -> list[Indic
         if not isinstance(row, dict):
             continue
         try:
-            indicator = Indicator.from_dict(row)
+            indicator = respelled(Indicator.from_dict(row))
         except (KeyError, TypeError, ValueError):
             continue
         out.append(indicator)
@@ -914,7 +870,13 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
     CVD, or a web page saying that the service has moved.  *limit* spares the work
     of reading more than will be used.
     """
-    if raw.lstrip()[:1] == b"<":
+    return _wanted(spec, _read_entries(spec, raw, limit))
+
+
+def _read_entries(spec: FeedSpec, raw: bytes, limit: int | None) -> list[Indicator]:
+    """Everything in *raw* that could be read, whether we want it or not."""
+    first = _first_char(raw)
+    if first == "<":
         raise ValueError("zamiast listy przyszła strona WWW")
     now = time.time()
     if spec.id == "github_curated":
@@ -938,15 +900,14 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
     elif spec.id == "threatfox_recent":
         indicators = (
             _parse_threatfox_json(spec, raw, now=now)
-            if raw.lstrip()[:1] in (b"{", b"[") else _parse_threatfox_csv(spec, raw, now=now)
+            if first in ("{", "[") else _parse_threatfox_csv(spec, raw, now=now)
         )
     elif spec.id == "clamav_daily":
         indicators = _parse_clamav_cvd(spec, raw, now=now, limit=limit)
     else:
         # Unknown feed: fall back to a format sniff so a spec added later still
         # yields something useful.
-        head = raw.lstrip()[:1]
-        if head in (b"{", b"["):
+        if first in ("{", "["):
             indicators = _parse_curated_json(spec, raw, now=now) or _parse_threatfox_json(
                 spec, raw, now=now
             )
@@ -956,11 +917,14 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
             indicators = _ip_indicators(spec, raw, now=now)
         else:
             indicators = _parse_hash_list(spec, raw, now=now)
+    return indicators
 
+
+def _wanted(spec: FeedSpec, indicators: list[Indicator]) -> list[Indicator]:
     # Every indicator must carry the feed id so clear_source() can roll it back.
     return [
         ind if ind.source == spec.id else _retag(ind, spec.id)
-        for ind in indicators if _acceptable(ind)
+        for ind in indicators if acceptable(ind)
     ]
 
 
@@ -1030,36 +994,125 @@ def _open(request: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.build_opener(_HttpsRedirects).open(request, timeout=timeout)
 
 
+_CUT_OFF = "połączenie zostało przerwane, zanim przyszła cała lista"
+
+
+class _OutOfTime(TimeoutError):
+    """Everything a download may take is used up, so there is no point in trying again."""
+
+    def __init__(self) -> None:
+        super().__init__("pobieranie trwa zbyt długo")
+
+
 def _read_capped(handle: Any, max_bytes: int, deadline: float | None = None) -> tuple[bytes, bool]:
     """Stream *handle* into memory, stopping at *max_bytes*.
 
     Returns ``(data, truncated)``.  Reading in chunks means a feed that is far
     bigger than advertised can never exhaust memory or disk.  *deadline* (on the
     monotonic clock) ends one that keeps trickling in: the socket timeout only
-    limits the wait for the next few bytes.
+    limits the wait for the next few bytes.  That takes ``read1``, which returns what
+    has arrived; ``read`` waits for the whole chunk without a look at the clock.
+
+    A connection that breaks off looks just like the end of a list, and whatever is
+    missing would then count as withdrawn.  Raises :class:`ConnectionError` if less
+    has arrived than the server promised.  Where it promises nothing - neither a
+    length nor chunks, which our sources do not do - there is no telling.
     """
-    chunks: list[bytes] = []
-    total = 0
+    promised = getattr(handle, "length", None)     # asked first, because it counts down
+    data = bytearray()
     chunk_size = 256 * 1024
-    while total <= max_bytes:
+    while len(data) <= max_bytes and len(data) != promised:
         if deadline is not None and time.monotonic() > deadline:
-            raise TimeoutError("pobieranie trwa zbyt długo")
-        chunk = handle.read(min(chunk_size, max_bytes - total + 1))
+            raise _OutOfTime
+        try:
+            chunk = handle.read1(min(chunk_size, max_bytes - len(data) + 1))
+        except http.client.IncompleteRead as exc:
+            raise ConnectionError(_CUT_OFF) from exc
         if not chunk:
             break
-        chunks.append(chunk)
-        total += len(chunk)
-    return b"".join(chunks)[:max_bytes], total > max_bytes
+        data += chunk
+    if len(data) > max_bytes:
+        return bytes(data[:max_bytes]), True
+    if len(data) < (promised or 0):
+        raise ConnectionError(_CUT_OFF)
+    if not data and promised is None and not getattr(handle, "chunked", False):
+        raise ConnectionError(_CUT_OFF)            # nothing, not even a word that it is empty
+    return bytes(data), False
+
+
+def _get(
+    request: urllib.request.Request, timeout: float, max_bytes: int, deadline: float
+) -> tuple[int, Any, bytes, bool]:
+    """One attempt: ``(status, headers, body, truncated)``."""
+    with _open(request, timeout=timeout) as response:
+        status = int(getattr(response, "status", 0) or response.getcode() or 0)
+        if status == 304:
+            return status, response.headers, b"", False
+        return status, response.headers, *_read_capped(response, max_bytes, deadline)
+
+
+def _in_time(deadline: float, task: Callable[..., Any], *args: Any) -> Any:
+    """``task(*args)``, but waited for no longer than until *deadline*.
+
+    The timeout of a connection starts again with every byte.  A server that sends
+    its headers one letter at a time could keep us waiting for weeks, somewhere deep in
+    the standard library - so the waiting is done by a thread that can be left behind.
+    """
+    outcome: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
+
+    def work() -> None:
+        try:
+            outcome.put((task(*args), None))
+        except BaseException as exc:  # noqa: BLE001 - raised again below
+            outcome.put((None, exc))
+
+    threading.Thread(target=work, name="aegis-download", daemon=True).start()
+    try:
+        result, error = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
+    except queue.Empty:
+        raise _OutOfTime from None
+    if error is not None:
+        raise error
+    return result
+
+
+def _gunzip(data: bytes, limit: int, whole: bool) -> bytes:
+    """Unpack at most *limit* bytes, from several streams in a row if need be.
+
+    Raises :class:`ConnectionError` if the end is missing although *data* is supposed
+    to be *whole*.
+    """
+    out = bytearray()
+    at = 0
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    while len(out) < limit:
+        if stream.eof:
+            if data[at:at + 2] != b"\x1f\x8b":
+                break
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        piece = data[at:at + 65536]               # zlib copies whatever it leaves over
+        if not piece:
+            if whole:
+                raise ConnectionError(_CUT_OFF)
+            break
+        try:
+            out += stream.decompress(piece, limit - len(out))
+        except zlib.error as exc:
+            raise ValueError(f"nieczytelny strumień gzip: {exc}") from exc
+        at += len(piece) - len(stream.unconsumed_tail) - len(stream.unused_data)
+    return bytes(out)
 
 
 def _decompress(
-    data: bytes, encoding: str = "", *, member: str | None = None, limit: int | None = None
+    data: bytes, encoding: str = "", *, member: str | None = None, limit: int | None = None,
+    whole: bool = False,
 ) -> bytes:
     """Transparently unwrap gzip / zip payloads, up to *limit* bytes.
 
     A truncated gzip stream is decompressed as far as it goes instead of
-    failing, so a size-capped download still yields usable lines.  For a zip we
-    take *member* when given, otherwise the largest member.
+    failing, so a size-capped download still yields usable lines - unless *data*
+    should be *whole*: then its end was lost on the way.  For a zip we take *member*
+    when given, otherwise the largest member.
     """
     limit = MAX_UNPACKED if limit is None else limit
     if data[:4] == b"PK\x03\x04":
@@ -1077,11 +1130,8 @@ def _decompress(
                     out = handle.read(limit + 1)
         except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as exc:
             raise ValueError(f"nieczytelne archiwum ZIP: {exc}") from exc
-    elif data[:2] == b"\x1f\x8b" or "gzip" in encoding.lower():
-        try:
-            out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, limit + 1)
-        except zlib.error as exc:
-            raise ValueError(f"nieczytelny strumień gzip: {exc}") from exc
+    elif data[:2] == b"\x1f\x8b" or (data and "gzip" in encoding.lower()):
+        out = _gunzip(data, limit + 1, whole)
     else:
         return data
     if len(out) > limit:
@@ -1112,9 +1162,10 @@ def fetch(
     * Conditional request: *etag* / *last_modified* become ``If-None-Match`` /
       ``If-Modified-Since``.
     * ``gzip``, ``zip`` and plain bodies are handled transparently.
-    * Transient failures (timeout, 5xx, 429) are retried with exponential
-      backoff, at most :data:`MAX_ATTEMPTS` attempts in total; ``Retry-After``
-      is honoured when present.
+    * Transient failures (timeout, 5xx, 429, an answer cut off half way) are
+      retried with exponential backoff, at most :data:`MAX_ATTEMPTS` attempts in
+      total; ``Retry-After`` is honoured when present.
+    * All of it together takes at most :data:`MAX_DOWNLOAD_SEC`.
     * *max_bytes* is enforced while streaming, so an unexpectedly huge feed
       cannot exhaust memory.  ``meta["truncated"] == "1"`` reports the cut.
 
@@ -1131,29 +1182,34 @@ def fetch(
 
     meta: dict[str, str] = {"url": url}
     last_error: BaseException | None = None
+    deadline = time.monotonic() + MAX_DOWNLOAD_SEC
+
+    def pause(seconds: float) -> None:
+        """Before the next attempt, unless there would be no time left for it."""
+        if time.monotonic() + seconds >= deadline and last_error is not None:
+            raise last_error
+        _sleep(seconds)
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         request = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
-            with _open(request, timeout=timeout) as response:
-                status = int(getattr(response, "status", 0) or response.getcode() or 0)
-                info = response.headers
-                meta.update(
-                    {
-                        "status": str(status),
-                        "etag": (info.get("ETag") or "").strip(),
-                        "last_modified": (info.get("Last-Modified") or "").strip(),
-                        "content_type": (info.get("Content-Type") or "").strip(),
-                    }
-                )
-                if status == 304:
-                    meta["bytes"] = "0"
-                    return None, meta
-                payload, truncated = _read_capped(
-                    response, max_bytes, time.monotonic() + MAX_DOWNLOAD_SEC
-                )
-                encoding = info.get("Content-Encoding") or ""
-            body = _decompress(payload, encoding)
+            status, info, payload, truncated = _in_time(
+                deadline, _get, request, timeout, max_bytes, deadline
+            )
+            meta.update(
+                {
+                    "status": str(status),
+                    "etag": (info.get("ETag") or "").strip(),
+                    "last_modified": (info.get("Last-Modified") or "").strip(),
+                    "content_type": (info.get("Content-Type") or "").strip(),
+                }
+            )
+            if status == 304:
+                meta["bytes"] = "0"
+                return None, meta
+            body = _decompress(
+                payload, info.get("Content-Encoding") or "", whole=not truncated
+            )
             meta["bytes"] = str(len(body))
             meta["raw_bytes"] = str(len(payload))
             if truncated:
@@ -1171,13 +1227,16 @@ def fetch(
             if not retryable or attempt >= MAX_ATTEMPTS:
                 raise
             delay = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
-            _sleep(delay if delay is not None else BACKOFF_BASE * (2 ** (attempt - 1)))
+            pause(delay if delay is not None else BACKOFF_BASE * (2 ** (attempt - 1)))
+
+        except _OutOfTime:
+            raise
 
         except _TRANSIENT_ERRORS as exc:
             last_error = exc
             if attempt >= MAX_ATTEMPTS:
                 raise
-            _sleep(BACKOFF_BASE * (2 ** (attempt - 1)))
+            pause(BACKOFF_BASE * (2 ** (attempt - 1)))
 
     # Unreachable in practice: the loop either returns or re-raises.
     raise OSError(f"nie udało się pobrać {url}: {last_error}")
@@ -1194,8 +1253,30 @@ def _load_state(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"feeds": {}, "last_update": None}
     feeds = data.get("feeds")
-    data["feeds"] = feeds if isinstance(feeds, dict) else {}
+    data["feeds"] = {
+        feed_id: entry for feed_id, entry in feeds.items() if isinstance(entry, dict)
+    } if isinstance(feeds, dict) else {}
     return data
+
+
+def _state_about(database: str | None, state: dict[str, Any]) -> dict[str, Any]:
+    """What *state* has to say about this *database* (see ``SignatureDB.identity``).
+
+    A new one, because the former was deleted or damaged, is as good as never updated,
+    and "nothing has changed since your last download" would leave it empty.
+    """
+    if database is None:                         # one that cannot be told from others
+        return state
+    if "database" not in state:
+        # Written by an earlier version, where a row had room for one source only.  All
+        # lists have to be read once more, for what each of them says about the rest.
+        state["database"] = ""
+        for entry in state["feeds"].values():
+            entry.pop("etag", None)
+            entry.pop("last_modified", None)
+    if state["database"] != database:
+        state = {"feeds": {}, "last_update": None, "database": database}
+    return state
 
 
 def _save_state(path: Path, state: dict[str, Any]) -> None:
@@ -1218,6 +1299,18 @@ def _save_state(path: Path, state: dict[str, Any]) -> None:
         pass
 
 
+def _in_the_past(moment: Any) -> float | None:
+    """*moment*, unless it has yet to come.
+
+    Then the clock was wrong when it was written down, and nobody knows how long ago
+    that is.  Taken at its word, it would make the database pass for fresh for years.
+    """
+    try:
+        return float(moment) if 0 < float(moment) <= time.time() else None
+    except (TypeError, ValueError):
+        return None
+
+
 # ==========================================================================
 # The updater
 # ==========================================================================
@@ -1234,6 +1327,9 @@ class IntelUpdater:
         self.bus = bus
         self._state: dict[str, Any] = {"feeds": {}, "last_update": None}
         self._state_seen: tuple[int, ...] | None = None
+        # Held while a list is stored or taken out.  Otherwise one that is switched off
+        # while it is still being downloaded would come back a moment later.
+        self._storing = threading.Lock()
         self._sync_state()
 
     def _sync_state(self) -> None:
@@ -1246,6 +1342,7 @@ class IntelUpdater:
         if stamp is not None and stamp != self._state_seen:
             self._state = _load_state(self.config.feed_state_path)
         self._state_seen = stamp
+        self._state = _state_about(getattr(self.db, "identity", None), self._state)
 
     def _keep_state(self) -> None:
         _save_state(self.config.feed_state_path, self._state)
@@ -1276,8 +1373,8 @@ class IntelUpdater:
                     "enabled": spec.id in enabled,
                     "enabled_by_default": spec.enabled_by_default,
                     "homepage": spec.homepage,
-                    "last_success": entry.get("last_success"),
-                    "last_attempt": entry.get("last_attempt"),
+                    "last_success": _in_the_past(entry.get("last_success")),
+                    "last_attempt": _in_the_past(entry.get("last_attempt")),
                     "last_count": entry.get("count"),
                     "last_error": entry.get("error") or "",
                 }
@@ -1287,17 +1384,16 @@ class IntelUpdater:
     def last_update(self) -> float | None:
         """When something new was last fetched, or confirmed to be current."""
         self._sync_state()
-        value = self._state.get("last_update")
-        try:
-            return float(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
+        return _in_the_past(self._state.get("last_update"))
 
     def update(
         self, feed_ids: Sequence[str] | None = None, *, force: bool = False
     ) -> list[FeedResult]:
         """Refresh *feed_ids* (default: ``config.feeds_enabled``)."""
         self._sync_state()
+        by_name = feed_ids is not None
+        if not by_name:
+            self._drop_what_is_off()
         ids = self._select(feed_ids)
         started = time.time()
         self._publish(
@@ -1310,7 +1406,9 @@ class IntelUpdater:
         results: list[FeedResult] = []
         budget = max(0, int(self.config.feed_max_indicators))
         for feed_id in ids:
-            result = self.update_feed(feed_id, force=force, _budget=budget)
+            if not by_name and not self._is_on(feed_id):
+                continue                              # switched off in the meantime
+            result = self.update_feed(feed_id, force=force, _budget=budget, _by_name=by_name)
             results.append(result)
             budget = max(0, budget - result.added - result.updated)
             level = "success" if result.ok else "warning"
@@ -1353,8 +1451,21 @@ class IntelUpdater:
         )
         return results
 
+    def forget(self, feed_id: str) -> int:
+        """Take out whatever *feed_id* has provided, and what we remember about it.
+
+        Returns how many indicators are gone.  Those another source lists stay.
+        """
+        with self._storing:
+            gone = int(self.db.clear_source(feed_id))
+            self._sync_state()
+            if self._state["feeds"].pop(feed_id, None) is not None:
+                self._keep_state()
+        return gone
+
     def update_feed(
-        self, feed_id: str, *, force: bool = False, _budget: int | None = None
+        self, feed_id: str, *, force: bool = False, _budget: int | None = None,
+        _by_name: bool = True,
     ) -> FeedResult:
         """Refresh exactly one feed.  Never raises - failures become the result."""
         started = time.time()
@@ -1391,8 +1502,8 @@ class IntelUpdater:
             )
 
         entry = self._state["feeds"].get(spec.id, {})
-        if force or (entry.get("kept") and self._rows_of(spec.id) == 0):
-            # "Nothing has changed" is no help when the database was reset.
+        if force or entry.get("kept") != self._rows_of(spec.id):
+            # "Nothing has changed" is no help when something has, on our side.
             entry = {}
         max_bytes = CLAMAV_MAX_BYTES if spec.id == "clamav_daily" else 64 * 1024 * 1024
 
@@ -1446,7 +1557,11 @@ class IntelUpdater:
 
         limit = _budget if _budget is not None else max(0, int(self.config.feed_max_indicators))
         try:
-            indicators = parse_feed(spec, body, limit=limit + 1)
+            entries = _read_entries(spec, body, limit + 1)
+            if not entries and not _is_empty_list(body):
+                # Otherwise "too many requests" would make an old database look fresh.
+                raise ValueError("odpowiedź nie jest listą wskaźników")
+            indicators = _wanted(spec, entries)
         except Exception as exc:  # noqa: BLE001 - malformed payload is not a crash
             return self._finish(
                 spec,
@@ -1458,7 +1573,7 @@ class IntelUpdater:
                 ),
             )
 
-        complete = meta.get("truncated") != "1" and len(indicators) <= limit
+        complete = meta.get("truncated") != "1" and len(entries) <= limit
         if meta.get("truncated") == "1":
             self._publish(
                 EventType.LOG,
@@ -1466,55 +1581,91 @@ class IntelUpdater:
                 level="warning",
             )
 
-        if len(indicators) > limit:
+        if len(entries) > limit:
+            indicators = indicators[:limit]
             self._publish(
                 EventType.LOG,
-                f"{spec.name}: przyjęto tylko {limit} wskaźników, bo limit na jedną "
+                f"{spec.name}: przyjęto tylko {len(indicators)} wskaźników, bo limit na jedną "
                 f"aktualizację to {self.config.feed_max_indicators}",
                 level="warning",
             )
-            indicators = indicators[:limit]
 
-        added = updated = removed = 0
-        if indicators:
-            try:
-                if spec.snapshot and complete:
-                    added, updated, removed = self.db.sync_source(spec.id, indicators)
-                else:
-                    added, updated = self.db.add_many(indicators)
-            except Exception as exc:  # noqa: BLE001 - DB problem is a feed failure
-                return self._finish(
-                    spec,
-                    FeedResult(
-                        feed_id=spec.id,
-                        ok=False,
-                        indicators=indicators,
-                        error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
-                        duration_ms=(time.time() - started) * 1000.0,
-                    ),
+        with self._storing:
+            if not _by_name and not self._is_on(spec.id):
+                return FeedResult(
+                    feed_id=spec.id,
+                    ok=True,
+                    skipped_unchanged=True,
+                    duration_ms=(time.time() - started) * 1000.0,
                 )
+            added = updated = removed = 0
+            if indicators:
+                try:
+                    if spec.snapshot and complete:
+                        added, updated, removed = self.db.sync_source(spec.id, indicators)
+                    else:
+                        added, updated = self.db.add_many(indicators)
+                except Exception as exc:  # noqa: BLE001 - DB problem is a feed failure
+                    return self._finish(
+                        spec,
+                        FeedResult(
+                            feed_id=spec.id,
+                            ok=False,
+                            indicators=indicators,
+                            error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
+                            duration_ms=(time.time() - started) * 1000.0,
+                        ),
+                    )
 
-        return self._finish(
-            spec,
-            FeedResult(
-                feed_id=spec.id,
-                ok=True,
-                indicators=indicators,
-                added=int(added),
-                updated=int(updated),
-                removed=int(removed),
-                duration_ms=(time.time() - started) * 1000.0,
-            ),
-            # Having kept only a part, we must not be told next time that nothing
-            # has changed.
-            meta=meta if complete else None,
-        )
+            return self._finish(
+                spec,
+                FeedResult(
+                    feed_id=spec.id,
+                    ok=True,
+                    indicators=indicators,
+                    added=int(added),
+                    updated=int(updated),
+                    removed=int(removed),
+                    duration_ms=(time.time() - started) * 1000.0,
+                ),
+                # Having kept only a part, we must not be told next time that nothing
+                # has changed.
+                meta=meta if complete else None,
+            )
 
     # -- internals -------------------------------------------------------
+    def _is_on(self, feed_id: str) -> bool:
+        return feed_id in self._select(None)
+
+    def _drop_what_is_off(self) -> None:
+        """Take out lists of the present that are switched off.
+
+        Usually that happens at once.  What is left are lists switched off in a version
+        that let them stay, or while another process was just storing them.  Whoever asks
+        for one by name, though, wants to have it, switched on or not.
+        """
+        for feed_id, entry in list(self._state["feeds"].items()):
+            spec = AVAILABLE_FEEDS.get(feed_id)
+            if (
+                spec is None or not spec.snapshot or spec.id == "builtin"
+                or entry.get("by_name") or self._is_on(feed_id)
+            ):
+                continue
+            try:
+                gone = self.forget(feed_id)
+            except Exception:  # noqa: BLE001 - must not keep the others from being updated
+                continue
+            if gone:
+                self._publish(
+                    EventType.LOG,
+                    f"Źródło „{spec.name}” jest wyłączone. Usunięte wskaźniki, których nie "
+                    f"podaje nikt inny: {gone}.",
+                )
+
     def _rows_of(self, source: str) -> int | None:
         """How many rows of the database came from *source*, if it can tell."""
         try:
-            return int(self.db.stats()["by_source"].get(source, 0))
+            return int(self.db.count_of(source))
         except Exception:  # noqa: BLE001
             return None
 
@@ -1574,6 +1725,7 @@ class IntelUpdater:
     ) -> FeedResult:
         """Record per-feed bookkeeping and persist it atomically."""
         entry = dict(self._state["feeds"].get(spec.id, {}))
+        entry["by_name"] = not self._is_on(spec.id)
         if attempted:
             entry["last_attempt"] = result.fetched_at
         if result.ok:

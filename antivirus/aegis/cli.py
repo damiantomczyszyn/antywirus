@@ -223,6 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
     db_import = db_sub.add_parser("import", help="zaimportuj wskaźniki z pliku JSON")
     db_import.add_argument("path", metavar="PLIK")
     db_import.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+    db_remove = db_sub.add_parser(
+        "remove", help="usuń z bazy wszystko z jednego źródła, na przykład import"
+    )
+    db_remove.add_argument("source", metavar="ŹRÓDŁO", help="nazwa taka, jak w `db stats`")
+    db_remove.add_argument("--json", action="store_true", help="wynik w formacie JSON")
 
     # -- quarantine ----------------------------------------------------
     quarantine = sub.add_parser("quarantine", help="zarządzaj kwarantanną")
@@ -288,12 +293,16 @@ def _build_config(args: argparse.Namespace) -> Config:
 
 
 def _report_degraded(controller: AegisController, json_mode: bool) -> None:
-    if json_mode or not controller.degraded:
+    if json_mode:
         return
-    _err(
-        "Uwaga: tryb ograniczony — niedostępne moduły: "
-        + ", ".join(controller.missing_subsystems())
-    )
+    notice = controller.db_notice()
+    if notice:
+        _err(f"Uwaga: {notice}")
+    if controller.degraded:
+        _err(
+            "Uwaga: tryb ograniczony — niedostępne moduły: "
+            + ", ".join(controller.missing_subsystems())
+        )
 
 
 # --------------------------------------------------------------------------
@@ -669,10 +678,20 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 # db
 # --------------------------------------------------------------------------
+def _failed(controller: AegisController, args: argparse.Namespace) -> int:
+    """Say why the last operation failed.  The controller leaves that in the log."""
+    reasons = controller.log_history(1, min_level="warning")
+    reason = reasons[-1].message if reasons else "Operacja nie udała się."
+    if args.json:
+        _dump_json({"error": reason})
+    _err(reason)
+    return EXIT_ERROR
+
+
 def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
     command = getattr(args, "db_command", None)
     if command is None:
-        _err("Podaj podpolecenie: stats, export albo import.")
+        _err("Podaj podpolecenie: stats, export, import albo remove.")
         return EXIT_ERROR
 
     if command == "stats":
@@ -702,21 +721,40 @@ def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
 
     if command == "export":
         count = controller.export_database(args.path)
+        if count is None:
+            return _failed(controller, args)
         if args.json:
             _dump_json({"exported": count, "path": args.path})
         else:
             _out(f"Wyeksportowano wskaźników: {count} → {args.path}")
-        return EXIT_CLEAN if count or os.path.exists(args.path) else EXIT_ERROR
+        return EXIT_CLEAN
 
     if command == "import":
         if not os.path.isfile(args.path):
             _err(f"Nie ma takiego pliku: {args.path}")
             return EXIT_ERROR
-        added, updated = controller.import_database(args.path)
+        result = controller.import_database(args.path)
+        if result is None:
+            return _failed(controller, args)
+        added, updated, left_out = result
         if args.json:
-            _dump_json({"added": added, "updated": updated, "path": args.path})
+            _dump_json(
+                {"added": added, "updated": updated, "left_out": left_out, "path": args.path}
+            )
         else:
             _out(f"Zaimportowano: nowych {added}, zmienionych {updated}.")
+            if left_out:
+                _out(f"Pominięto {left_out}: są niepoprawne albo wywoływałyby fałszywe alarmy.")
+        return EXIT_CLEAN
+
+    if command == "remove":
+        gone = controller.remove_source(args.source)
+        if gone is None:
+            return _failed(controller, args)
+        if args.json:
+            _dump_json({"removed": gone, "source": args.source})
+        else:
+            _out(f"Usunięto źródło {args.source}. Ubyło wskaźników: {gone}.")
         return EXIT_CLEAN
 
     _err(f"Nieznane podpolecenie: {command}")
@@ -801,9 +839,13 @@ def _realtime_state(status: dict[str, Any]) -> str:
 
 def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     data = controller.dashboard()
+    code = (
+        EXIT_THREATS if data["status"] == "threat"
+        else EXIT_ERROR if data["degraded"] else EXIT_CLEAN
+    )
     if args.json:
         _dump_json(data)
-        return EXIT_THREATS if data["status"] == "threat" else EXIT_CLEAN
+        return code
 
     _out(f"Stan ochrony: {data['status_label'].upper()}")
     for reason in data["status_reasons"]:
@@ -833,7 +875,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
         _out("Tryb ograniczony — niedostępne moduły:")
         errors = controller.subsystem_errors()
         _out(_table(["moduł", "powód"], [[key, errors.get(key, "?")] for key in data["missing"]]))
-    return EXIT_THREATS if data["status"] == "threat" else EXIT_CLEAN
+    return code
 
 
 # --------------------------------------------------------------------------

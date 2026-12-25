@@ -8,6 +8,7 @@ fixture is rooted in ``tmp_path``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -480,6 +481,198 @@ def test_feed_enable_flag_follows_config(ctrl):
     assert "nowy_feed" not in ctrl.config.feeds_enabled
 
 
+FEODO = json.dumps(
+    [
+        {"ip_address": f"45.10.0.{n}", "port": 443, "malware": "QakBot", "status": "online"}
+        for n in (1, 2)
+    ]
+).encode()
+
+
+@pytest.fixture()
+def published(monkeypatch) -> dict[str, bytes]:
+    """What the sources have to offer, without a network: ``{feed id: list}``."""
+    from aegis.intel import baseline, feeds
+
+    pages = {
+        "github_curated": baseline.baseline_path().read_bytes(),
+        "feodo_ipblocklist": FEODO,
+        "feodo_aggressive": b"45.10.0.1\n45.99.0.1\n45.99.0.2\n",
+    }
+
+    def fetch(url, **kwargs):
+        feed_id = next(i for i in pages if feeds.AVAILABLE_FEEDS[i].url.split("{key}")[0] in url)
+        return pages[feed_id], {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", fetch)
+    return pages
+
+
+def updated(controller: AegisController, **kwargs) -> dict[str, dict]:
+    """Run an update to its end; the table of sources afterwards, by id."""
+    assert controller.update_database(**kwargs) and controller.wait_for_update(30)
+    return {row["id"]: row for row in controller.feeds()}
+
+
+def test_sources_show_what_they_have_in_the_database(ctrl, published):
+    """An empty answer withdraws nothing, but the table said 0 all the same."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    rows = updated(ctrl)
+    shipped = rows["builtin"]["indicators"]
+    assert (rows["github_curated"]["indicators"], rows["feodo_ipblocklist"]["indicators"]) == (shipped, 2)
+    assert rows["feodo_aggressive"]["indicators"] == 3
+    # Listed twice, counted once.
+    assert ctrl.dashboard()["db_indicators"] == ctrl.db_stats()["total"] == shipped + 4
+
+    published["feodo_ipblocklist"] = b"[]"
+    assert updated(ctrl)["feodo_ipblocklist"]["indicators"] == 2
+    assert ctrl.db.lookup_network(ip="45.10.0.2")
+
+
+def switch(controller: AegisController, feed_id: str, on: bool) -> dict:
+    """Switch a source, and wait until everything that entails is done."""
+    controller.set_feed_enabled(feed_id, on)
+    for task in list(controller._tasks):                               # noqa: SLF001
+        task.join(10)
+    controller._db_stats_cache = None                                  # noqa: SLF001
+    return next(row for row in controller.feeds() if row["id"] == feed_id)
+
+
+def told(controller: AegisController) -> str:
+    return "\n".join(event.message for event in controller.log_history())
+
+
+def test_a_list_switched_off_no_longer_raises_alarms(ctrl, config, published):
+    """Whoever got false alarms from the aggressive list, as its description warns, and
+    switched it off kept getting them, from addresses nobody updated any more."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+
+    row = switch(ctrl, "feodo_aggressive", False)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+    assert ctrl.db.lookup_network(ip="45.10.0.1").source == "feodo_ipblocklist"
+    assert (row["status"], row["indicators"], row["last_update"]) == ("wyłączone", 0, None)
+    assert "nie podaje nikt inny: 2" in told(ctrl)
+    assert "feodo_aggressive" not in Config.load(config.config_path).feeds_enabled
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+
+    assert switch(ctrl, "feodo_aggressive", True)["status"] == "jeszcze nie pobrane"
+    assert updated(ctrl)["feodo_aggressive"]["indicators"] == 3
+
+
+def test_collected_hashes_outlive_their_source(ctrl, config, published):
+    """MalwareBazaar lists 48 hours.  A click on the wrong row must not cost the hashes of
+    a whole year, so they stay until somebody says that they are to go."""
+    published["malwarebazaar_recent"] = f'"2026-12-24","{"ab" * 32}","","","r","x","exe"\n'.encode()
+    config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("malwarebazaar_recent", True)
+    updated(ctrl)
+
+    row = switch(ctrl, "malwarebazaar_recent", False)
+    assert ctrl.db.lookup_hash(sha256="ab" * 32)
+    assert row["indicators"] == 1 and "wskaźniki zostały" in row["status"]
+    assert "db remove malwarebazaar_recent" in told(ctrl)
+    updated(ctrl)
+    assert ctrl.db.lookup_hash(sha256="ab" * 32)
+
+    assert ctrl.remove_source("malwarebazaar_recent") == 1
+    assert ctrl.db.lookup_hash(sha256="ab" * 32) is None
+    assert ctrl.remove_source("malwarebazaar_recent") is None, "nie ma już czego usuwać"
+    assert "malwarebazaar_recent" in told(ctrl).splitlines()[-1]
+
+
+@pytest.mark.parametrize("feed_id", ["feodo_aggressive", "malwarebazaar_recent"])
+def test_a_source_switched_off_while_it_downloads_stays_off(ctrl, config, monkeypatch, feed_id):
+    from aegis.intel import feeds
+
+    pages = {"feodo_aggressive": b"45.99.0.1\n", "malwarebazaar_recent": f'"x","{"ab" * 32}"\n'.encode()}
+    downloading, go_on = threading.Event(), threading.Event()
+
+    def slow(url, **kwargs):
+        downloading.set()
+        assert go_on.wait(10)
+        return pages[feed_id], {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id, "github_curated"]
+    assert ctrl.update_database() and downloading.wait(10)
+    config.feeds_enabled.remove("github_curated")
+    switch(ctrl, feed_id, False)
+    go_on.set()
+    assert ctrl.wait_for_update(10)
+    assert ctrl.db.count_of(feed_id) == 0
+    assert [r.feed_id for r in ctrl.last_update_results()] == [feed_id], "drugie też już wyłączone"
+    assert ctrl.last_update_results()[0].ok
+
+
+def test_what_an_earlier_version_left_behind_goes_as_well(ctrl, config, published):
+    """There, a source switched off kept its rows for ever."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    updated(ctrl)
+    config.feeds_enabled.remove("feodo_aggressive")       # all that used to happen
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+    assert ctrl.db.lookup_network(ip="45.10.0.1")
+
+
+def test_a_source_asked_for_by_name_need_not_be_switched_on(ctrl, published):
+    """``aegis update --feed feodo_aggressive``: once, or every day from cron."""
+    updated(ctrl, feed_ids=["feodo_aggressive"])
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+    row = updated(ctrl)["feodo_aggressive"]
+    assert ctrl.db.lookup_network(ip="45.99.0.1"), "zwykła aktualizacja ma to uszanować"
+    assert row["indicators"] == 3 and "wskaźniki zostały" in row["status"]
+
+
+def test_the_built_in_rows_cannot_be_removed(ctrl, published):
+    shipped = ctrl.db.count_of("builtin")
+    switch(ctrl, "builtin", False)
+    updated(ctrl)
+    assert ctrl.remove_source("builtin") is None
+    assert "częścią programu" in told(ctrl).splitlines()[-1]
+    assert ctrl.db.count_of("builtin") == shipped > 0
+
+
+def test_a_damaged_database_does_not_switch_off_protection(
+    config, bus, published, eicar_bytes, monkeypatch
+):
+    """Nothing worked any more, except for the advice to look into the log."""
+    from aegis.intel import feeds
+
+    with AegisController(config, bus) as before:
+        updated(before)
+        assert before.db_last_update()
+    config.db_path.write_bytes(b"to nie jest baza" * 500)
+
+    asked, serve = [], feeds.fetch
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: asked.append(kw) or serve(url, **kw))
+    with AegisController(config, bus) as after:
+        assert not after.missing_subsystems()
+        assert after.scanner.scan_bytes(eicar_bytes).is_threat
+        aside = str(config.data_dir / "signatures.uszkodzona.db")
+        assert any(aside in reason for reason in after.dashboard()["status_reasons"])
+        # With 18 rows in it, it must not pass for up to date for another day.
+        assert after.db_last_update() is None and after.update_if_due() is True
+        assert after.wait_for_update(30)
+        assert after.db.lookup_network(ip="45.10.0.1") and len(asked) == 2
+        assert not any(request["etag"] or request["last_modified"] for request in asked)
+    with AegisController(config) as later:
+        assert not any(aside in reason for reason in later.dashboard()["status_reasons"])
+        assert later.db_last_update()
+
+
+def test_a_database_out_of_reach_is_named(config, bus):
+    config.db_path.mkdir()                                  # no file, so nothing to put aside
+    with AegisController(config, bus) as controller:
+        assert "db" in controller.missing_subsystems()
+        assert any(str(config.db_path) in reason for reason in controller.dashboard()["status_reasons"])
+    assert config.db_path.is_dir()
+
+
 def test_update_database_runs_on_a_thread_without_network(ctrl, monkeypatch):
     if ctrl.updater is None:
         pytest.skip("aegis.intel.feeds jest niedostępny")
@@ -525,11 +718,36 @@ def test_database_export_import_round_trip(ctrl, tmp_path):
         pytest.skip("aegis.core.signatures jest niedostępna")
     target = tmp_path / "wskazniki.json"
     exported = ctrl.export_database(str(target))
-    assert target.is_file()
-    added, updated = ctrl.import_database(str(target))
-    assert added + updated >= 0
-    assert exported >= 0
-    assert ctrl.import_database(str(tmp_path / "nie-ma.json")) == (0, 0)
+    assert target.is_file() and exported == ctrl.db_stats()["total"]
+    assert ctrl.import_database(str(target)) == (0, 0, 0)
+
+
+def test_an_imported_list_outlives_the_program(config, bus, tmp_path):
+    """The command reported a new indicator, and the next one no longer knew it."""
+    probe = tmp_path / "probka.bin"
+    probe.write_bytes(b"moja wlasna probka")
+    rows = [
+        {"kind": "md5", "value": hashlib.md5(probe.read_bytes()).hexdigest(), "name": "Moj.Wirus"},
+        {"kind": "ipv4", "value": "192.168.1.1", "name": "Moj.Router"},
+    ]
+    (tmp_path / "moje.json").write_text(json.dumps(rows), encoding="utf-8")
+    with AegisController(config, bus) as first:
+        assert first.import_database(str(tmp_path / "moje.json")) == (1, 0, 1)
+    assert any("Pominięto 1" in event.message for event in bus.history(limit=None))
+    with AegisController(config) as second:
+        assert second.scanner.scan_file(probe).threat_name == "Moj.Wirus"
+        assert second.db_stats()["by_source"]["import"] == 1
+
+
+@pytest.mark.parametrize("command", ["import_database", "export_database"])
+def test_a_failed_import_or_export_is_told_apart_from_an_empty_one(ctrl, tmp_path, command):
+    (tmp_path / "zly.json").write_text("<html>404</html>")
+    target = tmp_path / ("zly.json" if command == "import_database" else "zly.json/kopia.json")
+    assert getattr(ctrl, command)(str(target)) is None
+    told = ctrl.log_history(1, min_level="warning")[-1].message
+    assert "nie udał" in told and str(target) in told
+    ctrl.db.close()
+    assert getattr(ctrl, command)(str(tmp_path / "x.json")) is None
 
 
 # --------------------------------------------------------------------------
@@ -808,6 +1026,38 @@ def test_the_database_updates_itself_when_due(ctrl, config, age_hours, enabled, 
     assert ctrl.update_if_due() is False
     ctrl.wait_for_update(5)
     assert ctrl.updater.calls == expected
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_an_update_from_the_future_does_not_count(config, bus, published, restarted):
+    """The clock was five years ahead and has been put right: no automatic update, no
+    warning, and "up to date" for five years to come."""
+    ahead = 5 * 365 * 86400
+    controller = AegisController(config, bus)
+    try:
+        assert controller.update_if_due() and controller.wait_for_update(30)
+        assert controller.db_last_update() and controller.update_if_due() is False
+        state = json.loads(config.feed_state_path.read_text())
+        state["last_update"] += ahead
+        for entry in state["feeds"].values():
+            entry.update({key: entry[key] + ahead for key in ("last_success", "last_attempt")})
+        config.feed_state_path.write_text(json.dumps(state))
+        controller._last_auto_update += ahead                          # noqa: SLF001
+        if restarted:
+            controller.shutdown()
+            controller = AegisController(config, bus)
+
+        assert controller.db_last_update() is None
+        row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
+        assert (row["status"], row["indicators"], row["last_update"]) == ("nieaktualne", 2, None)
+        assert any("nie była jeszcze" in reason for reason in controller.dashboard()["status_reasons"])
+        assert controller.update_if_due() is True and controller.wait_for_update(30)
+        assert abs(controller.db_last_update() - time.time()) < 60
+        assert controller.update_if_due() is False
+        row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
+        assert row["status"] == "aktualne"
+    finally:
+        controller.shutdown()
 
 
 # --------------------------------------------------------------------------

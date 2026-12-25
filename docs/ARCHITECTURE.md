@@ -70,6 +70,10 @@ Plik jest czytany raz: powstają trzy skróty, dopasowywane są wzorce (szesnast
 z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głębokości,
 liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
+* **Adresy z listy zagrożeń** są szukane tylko w tym, co da się uruchomić: w skryptach
+  i programach, także w archiwach. Liczy się dokładnie ten adres, a nie jego serwer,
+  bo ten może należeć do szkoły, na której stronę ktoś się kiedyś włamał. Plik, który
+  wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
   sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
@@ -82,13 +86,29 @@ liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
 ## Baza wirusów — `aegis/intel/`
 
-Każdy wskaźnik zna swoje źródło. Po pobraniu listy, która jest pełnym obrazem
-stanu, wskaźniki z niej wycofane znikają też u nas — inaczej adres oddany komuś
-uczciwemu zgłaszałby się w nieskończoność. Prywatne adresy IP, wielkie wspólne
-hosty i zbyt ogólne wzorce są odrzucane, skądkolwiek przyszły.
+Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy,
+która jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej
+adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźnik zostaje,
+dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
+ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
+w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
+strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
+odrzucane, skądkolwiek przyszły.
+
+Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
+z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
+raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
+
+Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baza
+zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
+Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
+miejscu.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
-(także po rozpakowaniu) i czasu. Klucz API jest wycinany z komunikatów o błędach.
+(także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
+pobieranie jest powtarzane, a gdy to nie pomoże, baza zostaje taka, jaka była.
+Odpowiedź, która wcale nie jest listą (strona logowania, „zbyt wiele zapytań”), to
+błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o błędach.
 
 ## Ochrona w czasie rzeczywistym — `aegis/realtime/`
 
@@ -210,6 +230,15 @@ zegarom jądra znany jest moment zamknięcia każdego połączenia, a regularno�
 momentów to właśnie to, po czym poznaje się „beaconing”. Urządzenia w sieci domowej
 nie są brane pod uwagę: regularne odpytywanie czujników to codzienność automatyki
 domowej, a nie sygnał do serwera C2.
+
+Połączenie widać po numerze IP, nigdy po nazwie, a sprawdzanie nazw z listy byłoby
+pytaniem zadanym serwerom przestępców. Nazwy i adresy URL porównuje się więc
+z poleceniem, którym uruchomiono program: `curl http://…` z adresem z listy liczy się
+tak samo jak połączenie z nim. Osobno daje to poziom *średni*, czyli ostrzeżenie.
+Nazwa w poleceniu i połączenie z numerem z listy to razem nadal jedna poszlaka, bo
+najpewniej chodzi o to samo miejsce, a kto kliknął zły link, nie może stracić całej
+przeglądarki. Programy, które tylko przeszukują albo pokazują tekst, jak `grep`, są
+pomijane, a te, które skończą się między dwoma porównaniami listy, mogą umknąć.
 
 ## Kilka procesów Aegis naraz
 

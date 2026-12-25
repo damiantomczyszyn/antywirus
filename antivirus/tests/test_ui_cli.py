@@ -151,6 +151,30 @@ def test_status_json_output(run_cli):
     assert "counts" in data and "realtime" in data and "db_version" in data
 
 
+def test_status_tells_about_a_damaged_database_once(run_cli):
+    run_cli("status")
+    (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)
+    code, out, err = run_cli("status")
+    aside = run_cli.data_dir / "signatures.uszkodzona.db"
+    assert code == cli.EXIT_CLEAN and aside.is_file()
+    assert str(aside) in err and str(aside) in out
+    code, out, err = run_cli("status")
+    assert (code, err) == (cli.EXIT_CLEAN, "") and str(aside) not in out
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_status_without_a_database_is_an_error(run_cli, extra):
+    """No scanner, no protection, no updates - and exit code 0."""
+    (run_cli.data_dir / "signatures.db").mkdir(parents=True)
+    code, out, err = run_cli("status", *extra)
+    assert code == cli.EXIT_ERROR
+    assert str(run_cli.data_dir / "signatures.db") in out
+    if extra:
+        assert json.loads(out)["degraded"] is True
+    else:
+        assert str(run_cli.data_dir / "signatures.db") in err
+
+
 # --------------------------------------------------------------------------
 # scan
 # --------------------------------------------------------------------------
@@ -371,6 +395,77 @@ def test_db_export_then_import(run_cli, tmp_path):
     assert code == cli.EXIT_CLEAN
     payload = json.loads(out)
     assert payload["added"] >= 0 and payload["updated"] >= 0
+
+
+def test_db_import_says_what_it_did(run_cli, tmp_path):
+    rows = [{"kind": "md5", "value": "ab" * 16}, {"kind": "domain", "value": "github.com"}, 7]
+    source = tmp_path / "moje.json"
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    code, out, _err = run_cli("db", "import", str(source))
+    assert code == cli.EXIT_CLEAN and "nowych 1" in out and "pominięto 2" in out.lower()
+    code, out, _err = run_cli("db", "import", str(source), "--json")
+    assert code == cli.EXIT_CLEAN
+    assert json.loads(out) == {"added": 0, "updated": 0, "left_out": 2, "path": str(source)}
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert json.loads(out)["by_source"]["import"] == 1, "następne polecenie też go zna"
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+@pytest.mark.parametrize("content", ["nie json", "[1, 2, 3]", '{"theme": "dark"}'])
+def test_db_import_that_fails_says_so(run_cli, tmp_path, content, extra):
+    """A script went on as if the list had been loaded."""
+    source = tmp_path / "zla.json"
+    source.write_text(content)
+    code, out, err = run_cli("db", "import", str(source), *extra)
+    assert code == cli.EXIT_ERROR
+    assert "nie udał" in err and "Zaimportowano" not in out
+    if extra:
+        assert "nie udał" in json.loads(out)["error"]
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_db_export_that_fails_says_so_even_if_something_is_there(run_cli, tmp_path, extra):
+    """An older copy, or just a folder of that name, passed for a fresh backup."""
+    folder = tmp_path / "kopia.json"
+    folder.mkdir()
+    code, out, err = run_cli("db", "export", str(folder), *extra)
+    assert code == cli.EXIT_ERROR
+    assert "nie udał" in err and "Wyeksportowano" not in out
+    if extra:
+        assert "nie udał" in json.loads(out)["error"]
+
+
+def test_exporting_an_empty_database_is_no_failure(run_cli, tmp_path, monkeypatch):
+    from aegis.intel import baseline
+
+    monkeypatch.setattr(baseline, "ensure_baseline", lambda db: 0)
+    code, out, err = run_cli("db", "export", str(tmp_path / "pusta.json"))
+    assert (code, err) == (cli.EXIT_CLEAN, "") and "wskaźników: 0" in out
+    code, _out, _err = run_cli("db", "import", str(tmp_path / "pusta.json"))
+    assert code == cli.EXIT_CLEAN
+
+
+def test_db_remove_takes_an_import_back(run_cli, tmp_path):
+    """An imported list stays for good now, so there has to be a way to get rid of it."""
+    source = tmp_path / "moje.json"
+    source.write_text(json.dumps([{"kind": "md5", "value": f"{n:032x}"} for n in range(3)]))
+    run_cli("db", "import", str(source))
+    code, out, _err = run_cli("db", "remove", "import")
+    assert code == cli.EXIT_CLEAN and "3" in out and "import" in out
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert set(json.loads(out)["by_source"]) == {"builtin"}
+
+    run_cli("db", "import", str(source))
+    code, out, _err = run_cli("db", "remove", "import", "--json")
+    assert code == cli.EXIT_CLEAN and json.loads(out) == {"removed": 3, "source": "import"}
+
+
+@pytest.mark.parametrize("source, reason", [("import", "builtin"), ("builtin", "częścią programu")])
+def test_db_remove_says_what_it_cannot_do(run_cli, source, reason):
+    code, out, err = run_cli("db", "remove", source)
+    assert code == cli.EXIT_ERROR and reason in err and not out
+    code, out, _err = run_cli("db", "remove", source, "--json")
+    assert code == cli.EXIT_ERROR and reason in json.loads(out)["error"]
 
 
 def test_db_import_of_a_missing_file_fails(run_cli, tmp_path):

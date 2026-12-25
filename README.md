@@ -94,6 +94,7 @@ To samo z terminala:
 | `python3 -m aegis suspended resume PID` | wznawia program, któremu ufasz |
 | `python3 -m aegis quarantine list` | zawartość kwarantanny (`restore ID`, `delete ID`, `purge`) |
 | `python3 -m aegis update` | pobiera nową bazę wirusów |
+| `python3 -m aegis db stats` | co jest w bazie (`export PLIK`, `import PLIK`, `remove ŹRÓDŁO`) |
 | `python3 -m aegis status` | stan ochrony |
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
@@ -171,6 +172,35 @@ klucza przybywają tylko adresy z Feodo. Darmowy klucz z
 [auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Baza
 wirusów* albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech
 źródeł.
+
+Z czym porównywane są wskaźniki:
+
+| wskaźnik | z czym |
+|---|---|
+| skrót pliku, wzorzec | z każdym sprawdzanym plikiem |
+| adres IP | z połączeniami działających programów |
+| adres URL | ze skryptami i programami, dokładnie co do znaku, oraz z poleceniami, którymi uruchamia się programy |
+| domena | tylko z adresami w tych poleceniach |
+
+Połączenie widać wyłącznie po numerze IP. O nazwy z listy Aegis nikogo nie pyta, bo
+odpowiadałyby serwery przestępców, więc program, który sam łączy się z domeną
+z listy, nie zostanie po tym rozpoznany. Listę programów przegląda co dwie sekundy,
+więc krótsze polecenie też może mu umknąć.
+
+Sama wzmianka nie wywołuje alarmu: lista adresów, historia przeglądarki, poczta
+i dokumentacja mogą je wymieniać. W skrypcie i w programie liczy się natomiast każdy
+adres URL z listy, nawet w komentarzu.
+
+**Wyłączenie źródła** w zakładce *Baza wirusów* usuwa z bazy to, co podawało tylko
+ono. Wyjątkiem są skróty zebrane z MalwareBazaar i ClamAV. Nie da się ich pobrać
+drugi raz, więc zostają, dopóki nie usunie ich polecenie
+`python3 -m aegis db remove malwarebazaar_recent`.
+
+**Własną listę** dodaje `python3 -m aegis db import PLIK`, a cofa
+`python3 -m aegis db remove import`. To plik JSON, taki jak z `db export`, w którym
+wystarczy podać `[{"kind": "sha256", "value": "…", "name": "Moja.Nazwa"}]`.
+Wskaźniki, które wywoływałyby fałszywe alarmy, jak adres domowego routera,
+`github.com` czy skrót pustego pliku, są pomijane.
 
 Czego nie udało się sprawdzić: źródeł z kluczem (nie mieliśmy go, adresy są
 z dokumentacji abuse.ch) oraz odczytu prawdziwego pliku ClamAV (tylko plik

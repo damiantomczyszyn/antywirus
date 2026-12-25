@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import socket
-import time
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -299,6 +300,28 @@ def test_connection_to_a_blocklisted_address_fires_the_intel_rule(config, bus, l
         assert intel[0].threat_name == "Sim.C2.Loopback"
     finally:
         client.close()
+
+
+def test_a_program_started_with_a_listed_address_is_reported(config, bus, spawn):
+    """procmon -> behaviour -> a real database, for a program that connects by name."""
+    from aegis.core.signatures import SignatureDB
+
+    address = "http://zly.example.net/bin/x.sh"
+    with SignatureDB(None) as db:
+        db.add(Indicator(kind=IndicatorKind.URL, value=address, name="URLhaus.Mirai", source="test"))
+        engine = BehaviorEngine(config, bus, db)
+        monitor = ProcessMonitor(config, bus, engine, db)
+        monitor.poll_once()
+        child = spawn((sys.executable, "-c", "import time; time.sleep(30)", address))
+        deadline = time.monotonic() + 10
+        verdict = None
+        while verdict is None and time.monotonic() < deadline:
+            time.sleep(0.05)                  # until it has become the program it is to be
+            monitor.poll_once()
+            verdict = engine.verdict_for(child.pid)
+            verdict = verdict if verdict and verdict.detections else None
+        assert verdict is not None, "adres w poleceniu nie został zauważony"
+        assert [d.threat_name for d in verdict.detections if d.layer is DetectionLayer.INTEL] == ["URLhaus.Mirai"]
 
 
 @pytest.mark.parametrize(

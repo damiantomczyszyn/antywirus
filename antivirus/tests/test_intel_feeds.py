@@ -1,21 +1,28 @@
 """Tests for the threat-intel feed layer.
 
 No test here touches the network: :func:`aegis.intel.feeds.fetch` is exercised
-against a fake ``urlopen`` and :class:`~aegis.intel.feeds.IntelUpdater` against
-a fake ``fetch``.  The sample payloads below are trimmed copies of what the
-real endpoints actually returned when the parsers were written, so a format
-change upstream shows up as a failing test rather than as silently empty
-updates.
+against a fake ``urlopen``, or a server in this very process where it matters how
+the bytes arrive, and :class:`~aegis.intel.feeds.IntelUpdater` against a fake
+``fetch``.  The sample payloads below are trimmed copies of what the real
+endpoints actually returned when the parsers were written, so a format change
+upstream shows up as a failing test rather than as silently empty updates.
 """
 
 from __future__ import annotations
 
+import contextlib
 import gzip
+import hashlib
 import io
 import json
+import socket
+import sqlite3
 import tarfile
+import threading
+import time
 import urllib.error
 import zipfile
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -486,6 +493,7 @@ def test_fetch_sends_neutral_user_agent_and_no_identity(monkeypatch: pytest.Monk
     import getpass
     import socket as socket_module
 
+    monkeypatch.setenv("LOGNAME", "jan.kowalski")        # not every account has a name
     captured: dict[str, Any] = {}
 
     def fake_urlopen(request: Any, timeout: float = 0) -> FakeResponse:
@@ -1046,6 +1054,36 @@ def test_patterns_that_match_anything_are_refused() -> None:
     assert values("github_curated", body) == {"a" * 64}
 
 
+@pytest.mark.parametrize("packing", ["bazaar", "list", "clamav", "curated"])
+def test_no_list_may_call_every_empty_file_a_threat(packing: str) -> None:
+    """An empty __init__.py, a .gitkeep, a new note: all of them in quarantine."""
+    digests = [hashlib.new(name).hexdigest() for name in ("sha256", "md5", "sha1")]
+    good = "ab" * 32
+    if packing == "bazaar":
+        row = '"2026-12-24 10:00:00","{}","{}","{}","anon","x.exe","exe","","AgentTesla"\n'
+        out = values("malwarebazaar_recent", (row.format(*digests) + row.format(good, "", "")).encode())
+    elif packing == "list":
+        spec = FeedSpec("inne", "Inne źródło", "", "", IndicatorKind.SHA256, "Inne")
+        out = {i.value for i in parse_feed(spec, "\n".join([*digests, good]).encode())}
+    elif packing == "clamav":
+        lines = "".join(f"{digest}:0:Win.Test.Empty-1\n" for digest in [*digests, good])
+        out = values("clamav_daily", _make_cvd({"daily.hsb": lines.encode()}))
+    else:
+        rows = [{"kind": hash_kind(d), "value": d.upper()} for d in [*digests, good]]
+        out = values("github_curated", json.dumps({"indicators": rows}).encode())
+    assert out == {good}
+
+
+def hash_kind(digest: str) -> str:
+    return {32: "md5", 40: "sha1", 64: "sha256"}[len(digest)]
+
+
+def test_one_bad_row_does_not_spoil_the_curated_list() -> None:
+    rows = [{"kind": "md5", "value": 123}, {"kind": "md5", "value": "ab" * 16, "name": ["x"]},
+            {"kind": "md5", "value": "cd" * 16}]
+    assert values("github_curated", json.dumps({"indicators": rows}).encode()) == {"cd" * 16}
+
+
 @pytest.mark.parametrize(
     "feed_id, bad_line, good_line, expected",
     [
@@ -1069,6 +1107,86 @@ def test_a_web_page_is_not_an_empty_list(
     assert updater.update_feed("feodo_ipblocklist").ok is False
     entry = next(r for r in updater.available() if r["id"] == "feodo_ipblocklist")
     assert entry["last_error"] and not entry["last_success"]
+
+
+GOOD_LISTS = {
+    "github_curated": json.dumps([{"kind": "sha256", "value": "a" * 64}]).encode(),
+    "feodo_ipblocklist": FEODO_JSON,
+    "feodo_aggressive": FEODO_TXT,
+    "sslbl_certs": SSLBL_CERTS_CSV,
+    "malwarebazaar_recent": BAZAAR_CSV,
+    "urlhaus_online": URLHAUS_CSV,
+    "threatfox_recent": THREATFOX_CSV,
+}
+
+
+def aged(config: Any, days: float) -> None:
+    """As if everything the updater remembers had happened *days* ago."""
+    state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
+    state["last_update"] -= days * 86400
+    for entry in state["feeds"].values():
+        entry["last_success"] -= days * 86400
+    config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+@pytest.mark.parametrize("feed_id", GOOD_LISTS)
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b'{"error":"rate limit exceeded"}', b"Service temporarily unavailable", b"Forbidden",
+        b'{"query_status": "unknown_auth_key"}', b"404: Not Found", b"[1, 2, 3]", b"\x00\x01\x02",
+        b'[{"ip_address": "45.10.0.1", "port": 44',
+    ],
+)
+def test_an_answer_that_is_no_list_is_an_error(
+    monkeypatch, real_db, config, feed_id: str, answer: bytes
+) -> None:
+    """A stale database passed for fresh, and the next update waited another day."""
+    config.abuse_ch_key = "k"
+    lists(monkeypatch, GOOD_LISTS[feed_id], answer)
+    IntelUpdater(real_db, config).update([feed_id])
+    before = real_db.stats()["by_source"]
+    assert before[feed_id], "dobra lista musi się wczytać"
+    aged(config, days=10)
+
+    updater = IntelUpdater(real_db, config)
+    result = updater.update([feed_id])[0]
+    assert not result.ok and "nie jest listą" in result.error
+    assert time.time() - updater.last_update() > 9 * 86400
+    entry = next(row for row in updater.available() if row["id"] == feed_id)
+    assert "nie jest listą" in entry["last_error"]
+    assert time.time() - entry["last_success"] > 9 * 86400
+    assert real_db.stats()["by_source"] == before
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"[]", b" []\n", b"\xef\xbb\xbf[]", b"{}", b'{"version": "1", "indicators": []}', b"", b"\n \n",
+     b"# same komentarze\n#\n", SSLBL_IP_CSV],
+)
+@pytest.mark.parametrize("feed_id", GOOD_LISTS)
+def test_an_empty_list_is_fine(monkeypatch, real_db, config, feed_id: str, answer: bytes) -> None:
+    config.abuse_ch_key = "k"
+    lists(monkeypatch, GOOD_LISTS[feed_id], answer)
+    updater = IntelUpdater(real_db, config)
+    updater.update([feed_id])
+    before = real_db.stats()["by_source"]
+    aged(config, days=10)
+    result = updater.update([feed_id])[0]
+    assert result.ok and not result.error
+    assert time.time() - updater.last_update() < 60
+    assert real_db.stats()["by_source"] == before, "pusta lista niczego nie wycofuje"
+
+
+def test_a_list_of_nothing_we_want_is_still_a_list(monkeypatch, real_db, config) -> None:
+    lists(monkeypatch, b"192.168.1.1\n10.0.0.1\n")
+    assert IntelUpdater(real_db, config).update_feed("feodo_aggressive").ok
+
+
+def test_the_mark_some_editors_put_in_front_does_not_hide_the_list() -> None:
+    mark = b"\xef\xbb\xbf"
+    assert values("feodo_ipblocklist", mark + FEODO_JSON) == {"162.243.103.246", "50.16.16.211"}
+    assert values("feodo_aggressive", mark + b"93.184.216.34\n") == {"93.184.216.34"}
 
 
 # ==========================================================================
@@ -1100,19 +1218,180 @@ def test_compression_bombs_are_refused(monkeypatch: pytest.MonkeyPatch, packing:
         feeds.fetch("https://example.invalid/bomba")
 
 
-def test_a_trickling_download_ends_some_day(monkeypatch: pytest.MonkeyPatch, no_sleep) -> None:
+@pytest.fixture()
+def server(monkeypatch: pytest.MonkeyPatch, no_sleep) -> Iterator[Callable[..., str]]:
+    """``server(answer, ...)`` gives an address whose visitors get one answer each, in
+    this order: bytes to be sent as they are, or a function that talks to the socket."""
+    monkeypatch.setenv("no_proxy", "*")
+    listening = socket.create_server(("127.0.0.1", 0))
+    answers: list[Any] = []
+    open_sockets = [listening]
+
+    def work() -> None:
+        while True:
+            try:
+                visitor, _ = listening.accept()
+            except OSError:
+                return
+            open_sockets[1:] = [visitor]
+            with visitor, contextlib.suppress(OSError):
+                while b"\r\n\r\n" not in visitor.recv(65536):
+                    pass
+                answer = answers.pop(0)
+                if callable(answer):
+                    answer(visitor)
+                else:
+                    visitor.sendall(answer)
+                visitor.shutdown(socket.SHUT_WR)
+                visitor.recv(1)
+
+    def visit(*replies: Any) -> str:
+        answers.extend(replies)
+        return f"http://127.0.0.1:{listening.getsockname()[1]}/lista"
+
+    visit.left = answers  # type: ignore[attr-defined]
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    yield visit
+    for each in open_sockets:
+        with contextlib.suppress(OSError):
+            each.shutdown(socket.SHUT_RDWR)
+    listening.close()
+    worker.join(5)
+
+
+def reply(body: bytes, *headers: str, send: int | None = None) -> bytes:
+    """A complete answer, or only the first *send* bytes of its body."""
+    head = "".join(f"{line}\r\n" for line in ("HTTP/1.1 200 OK", *headers))
+    return head.encode() + b"\r\n" + body[:send]
+
+
+def chunked(body: bytes, size: int = 1000, *, end: bytes = b"0\r\n\r\n") -> bytes:
+    pieces = [body[at:at + size] for at in range(0, len(body), size)]
+    return b"".join(b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + end
+
+
+ADDRESSES = b"".join(b"45.10.%d.%d\n" % (number // 200, number % 200) for number in range(600))
+PACKED = gzip.compress(ADDRESSES)
+CUT_OFF = {
+    "plain": reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", send=2000),
+    "gzip": reply(
+        PACKED, f"Content-Length: {len(PACKED)}", "Content-Encoding: gzip", send=len(PACKED) // 3
+    ),
+    "gzip-of-unknown-length": reply(PACKED, "Content-Encoding: gzip", send=len(PACKED) // 3),
+    "between-chunks": reply(chunked(ADDRESSES, end=b""), "Transfer-Encoding: chunked"),
+    "inside-a-chunk": reply(chunked(ADDRESSES), "Transfer-Encoding: chunked", send=2500),
+    "in-the-headers": b"HTTP/1.1 200 OK\r\nServer: lab\r\n",
+}
+
+
+@pytest.mark.parametrize("where", CUT_OFF)
+def test_a_download_cut_off_is_tried_again(server, where: str) -> None:
+    """It looked like the whole list: whatever came after the cut was withdrawn, and the
+    next update was told that nothing had changed."""
+    whole = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v2")
+    body, meta = feeds.fetch(server(CUT_OFF[where], whole), timeout=5)
+    assert body == ADDRESSES and meta["etag"] == "v2" and "truncated" not in meta
+
+
+@pytest.mark.parametrize("where", CUT_OFF)
+def test_a_download_that_never_arrives_whole_is_an_error(server, where: str) -> None:
+    with pytest.raises(ConnectionError, match="przerwane"):
+        feeds.fetch(server(*[CUT_OFF[where]] * feeds.MAX_ATTEMPTS), timeout=5)
+    assert not server.left, "ucięte pobieranie trzeba powtórzyć"
+
+
+def test_a_list_cut_off_half_way_costs_no_protection(monkeypatch, real_db, config, server) -> None:
+    whole = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v1")
+    cut = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v2", send=2000)
+    address = server(whole, *[cut] * feeds.MAX_ATTEMPTS, whole)
+    monkeypatch.setattr(FeedSpec, "resolved_url", lambda self, key=None: address)
+    updater = IntelUpdater(real_db, config)
+    assert updater.update_feed("feodo_aggressive").added == 600
+
+    result = updater.update_feed("feodo_aggressive")
+    assert not result.ok and "przerwane" in result.error
+    assert real_db.stats()["by_source"] == {"feodo_aggressive": 600}
+    assert updater.update_feed("feodo_aggressive").ok, "serwer znów działa"
+    assert real_db.stats()["by_source"] == {"feodo_aggressive": 600}
+
+
+def test_complete_answers_of_every_kind_are_accepted(server) -> None:
+    """Some servers leave the connection open although everything has been sent, and some
+    pack a list in several pieces, one after another."""
+    left_open = threading.Event()
+
+    def leave_open(visitor: socket.socket) -> None:
+        visitor.sendall(reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}"))
+        left_open.wait(5)
+
+    pieces = gzip.compress(ADDRESSES[:3000]) + gzip.compress(ADDRESSES[3000:])
+    address = server(
+        leave_open,
+        reply(ADDRESSES),
+        reply(chunked(ADDRESSES), "Transfer-Encoding: chunked"),
+        reply(chunked(PACKED), "Transfer-Encoding: chunked", "Content-Encoding: gzip"),
+        reply(pieces, f"Content-Length: {len(pieces)}", "Content-Encoding: gzip"),
+    )
+    started = time.monotonic()
+    for _ in range(5):
+        assert feeds.fetch(address, timeout=5)[0] == ADDRESSES
+        left_open.set()
+    assert time.monotonic() - started < 4
+    for headers in (["Content-Length: 0"], ["Content-Length: 0", "Content-Encoding: gzip"]):
+        assert feeds.fetch(server(reply(b"", *headers)), timeout=5)[0] == b""
+
+
+def test_what_we_cut_off_ourselves_is_still_of_use(server) -> None:
+    """Our own limit on the size is no reason to throw away what has arrived."""
+    noise = b"".join(b"45.%d.%d.%d\n" % (n % 251, n % 241, n % 239) for n in range(20_000))
+    packed = gzip.compress(noise)
+    address = server(reply(packed, f"Content-Length: {len(packed)}", "Content-Encoding: gzip"))
+    body, meta = feeds.fetch(address, timeout=5, max_bytes=len(packed) // 2)
+    assert meta["truncated"] == "1" and len(body) > 1000 and noise.startswith(body)
+
+
+def drip(before: bytes, drop: bytes) -> Callable[[socket.socket], None]:
+    def answer(visitor: socket.socket) -> None:
+        visitor.sendall(before)
+        for _ in range(100):
+            visitor.sendall(drop)
+            time.sleep(0.02)
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    "before, drop",
+    [
+        (reply(b"", "Content-Length: 400000"), b"#"),
+        (reply(b"", "Transfer-Encoding: chunked"), b"1\r\n#\r\n"),
+        (reply(b"", "Transfer-Encoding: chunked") + b"1;", b"x"),
+        (b"HTTP/1.1 200 OK\r\nX-Powoli: ", b"x"),
+    ],
+    ids=["body", "chunks", "length-of-a-chunk", "headers"],
+)
+def test_a_trickling_download_ends_in_time(monkeypatch, server, before: bytes, drop: bytes) -> None:
     """The timeout of the connection only limits the wait for the next byte."""
-    clock = [0.0]
+    monkeypatch.setattr(feeds, "MAX_DOWNLOAD_SEC", 0.3)
+    address = server(drip(before, drop), reply(ADDRESSES))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="zbyt długo"):
+        feeds.fetch(address, timeout=5)
+    assert time.monotonic() - started < 1.5
+    assert len(server.left) == 1, "czas się skończył, więc na drugą próbę go nie ma"
 
-    class Trickle(FakeResponse):
-        def read(self, size: int = -1) -> bytes:
-            clock[0] += 25.0
-            return b"x"
 
-    monkeypatch.setattr(feeds.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(feeds, "_open", lambda request, timeout=0: Trickle())
-    with pytest.raises(TimeoutError):
-        feeds.fetch("https://example.invalid/kapie")
+@pytest.mark.parametrize(
+    "answer", [b"HTTP/1.1 503 Busy\r\nRetry-After: 20\r\n\r\n", CUT_OFF["plain"]],
+    ids=["busy", "cut-off"],
+)
+def test_no_waiting_for_an_attempt_there_is_no_time_for(monkeypatch, server, no_sleep, answer) -> None:
+    """And what went wrong says more than that the time is up."""
+    monkeypatch.setattr(feeds, "MAX_DOWNLOAD_SEC", 0.9)
+    with pytest.raises((urllib.error.HTTPError, ConnectionError), match="503|przerwane"):
+        feeds.fetch(server(answer, reply(ADDRESSES)), timeout=5)
+    assert no_sleep == [] and len(server.left) == 1
 
 
 # ==========================================================================
@@ -1171,6 +1450,21 @@ def real_db():
     database.close()
 
 
+def test_the_print_of_a_certificate_is_not_that_of_a_file(real_db) -> None:
+    """A certificate in a file of its own has the very same SHA-1.  It harms nobody, and the
+    description of the source promises that no file will be taken for a threat."""
+    prints = parse_feed(AVAILABLE_FEEDS["sslbl_certs"], SSLBL_CERTS_CSV)
+    real_db.add_many(prints)
+    assert real_db.lookup_hash(sha1=prints[0].value) is None
+    assert real_db.count_of("sslbl_certs") == 2
+    # The word of another source that this is a file, and a bad one, still counts.
+    real_db.add_many(parse_feed(
+        AVAILABLE_FEEDS["malwarebazaar_recent"],
+        b'"2026-12-24","%s","","","","","","","Dridex"\n' % prints[0].value.encode(),
+    ))
+    assert real_db.lookup_hash(sha1=prints[0].value).source == "malwarebazaar_recent"
+
+
 def test_withdrawn_addresses_stop_raising_alarms(monkeypatch, real_db, config) -> None:
     lists(monkeypatch, b"93.184.216.34\n93.184.215.14\n", b"93.184.215.14\n")
     updater = IntelUpdater(real_db, config)
@@ -1220,6 +1514,119 @@ def test_unchanged_is_no_answer_when_the_database_is_new(monkeypatch, real_db, c
     with SignatureDB(None) as fresh:
         IntelUpdater(fresh, config).update_feed("feodo_ipblocklist")
         assert asked[2]["etag"] is None and len(fresh) == 2
+
+
+class Publisher:
+    """Answers in place of ``fetch`` like a web server that knows ETags."""
+
+    def __init__(self, **pages: bytes) -> None:
+        self.pages = pages
+        self.asked: list[tuple[str, bool]] = []       # what for, and "only if it has changed"?
+
+    def __call__(self, url: str, **kwargs: Any) -> tuple[bytes | None, dict[str, str]]:
+        feed_id = next(i for i in self.pages if AVAILABLE_FEEDS[i].url.split("{key}")[0] in url)
+        page, etag = self.pages[feed_id], str(hash(self.pages[feed_id]))
+        self.asked.append((feed_id, bool(kwargs.get("etag"))))
+        if kwargs.get("etag") == etag:
+            return None, {"status": "304", "etag": etag}
+        return page, {"status": "200", "etag": etag}
+
+
+@pytest.fixture()
+def publisher(monkeypatch: pytest.MonkeyPatch) -> Publisher:
+    both = Publisher(feodo_ipblocklist=FEODO_JSON, feodo_aggressive=b"50.16.16.211\n45.99.0.1\n")
+    monkeypatch.setattr(feeds, "fetch", both)
+    return both
+
+
+BOTH = ["feodo_ipblocklist", "feodo_aggressive"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_one_list_dropping_an_address_does_not_speak_for_the_other(
+    real_db, config, publisher, order
+) -> None:
+    """The first list answered "nothing has changed", so its address never came back."""
+    updater = IntelUpdater(real_db, config)
+    updater.update(BOTH[::order])
+    assert real_db.lookup_network(ip="50.16.16.211").name == "Feodo.QakBot"
+    publisher.pages["feodo_aggressive"] = b"45.99.0.1\n"
+    results = {r.feed_id: r for r in updater.update(BOTH[::order])}
+    assert results["feodo_ipblocklist"].skipped_unchanged
+    assert results["feodo_aggressive"].removed == 0, "wskaźnik wciąż jest w bazie"
+    found = real_db.lookup_network(ip="50.16.16.211")
+    assert found and (found.name, found.source) == ("Feodo.QakBot", "feodo_ipblocklist")
+
+
+def of_an_earlier_version(config: Any) -> None:
+    """Turn database and state into what an earlier version would have left behind."""
+    with contextlib.closing(sqlite3.connect(config.db_path)) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key='identity'")
+    state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
+    del state["database"]
+    config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_after_an_upgrade_every_list_is_read_once_more(config, publisher) -> None:
+    """There used to be room for one source per indicator only, so what the others say
+    about it is missing - and "nothing has changed" would keep it that way."""
+    from aegis.core.signatures import SignatureDB
+
+    with SignatureDB(config.db_path) as db:
+        IntelUpdater(db, config).update(BOTH)
+    of_an_earlier_version(config)
+    aged(config, days=0.5)
+    publisher.asked.clear()
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        assert updater.last_update() is not None, "dane zostały, więc ich wiek też"
+        updater.update(BOTH)
+        assert publisher.asked == [(feed_id, False) for feed_id in BOTH]
+    with SignatureDB(config.db_path) as db:
+        IntelUpdater(db, config).update(BOTH)
+    assert publisher.asked[2:] == [(feed_id, True) for feed_id in BOTH]
+
+
+@pytest.mark.parametrize("before", ["this-version", "earlier-version"])
+def test_dates_and_etags_do_not_outlive_the_database(config, publisher, before: str) -> None:
+    """Somebody deletes signatures.db.  It was called up to date with 18 rows in it."""
+    from aegis.core.signatures import SignatureDB
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        updater.update(BOTH)
+        assert updater.last_update()
+    if before == "earlier-version":
+        of_an_earlier_version(config)
+    config.db_path.unlink()
+    publisher.asked.clear()
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        assert updater.last_update() is None
+        assert not any(row["last_success"] for row in updater.available())
+        updater.update(BOTH)
+        assert publisher.asked == [(feed_id, False) for feed_id in BOTH] and len(db) == 3
+
+
+def test_rows_that_went_missing_are_fetched_again(real_db, config, publisher) -> None:
+    from aegis.models import IndicatorKind as Kind
+
+    updater = IntelUpdater(real_db, config)
+    updater.update(BOTH)
+    real_db.remove(Kind.IPV4, "45.99.0.1")
+    updater.update(BOTH)
+    assert publisher.asked[2:] == [("feodo_ipblocklist", True), ("feodo_aggressive", False)]
+    assert real_db.lookup_network(ip="45.99.0.1")
+
+
+@pytest.mark.parametrize("junk", ['{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7"])
+def test_a_state_file_of_nonsense_is_no_obstacle(real_db, config, publisher, junk: str) -> None:
+    config.feed_state_path.write_text(junk, encoding="utf-8")
+    updater = IntelUpdater(real_db, config)
+    assert updater.available() and updater.last_update() is None
+    assert all(result.ok for result in updater.update(BOTH))
 
 
 def test_patterns_withdrawn_from_the_product_disappear(real_db) -> None:
