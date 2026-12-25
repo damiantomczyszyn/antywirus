@@ -213,6 +213,34 @@ def test_ransomware_is_stopped_and_named(stack, tmp_path, body):
     assert not script.exists()
 
 
+def test_whoever_was_done_before_he_could_be_stopped_is_not_passed_over(config, tmp_path):
+    """Twelve documents gone in no time.  The terminal said "wykryte zagrożenia 0" and ended
+    with 0, which means that all is well, although the log named the program."""
+    folder = Path(config.realtime_paths[0])
+    names = documents(folder, 12).values()
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    config.auto_update_on_start = False
+    config.save()
+    protection = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
+         "--paths", str(folder), "--duration", "3.2"],
+        cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    try:
+        assert any("Ctrl+C" in line for line in protection.stdout)
+        time.sleep(0.5)                      # until it has had a first look at everybody
+        subprocess.run([sys.executable, str(script), str(folder)], check=True)
+        said = protection.communicate(timeout=20)[0]
+    finally:
+        protection.kill()
+        protection.wait(5)
+    assert protection.returncode == 1 and all(name in said for name in names)
+    if "ale nie udało się ustalić" not in said:                       # on a very busy machine
+        assert "pobrane.py prawdopodobnie zniszczył 12 dokumentów" in said
+        assert "już nie działa, został plik" in said and script.exists()
+
+
 #: The same, spread over processes that have nothing to do with each other as far as the
 #: system is concerned.  Every one of these used to get away with all documents.
 ALONE = SCRAMBLE[: SCRAMBLE.index("for f in files:")]

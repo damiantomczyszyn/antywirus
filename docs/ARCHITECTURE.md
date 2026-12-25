@@ -304,6 +304,18 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   samej treści: te, z których był uruchamiany, i te, które leżą obok.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
   na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
+* **Kto skończył, zanim dało się go wstrzymać**, też tam trafia. Kilkanaście dokumentów
+  można zniszczyć w pół sekundy, a cisza potem to żadna ochrona. Takiego nikt nie poddał
+  próbie, więc Aegis mówi „prawdopodobnie” i sam nie rusza jego pliku, choćby ustawienia
+  kazały kończyć od razu. Zostaje na liście do decyzji, także gdy pliku już nie ma, bo
+  o stracie trzeba się dowiedzieć. Nie ma tam programów zainstalowanych, które nie mają
+  powodu niszczyć plików (sprawca jest wtedy nieznany), ani tych, za które użytkownik
+  ręczył. Program uruchamiany wiele razy to jeden wpis, a gdy działa znowu, wpis to mówi.
+* **Zniszczone dokumenty są spisane.** Plik zaszyfrowany w miejscu zachowuje nazwę, więc
+  bez listy nikt by nie wiedział, co odtworzyć z kopii. Wszystkie wymienia dziennik
+  (`aegis.log`), gdy tylko zapadnie wyrok albo okaże się, że sprawcy nie widać. Pierwsze
+  500 leży też w `suspended.json`, żeby zobaczyło je i okno, i terminal, także po
+  ponownym uruchomieniu.
 
 ### Procesy i sieć (`procmon.py`)
 

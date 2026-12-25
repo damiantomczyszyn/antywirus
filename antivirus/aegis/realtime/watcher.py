@@ -154,6 +154,8 @@ _GUARD_SEC = 0.1
 _ROUND_SEC = 0.5
 _ROUND_ALARM_SEC = 0.15
 _ALARM_SEC = 3.0
+#: No document lost for so long: this is a good moment to take stock.
+_CALM_SEC = 1.0
 #: A smaller step back is a clock being adjusted and does no harm.
 _CLOCK_PUT_BACK_SEC = 1.0
 
@@ -379,6 +381,8 @@ class RealtimeMonitor:
         members = getattr(self._tracker, "members", None)
         if hasattr(responder, "set_members") and members is not None:
             responder.set_members(members, getattr(self._tracker, "files_of", None))
+        if hasattr(responder, "set_witness") and behavior is not None:
+            responder.set_witness(behavior.lost_files, getattr(self._tracker, "info", None))
 
         self._lock = threading.RLock()
         # One event per run.  A thread that outlived stop() keeps its own, set
@@ -649,6 +653,7 @@ class RealtimeMonitor:
             )
         if self._trial is not None:
             self._note_results(self._trial.close(time.time()))
+        self._survive(self._take_stock)
         self._publish(
             EventType.REALTIME_STOPPED,
             "Ochrona w czasie rzeczywistym wyłączona.",
@@ -1491,6 +1496,28 @@ class RealtimeMonitor:
                 self._log(f"Reakcja na proces {verdict.pid} nie powiodła się: {exc}", level="error")
                 continue
             self._note_results(results)
+        # In the middle of it the list would come in pieces, and with somebody on trial it
+        # is not settled whose doing it was.
+        behind = time.time() - self._known_until()
+        if not self._on_trial and (
+            time.monotonic() - behind >= self._alarm_until - _ALARM_SEC + _CALM_SEC
+        ):
+            self._take_stock()
+
+    def _take_stock(self) -> None:
+        """Have it written down which documents are lost, to whom, and who has got away."""
+        if self._behavior is None or self._responder is None:
+            return
+        floor = getattr(self._responder, "process_min_severity", Severity.HIGH)
+        serious, others = [], []
+        for verdict in self._behavior.verdicts(min_severity=Severity.MEDIUM, now=time.time()):
+            self._add_program_evidence(verdict)
+            (serious if severity_at_least(verdict.severity, floor) else others).append(verdict)
+        done, wronged = self._responder.take_stock(serious, others)
+        for pid in done:
+            self._behavior.forget(pid)
+        for pid in wronged:
+            self._behavior.disown(pid)
 
     def _note_results(self, results: Sequence[ActionResult]) -> None:
         self._note_own(results)

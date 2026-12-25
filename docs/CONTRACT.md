@@ -105,8 +105,13 @@ Responder(config, bus, quarantine)
                                            # action: czego użytkownik chce teraz, mimo ustawień
     .handle_process_threat(verdict) -> list[ActionResult]
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
-    .left_behind() -> list[SuspendedProcess]  # winni, którzy już nie działają; został plik
+    .ended() -> list[(SuspendedProcess, list[int])]   # winni, którzy już nie działają: został
+                                           # plik albo nikt nie zdążył ich zatrzymać (got_away),
+                                           # i procesy, jeśli ktoś uruchomił ich od nowa
     .end_suspended(pid) / .resume_process(pid)
+    .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
+                                           # RealtimeMonitor, gdy już ucichnie
+    .what_became_of(pid, created) -> Outcome | None          # jak się skończyło
 ```
 
 Trzy rzeczy, których nie wolno zepsuć:
