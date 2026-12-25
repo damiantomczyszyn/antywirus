@@ -431,7 +431,7 @@ _NOTE_PATTERNS_WEAK: tuple[re.Pattern[str], ...] = (
     re.compile(r"uwaga"),
 )
 
-#: Extortion language, English and Polish.  Two hits fire the rule.
+#: Extortion language, English and Polish.  Several of these have to come together.
 RANSOM_NOTE_LANGUAGE: tuple[str, ...] = (
     "your files have been encrypted",
     "all your files",
@@ -457,6 +457,19 @@ RANSOM_NOTE_LANGUAGE: tuple[str, ...] = (
     "zaplac",
     "zapłać",
     "okup",
+)
+
+#: Any page about cryptocurrencies is full of those words, and any cloud storage says that
+#: "your files are encrypted".  Only an extortionist says that they *have been* encrypted
+#: by somebody else, or on what terms they can be had back.
+_NOTE_CLAIM = re.compile(
+    r"\b(your|all|important|personal)\b[^.!?\n]{0,80}\bbeen\b[^.!?\n]{0,20}"
+    r"\b(encrypted|locked|stolen)"
+    r"|\bfiles\b[^.!?\n]{0,60}\b(no longer accessible|unavailable)"
+    r"|\bonly (we|way|method|possible)\b[^.!?\n]{0,60}\b(decrypt|recover|restor|private key)"
+    r"|\bdecrypt\b[^.!?\n]{0,60}\b(must|have to|need to) pay"
+    r"|\b(must|have to|need to) pay\b[^.!?\n]{0,60}\b(bitcoin|btc|monero)"
+    r"|\bransom\b|\bdecryptor\b|\bzosta[łl]\w*\W{1,3}zaszyfrowan|\bokup(u|em|ie|y|ów)?\b"
 )
 
 #: Shadow-copy / backup destruction.  Each entry is a set of substrings that
@@ -1235,7 +1248,8 @@ class BehaviorEngine:
         if not isinstance(sample, str) or not sample:
             return 0
         lowered = sample.lower()
-        return sum(1 for phrase in RANSOM_NOTE_LANGUAGE if phrase in lowered)
+        hits = sum(1 for phrase in RANSOM_NOTE_LANGUAGE if phrase in lowered)
+        return hits if hits >= NOTE_MIN_LANGUAGE_HITS and _NOTE_CLAIM.search(lowered) else 0
 
     # -- rule evaluation -------------------------------------------------
     def _evaluate(self, state: _ActorState, event: BehaviorEvent, now: float) -> list[Detection]:
@@ -1422,7 +1436,7 @@ class BehaviorEngine:
         named_dirs = {d for _, d, strength in state.notes if strength >= 0.7}
         all_dirs = {d for _, d, _ in state.notes}
         if sure >= 1.0:
-            detail = "plik zawiera żądanie okupu"
+            detail = "treść pliku wygląda na żądanie okupu"
             confidence = 1.0
         elif len(named_dirs) >= NOTE_MIN_DIRS_STRONG:
             detail = f"listy z żądaniem okupu w {len(named_dirs)} katalogach"

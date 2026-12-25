@@ -435,6 +435,44 @@ def test_ransom_note_language_fires_on_a_single_file(config):
     assert fired[0].score == SCORE_BEHAVIOR_STRONG
 
 
+def written(engine: BehaviorEngine, text: str) -> set[str]:
+    engine.observe(
+        BehaviorEvent(kind=BehaviorKind.FILE_CREATE, timestamp=8_050.0, path="/home/u/strona.html",
+                      pid=19, process="przegladarka", size=len(text), entropy=4.6,
+                      extra={"sample_text": text})
+    )
+    return rules_fired(engine, 19)
+
+
+@pytest.mark.parametrize("text", [
+    "Twoje pliki zostały zaszyfrowane silnym algorytmem. Odszyfrowanie jest możliwe po wpłacie "
+    "0,1 bitcoin. Pobierz Tor Browser i wejdź na nasz adres .onion.",
+    "Zapłać okup, inaczej nikt nie odzyska danych. Tylko my mamy klucz prywatny. Bitcoin, Monero.",
+    "All of your files are encrypted. Decrypting of your files is only possible with the private "
+    "key on our secret server. Install Tor Browser and open example.onion",
+    "Your files are encrypted, and currently unavailable. Just we have the private key. "
+    "Download TOR browser and open our website: example.onion",
+    "If you want to decrypt your files you need to pay. We accept Bitcoin and Monero. Contact us.",
+], ids=["pl", "pl-okup", "tylko-my", "niedostepne", "zaplac"])
+def test_demands_are_recognised_by_what_they_say(config, text):
+    assert NOTE in written(BehaviorEngine(config), text)
+
+
+@pytest.mark.parametrize("text", [
+    "Jak korzystać z Tor Browser. Tor Browser łączy się z adresami .onion. Darowizny przyjmujemy "
+    "w Bitcoin i Monero. Klucz prywatny (private key) portfela trzymaj offline. Contact us",
+    "Darowizny: Bitcoin, Monero lub przelew. Kopia strony w sieci onion. Contact us.",
+    "Your files are encrypted on your device. Only you can decrypt your files, because only you "
+    "have the decryption key, a private key. We accept Bitcoin. Tor Browser users: example.onion",
+    "Twoje pliki są zaszyfrowane, zanim opuszczą komputer. Klucz prywatny masz tylko Ty. "
+    "Odszyfrowanie bez hasła jest niemożliwe. Płacisz kartą albo w Bitcoin i Monero.",
+    "Okupacja Warszawy. Okupant zajął miasto. Bitcoin, Monero, onion i private key to nowe słowa.",
+], ids=["tor", "stopka", "chmura", "chmura-pl", "okupacja"])
+def test_a_page_about_the_same_things_demands_nothing(config, text):
+    """The words of the trade are not enough: nobody says that anything has happened."""
+    assert NOTE not in written(BehaviorEngine(config), text)
+
+
 def test_ransom_note_strong_name_shapes_need_two_directories(config):
     engine = BehaviorEngine(config)
     t = 8_100.0
