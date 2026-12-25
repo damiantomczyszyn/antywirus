@@ -1183,6 +1183,43 @@ def test_a_list_of_nothing_we_want_is_still_a_list(monkeypatch, real_db, config)
     assert IntelUpdater(real_db, config).update_feed("feodo_aggressive").ok
 
 
+LONG_LISTS = {
+    "feodo_aggressive": lambda n: "".join(f"45.{i >> 8 & 255}.{i & 255}.7\n" for i in range(n)).encode(),
+    "urlhaus_online": lambda n: "".join(
+        f'"{i}","2026-12-24","http://zly{i}.example/x","online","","malware_download","exe","","r"\n'
+        for i in range(n)).encode(),
+    "malwarebazaar_recent": lambda n: "".join(
+        f'"2026-12-24","{i:064x}","{i:032x}","{i:040x}","r","x.exe","exe"\n' for i in range(n)).encode(),
+    "threatfox_recent": lambda n: "".join(
+        f'"2026-12-24","{i}","zly{i}.example","domain","botnet_cc","win.x","","X","","100"\n'
+        for i in range(n)).encode(),
+    "clamav_daily": lambda n: _make_cvd(
+        {"daily.hdb": "".join(f"{i:032x}:10:Win.X-{i}\n" for i in range(n)).encode()}),
+}
+
+
+@pytest.mark.parametrize("protecting", [True, False])
+@pytest.mark.parametrize("feed_id", LONG_LISTS)
+def test_reading_a_long_list_leaves_room_for_protection(
+    monkeypatch, db: FakeDB, config, feed_id: str, protecting: bool
+) -> None:
+    """It shares the interpreter with whoever reads a list, and used to get a tenth of it."""
+    config.abuse_ch_key = "k"
+    _patch_fetch(monkeypatch, {feed_id: LONG_LISTS[feed_id](4000)})
+    ends: list[float] = []
+    monkeypatch.setattr(feeds, "_rest", lambda seconds: ends.append(time.perf_counter()))
+    updater = IntelUpdater(db, config)
+    updater.considerate = lambda: protecting
+    started = time.thread_time()
+    assert updater.update_feed(feed_id).added >= 4000
+    took = time.thread_time() - started
+    if protecting:
+        # Meant to be one every half a millisecond, but some steps cannot be divided.
+        assert len(ends) > took / 0.005, f"{len(ends)} przerw na {took * 1000:.0f} ms pracy"
+    else:
+        assert ends == [], "w terminalu nikt na nic nie czeka poza użytkownikiem"
+
+
 def test_the_mark_some_editors_put_in_front_does_not_hide_the_list() -> None:
     mark = b"\xef\xbb\xbf"
     assert values("feodo_ipblocklist", mark + FEODO_JSON) == {"162.243.103.246", "50.16.16.211"}

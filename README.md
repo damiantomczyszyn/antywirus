@@ -189,6 +189,10 @@ klucza przybywają tylko adresy z Feodo. Darmowy klucz z
 [auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Ustawienia*
 albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech źródeł.
 
+Z tymi źródłami baza zajmuje kilkadziesiąt megabajtów, a podczas zapisu potrzebuje przez
+chwilę jeszcze dwa razy tyle. Gdy na dysku brakuje miejsca, nowa lista nie jest
+zapisywana, a poprzednia działa dalej.
+
 Z czym porównywane są wskaźniki:
 
 | wskaźnik | z czym |

@@ -45,10 +45,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from ..config import Config
 from ..core.addresses import normalise_host, normalise_url
@@ -97,6 +97,12 @@ MAX_DOWNLOAD_SEC = 600.0
 #: of the environment variable.
 ABUSE_CH = "abuse.ch"
 ABUSE_CH_ENV = "AEGIS_ABUSE_CH_KEY"
+
+#: Seconds of computing at a stretch, and of rest afterwards; see :func:`_in_turns`.
+STRETCH = 0.0005
+
+_T = TypeVar("_T")
+_manners = threading.local()
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 _HASH_KIND_BY_LEN = {
@@ -309,6 +315,32 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
 
 
 # ==========================================================================
+# Consideration for others
+# ==========================================================================
+def _in_turns(items: Iterable[_T]) -> Iterator[_T]:
+    """*items*, with tiny pauses if protection is running in the same process.
+
+    There is one interpreter for all threads, and who does nothing but compute hands it
+    over every 5 ms.  Protection wants it back after each of its many looks at the disk, so
+    while 180,000 rows were being read it had a tenth of its speed left: an attack cost
+    240 documents then instead of 36.  An update is in no hurry.
+    """
+    if not getattr(_manners, "considerate", False):
+        yield from items
+        return
+    clock = time.perf_counter
+    rest = clock() + STRETCH
+    for item in items:
+        if clock() > rest:
+            _rest(STRETCH)
+            rest = clock() + STRETCH
+        yield item
+
+
+_rest: Callable[[float], None] = time.sleep
+
+
+# ==========================================================================
 # Normalisation helpers
 # ==========================================================================
 def _is_ipv4(value: str) -> bool:
@@ -358,7 +390,7 @@ def _first_char(raw: bytes) -> str:
 
 def _iter_lines(raw: bytes) -> Iterator[str]:
     """Yield stripped, non-comment, non-empty lines."""
-    for line in _decode(raw).splitlines():
+    for line in _in_turns(_decode(raw).splitlines()):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -386,7 +418,7 @@ def _csv_rows(raw: bytes) -> Iterator[list[str]]:
     )
     if not text:
         return
-    rows = csv.reader(io.StringIO(text), skipinitialspace=True)
+    rows = csv.reader(_in_turns(io.StringIO(text)), skipinitialspace=True)
     while True:
         try:
             row = next(rows)
@@ -712,7 +744,7 @@ def _threatfox_indicators(
     spec: FeedSpec, entries: Sequence[dict[str, Any]], *, now: float
 ) -> list[Indicator]:
     out: list[Indicator] = []
-    for entry in entries:
+    for entry in _in_turns(entries):
         # Anybody can report to ThreatFox; low confidence means "unconfirmed".
         try:
             if float(entry.get("confidence_level") or 100) < THREATFOX_MIN_CONFIDENCE:
@@ -832,7 +864,7 @@ def _parse_clamav_cvd(
                 if handle is None:
                     continue
                 # Millions of lines: read one by one, and only as many as wanted.
-                for raw_line in handle:
+                for raw_line in _in_turns(handle):
                     if limit is not None and len(out) >= limit:
                         return out
                     line = raw_line.decode("utf-8", "replace").strip()
@@ -924,7 +956,7 @@ def _wanted(spec: FeedSpec, indicators: list[Indicator]) -> list[Indicator]:
     # Every indicator must carry the feed id so clear_source() can roll it back.
     return [
         ind if ind.source == spec.id else _retag(ind, spec.id)
-        for ind in indicators if acceptable(ind)
+        for ind in _in_turns(indicators) if acceptable(ind)
     ]
 
 
@@ -1325,6 +1357,8 @@ class IntelUpdater:
         self.db = db
         self.config = config
         self.bus = bus
+        #: Is protection running in this very process?  Whoever has started it knows.
+        self.considerate: Callable[[], bool] = lambda: False
         self._state: dict[str, Any] = {"feeds": {}, "last_update": None}
         self._state_seen: tuple[int, ...] | None = None
         # Held while a list is stored or taken out.  Otherwise one that is switched off
@@ -1469,6 +1503,7 @@ class IntelUpdater:
     ) -> FeedResult:
         """Refresh exactly one feed.  Never raises - failures become the result."""
         started = time.time()
+        _manners.considerate = self.considerate()
         spec = AVAILABLE_FEEDS.get(feed_id)
         if spec is None:
             return FeedResult(
@@ -1601,10 +1636,11 @@ class IntelUpdater:
             added = updated = removed = 0
             if indicators:
                 try:
+                    rows = _in_turns(indicators)
                     if spec.snapshot and complete:
-                        added, updated, removed = self.db.sync_source(spec.id, indicators)
+                        added, updated, removed = self.db.sync_source(spec.id, rows)
                     else:
-                        added, updated = self.db.add_many(indicators)
+                        added, updated = self.db.add_many(rows)
                 except Exception as exc:  # noqa: BLE001 - DB problem is a feed failure
                     return self._finish(
                         spec,

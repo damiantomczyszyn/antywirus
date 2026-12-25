@@ -123,6 +123,10 @@ w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne 
 strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
 odrzucane, skądkolwiek przyszły.
 
+Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o coś pyta
+— ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu
+widzi jej poprzedni stan.
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
@@ -131,6 +135,12 @@ Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baz
 zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
 Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
 miejscu.
+
+To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
+Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,
+która jest. Na dysku pełnym do ostatniego bajtu nie da się bazy nawet otworzyć do
+odczytu, więc skanowanie i ochrona pracują wtedy na jej kopii w pamięci, dopóki nie
+zwolni się miejsce.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
