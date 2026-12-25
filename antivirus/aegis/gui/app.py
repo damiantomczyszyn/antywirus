@@ -651,7 +651,7 @@ class AegisApp:
             parent,
             ("name", "result", "threat", "layers", "severity", "folder"),
             ("Plik", "Wynik", "Zagrożenie", "Warstwa", "Poziom", "Folder"),
-            (175, 145, 175, 175, 80, 170),
+            (170, 165, 170, 172, 78, 165),
             height=14,
         )
         self.scan_tree.bind("<Double-1>", self.on_scan_details)

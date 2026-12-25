@@ -61,17 +61,29 @@ git clone https://github.com/damiantomczyszyn/antywirus
 cd antywirus/antivirus
 ```
 
+Więcej nie trzeba, ale warto dodać dwie paczki: `watchdog` zastępuje odpytywanie
+katalogów powiadomieniami z jądra, a `psutil` daje dokładniejsze dane
+o procesach. Okno potrzebuje Tkintera, który na Debianie i Ubuntu też jest osobną
+paczką. Na Ubuntu 24.04 wystarczą paczki z systemu:
+
+```bash
+sudo apt install python3-tk python3-watchdog python3-psutil
+```
+
+Gdzie indziej zainstaluj paczki w środowisku wirtualnym. Poza nim nowsze systemy
+odrzucają `pip install` (`externally-managed-environment`).
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+```
+
 ```bash
 python3 -m pip install -r requirements.txt
 ```
 
-Obie zależności są opcjonalne: `watchdog` zastępuje odpytywanie katalogów
-powiadomieniami z jądra, a `psutil` daje dokładniejsze dane o procesach. Okno
-potrzebuje Tkintera, który na Debianie i Ubuntu jest osobną paczką:
-
-```bash
-sudo apt install python3-tk
-```
+Na Debianie i Ubuntu wymaga to paczki `python3-venv`, a okno nadal `python3-tk`.
+Środowisko włącza się w każdym nowym terminalu od nowa, poleceniem
+`source .venv/bin/activate`.
 
 ## Uruchomienie
 
@@ -200,6 +212,13 @@ antywirus/
 
 ## Testy
 
+Potrzebny jest `pytest`: na Ubuntu z paczki `python3-pytest`, a w środowisku
+wirtualnym razem z resztą:
+
+```bash
+python3 -m pip install -r antivirus/requirements-dev.txt
+```
+
 ```bash
 cd antivirus && python3 -m pytest
 ```
@@ -211,7 +230,8 @@ cd malware-sim && python3 -m pytest
 Testy nie sięgają do internetu ani do prawdziwego `~/.aegis`. Część z nich
 uruchamia prawdziwe programy, które szyfrują przygotowane pliki, i sprawdza, czy
 zostały zatrzymane — oraz czy zwykła praca (kopiowanie zdjęć, `git clone`,
-pakowanie) nie została.
+pakowanie) nie została. Testy okna potrzebują ekranu i Tkintera; bez nich są
+pomijane.
 
 ## Czego to nie jest
 
