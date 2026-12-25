@@ -58,24 +58,38 @@ Linuksie**. Kod przewiduje Windows i macOS, ale nikt go tam jeszcze nie
 uruchomił.
 
 ```bash
-git clone https://github.com/damiantomczyszyn/antywirus
+git clone -b claude/antivirus https://github.com/damiantomczyszyn/antywirus
 ```
+
+(Gałąź `main` zawiera na razie tylko licencję; [co jest w której](#gałęzie).)
 
 ```bash
 cd antywirus/antivirus
+```
+
+Więcej nie trzeba, ale warto dodać dwie paczki: `watchdog` zastępuje odpytywanie
+katalogów powiadomieniami z jądra, a `psutil` daje dokładniejsze dane
+o procesach. Okno potrzebuje Tkintera, który na Debianie i Ubuntu też jest osobną
+paczką. Na Ubuntu 24.04 wystarczą paczki z systemu:
+
+```bash
+sudo apt install python3-tk python3-watchdog python3-psutil
+```
+
+Gdzie indziej zainstaluj paczki w środowisku wirtualnym. Poza nim nowsze systemy
+odrzucają `pip install` (`externally-managed-environment`).
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
 ```
 
 ```bash
 python3 -m pip install -r requirements.txt
 ```
 
-Obie zależności są opcjonalne: `watchdog` zastępuje odpytywanie katalogów
-powiadomieniami z jądra, a `psutil` daje dokładniejsze dane o procesach. Okno
-potrzebuje Tkintera, który na Debianie i Ubuntu jest osobną paczką:
-
-```bash
-sudo apt install python3-tk
-```
+Na Debianie i Ubuntu wymaga to paczki `python3-venv`, a okno nadal `python3-tk`.
+Środowisko włącza się w każdym nowym terminalu od nowa, poleceniem
+`source .venv/bin/activate`.
 
 ## Uruchomienie
 
@@ -98,11 +112,15 @@ To samo z terminala:
 | `python3 -m aegis suspended resume PID` | wznawia program, któremu ufasz |
 | `python3 -m aegis quarantine list` | zawartość kwarantanny (`restore ID`, `delete ID`, `purge`) |
 | `python3 -m aegis update` | pobiera nową bazę wirusów |
+| `python3 -m aegis db stats` | co jest w bazie (`export PLIK`, `import PLIK`, `remove ŹRÓDŁO`) |
 | `python3 -m aegis status` | stan ochrony |
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
-zagrożenia lub ktoś czeka na decyzję, `2` błąd albo pliki, których nie dało się
-odczytać.
+zagrożenia lub ktoś czeka na decyzję, `2` błąd, przerwane skanowanie albo pliki
+lub foldery, których nie dało się odczytać. Pliki sprawdzone tylko częściowo, na
+przykład archiwa z hasłem, są wymienione w podsumowaniu, ale kodu nie zmieniają.
+Nazwa, która nie jest poprawnym UTF-8, jest rozpisana: `\udcb3` to bajt `b3`.
+Z wyniku `--json` odtworzy ją w Pythonie `os.fsencode`.
 
 ## Pokaz: antywirus kontra atrapa
 
@@ -128,15 +146,20 @@ cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab
 cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm
 ```
 
-Po ułamku sekundy atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ ATRAPĘ`.
-Zdecyduj w oknie albo z terminala:
+Po kilkunastu dokumentach atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ
+ATRAPĘ`. Zdecyduj w oknie albo z terminala (`PID` podaje pierwsze polecenie):
 
 ```bash
 cd antivirus && python3 -m aegis suspended list
 ```
 
+```bash
+cd antivirus && python3 -m aegis suspended end PID
+```
+
 Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
-Na koniec odzyskaj je i posprzątaj:
+Które to były, mówi `suspended list`, a wszystkie wymienia dziennik,
+`~/.aegis/aegis.log`. Na koniec odzyskaj je i posprzątaj:
 
 ```bash
 cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab
@@ -168,9 +191,41 @@ sprawdzony na żywo **2026-12-24**:
 
 **Warto zdobyć klucz.** Od kiedy abuse.ch zamknęło anonimowe pobieranie, bez
 klucza przybywają tylko adresy z Feodo. Darmowy klucz z
-[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Baza
-wirusów* albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech
-źródeł.
+[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Ustawienia*
+albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech źródeł.
+
+Z tymi źródłami baza zajmuje kilkadziesiąt megabajtów, a podczas zapisu potrzebuje przez
+chwilę jeszcze dwa razy tyle. Gdy na dysku brakuje miejsca, nowa lista nie jest
+zapisywana, a poprzednia działa dalej.
+
+Z czym porównywane są wskaźniki:
+
+| wskaźnik | z czym |
+|---|---|
+| skrót pliku, wzorzec | z każdym sprawdzanym plikiem |
+| adres IP | z połączeniami działających programów |
+| adres URL | ze skryptami i programami, dokładnie co do znaku, oraz z poleceniami, którymi uruchamia się programy |
+| domena | tylko z adresami w tych poleceniach |
+
+Połączenie widać wyłącznie po numerze IP. O nazwy z listy Aegis nikogo nie pyta, bo
+odpowiadałyby serwery przestępców, więc program, który sam łączy się z domeną
+z listy, nie zostanie po tym rozpoznany. Listę programów przegląda co dwie sekundy,
+więc krótsze polecenie też może mu umknąć.
+
+Sama wzmianka nie wywołuje alarmu: lista adresów, historia przeglądarki, poczta
+i dokumentacja mogą je wymieniać. W skrypcie i w programie liczy się natomiast każdy
+adres URL z listy, nawet w komentarzu.
+
+**Wyłączenie źródła** w zakładce *Baza wirusów* usuwa z bazy to, co podawało tylko
+ono. Wyjątkiem są skróty zebrane z MalwareBazaar i ClamAV. Nie da się ich pobrać
+drugi raz, więc zostają, dopóki nie usunie ich polecenie
+`python3 -m aegis db remove malwarebazaar_recent`.
+
+**Własną listę** dodaje `python3 -m aegis db import PLIK`, a cofa
+`python3 -m aegis db remove import`. To plik JSON, taki jak z `db export`, w którym
+wystarczy podać `[{"kind": "sha256", "value": "…", "name": "Moja.Nazwa"}]`.
+Wskaźniki, które wywoływałyby fałszywe alarmy, jak adres domowego routera,
+`github.com` czy skrót pustego pliku, są pomijane.
 
 Czego nie udało się sprawdzić: źródeł z kluczem (nie mieliśmy go, adresy są
 z dokumentacji abuse.ch) oraz odczytu prawdziwego pliku ClamAV (tylko plik
@@ -205,6 +260,13 @@ antywirus/
 
 ## Testy
 
+Potrzebny jest `pytest`: na Ubuntu z paczki `python3-pytest`, a w środowisku
+wirtualnym razem z resztą:
+
+```bash
+python3 -m pip install -r antivirus/requirements-dev.txt
+```
+
 ```bash
 cd antivirus && python3 -m pytest
 ```
@@ -216,7 +278,8 @@ cd malware-sim && python3 -m pytest
 Testy nie sięgają do internetu ani do prawdziwego `~/.aegis`. Część z nich
 uruchamia prawdziwe programy, które szyfrują przygotowane pliki, i sprawdza, czy
 zostały zatrzymane — oraz czy zwykła praca (kopiowanie zdjęć, `git clone`,
-pakowanie) nie została.
+pakowanie) nie została. Testy okna potrzebują ekranu i Tkintera; bez nich są
+pomijane.
 
 ## Czego to nie jest
 
@@ -224,9 +287,10 @@ pakowanie) nie została.
 
 * **Reaguje po fakcie.** Nie ma sterownika w jądrze, więc nie zablokuje pliku
   przed otwarciem. Zanim atak zostanie rozpoznany i zatrzymany, część plików
-  przepada: w naszych próbach zwykle 15–40, a w najgorszej około 120, gdy obok
-  pracowało sześć innych programów i trwało duże pobieranie. Kopii zapasowej nic
-  nie zastąpi.
+  przepada: w naszych próbach zwykle 15–45, a w najgorszych około 110, gdy pliki
+  niszczyło sześć procesów naraz, a brakowało paczki `watchdog`. Kto skończy
+  wcześniej, tego Aegis już tylko nazwie, wymieni straty i zapyta, co zrobić z jego
+  plikiem. Kopii zapasowej nic nie zastąpi.
 * **Pilnuje, dopóki działa.** Wstrzymany program, którego nikt nie dogląda, może
   zostać obudzony, choćby przez zamknięcie terminala. Decyzję lepiej podjąć od
   razu.

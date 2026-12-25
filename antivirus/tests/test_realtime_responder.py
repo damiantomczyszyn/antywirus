@@ -25,8 +25,9 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
-from aegis.realtime.attribution import describe_process, is_kernel_thread
+from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
+from conftest import process_state
 
 
 # --------------------------------------------------------------------------
@@ -404,6 +405,26 @@ def state(pid: int) -> str:
 
 needs_proc = pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="wymaga /proc")
 
+#: Does something every other millisecond, and says how much it has got done.
+BUSY = """
+import sys, time
+done = 0
+while True:
+    done += 1
+    with open(sys.argv[1], 'w') as fh:
+        fh.write('%09d' % done)
+    time.sleep(0.002)
+"""
+#: Tells somebody else to go on, over and over again.
+WAKER = """
+import os, signal, sys, time
+pid, pause = int(sys.argv[1]), float(sys.argv[2])
+while True:
+    os.kill(pid, signal.SIGCONT)
+    if pause:
+        time.sleep(pause)
+"""
+
 
 @pytest.fixture(params=[True, False], ids=["psutil", "bez-psutil"])
 def with_and_without_psutil(request, monkeypatch):
@@ -424,7 +445,7 @@ def test_default_reaction_can_be_undone(config, bus, spawn, with_and_without_psu
 
     results = responder.handle_process_threat(process_threat(proc.pid))
     assert [(r.kind, r.ok) for r in results] == [(ActionKind.SUSPEND_PROCESS, True)]
-    assert {state(p) for p in (proc.pid, *children)} == {"T"}, "drzewo ma stać w całości"
+    assert all(settled(p, "T") for p in (proc.pid, *children)), "drzewo ma stać w całości"
     waiting = responder.suspended()
     assert [w.pid for w in waiting] == [proc.pid]
     assert waiting[0].reasons and waiting[0].threat_name
@@ -542,32 +563,174 @@ def test_a_program_that_keeps_being_woken_up_is_ended(config, bus, spawn):
     responder = Responder(config, bus, FakeQuarantine(config))
     responder.handle_process_threat(process_threat(proc.pid))
     results: list[ActionResult] = []
-    for _ in range(4):
+    for times in range(1, 12):
         assert settled(proc.pid, "T")
-        os.kill(proc.pid, signal.SIGCONT)
+        os.kill(proc.pid, signal.SIGCONT)    # by us, and we cannot be stopped for it
+        time.sleep(0.02)
         results += responder.enforce()
-    assert results == [] and settled(proc.pid, "T"), "kilka razy to jeszcze nie upór"
-    os.kill(proc.pid, signal.SIGCONT)
-    results = responder.enforce()
+        if results:
+            break
+    assert times >= 5, "kilka razy to jeszcze nie upór"
     assert [(r.kind, r.ok) for r in results] == [(ActionKind.KILL_PROCESS, True)]
     assert responder.suspended() == []
 
 
 @needs_proc
 def test_nobody_is_ended_on_mere_suspicion(config, bus, spawn):
-    """Not even when woken up over and over; then the user is asked right away."""
+    """However often it is woken up: a helper of the culprit may simply wake everybody."""
     proc = spawn()
+    config.behavior_action = ActionKind.KILL_PROCESS.value
     responder = Responder(config, bus, FakeQuarantine(config))
     verdict = process_threat(proc.pid)
     verdict.circumstantial = True
     responder.handle_process_threat(verdict)
-    assert responder.suspended()[0].presumed
-    for _ in range(5):
-        assert settled(proc.pid, "T")
-        os.kill(proc.pid, signal.SIGCONT)
-        responder.enforce()
+
+    def wake_up(times: int) -> None:
+        for _ in range(times):
+            os.kill(proc.pid, signal.SIGCONT)
+            time.sleep(0.02)
+            assert responder.enforce() == []
+
+    wake_up(12)
     assert settled(proc.pid, "T") and alive(proc.pid)
-    assert not responder.suspended()[0].presumed, "pytanie do użytkownika"
+    assert responder.suspended()[0].presumed and responder.suspended()[0].woken > 5
+    asked = [e for e in bus.history() if "Najlepiej zdecyduj" in e.message]
+    assert len(asked) == 1, "raz, a nie za każdym razem"
+
+    # Found guilty because it became quiet: still not certain enough.
+    responder.confirm(proc.pid, beyond_doubt=False)
+    wake_up(6)
+    assert alive(proc.pid)
+    assert [r.kind for r in responder.confirm(proc.pid)] == [ActionKind.KILL_PROCESS]
+
+
+@needs_proc
+def test_whoever_wakes_it_up_shares_its_fate(config, bus, spawn, tmp_path):
+    """Stopping it again ten times a second changes nothing if somebody wakes it up a
+    thousand times: it simply goes on.  So the other one has to stop as well."""
+    counter = tmp_path / "licznik"
+    proc = spawn((sys.executable, "-c", BUSY, str(counter)))
+    waker = spawn((sys.executable, "-c", WAKER, str(proc.pid), "0"))
+    responder = Responder(config, bus, FakeQuarantine(config))
+    time.sleep(0.2)
+    responder.handle_process_threat(process_threat(proc.pid))
+    deadline = time.monotonic() + 8
+    while waker.pid not in responder.suspended()[0].tree and time.monotonic() < deadline:
+        time.sleep(0.1)
+    record = responder.suspended()[0]
+    assert record.pid == proc.pid and not record.presumed
+    assert settled(waker.pid, "T") and settled(proc.pid, "T")
+    before = counter.read_text()
+    time.sleep(0.4)
+    assert counter.read_text() == before and responder.suspended()[0].since == record.since
+    assert any("uporczywie wznawiał program" in event.message for event in bus.history())
+
+    # Both go on if the user says so, and both are ended otherwise.
+    assert responder.resume_process(proc.pid).ok
+    deadline = time.monotonic() + 5
+    while counter.read_text() in ("", before) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert counter.read_text() != before and state(waker.pid) != "T"
+
+
+#: Starts somebody else first.
+WAKER_WITH_A_CHILD = "import subprocess; subprocess.Popen(['sleep', '60'])\n" + WAKER
+
+
+@needs_proc
+def test_whoever_wakes_a_suspect_becomes_one(config, bus, spawn):
+    """Nothing has been proven yet, against either of them.  If they were taken for one,
+    nobody could say any more whose standing still made a difference."""
+    proc = spawn()
+    waker = spawn((sys.executable, "-c", WAKER_WITH_A_CHILD, str(proc.pid), "0.002"))
+    responder = Responder(config, bus, FakeQuarantine(config))
+    verdict = process_threat(proc.pid)
+    verdict.circumstantial = True
+    time.sleep(0.2)
+    responder.handle_process_threat(verdict)
+    deadline = time.monotonic() + 8
+    while len(responder.suspended()) < 3 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    (child,) = _children_of(waker.pid)
+    records = {record.pid: record for record in responder.suspended()}
+    assert records.keys() == {proc.pid, waker.pid, child}
+    assert all(r.presumed and list(r.tree) == [r.pid] for r in records.values())
+    assert all(settled(pid, "T") for pid in records)
+    woken = {pid for pid, _created in records[waker.pid].wakes}
+    assert woken == {proc.pid, child}, "swojego też by obudził"
+    assert "uporczywie wznawiał" in records[waker.pid].reasons[0]
+    assert "uruchomił go" in records[child].reasons[0]
+
+    # Another Aegis knows as much, and once it is clear that they belong together, they do.
+    other = Responder(config, bus, FakeQuarantine(config))
+    assert {r.pid: r.wakes for r in other.suspended()} == {r.pid: r.wakes for r in records.values()}
+    responder.share_fate(proc.pid, [waker.pid])
+    assert {r.pid: set(r.tree) for r in responder.suspended()} == {
+        proc.pid: {proc.pid, waker.pid}, child: {child},
+    }
+    responder.confirm(proc.pid)
+    assert responder.end_suspended(proc.pid)[0].ok
+    assert process_state(waker.pid) in ("", "Z")
+
+
+@needs_proc
+def test_whoever_wakes_a_culprit_as_well_is_no_mere_suspect(config, bus, spawn, monkeypatch):
+    """The helper of an attack wakes whoever he can: the culprit, and somebody on trial."""
+    culprit, suspect, helper = spawn(), spawn(), spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    doubtful = process_threat(suspect.pid)
+    doubtful.circumstantial = True
+    responder.handle_process_threat(doubtful)
+    responder.handle_process_threat(process_threat(culprit.pid))
+    asked = []
+    monkeypatch.setattr(
+        "aegis.realtime.responder.find_waker", lambda pid, spare: asked.append(pid) or helper.pid
+    )
+    for record in responder.suspended():
+        record.woken, record.woken_at = 3, time.time()
+    responder._stop_the_waker()                                      # noqa: SLF001
+    assert asked == [culprit.pid]
+    trees = {record.pid: set(record.tree) for record in responder.suspended()}
+    assert trees == {culprit.pid: {culprit.pid, helper.pid}, suspect.pid: {suspect.pid}}
+
+
+@needs_proc
+def test_a_suspect_and_what_he_started_stand_for_themselves(config, bus, spawn):
+    """As long as both are taken for one, there is no telling which of them it is."""
+    boss = spawn(("sh", "-c", "sleep 61 & sleep 62 & wait"))
+    deadline = time.monotonic() + 5
+    while len(children := _children_of(boss.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.set_members(lambda pid: sorted(children) if pid in children else [pid])
+    verdict = process_threat(boss.pid)
+    verdict.circumstantial = True
+    said = responder.handle_process_threat(verdict)[0].detail
+    assert "sleep" in said, "wiadomo, kto jeszcze stoi"
+    first, second = responder.suspended()
+    assert (first.pid, set(first.tree)) == (boss.pid, {boss.pid}) and not first.companion
+    assert (second.pid, set(second.tree)) == (min(children), set(children)) and second.companion
+    assert first.presumed and second.presumed
+    assert all(settled(pid, "T") for pid in (boss.pid, *children))
+
+    # Being woken up changes nothing about who belongs to whom.
+    os.kill(boss.pid, signal.SIGCONT)
+    deadline = time.monotonic() + 5
+    while responder.suspended()[0].woken == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert {r.pid: set(r.tree) for r in responder.suspended()} == {
+        boss.pid: {boss.pid}, min(children): set(children),
+    }
+    # The one is let go, and the other one is not.
+    assert responder.release(boss.pid, "test").ok
+    assert process_state(boss.pid) != "T" and all(settled(pid, "T") for pid in children)
+
+    # Known for what it is, a program is stopped with all it has started.
+    other = Responder(config, bus, FakeQuarantine(config))
+    other.set_members(lambda pid: [pid])
+    assert other.release(min(children), "test").ok
+    other.handle_process_threat(process_threat(boss.pid))
+    assert [set(record.tree) for record in other.suspended()] == [{boss.pid, *children}]
 
 
 @needs_proc
@@ -626,6 +789,267 @@ def test_another_aegis_may_let_it_go(config, bus, spawn):
         keeper.stdout.close()
 
 
+def test_nobody_is_forgotten_because_another_aegis_decides_at_the_same_time(
+    config, bus, spawn, monkeypatch
+):
+    """Ending a program can take a second.  Whoever was suspended in that second by the
+    other one used to disappear from the list of both, and stayed frozen for good."""
+    window, terminal = (Responder(config, bus, FakeQuarantine(config)) for _ in range(2))
+    ended, meanwhile = spawn(), spawn()
+    window.handle_process_threat(process_threat(ended.pid))
+    take_your_time = window._kill_tree                               # noqa: SLF001
+
+    def kill(*args, **options):
+        result = take_your_time(*args, **options)
+        assert terminal.handle_process_threat(process_threat(meanwhile.pid))[0].ok
+        return result
+
+    monkeypatch.setattr(window, "_kill_tree", kill)
+    assert window.end_suspended(ended.pid)[0].ok
+    for aegis in (window, terminal, Responder(config, bus, None)):
+        assert [record.pid for record in aegis.suspended()] == [meanwhile.pid]
+    # And the other way round: what was decided meanwhile is not undone.
+    assert terminal.resume_process(meanwhile.pid).ok
+    assert window.suspended() == [] and terminal.suspended() == []
+
+
+@needs_proc
+def test_it_is_on_record_before_it_stands_still(config, bus, spawn, monkeypatch):
+    """Aegis may be ended at any moment, and somebody has to know about it then."""
+    proc = spawn()
+    responder = Responder(config, bus, None)
+    freeze, seen = responder._freeze, []                             # noqa: SLF001
+
+    def and_look(pid: int):
+        seen.append([r.pid for r in Responder(config, bus, None).suspended()])
+        return freeze(pid)
+
+    monkeypatch.setattr(responder, "_freeze", and_look)
+    responder.handle_process_threat(process_threat(proc.pid))
+    assert seen[0] == [proc.pid]
+
+
+@needs_proc
+def test_who_is_left_of_a_program_is_not_forgotten(config, bus):
+    """Its first process may be ended by the user, who takes it for hung, or by a helper
+    of the attack.  The others used to stay frozen, without anybody knowing."""
+    proc = subprocess.Popen(["sh", "-c", "sleep 30 & sleep 30 & wait"])
+    try:
+        deadline = time.monotonic() + 5
+        while len(children := _children_of(proc.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        responder = Responder(config, bus, FakeQuarantine(config))
+        responder.handle_process_threat(process_threat(proc.pid))
+        assert len(responder.suspended()[0].tree) == 3
+        proc.kill()
+        proc.wait(5)
+
+        waiting = responder.suspended()
+        assert [record.pid in children for record in waiting] == [True], "jeden wpis"
+        assert set(waiting[0].tree) == set(children) and waiting[0].is_known_as(proc.pid)
+        assert all(settled(pid, "T") for pid in children)
+        # Also after a restart, and under the number the user has seen before.
+        fresh = Responder(config, bus, FakeQuarantine(config))
+        assert fresh.resume_process(proc.pid).ok
+        assert "T" not in {state(pid) for pid in children} and responder.suspended() == []
+    finally:
+        for pid in children:
+            os.kill(pid, signal.SIGKILL)
+
+
+@needs_proc
+def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
+    """Copies of it have nothing to do with each other as far as the system knows, and
+    more of them may be started while it stands still."""
+    crew = [spawn() for _ in range(3)]
+    responder = Responder(config, bus, FakeQuarantine(config))
+    known = [crew[0].pid, crew[1].pid]
+    responder.set_members(lambda pid: list(known) if pid in known else [pid])
+    responder.handle_process_threat(process_threat(crew[0].pid))
+    assert settled(crew[0].pid, "T") and settled(crew[1].pid, "T") and state(crew[2].pid) == "S"
+    first = responder.suspended()[0].since
+
+    known.append(crew[2].pid)
+    record = responder.suspended()[0]
+    assert settled(crew[2].pid, "T") and set(record.tree) == {p.pid for p in crew}
+    assert record.since > first, "do tej chwili ktoś z nich działał"
+    assert record.woken == 0, "nikt go nie budził"
+    assert responder.end_suspended(crew[1].pid)[0].ok is False, "znany jest pod innym numerem"
+    assert responder.end_suspended(crew[0].pid)[0].ok
+    assert {process_state(p.pid) for p in crew} <= {"", "Z"}
+
+
+@pytest.fixture()
+def culprit(spawn, tmp_path):
+    """A program with a file of its own, found guilty but not decided about."""
+    program = tmp_path / "zly.py"
+    program.write_text("import time; time.sleep(60)\n")
+    process = spawn((sys.executable, str(program)))
+    verdict = process_threat(process.pid)
+    verdict.program = str(program)
+    return process, program, verdict
+
+
+@needs_proc
+@pytest.mark.parametrize("how", ["sam", "restart", "aegis-nie-dzialal"])
+def test_a_culprit_that_has_ended_may_be_started_again(config, bus, culprit, how):
+    """The user puts the decision off and turns the computer off.  Nobody ever heard of the
+    program again, although its file was still there."""
+    process, program, verdict = culprit
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.handle_process_threat(verdict)
+    assert responder.left_behind() == []
+    process.kill()
+    process.wait(5)
+    if how == "restart":
+        path = config.data_dir / "suspended.json"
+        path.write_text(path.read_text().replace(boot_id(), "poprzednie"))
+    if how != "sam":
+        responder = Responder(config, bus, vault)
+    for _ in range(3):
+        assert responder.suspended() == []
+    said = [e.message for e in bus.history() if "zanim zapadła decyzja" in e.message]
+    assert len(said) == 1 and str(program) in said[0]
+    assert [record.program for record in responder.left_behind()] == [str(program)]
+
+    # Anybody may decide, also in the terminal.
+    results = Responder(config, bus, vault).end_suspended(process.pid)
+    assert [(r.kind, r.ok) for r in results] == [
+        (ActionKind.KILL_PROCESS, True), (ActionKind.QUARANTINE, True)
+    ]
+    assert not program.exists() and responder.left_behind() == []
+    assert not responder.end_suspended(process.pid)[0].ok
+
+
+@needs_proc
+def test_nothing_is_left_behind_that_somebody_has_decided_about(config, bus, culprit):
+    process, program, verdict = culprit
+    window, terminal = (Responder(config, bus, FakeQuarantine(config)) for _ in range(2))
+    window.handle_process_threat(verdict)
+    # The window looks while the terminal is at it: the process has gone, the file not yet.
+    real = terminal._kill_tree                                       # noqa: SLF001
+
+    def looking(*args, **kwargs):
+        result = real(*args, **kwargs)
+        process.wait(5)
+        assert window.suspended() == [] and window.left_behind() == []
+        return result
+
+    terminal._kill_tree = looking                                    # type: ignore[method-assign]
+    assert all(result.ok for result in terminal.end_suspended(process.pid))
+    assert window.left_behind() == []
+    assert not any("zanim zapadła decyzja" in event.message for event in bus.history())
+
+
+@needs_proc
+@pytest.mark.parametrize("why", ["ufa", "plik-usunieto", "tylko-poszlaki"])
+def test_what_is_left_behind_is_not_brought_up_for_ever(config, bus, culprit, why):
+    process, program, verdict = culprit
+    verdict.circumstantial = why == "tylko-poszlaki"
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(verdict)
+    process.kill()
+    process.wait(5)
+    assert responder.suspended() == []
+    assert len(responder.left_behind()) == (why != "tylko-poszlaki")
+    if why == "ufa":
+        assert responder.resume_process(process.pid).ok and program.exists()
+    elif why == "plik-usunieto":
+        program.unlink()
+    assert responder.left_behind() == []
+    assert Responder(config, bus, FakeQuarantine(config)).left_behind() == []
+
+
+@needs_proc
+def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
+    """Any of them could simply be started again.  One used to be taken for all."""
+    original, copy, launcher, other = (tmp_path / f"{n}.py" for n in ("a", "b", "c", "d"))
+    for path in (original, copy, launcher):
+        path.write_text("import time; time.sleep(60)\n")
+    other.write_text("print('kopia zapasowa')\n")
+    crew = [spawn((sys.executable, str(path))) for path in (original, copy)]
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    numbers = [process.pid for process in crew]
+    responder.set_members(
+        lambda pid: numbers if pid in numbers else [pid],
+        lambda pid: [str(original), str(launcher), str(other)],      # run from there before
+    )
+    verdict = process_threat(crew[0].pid)
+    verdict.program = str(original)
+    responder.handle_process_threat(verdict)
+    original.unlink()                        # some delete themselves
+    # From the terminal, where nobody has been watching.
+    results = Responder(config, bus, vault).end_suspended(crew[0].pid)
+    assert [r.kind for r in results][0] is ActionKind.KILL_PROCESS and all(r.ok for r in results)
+    assert sorted(path for path, _threat in vault.calls) == [str(copy), str(launcher)]
+    assert other.exists()
+
+
+def test_the_program_is_looked_for_next_to_where_it_was_run_from(config, bus, tmp_path):
+    """Whoever has started the others may be over in no time."""
+    program, unseen, same_size, link = (tmp_path / n for n in ("a.py", "b.txt", "c.py", "d.py"))
+    program.write_text("import zly\n")
+    unseen.write_text("import zly\n")
+    same_size.write_text("import moj\n")
+    link.symlink_to(same_size)
+    (tmp_path / "pod").mkdir()
+    (tmp_path / "pod" / "e.py").write_text("import zly\n")
+    vault = FakeQuarantine(config)
+    Responder(config, bus, vault)._quarantine_program(               # noqa: SLF001
+        str(program), "Test", Severity.HIGH, 90.0, dry=False
+    )
+    assert sorted(path for path, _threat in vault.calls) == [str(program), str(unseen)]
+
+
+@needs_proc
+def test_somebody_who_cannot_be_stopped_does_not_keep_the_trial_going(config, bus, spawn):
+    """Aegis itself, for instance, if it was started by the same script."""
+    proc = spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.set_members(lambda pid: [pid, os.getpid(), os.getppid()])
+    responder.handle_process_threat(process_threat(proc.pid))
+    since = responder.suspended()[0].since
+    time.sleep(0.05)
+    assert responder.suspended()[0].since == since
+
+
+@needs_proc
+def test_the_record_is_void_once_the_system_was_restarted(config, bus, spawn, monkeypatch):
+    """Then the number may belong to anybody, who must not be frozen for that."""
+    proc = spawn()
+    Responder(config, bus, None).handle_process_threat(process_threat(proc.pid))
+    assert Responder(config, bus, None).suspended()
+    monkeypatch.setattr("aegis.realtime.responder.boot_id", lambda: "inne uruchomienie")
+    os.kill(proc.pid, signal.SIGCONT)
+    assert Responder(config, bus, None).suspended() == [] and settled(proc.pid, "S")
+
+
+@needs_proc
+def test_names_of_files_need_not_be_text(config, bus, spawn):
+    proc = spawn()
+    verdict = process_threat(proc.pid)
+    verdict.program = os.fsdecode(b"/dom/Zdj\xeacia/robak.py")
+    verdict.cmdline = f"python3 {verdict.program}"
+    Responder(config, bus, None).handle_process_threat(verdict)
+    record = Responder(config, bus, None).suspended()[0]
+    assert (record.program, record.cmdline) == (verdict.program, verdict.cmdline)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", "null", "[]", '{"boot": 1}', '{"suspended": null, "cleared": 3}',
+     '{"suspended": [{"pid": "x", "created": null}], "cleared": []}',
+     '{"suspended": [{"pid": 5, "created": 1.0, "tree": 7}], "cleared": []}'],
+)
+def test_a_damaged_record_does_not_stop_the_protection(config, bus, content):
+
+    content = content.replace('{"suspended"', f'{{"boot": "{boot_id()}", "suspended"')
+    (config.data_dir / "suspended.json").write_text(content)
+    assert Responder(config, bus, None).suspended() == []
+
+
 @needs_proc
 def test_a_stop_that_is_still_on_its_way_is_not_a_wake_up(monkeypatch, tmp_path):
     """A program waiting for a slow disk stops only once it has got its data."""
@@ -643,6 +1067,13 @@ def test_a_stop_that_is_still_on_its_way_is_not_a_wake_up(monkeypatch, tmp_path)
     assert Responder._is_stopped(4242)                               # noqa: SLF001
     fake.write_text("".join(f"{k}:\t{v}\n" for k, v in {**status, "ShdPnd": "0"}.items()))
     assert not Responder._is_stopped(4242)                           # noqa: SLF001
+
+    # Read halfway through stopping: not in that state yet, and the order is gone.
+    halfway = iter([False, True])
+    monkeypatch.setattr(
+        Responder, "_stopped_or_ordered_to", staticmethod(lambda pid: next(halfway))
+    )
+    assert Responder._is_stopped(4242)                               # noqa: SLF001
 
 
 @needs_proc

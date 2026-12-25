@@ -7,17 +7,24 @@ is what matters - both for judging it and for putting it away afterwards.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from collections.abc import Iterator
+from functools import lru_cache
+from itertools import islice
 
+from ..core.helpers import LAUNCHER
 from .attribution import ProcessInfo
 
-__all__ = ["could_ruin_files", "is_system_file", "program_of"]
+__all__ = [
+    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "name_of",
+    "program_of", "title_of",
+]
 
 _INTERPRETER = re.compile(
-    r"(python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|java|javaw|bash|dash|sh|zsh|ksh|fish|"
-    r"busybox|powershell|pwsh|cmd|wscript|cscript|mshta)w?[\d.]*(\.exe)?",
+    r"(python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|java|javaw|dotnet|mono|bash|dash|sh|"
+    r"zsh|ksh|fish|busybox|powershell|pwsh|cmd|wscript|cscript|mshta)w?[\d.]*(\.exe)?",
     re.IGNORECASE,
 )
 
@@ -36,6 +43,8 @@ _LETTERS = tuple(
         (r"bash|dash|sh|zsh|ksh|fish|busybox", "c", "oO"),
     )
 )
+#: Those that take code in the same word: ``python -cprint(1)``, but not ``sh -ce ...``.
+_CODE_RIGHT_HERE = frozenset({"python", "pypy", "perl", "ruby", "php", "lua"})
 #: The same for options spelled out.
 _WORDS_CODE = frozenset({"--eval", "--print", "--run", "--command"})
 _WORDS_VALUE = frozenset({
@@ -54,10 +63,16 @@ _POWERSHELL_VALUE = (
 _TOOLS = re.compile(
     r"(openssl|gpg2?|gpg-agent|age|rage|ccrypt|aescrypt|mcrypt|veracrypt|cryptomator|"
     r"7z[ar]?|7zz|zip|rar|tar|bsdtar|gzip|pigz|bzip2|xz|zstd|lz4|"
-    r"cp|mv|rm|dd|shred|srm|wipe|sed|tee|install|rsync|rclone|find|xargs|git|"
-    r"cipher|robocopy|xcopy|certutil|format)(\.exe)?",
+    r"cp|mv|rm|dd|shred|srm|wipe|sed|tee|install|rsync|rclone|find|xargs|parallel|git|"
+    r"wine(64)?(-preloader)?|cipher|robocopy|xcopy|certutil|format)(\.exe)?",
     re.IGNORECASE,
 )
+
+#: Bigger programs are told apart by where they are.  Applications built on Electron all
+#: come with the very same one, 150 MB of it, and have nothing else in common.
+_RUNTIME_SIZE = 64 << 20
+#: Copies are looked for among so many files of a folder.
+_MOST_ENTRIES = 5000
 
 _SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/", "/etc/",
            "/system/", "/library/", "/applications/", "c:/windows/", "c:/program files")
@@ -77,6 +92,8 @@ def could_ruin_files(info: ProcessInfo) -> bool:
     one of those by mistake would do more damage than most malware.
     """
     program = program_of(info)
+    if program == str(LAUNCHER):
+        return False                          # looks into files for us, or for another Aegis
     return (
         program is None
         or not is_system_file(program)
@@ -86,10 +103,94 @@ def could_ruin_files(info: ProcessInfo) -> bool:
 
 def program_of(info: ProcessInfo) -> str | None:
     """Path of the program or script behind a process, or ``None``."""
+    return _file_or_code(info)[0]
+
+
+def name_of(info: ProcessInfo) -> str:
+    """What to call a process in front of people: never just "python3", which is innocent."""
+    path, code = _file_or_code(info)
+    if path is None and os.path.isabs(code) and "\n" not in code:
+        path = code                          # it is not there any more
+    if path is not None:
+        return title_of(path)
+    return f"{info.name} -c …" if code else info.name
+
+
+def title_of(path: str) -> str:
+    """What to call the program in that file.  With ``python3 -m`` its folder has the name."""
+    folder, name = os.path.split(path)
+    return os.path.basename(folder) or name if name == "__main__.py" else name
+
+
+def identity_of(info: ProcessInfo) -> str | None:
+    """The same for processes that run the same program, whoever started them.
+
+    Malware multiplies, and nothing but the program itself ties its copies together:
+    they need not have a common parent, and may have files of their own.  ``None`` if
+    there is nothing to go by, and for what is installed: two people using the same
+    shell are not up to the same thing.
+    """
+    path, code = _file_or_code(info)
+    if path is not None:
+        return None if is_system_file(path) else fingerprint(path)
+    return f"{info.exe} {code}" if code else None
+
+
+def fingerprint(path: str) -> str:
+    """The same for files with the same program in them, and the path if that is not clear.
+
+    Without reading hundreds of megabytes.
+    """
+    try:
+        stat = os.stat(path)
+        if stat.st_size > _RUNTIME_SIZE:
+            return path
+        return _read_fingerprint(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return path                          # gone, or not for us to read
+
+
+def copies_in(folder: str, content: str) -> list[str]:
+    """Files right in *folder* with exactly that program in them, see :func:`fingerprint`."""
+    size = content.partition(":")[0]
+    found = []
+    if size.isdigit():
+        try:
+            with os.scandir(folder) as entries:
+                for entry in islice(entries, _MOST_ENTRIES):
+                    if (
+                        entry.is_file(follow_symlinks=False)
+                        and entry.stat(follow_symlinks=False).st_size == int(size)
+                        and fingerprint(entry.path) == content
+                    ):
+                        found.append(entry.path)
+        except OSError:
+            pass
+    return found
+
+
+@lru_cache(maxsize=256)
+def _read_fingerprint(path: str, _inode: int, size: int, _changed: int) -> str:
+    part = 1 << 16
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read(part))
+        if size > part:
+            fh.seek(max(part, size - part))
+            digest.update(fh.read(part))
+    return f"{size}:{digest.hexdigest()}"
+
+
+def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
+    """The file a process runs, or else what its interpreter was given instead.
+
+    Which is code, or a script that is not there any more: some delete themselves.
+    """
     exe = info.exe.removesuffix(" (deleted)")
     name = os.path.basename(exe.replace("\\", "/")) or info.name
     if not _INTERPRETER.fullmatch(name):
-        return exe if exe and os.path.isfile(exe) else None
+        if exe and os.path.isfile(exe):
+            return exe, ""
+        return None, exe if exe and not is_system_file(exe) else ""
 
     def existing(path: str) -> str | None:
         path = path.strip('"')
@@ -99,19 +200,31 @@ def program_of(info: ProcessInfo) -> str | None:
     interpreter = re.split(r"[\d.]", name.lower())[0]
     arguments = iter(info.argv[1:])
     if interpreter in ("powershell", "pwsh"):
-        return existing(_powershell_script(arguments))
+        script, code = _powershell(arguments)
+        return existing(script), code
     if interpreter in ("cmd", "wscript", "cscript", "mshta"):
         # Options start with a slash there: cmd /c zly.bat, wscript //B zly.vbs
-        return next((found for word in arguments if (found := existing(word))), None)
-    if interpreter == "java" or interpreter == "javaw":
+        script = next((found for word in arguments if (found := existing(word))), None)
+        told = script is None and any(word.lower() in ("/c", "/k") for word in info.argv[1:])
+        return script, " ".join(info.argv[1:]) if told else ""
+    if interpreter == "dotnet":
+        # Everything else it is told to do concerns the development kit.
+        return next(
+            (
+                found for word in arguments
+                if word.lower().endswith((".dll", ".exe")) and (found := existing(word))
+            ),
+            None,
+        ), ""
+    if interpreter in ("java", "javaw"):
         for argument in arguments:
             if argument == "-jar":
-                return existing(next(arguments, ""))
+                return existing(next(arguments, "")), ""
             if argument in _WORDS_VALUE:
                 next(arguments, "")
             elif not argument.startswith("-"):
-                return existing(argument)
-        return None
+                return existing(argument), ""
+        return None, ""
 
     code, value = next(
         ((code, value) for names, code, value in _LETTERS if names.fullmatch(interpreter)),
@@ -119,40 +232,43 @@ def program_of(info: ProcessInfo) -> str | None:
     )
     for argument in arguments:
         if argument[:1] not in ("-", "+") or argument == "-":
-            return existing(argument)
+            script = existing(argument)
+            return script, "" if script else os.path.join(info.cwd or os.sep, argument)
         if argument.startswith("--"):
             if argument in _WORDS_CODE:
-                return None
+                return None, next(arguments, "")
             if argument in _WORDS_VALUE:
                 next(arguments, "")
             continue
         # Letters may be run together, as in "-uB" or "-ec".
         for at, letter in enumerate(argument[1:], start=1):
-            last = at == len(argument) - 1
             if letter in code:
-                return None
+                # It follows, right here or, as with "sh -ec", in the next word.
+                rest = argument[at + 1 :] if interpreter in _CODE_RIGHT_HERE else ""
+                return None, rest or next(arguments, "")
             if letter == "m" and interpreter in ("python", "pypy"):
                 module = argument[at + 1 :] or next(arguments, "")
                 module = module.replace(".", os.sep)
                 return module and (
                     existing(os.path.join(module, "__main__.py")) or existing(f"{module}.py")
-                ) or None
+                ) or None, ""
             if letter in value:
-                if last:
+                if at == len(argument) - 1:
                     next(arguments, "")
                 break                        # the rest of this word is its value
-    return None
+    return None, ""
 
 
-def _powershell_script(arguments: Iterator[str]) -> str:
+def _powershell(arguments: Iterator[str]) -> tuple[str, str]:
+    """The script it was given, or else the code."""
     for argument in arguments:
         if not argument.startswith("-"):
-            return argument
+            return argument, ""
         option = argument[1:].lower()
         if option and "file".startswith(option):
-            return next(arguments, "")
-        if any(word.startswith(option) for word in _POWERSHELL_CODE):
-            return ""
+            return next(arguments, ""), ""
+        if option and any(word.startswith(option) for word in _POWERSHELL_CODE):
+            return "", " ".join(arguments)
         if any(word.startswith(option) for word in _POWERSHELL_VALUE):
             next(arguments, "")
-    return ""
+    return "", ""

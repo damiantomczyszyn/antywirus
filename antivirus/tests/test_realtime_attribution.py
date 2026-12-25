@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import os
+import random
+import signal
 import subprocess
 import sys
 import time
@@ -19,8 +23,11 @@ from aegis.realtime.attribution import (
     _Total,
     describe_process,
     is_kernel_thread,
+    wall_clock,
 )
-from aegis.realtime.programs import could_ruin_files, is_system_file, program_of
+from aegis.realtime.programs import (
+    could_ruin_files, identity_of, is_system_file, name_of, program_of,
+)
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
 
@@ -30,31 +37,60 @@ needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wym
 # --------------------------------------------------------------------------
 def test_growth_is_measured_from_the_previous_look():
     growth = WriterTracker._growth({7: _Total(1.0, 1, 100, 50)}, {7: _Total(1.0, 1, 160, 90)}, 10.0)
-    assert growth == {7: (60, 40)}
+    assert growth == ({7: (60, 40)}, {})
+
+
+def test_bills_are_paid_in_the_best_possible_order():
+    """What was written at one moment can only be spent once.  Taking the wrong bill first
+    left a third of them unpaid, and with it the author without a suspicion."""
+    pay = WriterTracker._pay_all                                     # noqa: SLF001
+    assert pay({0: 10, 1: 10, 2: 10}, [(10, range(0, 2)), (10, range(1, 3)), (10, range(2, 3))]) == [
+        10, 10, 10
+    ]
+    # Against every other order, for bills and budgets at random.
+    dice = random.Random(5)
+    for _ in range(300):
+        budget = {index: dice.randint(0, 5) for index in range(4)}
+        begins = sorted(dice.randint(0, 3) for _ in range(4))
+        bills = [(dice.randint(1, 4), range(at, dice.randint(at + 1, 4))) for at in begins]
+        best = 0
+        for order in itertools.permutations(range(4)):
+            for forwards in (True, False):
+                left = dict(budget)
+                for number in order:
+                    size, span = bills[number]
+                    for index in span if forwards else reversed(span):
+                        part = min(size, left[index])
+                        size, left[index] = size - part, left[index] - part
+                best = max(best, sum(budget.values()) - sum(left.values()))
+        assert sum(pay(dict(budget), bills)) == best, (budget, bills)
 
 
 def test_a_program_that_just_appeared_counts_in_full():
     current = {7: _Total(10.5, 1, 500, 400), 8: _Total(2.0, 1, 900, 900)}
     # 8 is old and merely seen for the first time: its past is not news.
-    assert WriterTracker._growth({}, current, 10.0) == {7: (500, 400)}
+    assert WriterTracker._growth({}, current, 10.0) == ({7: (500, 400)}, {})
 
 
 def test_a_recycled_number_is_a_different_program():
     before, now = {7: _Total(1.0, 1, 900, 900)}, {7: _Total(10.2, 1, 30, 30)}
-    assert WriterTracker._growth(before, now, 10.0) == {7: (30, 30)}
+    assert WriterTracker._growth(before, now, 10.0) == ({7: (30, 30)}, {})
 
 
 def test_a_finished_program_answers_for_itself():
     """The kernel moves its writes to the parent - often an innocent terminal."""
     before = {5: _Total(1.0, 1, 10, 0), 7: _Total(9.0, 5, 8000, 8000)}
-    now = {5: _Total(1.0, 1, 9010, 9000)}
-    assert WriterTracker._growth(before, now, 10.0) == {7: (9000, 9000)}
+    # 1000 bytes in its last moments, and the terminal has written 20 itself.
+    now = {5: _Total(1.0, 1, 9030, 9000, inherited=(9000, 9000))}
+    assert WriterTracker._growth(before, now, 10.0) == ({5: (20, 0), 7: (1000, 1000)}, {})
 
 
 def test_a_script_answers_for_its_short_lived_helpers():
     """Helpers too quick to be seen: only their sum on the script's account shows."""
-    before, now = {5: _Total(1.0, 1, 0, 0)}, {5: _Total(1.0, 1, 40_000, 40_000)}
-    assert WriterTracker._growth(before, now, 10.0) == {5: (40_000, 40_000)}
+    before = {5: _Total(1.0, 1, 0, 0), 6: _Total(9.0, 5, 0, 0)}
+    now = {5: _Total(1.0, 1, 40_000, 40_000, inherited=(40_000, 40_000))}
+    # 6 was there as well, but has written nothing: sleep, for instance.
+    assert WriterTracker._growth(before, now, 10.0) == ({}, {5: (40_000, 40_000)})
 
 
 # --------------------------------------------------------------------------
@@ -190,6 +226,57 @@ def test_close_looks_are_rationed(tracker, monkeypatch):
     assert first > 0 and len(looks) == first
 
 
+def likeliest(tracker, topic: str = "") -> int | None:
+    return next((info.pid for info in tracker.suspects(topic=topic)), None)
+
+
+def test_a_download_encrypted_along_the_way_is_no_excuse(tracker):
+    """Ransomware came across a film that is being downloaded and overwrote it as well.
+    Ten times more than the documents explain made it look innocent, and in one attack
+    out of four somebody else was suspended first."""
+    tracker._open["/d/film.mkv.part"] = _Sighting(102, 10.0, 12.5)
+    tracker._held.add("/d/film.mkv.part")
+    film = Change("/d/film.mkv.part", 12.2, 12.4, 1_000_000)
+    documents = [Change(f"/d/{n}", 11.0 + n * 0.07, 11.0 + n * 0.07, 5000) for n in range(20)]
+    for number in range(8):
+        start = 10.9 + number * 0.2
+        mine = 5000 * sum(1 for change in documents if start <= change.end < start + 0.2)
+        written(
+            tracker, start=start, end=start + 0.2,
+            p100=(mine + (1_000_000 if number == 1 else 0),) * 2,
+            p101=(30_000,) * 2,              # writes a little all the time
+            p102=(1_000_000,) * 2,           # the download itself
+        )
+    tracker._last_look = 12.5
+    found = tracker.authors([*documents, film], "ruined")
+    assert {found[change.path].pid for change in documents} == {100}
+    assert found[film.path].pid == 102
+    assert tracker.likelihood("ruined")[0] == 100
+
+
+def test_those_the_numbers_cannot_tell_apart_are_all_suspects(tracker):
+    written(
+        tracker, p100=(21_000, 21_000), p101=(22_000, 22_000), p102=(90_000, 90_000),
+        p103=(24_000, 24_000),
+    )
+    tracker.authors(CHANGES, "ruined")
+    assert [info.pid for info in tracker.suspects(topic="ruined")] == [100, 101, 103]
+    assert [info.pid for info in tracker.suspects({100}, "ruined")] == [101, 103]
+    assert [info.pid for info in tracker.suspects({100, 101, 103}, "ruined")] == [102]
+    assert tracker.likelihood("ruined") == [100, 101, 103, 102]
+
+
+def test_deletions_belong_to_whoever_was_at_work_just_before(tracker):
+    """Even if something else was written meanwhile that nobody can account for."""
+    written(tracker, p100=(21_000, 21_000))
+    assert named(tracker) == {100}
+    deleted = [Change(f"/d/{n}.pdf", 11.6, 11.6, 0) for n in range(20)]
+    other = Change("/d/dziennik.log", 11.6, 11.6, 90_000_000)
+    found = tracker.authors([*deleted, other])
+    assert {found[change.path].pid for change in deleted} == {100}
+    assert other.path not in found
+
+
 def test_each_question_has_its_own_history(tracker):
     """Copying photos for minutes says nothing about who ruins the documents."""
     photos = [Change(f"/d/IMG_{n}.jpg", 11.0, 11.5, 40_000) for n in range(20)]
@@ -198,16 +285,16 @@ def test_each_question_has_its_own_history(tracker):
         assert named(tracker, photos) == {101}
     found = tracker.authors(CHANGES, "ruined")
     assert {info.pid for info in found.values()} == {100}
-    assert tracker.guess(topic="ruined").pid == 100 and tracker.guess().pid == 101
+    assert likeliest(tracker, "ruined") == 100 and likeliest(tracker) == 101
 
 
 def test_an_old_ranking_accuses_nobody(tracker):
     written(tracker, p100=(21_000, 21_000))
     tracker.authors(CHANGES, "ruined")
     tracker._last_look = 13.0
-    assert tracker.guess(topic="ruined").pid == 100
+    assert likeliest(tracker, "ruined") == 100
     tracker._last_look = 60.0
-    assert tracker.guess(topic="ruined") is None
+    assert likeliest(tracker, "ruined") is None
 
 
 def test_nobody_can_be_seen_moving_next_to_a_suspended_suspect(tracker, monkeypatch):
@@ -270,6 +357,384 @@ def test_real_processes(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# which processes are one program
+# --------------------------------------------------------------------------
+class Machine:
+    """A made-up computer.  Its processes write, start others and end as told."""
+
+    def __init__(self, monkeypatch, folder) -> None:
+        self.folder, self.now = folder, 1000.0
+        self.running: dict[int, ProcessInfo] = {}
+        self.parent: dict[int, int] = {}
+        self.written: dict[int, int] = {}
+        self.inherited: dict[int, int] = {}
+        self.tracker = WriterTracker(backend="procfs")
+        monkeypatch.setattr(self.tracker, "_read_totals", self._totals)
+        monkeypatch.setattr(self.tracker, "_files_written_by", lambda pid: [])
+        monkeypatch.setattr(self.tracker, "_notice_changes", lambda: None)
+        monkeypatch.setattr(self.tracker, "_ended_just_now", lambda pid: False)
+        monkeypatch.setattr(module, "describe_process", self.running.get)
+        monkeypatch.setattr(module, "_their_clock", lambda: self.now)
+        self.look()
+
+    def start(self, pid: int, *argv: str, parent: int = 1) -> int:
+        for word in argv[1:]:
+            if word.endswith((".py", ".sh")):
+                (self.folder / word).write_text(word)
+        self.running[pid] = ProcessInfo(
+            pid, os.path.basename(argv[0]), argv[0], argv, str(self.folder), self.now
+        )
+        self.parent[pid], self.written[pid] = parent, 0
+        return pid
+
+    def write(self, *pids: int, size: int = 5000) -> None:
+        for pid in pids:
+            self.written[pid] += size
+
+    def end(self, pid: int) -> None:
+        """What it has written goes to its parent's account."""
+        del self.running[pid]
+        size, parent = self.written.pop(pid), self.parent.pop(pid)
+        if parent in self.running:
+            self.written[parent] += size
+            self.inherited[parent] = self.inherited.get(parent, 0) + size
+
+    def look(self, after: float = 0.1) -> dict[int, int]:
+        """Who is held to account for what has been written since the last look?"""
+        self.now += after
+        self.tracker.look(self.now)
+        self.inherited.clear()
+        if not self.tracker._looks:
+            return {}
+        return {pid: size for pid, (size, _) in self.tracker._looks[-1].written.items()}
+
+    def account(self, pid: int) -> int:
+        """Everything put down to it so far."""
+        return sum(look.written.get(pid, (0, 0))[0] for look in self.tracker._looks)
+
+    def _totals(self) -> dict[int, _Total]:
+        return {
+            pid: _Total(
+                info.created, self.parent[pid], self.written[pid], self.written[pid], info.name,
+                inherited=(self.inherited.get(pid, 0),) * 2,
+            )
+            for pid, info in self.running.items()
+        }
+
+
+@pytest.fixture()
+def machine(monkeypatch, tmp_path):
+    return Machine(monkeypatch, tmp_path)
+
+
+PYTHON, SHELL, OPENSSL = "/usr/bin/python3", "/bin/sh", "/usr/bin/openssl"
+
+
+def test_workers_go_on_when_their_boss_has_ended(machine):
+    """They used to stay on the account of a process that was gone: nobody to stop."""
+    boss = machine.start(10, PYTHON, "robak.py")
+    workers = [machine.start(pid, PYTHON, "robak.py", parent=boss) for pid in (11, 12, 13)]
+    machine.write(boss, *workers)
+    assert machine.look() == {boss: 20_000}
+    machine.end(boss)
+    machine.write(*workers)
+    assert machine.look() == {11: 15_000} and machine.account(11) == 35_000
+    assert machine.tracker.joined() == [(boss, 11)] and machine.tracker.joined() == []
+    assert machine.tracker.members(boss) == [11, 12, 13]
+
+
+def test_copies_are_held_to_account_together(machine):
+    """Whether related or not.  Taken one by one, none of them wrote as much as was lost."""
+    copies = [machine.start(pid, PYTHON, "robak.py", str(pid)) for pid in (20, 21, 22)]
+    other = machine.start(30, PYTHON, "kopia.py")
+    machine.write(*copies, other)
+    assert machine.look() == {20: 15_000, 30: 5000}
+    assert machine.tracker.members(20) == [20, 21, 22]
+    # One more, started this very moment.
+    machine.start(23, PYTHON, "robak.py")
+    machine.look()
+    assert machine.tracker.members(20) == [20, 21, 22, 23]
+
+
+def test_a_program_may_change_its_number_all_the_time(machine):
+    """After every file it starts itself anew, and the one before ends."""
+    for pid in range(40, 46):
+        machine.start(pid, PYTHON, "robak.py")
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+    machine.start(46, PYTHON, "robak.py")
+    machine.write(46)
+    machine.look()
+    assert machine.account(46) == 35_000 and machine.tracker.members(40) == [46]
+
+
+def test_who_cannot_be_measured_is_a_suspect_all_the_same(machine):
+    """Between two looks it has been ten processes, and only the last one can be seen.
+    So what it seems to have written is a tenth of what was lost."""
+    changes = []
+    for pid in range(140, 150):
+        machine.start(pid, PYTHON, "robak.py")
+        machine.write(pid, size=600)
+        machine.look()
+        changes += [Change(f"/d/{pid}-{n}", machine.now, machine.now, 5000) for n in range(8)]
+        machine.end(pid)
+    machine.start(150, PYTHON, "robak.py")
+    machine.write(150, size=600)
+    machine.look()
+    assert machine.tracker.authors(changes, "ruined") == {}, "to za mało, żeby kogoś wskazać"
+    assert [info.pid for info in machine.tracker.suspects(topic="ruined")] == [150]
+
+
+@needs_proc
+def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, monkeypatch):
+    """Where the kernel sends no news, there has been a look or two by then, and each of
+    them finds it changed once.  Waiting for the next ones used to cost half a second -
+    or for ever: this one is gone before everybody else's account has been read."""
+    script = tmp_path / "robak.py"
+    script.write_text(
+        "import os, time\nend = time.time() + 20\nwhile time.time() < end:\n"
+        "    with open(__file__ + '.txt', 'w') as fh: fh.write('x' * 600)\n"
+        "    time.sleep(0.0002)\n    if os.fork(): os._exit(0)\n"
+    )
+    monkeypatch.setattr(WriterTracker, "_able_to_pay", classmethod(lambda *_: {}))
+    # As long as it takes: how much there is to see in a moment depends on the machine.
+    monkeypatch.setattr("aegis.realtime.attribution.CLOSE_WATCH", 5.0)
+    tracker = WriterTracker()
+    tracker.start()
+    process = subprocess.Popen([sys.executable, str(script)], start_new_session=True)
+    try:
+        time.sleep(0.4)
+        tracker.look()
+        now = time.time()
+        lost = [Change(f"/dom/{number}", now - 0.1, now - 0.05, 5000) for number in range(5)]
+        assert tracker.authors(lost, "ruined") == {}
+        assert [str(script) in info.argv for info in tracker.suspects(topic="ruined")] == [True]
+    finally:
+        tracker.stop()
+        process.wait(5)
+        with contextlib.suppress(ProcessLookupError):
+            while True:                      # one may just be starting the next
+                os.killpg(process.pid, signal.SIGKILL)
+                time.sleep(0.01)
+
+
+@pytest.mark.parametrize("topic, closely", [("", False), ("ruined", True)])
+def test_a_closer_look_is_for_when_it_matters(machine, monkeypatch, topic, closely):
+    """Another user, a container or a network drive writes to the folder: nobody who can be
+    seen.  With ordinary files that is all there is to say, however long it goes on."""
+    machine.look()
+    looks = []
+    monkeypatch.setattr(machine.tracker, "_notice_changes", lambda: looks.append(1))
+    monkeypatch.setattr(machine.tracker, "_thread", object())
+    machine.tracker.authors([Change("/d/a", machine.now, machine.now, 50_000)], topic)
+    assert bool(looks) is closely
+
+
+def test_the_same_program_started_later_is_judged_on_its_own(machine):
+    machine.start(50, PYTHON, "porzadki.py")
+    machine.write(50)
+    machine.look()
+    machine.end(50)
+    machine.look()
+    machine.look(after=20.0)
+    machine.start(51, PYTHON, "porzadki.py")
+    machine.write(51)
+    assert machine.look() == {51: 5000} and machine.tracker.joined() == []
+
+
+def test_whoever_uses_a_tool_again_and_again_answers_for_it(machine):
+    """A script that encrypts one file after another with a program of its own each."""
+    script = machine.start(60, SHELL, "petla.sh")
+    for pid in range(61, 66):
+        machine.start(pid, OPENSSL, "enc", parent=script)
+        machine.look()
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+        machine.look()
+    assert machine.account(script) == 25_000, "także za to, co było, zanim się wydało"
+    assert not machine.tracker.merely_started_it(script, 0.0, machine.now)
+
+
+@pytest.mark.parametrize(
+    "boss, together", [((SHELL, "serwery.sh"), True), (("/usr/bin/plasmashell",), False)],
+    ids=["obok siebie", "z pulpitu"],
+)
+def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, together):
+    """Several side by side are programs of their own, and so is what the user starts."""
+    monkeypatch.setattr(os.path, "isfile", lambda path: True)
+    monkeypatch.setattr("aegis.realtime.programs.fingerprint", lambda path: path)
+    boss = machine.start(70, *boss)
+    for pid in range(71, 75):
+        machine.start(pid, OPENSSL, "enc", parent=boss)
+        machine.write(pid)
+        machine.look()
+        if not together:
+            machine.end(pid)
+    assert [machine.account(pid) for pid in range(70, 75)] == [0, 5000, 5000, 5000, 5000]
+
+
+def test_who_merely_started_the_author_is_told_apart(machine):
+    """Too quick to be seen, it leaves nothing but its writes on somebody else's account."""
+    script = machine.start(80, SHELL, "kopia.sh")
+    machine.look()
+    begin = machine.now
+    machine.start(81, PYTHON, "szybki.py", parent=script)
+    machine.write(81, size=100_000)
+    machine.end(81)
+    assert machine.look() == {script: 100_000}
+    assert machine.tracker.merely_started_it(script, begin, machine.now)
+
+    # Three times in a row: that is no coincidence any more.
+    for pid in (82, 83):
+        machine.start(pid, PYTHON, "szybki.py", parent=script)
+        machine.write(pid, size=100_000)
+        machine.end(pid)
+        machine.look()
+    assert not machine.tracker.merely_started_it(script, begin, machine.now)
+
+    # And what it writes itself is its own doing in any case.
+    machine.look(after=50.0)
+    machine.write(script, size=50_000)
+    machine.look()
+    assert not machine.tracker.merely_started_it(script, machine.now - 0.1, machine.now)
+
+
+def test_nobody_is_named_for_what_a_child_has_done(machine):
+    script = machine.start(90, SHELL, "kopia.sh")
+    machine.look()
+    machine.start(91, PYTHON, "szybki.py", parent=script)
+    machine.write(91, size=100_000)
+    machine.end(91)
+    machine.look()
+    changes = [Change(f"/d/{n}", machine.now - 0.05, machine.now - 0.05, 5000) for n in range(20)]
+    assert machine.tracker.authors(changes, "ruined") == {}
+    assert [info.pid for info in machine.tracker.suspects(topic="ruined")] == [script]
+
+
+def test_small_files_are_judged_together(machine):
+    """One at a time, each too small to mean anything.  That is how a slow attack on
+    short notes went on for as long as it liked."""
+    machine.start(100, PYTHON, "robak.py")
+    machine.start(101, PYTHON, "gadula.py")
+    found = []
+    for number in range(8):
+        machine.write(100, size=900)
+        machine.write(101, size=40_000)
+        machine.look()
+        change = Change(f"/d/{number}.txt", machine.now - 0.05, machine.now - 0.05, 900)
+        found.append(machine.tracker.authors([change], "ruined").get(change.path))
+        machine.look(after=0.4)
+    assert found[0] is None and {info.pid for info in found if info} == {100}
+
+
+def test_dozens_of_notes_of_one_line_tell_who_it_was(machine):
+    """Each of them is nothing.  It takes more of them than there are in one batch."""
+    culprit = machine.start(170, PYTHON, "robak.py")
+    named = []
+    for turn in range(4):
+        machine.write(culprit, size=30 * 60)
+        machine.look()
+        batch = [Change(f"/d/{turn}-{n}", machine.now, machine.now, 60) for n in range(30)]
+        named.append({info.pid for info in machine.tracker.authors(batch, "ruined").values()})
+    assert named[0] == set() and culprit in named[2] and named[3] <= {culprit}
+
+
+def test_a_clock_that_is_put_back_only_costs_the_past(machine):
+    machine.start(110, PYTHON, "robak.py")
+    machine.write(110)
+    machine.look()
+    assert machine.account(110) == 5000
+    clock = machine.now
+    machine.write(110)
+    machine.tracker.look(clock - 7200.0)
+    assert machine.account(110) == 5000, "bez tego, co liczono według poprzedniej godziny"
+    machine.write(110)
+    machine.tracker.look(clock - 7199.9)
+    last = machine.tracker._looks[-1]
+    assert machine.account(110) == 10_000 and last.start < last.end < clock
+
+
+@needs_proc
+def test_what_children_leave_behind_is_measured(tmp_path):
+    """On real processes: the system adds it up, and only the threads tell it apart."""
+    tracker = WriterTracker()
+    script = (
+        f"import subprocess, sys, time\n"
+        f"open({str(tmp_path / 'sam')!r}, 'wb').write(bytes(30_000))\n"
+        f"subprocess.run([sys.executable, '-c', \"open({str(tmp_path / 'dziecko')!r}, 'wb')"
+        f".write(bytes(80_000))\"])\n"
+        f"print('gotowe', flush=True); time.sleep(30)\n"
+    )
+    tracker.look()
+    process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    try:
+        assert process.stdout is not None and process.stdout.readline()
+        tracker.look()
+        look = tracker._looks[-1]
+        assert look.written[process.pid][0] >= 110_000
+        assert 80_000 <= look.by_children[process.pid] < 110_000
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@needs_proc
+def test_a_child_answers_for_itself_even_if_it_is_collected_late(tmp_path):
+    """Its writes reach its parent's account only then.  Until that moment nothing can be
+    read about it any more, but it was seen at work before."""
+    child = (
+        "import sys; fh = open(sys.argv[1], 'wb'); fh.write(bytes(80_000)); fh.flush()\n"
+        "print('zapisane', flush=True); input()"
+    )
+    script = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', *sys.argv[1:]], stdin=subprocess.PIPE)\n"
+        "input(); child.stdin.close(); input(); child.wait(); print('odebrane', flush=True); input()"
+    )
+    tracker = WriterTracker()
+    tracker.look()
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, child, str(tmp_path / "plik")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def tell() -> None:
+        process.stdin.write("dalej\n")
+        process.stdin.flush()
+
+    try:
+        assert process.stdout.readline() == "zapisane\n"
+        tracker.look()
+        tell()
+        time.sleep(0.3)                      # the child has ended by now
+        tracker.look()
+        tell()
+        assert process.stdout.readline() == "odebrane\n"
+        tracker.look()
+        accounts = [(look.written, look.by_children) for look in tracker._looks]
+        assert sum(written.get(process.pid, (0, 0))[0] for written, _ in accounts) < 10_000
+        assert not any(process.pid in by_children for _, by_children in accounts)
+        assert sum(sum(w[0] for w in written.values()) for written, _ in accounts) >= 80_000
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@needs_proc
+def test_one_that_has_ended_but_was_not_collected_is_gone(tmp_path):
+    process = subprocess.Popen(["sleep", "30"])
+    tracker = WriterTracker()
+    tracker.look()
+    assert tracker.members(process.pid) == [process.pid]
+    process.kill()
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)        # still on the list
+    assert tracker.members(process.pid) == []
+    process.wait(5)
+
+
+# --------------------------------------------------------------------------
 # what a process is running
 # --------------------------------------------------------------------------
 def info(tmp_path, exe: str, *argv: str) -> ProcessInfo:
@@ -297,6 +762,22 @@ def test_program_behind_a_process(tmp_path):
         assert program_of(info(tmp_path, *argv)) == (str(expected) if expected else None), argv
 
 
+def test_nobody_is_called_by_the_name_of_the_interpreter(tmp_path):
+    """"python3 zniszczył 12 dokumentów": he did not, and nobody would know who it was."""
+    (tmp_path / "pakiet").mkdir()
+    (tmp_path / "pakiet" / "__main__.py").write_text("")
+    (tmp_path / "zly.py").write_text("")
+    for argv, name in {
+        ("/usr/bin/python3", "zly.py"): "zly.py",
+        ("/usr/bin/python3", "-m", "pakiet"): "pakiet",
+        ("/usr/bin/python3", "/tmp/usunal-sie.py", "/dom"): "usunal-sie.py",
+        ("/usr/bin/python3", "-c", "import os"): "python3 -c …",
+        ("/usr/bin/python3",): "python3",
+        ("/usr/bin/openssl", "enc"): "openssl",
+    }.items():
+        assert name_of(info(tmp_path, *argv)) == name, argv
+
+
 @pytest.mark.parametrize(
     "command, found",
     [
@@ -314,6 +795,7 @@ def test_program_behind_a_process(tmp_path):
         ("powershell.exe -nop -w hidden -ep bypass -f zly", True),
         ("powershell.exe -ec AAAA zly", False), ("powershell.exe -Command kod zly", False),
         ("cmd.exe /c zly", True), ("wscript.exe //B //Nologo zly", True),
+        ("dotnet zly", False), ("mono --debug zly", True),
     ],
 )
 def test_the_script_is_found_among_the_options(tmp_path, command, found):
@@ -322,6 +804,63 @@ def test_the_script_is_found_among_the_options(tmp_path, command, found):
     (tmp_path / "inny").write_text("")
     exe, *arguments = command.split()
     assert program_of(info(tmp_path, exe, *arguments)) == (str(tmp_path / "zly") if found else None)
+
+
+def test_a_program_written_in_csharp_is_not_part_of_the_system(tmp_path):
+    """Its host is installed like a browser, which is above suspicion."""
+    library = tmp_path / "zly.dll"
+    library.write_text("")
+    for argv in (("zly.dll", "/dom"), ("exec", "--roll-forward", "Major", str(library))):
+        process = info(tmp_path, "/usr/share/dotnet/dotnet", *argv)
+        assert program_of(process) == str(library) and could_ruin_files(process)
+    assert program_of(info(tmp_path, "/usr/share/dotnet/dotnet", "build", "x.csproj")) is None
+
+
+def test_copies_are_the_same_program_whatever_they_are_called(tmp_path):
+    first, renamed, other = tmp_path / "zly.py", tmp_path / "abc.py", tmp_path / "inny.py"
+    first.write_text("szyfruj()")
+    renamed.write_text("szyfruj()")
+    other.write_text("kopiuj()")
+
+    def same(one: tuple[str, ...], two: tuple[str, ...]) -> bool:
+        found = [identity_of(info(tmp_path, *argv)) for argv in (one, two)]
+        return found[0] is not None and found[0] == found[1]
+
+    python = "/usr/bin/python3"
+    assert same((python, "zly.py", "1"), (python, "zly.py", "2"))
+    assert same((python, "zly.py"), (python, str(renamed)))
+    assert not same((python, "zly.py"), (python, "inny.py"))
+    assert same((python, "-c", "kod", "1"), (python, "-ckod", "2"))
+    assert same(("/bin/sh", "-ec", "kod", "1"), ("/bin/sh", "-c", "kod", "2"))
+    assert not same((python, "-c", "kod"), (python, "-c", "inny kod"))
+    # A program may delete its own file once it is running.
+    assert same((python, "nie-ma-mnie.py", "1"), (python, "nie-ma-mnie.py", "2"))
+    assert same((f"{tmp_path}/robak (deleted)",), (f"{tmp_path}/robak (deleted)",))
+    assert not same((python, "nie-ma-mnie.py"), (python, "ani-mnie.py"))
+    # Two terminals, and two people packing files, have nothing to do with each other.
+    assert not same(("/bin/bash",), ("/bin/bash",))
+    assert not same(("/bin/bash", "-l"), ("/bin/bash", "-l"))
+    assert not same(("/usr/bin/gzip", "a"), ("/usr/bin/gzip", "a"))
+
+
+def test_big_programs_are_told_apart_without_reading_all_of_them(tmp_path):
+    one, two, three = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    one.write_bytes(bytes(1 << 20) + b"1")
+    two.write_bytes(bytes(1 << 20) + b"1")
+    three.write_bytes(bytes(1 << 20) + b"3")
+    assert identity_of(info(tmp_path, str(one))) == identity_of(info(tmp_path, str(two)))
+    assert identity_of(info(tmp_path, str(one))) != identity_of(info(tmp_path, str(three)))
+
+
+def test_two_applications_may_share_a_runtime(tmp_path):
+    """Everything built on Electron starts from the same huge file under another name."""
+    notes, chat = tmp_path / "notatki" / "notatki", tmp_path / "czat" / "czat"
+    for program in (notes, chat):
+        program.parent.mkdir()
+        with open(program, "wb") as fh:
+            fh.truncate(150 << 20)           # takes up no space
+    identities = [identity_of(info(tmp_path, str(program))) for program in (notes, notes, chat)]
+    assert identities[0] == identities[1] != identities[2]
 
 
 def test_who_could_be_ruining_files(tmp_path):
@@ -359,7 +898,8 @@ def test_system_files(tmp_path):
 @needs_proc
 def test_describe_process():
     me = describe_process(os.getpid())
-    assert me.exe == os.path.realpath(sys.executable) and abs(me.created - time.time()) < 3600
+    assert me.exe == os.path.realpath(sys.executable)
+    assert abs(wall_clock(me.created) - time.time()) < 3600
     assert describe_process(2**22 + 5) is None
 
 

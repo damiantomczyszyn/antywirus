@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -25,19 +25,30 @@ Scanner(db, config, bus=None)
 SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .add_many(indicators) -> (nowe, zmienione)
     .sync_source(source, indicators) -> (nowe, zmienione, wycofane)
+    .clear_source(source) -> int                       # ile wskaźników znikło całkiem
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
+    .listed_addresses(blocks, *, hosts=False) -> [(adres, wskaźnik)]    # w treści programu
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
-Quarantine(config, bus=None)
+Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmienionych od oceny
     .quarantine(path, verdict=None) / .restore(id) / .delete(id) -> ActionResult
     .list() -> list[QuarantineEntry]
 ```
 
+* Wiersz bazy to `(rodzaj, wartość, źródło)`. Zapytania i liczby dotyczą
+  wskaźników: to samo z dwóch źródeł liczy się raz i daje jedną odpowiedź.
 * Wzorzec to zapis szesnastkowy, w którym `??` oznacza dowolny bajt.
+* Adres musi być na liście zapisany tak samo jak tam, gdzie go szukamy, więc jedno
+  i drugie przechodzi przez `addresses.normalise_url()`. Wszystko, co z zewnątrz,
+  przechodzi też przez `signatures.acceptable()`.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
+* `quarantine()` zabiera tylko to, czego dotyczy werdykt. Inną treść skanuje ponownie,
+  a jeśli nie jest groźna, zostawia plik i zwraca `REPORT` zamiast `QUARANTINE`.
+* `ActionResult.note` mówi, o czym użytkownik powinien wiedzieć, choć się udało, na
+  przykład że plik ma jeszcze inną nazwę (twarde dowiązanie).
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji
   przez ochronę, którego nie należy liczyć do trwającego skanowania.
 
@@ -46,6 +57,7 @@ Quarantine(config, bus=None)
 ```python
 IntelUpdater(db, config, bus=None)
     .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]
 parse_feed(spec, raw, limit=None) -> list[Indicator]
@@ -53,7 +65,8 @@ ensure_baseline(db) -> int                                          # można wo�
 ```
 
 Nowe źródło to wpis `FeedSpec` i parser. Domyślne `snapshot=True` oznacza, że
-lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy.
+lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy,
+a po wyłączeniu źródła znika wszystko, co podawało tylko ono.
 
 ## `aegis/realtime/` — ochrona
 
@@ -71,28 +84,48 @@ BehaviorEngine(config, bus=None, db=None)
     .verdicts(min_severity) / .verdict_for(pid)
     .is_circumstantial(verdict)            # czy wina sprawcy jest tylko wywnioskowana
     .lost_files(pid)                       # dokumenty zniszczone przez ten program
+    .encrypted_copy(path)                  # plik uznany za zaszyfrowaną kopię tego
+
+Documents()                                # co jest do stracenia? prowadzi go RealtimeMonitor
+    .created(path) / .changed(path) / .deleted(path) / .moved(old, new) -> bool
+                                           # True: przed tą zmianą był tu dokument
+    .seen(path, fine)                      # ktoś obejrzał treść
 
 WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]
-    .guess(exclude) -> ProcessInfo | None
+    .suspects(exclude, topic) -> list[ProcessInfo]   # kogo liczby nie odróżniają
+    .members(pid) -> list[int]             # wszystkie procesy tego samego programu
+    .files_of(pid) -> list[str]            # pliki, z których był uruchamiany
 
 Trial(tracker, behavior, responder)        # czy wstrzymano właściwego?
-    .harm(path, when) / .review(now) / .close(now)
+    .harm(path, when, by=None) / .review(now) / .close(now)
 
 Responder(config, bus, quarantine)
-    .handle_file_threat(verdict) / .handle_process_threat(verdict) -> list[ActionResult]
+    .handle_file_threat(verdict, *, action=None) -> list[ActionResult]
+                                           # action: czego użytkownik chce teraz, mimo ustawień
+    .handle_process_threat(verdict) -> list[ActionResult]
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
+    .ended() -> list[(SuspendedProcess, list[int])]   # winni, którzy już nie działają: został
+                                           # plik albo nikt nie zdążył ich zatrzymać (got_away),
+                                           # i procesy, jeśli ktoś uruchomił ich od nowa
     .end_suspended(pid) / .resume_process(pid)
+    .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
+                                           # RealtimeMonitor, gdy już ucichnie
+    .what_became_of(pid, created) -> Outcome | None          # jak się skończyło
 ```
 
 Trzy rzeczy, których nie wolno zepsuć:
 
 1. **Proces to `(pid, czas startu)`**, nigdy sam numer, bo numery wracają do obiegu.
+   Czas startu jest na Linuksie liczony od uruchomienia systemu, a nie według zegara,
+   który ktoś może przestawić (`attribution.wall_clock` przelicza jedno na drugie).
 2. **Poszlaka nie zabija.** Werdykt z `circumstantial=True` pozwala najwyżej
-   wstrzymać program na próbę.
-3. **Najpierw zapis, potem działanie.** Decyzja o wznowieniu trafia do
-   `suspended.json`, zanim program się obudzi, bo patrzy na niego także inny
-   proces Aegis.
+   wstrzymać program na próbę, a bez pytania kończony jest tylko ten, czyja wina jest
+   dowiedziona (`SuspendedProcess.proven`).
+3. **Najpierw zapis, potem działanie.** Zarówno wstrzymanie, jak i wznowienie trafia
+   do `suspended.json`, zanim cokolwiek się stanie: Aegis może zostać zamknięty w każdej
+   chwili, a na ten sam program patrzy też inny jego proces. Tak samo zaufanie trafia do
+   `config.json`, zanim plik wróci z kwarantanny.
 
 ## `aegis/gui/` — okno
 
@@ -100,6 +133,9 @@ Trzy rzeczy, których nie wolno zepsuć:
 Tkintera**, więc testuje się go bez ekranu. Metody nie rzucają wyjątków; błąd
 trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 `update_database`, `run_background`) idą na osobnych wątkach.
+
+`apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
+od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
 
 ## Zasady
 

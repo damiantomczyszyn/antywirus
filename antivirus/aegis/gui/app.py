@@ -29,13 +29,17 @@ import argparse
 import bisect
 import os
 import queue
+import signal
 import sys
+import threading
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import Config
 from ..events import Event, EventType
-from .controller import SIGNALS, AegisController
+from ..models import ActionResult
+from .controller import SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
 try:  # pragma: no cover - exercised by whichever branch the host supports
@@ -150,6 +154,11 @@ def tkinter_available() -> bool:
     return tk is not None
 
 
+def _cells(*values: Any) -> tuple[str, ...]:
+    """One row of a table, whatever a file or a program in it is called."""
+    return tuple(one_line(value) for value in values)
+
+
 class AegisApp:
     """The main window: a notebook with seven tabs, in Polish."""
 
@@ -159,6 +168,8 @@ class AegisApp:
         self.controller = controller if controller is not None else AegisController()
         self.root = root if root is not None else tk.Tk()
         self.ui_errors: list[str] = []
+        self.root.report_callback_exception = self._callback_failed
+        self.told_to_leave = False                   # by a signal; see main()
 
         self._closing = False
         self._dashboard: dict[str, Any] = {}
@@ -168,15 +179,22 @@ class AegisApp:
         self._progress_indeterminate = False
         self._update_progress_running = False
         self._log_lines = 0
+        self._stale: dict[Callable[[], None], None] = {}         # to be drawn again, in order
+        self._under_way: set[tuple[Any, ...]] = set()            # what the user has asked for
+        self._protection_wanted = True               # by the last click on the switch
+        self._failures: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
+        self._remarks: queue.SimpleQueue[tuple[str, list[str]]] = queue.SimpleQueue()
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
+        self._settings_shown: dict[str, Any] = {}    # the form as it was filled in, unedited
         self._trees: list[Any] = []                  # repainted when the theme changes
         self._texts: list[Any] = []
         self._asked_about: set[tuple[int, float]] = set()
         self._ranks: list[int] = []                  # of the rows on top of the results, in order
         self._row_ranks: dict[str, int] = {}
         self._suspended_shown: list[tuple[Any, ...]] | None = None
+        self._suspended_rows: dict[str, dict[str, Any]] = {}     # by their place in the table
 
         self._event_token, self._events = self.controller.bus.listen(maxsize=8000)
 
@@ -190,6 +208,10 @@ class AegisApp:
         if self.controller.config.realtime_enabled:
             self.controller.run_background(
                 self.controller.set_realtime, True, label="ochrona w czasie rzeczywistym"
+            )
+        else:
+            self.controller.run_background(
+                self.controller.release_suspects, label="wznowienie sprawdzanych programów"
             )
 
     # ==================================================================
@@ -216,6 +238,13 @@ class AegisApp:
         except Exception:  # noqa: BLE001
             pass
 
+    def _callback_failed(self, kind: Any, exc: BaseException, trace: Any) -> None:
+        """A button that leads to an error must not look like one that does nothing."""
+        if self._closing:
+            return                                   # a box was open when the window went away
+        self._note_error("callback", exc)
+        traceback.print_exception(kind, exc, trace)
+
     def _guard(self, where: str, func: Callable[..., Any], *args: Any) -> Any:
         try:
             return func(*args)
@@ -224,7 +253,63 @@ class AegisApp:
             return None
 
     def _status(self, text: str) -> None:
-        self.var_status.set(text)
+        self.var_status.set(one_line(text))
+
+    def _carry_out(
+        self, label: str, func: Callable[..., Any], *args: Any, again: bool = False
+    ) -> None:
+        """Do what the user has asked for off the UI thread, and tell them if it fails.
+
+        What has worked shows in the window by itself.  A failed :class:`ActionResult`, a
+        sentence that *func* returns, or a remark about something that did work does not; the
+        worker must not touch a widget, so it is left for :meth:`_pump` to announce.
+
+        The same request while the first is under way is a double click, unless *again*
+        says that it is meant.
+        """
+        request = (label, *args)
+        if request in self._under_way and not again:
+            return
+        self._under_way.add(request)
+
+        def work() -> None:
+            try:
+                outcome = func(*args)
+            except Exception as exc:
+                self._failures.put((label, f"{type(exc).__name__}: {exc}"))
+                raise                                # the controller writes it down
+            finally:
+                self._under_way.discard(request)
+            remarks = []
+            for result in outcome if isinstance(outcome, list) else [outcome]:
+                if isinstance(result, ActionResult):
+                    if result.ok and result.note:
+                        remarks.append(f"{one_line(result.target)}\n{result.note}")
+                    result = None if result.ok else result.describe()
+                if isinstance(result, str):
+                    self._failures.put((label, result))
+            if remarks:
+                self._remarks.put((label, remarks))
+
+        self.controller.run_background(work, label=label)
+
+    def _announce_remarks(self) -> None:
+        while not self._remarks.empty():
+            label, remarks = self._remarks.get()
+            more = len(remarks) - 5                  # there may be hundreds
+            text = "\n\n".join([*remarks[:5], *([f"...i jeszcze {more}"] if more > 0 else [])])
+            self.root.after_idle(
+                self._guard, "messagebox", messagebox.showwarning, f"Uwaga: {label}", text
+            )
+
+    def _announce_failures(self) -> None:
+        while not self._failures.empty():
+            label, text = self._failures.get()
+            # Not from within the pump: it would stand still for as long as the box is open.
+            self.root.after_idle(
+                self._guard, "messagebox", messagebox.showerror, f"Nie udało się: {label}",
+                one_line(text),
+            )
 
     # ==================================================================
     # Window skeleton
@@ -362,6 +447,13 @@ class AegisApp:
         self._paint_text(widget)
         return widget
 
+    @staticmethod
+    def _wrapped(parent: Any, **options: Any) -> Any:
+        """A label that breaks its text to fit, however wide the window is."""
+        label = ttk.Label(parent, justify="left", anchor="w", font=FONT_BODY, **options)
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
+        return label
+
     def _make_tree(
         self,
         parent: Any,
@@ -371,7 +463,12 @@ class AegisApp:
         *,
         height: int = 12,
     ) -> Any:
-        """A Treeview plus its scrollbar, packed into its own frame."""
+        """A Treeview plus its scrollbar, packed into its own frame.
+
+        It takes all the room there is, so whatever is to stay visible below it has to be
+        packed first.  *widths* should add up to what fits into the smallest window; the
+        columns grow with it, but they never shrink.
+        """
         holder = ttk.Frame(parent)
         holder.pack(fill="both", expand=True)
         tree = ttk.Treeview(
@@ -419,32 +516,32 @@ class AegisApp:
         self.banner.pack(fill="x")
 
         self.var_banner_detail = tk.StringVar(value="")
-        self.banner_detail = ttk.Label(
-            parent, textvariable=self.var_banner_detail, font=FONT_BODY, wraplength=1040,
-            justify="left", anchor="w",
-        )
+        self.banner_detail = self._wrapped(parent, textvariable=self.var_banner_detail)
         self.banner_detail.pack(fill="x", pady=(8, 12))
 
         # Only there when there is something to decide.
         self.suspended_box = ttk.LabelFrame(
-            parent, text="Wstrzymane programy — potrzebna Twoja decyzja", padding=10
+            parent, text="Programy — potrzebna Twoja decyzja", padding=10
         )
         self.suspended_tree = self._make_tree(
             self.suspended_box,
             ("name", "threat", "since", "state", "path"),
             ("Program", "Rozpoznanie", "Od", "Stan", "Położenie"),
-            (170, 220, 150, 130, 330),
+            (135, 190, 155, 185, 215),
             height=3,
         )
         self.suspended_tree.bind("<Double-1>", self.on_suspended_details)
+        self.suspended_tree.bind("<<TreeviewSelect>>", self.on_suspended_select)
         decisions = ttk.Frame(self.suspended_box)
         decisions.pack(fill="x", pady=(8, 0))
-        ttk.Button(
+        self.btn_end = ttk.Button(
             decisions, text="Zakończ program", command=self.on_suspended_end, style="Accent.TButton"
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
+        )
+        self.btn_end.pack(side="left", padx=(0, 8))
+        self.btn_keep = ttk.Button(
             decisions, text="Wznów — znam ten program", command=self.on_suspended_resume
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.btn_keep.pack(side="left", padx=(0, 8))
         ttk.Button(decisions, text="Co zrobił?", command=self.on_suspended_details).pack(side="left")
 
         switch_box = ttk.LabelFrame(parent, text="Ochrona w czasie rzeczywistym", padding=10)
@@ -459,12 +556,12 @@ class AegisApp:
         )
         self.chk_realtime.pack(side="left")
         self.var_realtime_detail = tk.StringVar(value="")
-        ttk.Label(switch_box, textvariable=self.var_realtime_detail, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(switch_box, textvariable=self.var_realtime_detail).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
         db_box = ttk.LabelFrame(parent, text="Baza wirusów", padding=10)
-        db_box.pack(fill="x", pady=12)
+        self.db_box = db_box
         self.var_db_version = tk.StringVar(value="-")
         self.var_db_count = tk.StringVar(value="-")
         self.var_db_updated = tk.StringVar(value="-")
@@ -483,7 +580,7 @@ class AegisApp:
             )
 
         counters = ttk.LabelFrame(parent, text="Licznik tej sesji", padding=10)
-        counters.pack(fill="x")
+        self.counters_box = counters
         self.var_count_scanned = tk.StringVar(value="0")
         self.var_count_threats = tk.StringVar(value="0")
         self.var_count_quarantined = tk.StringVar(value="0")
@@ -503,6 +600,8 @@ class AegisApp:
 
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(16, 0))
+        self.scan_actions = actions
+        self._arrange_dashboard(deciding=False)
         self.btn_quick = ttk.Button(
             actions, text="Szybkie skanowanie", command=self.on_quick_scan, width=24
         )
@@ -515,6 +614,21 @@ class AegisApp:
             actions, text="Aktualizuj bazę", command=self.on_update_all, width=24
         )
         self.btn_update.pack(side="left")
+
+    def _arrange_dashboard(self, *, deciding: bool) -> None:
+        """Make room for the programs that wait for a decision.
+
+        The numbers give way: the status bar has the ones that matter, and there is no
+        room for everything at once.
+        """
+        if deciding:
+            self.db_box.pack_forget()
+            self.counters_box.pack_forget()
+            self.suspended_box.pack(fill="x", pady=(0, 12), before=self.switch_box)
+        else:
+            self.suspended_box.pack_forget()
+            self.db_box.pack(fill="x", pady=12, before=self.scan_actions)
+            self.counters_box.pack(fill="x", before=self.scan_actions)
 
     # ==================================================================
     # Tab 2 - Skanowanie
@@ -551,19 +665,26 @@ class AegisApp:
             progress_box, textvariable=self.var_scan_current, font=FONT_BODY, anchor="w"
         ).pack(fill="x", pady=(6, 0))
 
-        ttk.Label(parent, text="Wyniki", font=FONT_H2, anchor="w").pack(fill="x")
+        title = ttk.Frame(parent)
+        title.pack(fill="x", pady=(0, 4))
+        ttk.Label(title, text="Wyniki", font=FONT_H2).pack(side="left")
+        ttk.Label(
+            title,
+            text="Podwójne kliknięcie wiersza pokazuje, dlaczego plik został oznaczony.",
+            font=FONT_BODY,
+        ).pack(side="right")
+        row_actions = ttk.Frame(parent)
+        row_actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.scan_tree = self._make_tree(
             parent,
             ("name", "result", "threat", "layers", "severity", "folder"),
             ("Plik", "Wynik", "Zagrożenie", "Warstwa", "Poziom", "Folder"),
-            (230, 160, 230, 170, 80, 280),
+            (170, 165, 170, 172, 78, 165),
             height=14,
         )
         self.scan_tree.bind("<Double-1>", self.on_scan_details)
         self.scan_tree.bind("<Return>", self.on_scan_details)
 
-        row_actions = ttk.Frame(parent)
-        row_actions.pack(fill="x", pady=(10, 0))
         ttk.Button(row_actions, text="Szczegóły", command=self.on_scan_details).pack(
             side="left", padx=(0, 8)
         )
@@ -574,11 +695,6 @@ class AegisApp:
             side="left", padx=(0, 8)
         )
         ttk.Button(row_actions, text="Ignoruj", command=self.on_row_ignore).pack(side="left")
-        ttk.Label(
-            row_actions,
-            text="Podwójne kliknięcie wiersza pokazuje, dlaczego plik został oznaczony.",
-            font=FONT_BODY,
-        ).pack(side="right")
 
     # ==================================================================
     # Tab 3 - Kwarantanna
@@ -592,17 +708,17 @@ class AegisApp:
             anchor="w",
         ).pack(fill="x", pady=(0, 10))
 
+        actions = ttk.Frame(parent)
+        actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.quarantine_tree = self._make_tree(
             parent,
             ("path", "threat", "severity", "date", "size"),
             ("Plik", "Zagrożenie", "Poziom", "Data", "Rozmiar"),
-            (430, 230, 100, 170, 100),
+            (385, 190, 90, 165, 90),
             height=16,
         )
         self.quarantine_tree.bind("<Double-1>", self.on_quarantine_details)
 
-        actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(10, 0))
         ttk.Button(actions, text="Przywróć", command=self.on_quarantine_restore).pack(
             side="left", padx=(0, 8)
         )
@@ -635,36 +751,34 @@ class AegisApp:
             command=self.on_toggle_realtime_tab,
         ).pack(side="left")
         self.var_realtime_backend = tk.StringVar(value="")
-        ttk.Label(top, textvariable=self.var_realtime_backend, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(top, textvariable=self.var_realtime_backend).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
         self.var_behavior_status = tk.StringVar(value="")
-        ttk.Label(
-            parent, textvariable=self.var_behavior_status, font=FONT_BODY, anchor="w",
-            wraplength=1040, justify="left",
-        ).pack(fill="x", pady=(8, 12))
+        self._wrapped(parent, textvariable=self.var_behavior_status).pack(fill="x", pady=(8, 12))
 
+        # The three tables share the room there is, so none is lost in a small window.
         paths_box = ttk.LabelFrame(parent, text="Pilnowane katalogi", padding=10)
-        paths_box.pack(fill="x")
-        self.paths_tree = self._make_tree(
-            paths_box, ("path",), ("Katalog",), (820,), height=3
-        )
+        paths_box.pack(fill="both", expand=True)
         path_actions = ttk.Frame(paths_box)
-        path_actions.pack(fill="x", pady=(8, 0))
+        path_actions.pack(side="bottom", fill="x", pady=(8, 0))
+        self.paths_tree = self._make_tree(
+            paths_box, ("path",), ("Katalog",), (820,), height=2
+        )
         ttk.Button(path_actions, text="Dodaj katalog...", command=self.on_add_path).pack(
             side="left", padx=(0, 8)
         )
         ttk.Button(path_actions, text="Usuń katalog", command=self.on_remove_path).pack(side="left")
 
         rules_box = ttk.LabelFrame(parent, text="Uzbrojone reguły behawioralne", padding=10)
-        rules_box.pack(fill="x", pady=12)
+        rules_box.pack(fill="both", expand=True, pady=12)
         self.rules_tree = self._make_tree(
             rules_box,
             ("rule", "name", "score", "description"),
             ("Reguła", "Nazwa", "Waga", "Opis"),
-            (180, 220, 70, 520),
-            height=4,
+            (180, 220, 60, 410),
+            height=2,
         )
 
         alerts_box = ttk.LabelFrame(parent, text="Alerty behawioralne (na żywo)", padding=10)
@@ -673,8 +787,8 @@ class AegisApp:
             alerts_box,
             ("time", "process", "rule", "message"),
             ("Czas", "Proces", "Reguła", "Opis"),
-            (90, 180, 160, 560),
-            height=6,
+            (165, 160, 160, 385),
+            height=3,
         )
 
     # ==================================================================
@@ -687,17 +801,15 @@ class AegisApp:
             parent,
             ("enabled", "name", "status", "indicators", "updated", "source"),
             ("Włączone", "Nazwa", "Stan", "Wskaźniki", "Ostatnia aktualizacja", "Źródło"),
-            (90, 260, 210, 90, 160, 280),
-            height=10,
+            (90, 235, 195, 95, 165, 140),
+            height=8,
         )
         self.feeds_tree.bind("<Button-1>", self.on_feed_click)
         self.feeds_tree.bind("<space>", self.on_feed_toggle)
         self.feeds_tree.bind("<<TreeviewSelect>>", self.on_feed_select)
         self._feed_notes: dict[str, str] = {}
         self.var_feed_note = tk.StringVar(value="Zaznacz źródło, aby zobaczyć, co zawiera.")
-        ttk.Label(
-            parent, textvariable=self.var_feed_note, wraplength=1120, justify="left", anchor="nw"
-        ).pack(fill="x", pady=(8, 0))
+        self._wrapped(parent, textvariable=self.var_feed_note).pack(fill="x", pady=(8, 0))
 
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(10, 0))
@@ -718,21 +830,19 @@ class AegisApp:
         self.update_progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.update_progress.pack(fill="x", pady=(10, 0))
         self.var_db_summary = tk.StringVar(value="")
-        ttk.Label(parent, textvariable=self.var_db_summary, font=FONT_BODY, anchor="w").pack(
-            fill="x", pady=(6, 12)
-        )
+        self._wrapped(parent, textvariable=self.var_db_summary).pack(fill="x", pady=(6, 12))
 
         stats = ttk.Frame(parent)
         stats.pack(fill="both", expand=True)
         kinds = ttk.LabelFrame(stats, text="Wskaźniki według rodzaju", padding=8)
         kinds.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.kinds_tree = self._make_tree(
-            kinds, ("kind", "count"), ("Rodzaj", "Liczba"), (220, 110), height=7
+            kinds, ("kind", "count"), ("Rodzaj", "Liczba"), (220, 110), height=3
         )
         sources = ttk.LabelFrame(stats, text="Wskaźniki według źródła", padding=8)
         sources.pack(side="left", fill="both", expand=True)
         self.sources_tree = self._make_tree(
-            sources, ("source", "count"), ("Źródło", "Liczba"), (220, 110), height=7
+            sources, ("source", "count"), ("Źródło", "Liczba"), (220, 110), height=3
         )
 
     # ==================================================================
@@ -770,7 +880,7 @@ class AegisApp:
         parent = self.tab_settings
         ttk.Label(
             parent,
-            text="Zmiany obowiązują od razu; „Zapisz” utrwala je w pliku konfiguracyjnym.",
+            text="Zmiany zaczną obowiązywać po naciśnięciu „Zapisz”.",
             font=FONT_BODY,
             anchor="w",
         ).pack(fill="x", pady=(0, 10))
@@ -789,6 +899,8 @@ class AegisApp:
             widget = self._build_setting_widget(grid, field)
             widget.grid(row=row, column=base + 1, sticky="w", padx=(0, 28), pady=4)
 
+        buttons = ttk.Frame(parent)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
         holder = ttk.Frame(parent)
         holder.pack(fill="both", expand=True, pady=10)
         for index, field in enumerate(lists):
@@ -798,8 +910,6 @@ class AegisApp:
             text.pack(fill="both", expand=True)
             self._setting_widgets[field["key"]] = ("list", text)
 
-        buttons = ttk.Frame(parent)
-        buttons.pack(fill="x", pady=(12, 0))
         ttk.Button(buttons, text="Zapisz", command=self.on_save_settings).pack(
             side="left", padx=(0, 8)
         )
@@ -852,6 +962,7 @@ class AegisApp:
         self._guard("refresh_dashboard", self._refresh_dashboard)
         self._guard("refresh_progress", self._refresh_progress)
         self._guard("refresh_realtime_status", self._refresh_realtime_status)
+        self._guard("follow_settings", self._follow_settings)
         self._schedule(REFRESH_MS, self._tick_refresh)
 
     def _tick_update(self) -> None:
@@ -868,7 +979,9 @@ class AegisApp:
             text=data["status_label"].upper(),
             bg=STATUS_COLORS.get(data["status"], STATUS_COLORS["warning"]),
         )
-        self.var_banner_detail.set("\n".join(f"• {line}" for line in data["status_reasons"]))
+        self.var_banner_detail.set(
+            "\n".join(f"• {one_line(line)}" for line in data["status_reasons"])
+        )
 
         self._refresh_suspended(data["suspended"])
 
@@ -879,6 +992,8 @@ class AegisApp:
             detail = "moduł niedostępny (tryb ograniczony)"
         elif realtime["running"]:
             detail = f"działa, mechanizm: {realtime.get('backend', '?')}"
+        elif realtime["guarded_by"]:
+            detail = realtime["state"]
         else:
             detail = "wyłączona — pliki nie są sprawdzane w tle"
         self.var_realtime_detail.set(detail)
@@ -912,32 +1027,32 @@ class AegisApp:
         self._status(
             f"Stan: {data['status_label']} · baza {data['db_version']} "
             f"({data['db_indicators']} wskaźników) · ochrona w czasie rzeczywistym: "
-            f"{'włączona' if realtime['running'] else 'wyłączona'} · "
+            f"{realtime['state']} · "
             f"przeskanowano {counts.get('scanned', 0)}"
         )
 
     def _refresh_suspended(self, rows: Sequence[dict[str, Any]]) -> None:
         """Show programs waiting for a decision, and ask about new ones."""
-        shown = [(row["pid"], row["created"], row["state"]) for row in rows]
+        # Numbers are given out again after a restart of the computer.
+        self._suspended_rows = {f"{row['pid']}/{row['created']}": row for row in rows}
+        shown = [(key, row["state"]) for key, row in self._suspended_rows.items()]
         if shown != self._suspended_shown:
             self._suspended_shown = shown
             chosen = self._selected(self.suspended_tree)
             self._clear_tree(self.suspended_tree)
-            for row in rows:
+            for key, row in self._suspended_rows.items():
                 self.suspended_tree.insert(
-                    "", "end", iid=str(row["pid"]),
-                    values=(
+                    "", "end", iid=key,
+                    values=_cells(
                         row["name"], row["threat"], row["since"], row["state"],
                         row["program"] or row["cmdline"],
                     ),
                     tags=(row["severity"],),
                 )
             if rows:
-                known = [str(row["pid"]) for row in rows]
+                known = list(self._suspended_rows)
                 self.suspended_tree.selection_set(chosen if chosen in known else known[0])
-                self.suspended_box.pack(fill="x", pady=(0, 12), before=self.switch_box)
-            else:
-                self.suspended_box.pack_forget()
+            self._arrange_dashboard(deciding=bool(rows))
         for row in rows:
             who = (row["pid"], row["created"])
             if not row["on_trial"] and who not in self._asked_about:
@@ -952,18 +1067,19 @@ class AegisApp:
         self._guard("question_geometry", self._place, window, 780, 520)
         self._guard("question_top", window.attributes, "-topmost", True)
 
+        choices = self.controller.choices(row)
         tk.Label(
-            window, text=f"Zatrzymałem program „{row['name']}”", font=FONT_H1,
-            bg=STATUS_COLORS["threat"], fg="#ffffff", padx=16, pady=12, anchor="w",
+            window, font=FONT_H1, text=choices["title"], bg=STATUS_COLORS["threat"], fg="#ffffff",
+            padx=16, pady=12, anchor="w",
         ).pack(fill="x")
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         buttons = ttk.Frame(frame)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
         # Not among the details, where it could be scrolled out of sight.
-        ttk.Label(
-            frame, text=self.controller.advise_suspended(row), wraplength=740, justify="left",
-        ).pack(side="bottom", fill="x", pady=(10, 0))
+        self._wrapped(frame, text=self.controller.advise_suspended(row)).pack(
+            side="bottom", fill="x", pady=(10, 0)
+        )
         box = self._text_box(frame, wrap="word", height=12)
         box.pack(fill="both", expand=True)
         box.insert("1.0", self.controller.explain_suspended(row, advice=False))
@@ -971,17 +1087,18 @@ class AegisApp:
 
         def decide(action: Callable[[int], Any], label: str) -> None:
             window.destroy()
-            self.controller.run_background(action, row["pid"], label=label)
+            self._carry_out(label, action, row["pid"])
 
+        if choices["end"]:
+            ttk.Button(
+                buttons, text=choices["end"], style="Accent.TButton",
+                command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
+            ).pack(side="left", padx=(0, 8))
+            ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
         ttk.Button(
-            buttons, text="Zakończ program", style="Accent.TButton",
-            command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            buttons, text="Wznów — znam ten program",
+            buttons, text=choices["keep"],
             command=lambda: decide(self.controller.resume_suspended, "wznowienie programu"),
         ).pack(side="left")
-        ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
         return window
 
     def _refresh_progress(self) -> None:
@@ -989,7 +1106,7 @@ class AegisApp:
         if progress["running"]:
             total = progress.get("total")
             done = progress.get("done", 0)
-            current = str(progress.get("current", ""))
+            current = one_line(progress.get("current", ""))
             if total:
                 self._set_progress(progress.get("percent", 0.0))
                 self.var_scan_current.set(f"{done}/{total} — {current}")
@@ -1021,13 +1138,25 @@ class AegisApp:
         self.var_progress.set(int(max(0.0, min(100.0, float(percent)))))
 
     def _refresh_quarantine(self) -> None:
-        self._clear_tree(self.quarantine_tree)
-        for row in self.controller.quarantine_rows():
-            self.quarantine_tree.insert(
+        """Entries never change, they only come and go, and there may be thousands."""
+        tree = self.quarantine_tree
+        rows = self.controller.quarantine_rows()
+        shown = set(tree.get_children())
+        gone = shown - {row["entry_id"] for row in rows}
+        if gone:
+            tree.delete(*gone)
+        size = len(shown) - len(gone)
+        for place, row in enumerate(rows):
+            if row["entry_id"] in shown:
+                continue
+            size += 1
+            tree.insert(
                 "",
-                "end",
+                place if place < size - 1 else "end",        # Tk would count its way there
                 iid=row["entry_id"],
-                values=(row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]),
+                values=_cells(
+                    row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]
+                ),
                 tags=(row["severity"],),
             )
 
@@ -1039,7 +1168,7 @@ class AegisApp:
             gone = str(path) in missing or not os.path.isdir(path)
             self.paths_tree.insert(
                 "", "end", iid=str(path),
-                values=(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else str(path),),
+                values=_cells(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else path),
                 tags=("medium",) if gone else (),
             )
 
@@ -1092,7 +1221,9 @@ class AegisApp:
         self.alerts_tree.insert(
             "",
             0,
-            values=(alert.get("time", ""), process, alert.get("rule", ""), alert.get("message", "")),
+            values=_cells(
+                alert.get("time", ""), process, alert.get("rule", ""), alert.get("message", "")
+            ),
         )
         children = self.alerts_tree.get_children()
         if len(children) > MAX_ALERT_ROWS:
@@ -1132,9 +1263,28 @@ class AegisApp:
         )
 
     def _refresh_settings(self) -> None:
-        values = self.controller.form_values()
-        for key, (kind, widget) in self._setting_widgets.items():
-            value = values.get(key, "")
+        self._settings_shown = {}                    # in case the configuration is damaged
+        self._settings_shown = self.controller.form_values()
+        self._fill_settings(self._settings_shown)
+
+    def _follow_settings(self) -> None:
+        """Take over what has changed elsewhere, but not where the user is editing.
+
+        "Przywróć" adds to the trusted files, "Ignoruj" to the exclusions.
+        """
+        if not self._settings_shown:
+            return
+        typed, shown = self._collect_settings(), self._settings_shown
+        news = {
+            key: value for key, value in self.controller.form_values().items()
+            if value != shown[key] and typed[key] == shown[key]
+        }
+        shown.update(news)
+        self._fill_settings(news)
+
+    def _fill_settings(self, values: dict[str, Any]) -> None:
+        for key, value in values.items():
+            kind, widget = self._setting_widgets[key]
             if kind == "bool":
                 widget.set(bool(value))
             elif kind == "choice":
@@ -1154,7 +1304,7 @@ class AegisApp:
                 label = str(widget.get())
                 out[key] = self._choice_values.get(key, {}).get(label, label)
             elif kind == "list":
-                out[key] = str(widget.get("1.0", "end"))
+                out[key] = str(widget.get("1.0", "end-1c"))      # Tk adds a line break
             else:
                 out[key] = str(widget.get())
         return out
@@ -1165,21 +1315,33 @@ class AegisApp:
     def _pump(self) -> None:
         if self._closing:
             return
-        processed = 0
-        while processed < MAX_EVENTS_PER_TICK:
+        if self.told_to_leave:
+            self.leave()
+            return
+        batch: list[Event] = []
+        while len(batch) < MAX_EVENTS_PER_TICK:
             try:
-                event = self._events.get_nowait()
+                batch.append(self._events.get_nowait())
             except queue.Empty:
                 break
-            processed += 1
+        for event in batch:
             self._guard("event", self._handle_event, event)
+        self._guard("log", self._append_log, [e for e in batch if e.type not in SIGNALS])
         self._guard("rows", self._drain_rows)
+        # Once, however many events have asked for it.  Hundreds of files may be put into
+        # quarantine at the same time.
+        stale, self._stale = self._stale, {}
+        for refresh in stale:
+            self._guard(refresh.__name__, refresh)
+        self._guard("failures", self._announce_failures)
+        self._guard("remarks", self._announce_remarks)
         self._schedule(POLL_MS, self._pump)
 
     def _drain_rows(self) -> None:
         for row in self.controller.take_new_rows():
             path = row["path"]
-            values = (
+            known = self.scan_tree.exists(path)
+            values = _cells(
                 row["name"],
                 f"{row['result']} ({row['score']:.0f})" if row["is_threat"] else row["result"],
                 row["threat"],
@@ -1187,7 +1349,10 @@ class AegisApp:
                 row["severity_label"],
                 row["folder"],
             )
-            known = self.scan_tree.exists(path)
+            if known and row["settled"]:
+                # Not moved: this is where the user has just been looking.
+                self.scan_tree.item(path, values=values, tags=(row["tag"],))
+                continue
             # Whatever needs attention goes to the top, the worst first, however
             # long the list of clean files is.
             place: int | str = "end"
@@ -1207,43 +1372,44 @@ class AegisApp:
 
     def _handle_event(self, event: Event) -> None:
         etype = event.type
-        if etype not in SIGNALS:
-            self._append_log(event)
         if etype is EventType.BEHAVIOR_ALERT:
-            alerts = self.controller.recent_alerts(1)
-            if alerts:
-                self._insert_alert(alerts[-1])
+            self._insert_alert(self.controller.alert_from_event(event))
         elif etype is EventType.QUARANTINE_CHANGED:
-            self._refresh_quarantine()
+            self._stale[self._refresh_quarantine] = None
         elif etype in (
             EventType.DB_UPDATE_FEED, EventType.DB_UPDATE_FINISHED, EventType.DB_LOADED
         ):
-            self._refresh_feeds()
+            self._stale[self._refresh_feeds] = None
         elif etype in (EventType.SCAN_FINISHED, EventType.SCAN_CANCELLED):
-            self._refresh_progress()
-            self._refresh_dashboard()
+            self._stale[self._refresh_progress] = None
+            self._stale[self._refresh_dashboard] = None
         elif etype in (EventType.REALTIME_STARTED, EventType.REALTIME_STOPPED):
-            self._refresh_realtime()
+            self._stale[self._refresh_realtime] = None
         elif etype is EventType.ACTION_TAKEN:
-            self._refresh_dashboard()                # a program may be waiting for an answer
+            # A program may be waiting for an answer.
+            self._stale[self._refresh_dashboard] = None
 
-    def _append_log(self, event: Event) -> None:
+    def _append_log(self, events: Sequence[Event]) -> None:
         wanted = dict(LEVEL_FILTERS).get(self.var_log_filter.get(), "")
         order = {"info": 0, "success": 0, "warning": 1, "error": 2}
-        if wanted and order.get(event.level, 0) < order.get(wanted, 0):
+        lines: list[str] = []                        # text and tag by turns, as Tk wants it
+        for event in events:
+            if not wanted or order.get(event.level, 0) >= order.get(wanted, 0):
+                lines += [self.controller.format_event(event) + "\n", event.level]
+        if not lines:
             return
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", self.controller.format_event(event) + "\n", event.level)
-        self._log_lines += 1
+        self.log_text.insert("end", *lines)
+        self._log_lines += len(lines) // 2
         if self._log_lines > MAX_LOG_LINES:
-            self.log_text.delete("1.0", "200.0")
-            self._log_lines -= 199
+            surplus = self._log_lines - MAX_LOG_LINES + 200          # not again for every line
+            self.log_text.delete("1.0", f"{surplus + 1}.0")
+            self._log_lines -= surplus
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
     def _replay_history(self) -> None:
-        for event in self.controller.log_history(200):
-            self._guard("history", self._append_log, event)
+        self._guard("history", self._append_log, self.controller.log_history(200))
 
     # ==================================================================
     # Commands - dashboard / scanning
@@ -1261,9 +1427,26 @@ class AegisApp:
             else "Wyłączanie ochrony w czasie rzeczywistym..."
         )
         # Runs off the UI thread: starting watchdog can touch the filesystem.
-        self.controller.run_background(
-            self.controller.set_realtime, enabled, label="przełączenie ochrony", remember=True
-        )
+        self._protection_wanted = enabled
+        self._carry_out("przełączenie ochrony", self._switch_realtime, again=True)
+
+    def _switch_realtime(self) -> str | None:
+        """The last click counts.  There may have been several, and each of them is carried
+        out by a thread of its own, so none stops before it has done what is wanted now."""
+        done, worked = None, True
+        while done is not self._protection_wanted:
+            done = self._protection_wanted
+            worked = self.controller.set_realtime(done, remember=True)
+        if worked:
+            return None
+        if self.controller.config.realtime_paths:
+            return self._last_warning()
+        return "Nie ma czego pilnować: dodaj katalog w zakładce „Ochrona w czasie rzeczywistym”."
+
+    def _last_warning(self) -> str:
+        """Why something has just failed.  The controller leaves that in the log."""
+        warnings = self.controller.log_history(1, min_level="warning")
+        return warnings[-1].message if warnings else "Powód jest nieznany."
 
     def on_quick_scan(self) -> None:
         self._start_scan(self.controller.quick_scan_paths())
@@ -1313,12 +1496,25 @@ class AegisApp:
     # ==================================================================
     # Commands - suspended programs
     # ==================================================================
+    def on_suspended_select(self, event: Any = None) -> None:
+        """What can be done depends on whether the program is still there, and its file."""
+        row = self._suspended_rows.get(self._selected(self.suspended_tree) or "")
+        if row is not None:
+            choices = self.controller.choices(row)
+            self.btn_keep.configure(text=choices["keep"])
+            self.btn_end.configure(
+                text=choices["end"] or "Zakończ program",
+                state="normal" if choices["end"] else "disabled",
+            )
+
     def _chosen_suspended(self) -> dict[str, Any] | None:
-        pid = self._selected(self.suspended_tree)
-        for row in self.controller.suspended_rows():
-            if str(row["pid"]) == pid:
+        chosen = self._selected(self.suspended_tree)
+        rows = self.controller.suspended_rows()
+        for row in rows:
+            if f"{row['pid']}/{row['created']}" == chosen:
                 return row
-        messagebox.showinfo("Wstrzymane programy", "Zaznacz program na liście.")
+        if rows:                                     # else it has been decided a moment ago
+            messagebox.showinfo("Wstrzymane programy", "Zaznacz program na liście.")
         return None
 
     def on_suspended_end(self) -> None:
@@ -1326,18 +1522,14 @@ class AegisApp:
         if row is None:
             return
         self._status(f"Kończenie programu {row['name']}...")
-        self.controller.run_background(
-            self.controller.end_suspended, row["pid"], label="zakończenie programu"
-        )
+        self._carry_out("zakończenie programu", self.controller.end_suspended, row["pid"])
 
     def on_suspended_resume(self) -> None:
         row = self._chosen_suspended()
         if row is None:
             return
         self._status(f"Wznawianie programu {row['name']}...")
-        self.controller.run_background(
-            self.controller.resume_suspended, row["pid"], label="wznowienie programu"
-        )
+        self._carry_out("wznowienie programu", self.controller.resume_suspended, row["pid"])
 
     def on_suspended_details(self, event: Any = None) -> None:
         row = self._chosen_suspended()
@@ -1358,28 +1550,41 @@ class AegisApp:
             f"Analiza: {os.path.basename(path)}", path, self.controller.explain_path(path)
         )
 
+    def _already_gone(self, path: str) -> bool:
+        """Has this result been put away or deleted before?  Then say so, and that is all."""
+        where = self.controller.whereabouts(path)
+        if where:
+            self._status(f"{path}: {where}")
+        return bool(where)
+
     def on_row_quarantine(self) -> None:
         path = self._selected(self.scan_tree)
         if path is None:
             messagebox.showinfo("Kwarantanna", "Zaznacz wiersz z listy wyników.")
             return
+        if self._already_gone(path):
+            return
         self._status(f"Przenoszenie do kwarantanny: {path}")
-        self.controller.run_background(self.controller.quarantine_path, path, label="kwarantanna")
+        self._carry_out("kwarantanna", self.controller.quarantine_path, path)
 
     def on_row_delete(self) -> None:
         path = self._selected(self.scan_tree)
         if path is None:
             messagebox.showinfo("Usuwanie", "Zaznacz wiersz z listy wyników.")
             return
-        if not messagebox.askyesno("Usuwanie", f"Usunąć trwale plik?\n\n{path}"):
+        if self._already_gone(path):
+            return
+        if not messagebox.askyesno("Usuwanie", f"Usunąć trwale plik?\n\n{one_line(path)}"):
             return
         self._status(f"Usuwanie pliku: {path}")
-        self.controller.run_background(self.controller.delete_path, path, label="usunięcie pliku")
+        self._carry_out("usunięcie pliku", self.controller.delete_path, path)
 
     def on_row_ignore(self) -> None:
         path = self._selected(self.scan_tree)
         if path is None:
             messagebox.showinfo("Ignorowanie", "Zaznacz wiersz z listy wyników.")
+            return
+        if self._already_gone(path):
             return
         self.controller.ignore_path(path)
         self._status(f"Dodano do wykluczeń: {path}")
@@ -1389,6 +1594,7 @@ class AegisApp:
 
         *path* is the file that can be quarantined from here, if there is one.
         """
+        title = one_line(title)
         window = tk.Toplevel(self.root)
         window.title(title)
         window.configure(bg=THEMES.get(self.controller.config.theme, THEMES["dark"])["window"])
@@ -1398,29 +1604,25 @@ class AegisApp:
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=title, font=FONT_H1, anchor="w").pack(fill="x")
-        ttk.Label(
+        self._wrapped(
             frame,
             text="Każda warstwa analizy hybrydowej wnosi własne punkty; zgodność "
             "kilku warstw podnosi ocenę.",
-            font=FONT_BODY,
-            anchor="w",
-            wraplength=800,
-            justify="left",
         ).pack(fill="x", pady=(2, 10))
 
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
         box = self._text_box(frame, wrap="word", height=22)
         box.pack(fill="both", expand=True)
         box.insert("1.0", text)
         box.configure(state="disabled")
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(10, 0))
-        if path is not None:
+        if path is not None and not self.controller.whereabouts(path):
             ttk.Button(
                 buttons,
                 text="Kwarantanna",
-                command=lambda: self.controller.run_background(
-                    self.controller.quarantine_path, path, label="kwarantanna"
+                command=lambda: self._carry_out(
+                    "kwarantanna", self.controller.quarantine_path, path
                 ),
             ).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Zamknij", command=window.destroy).pack(side="right")
@@ -1442,7 +1644,7 @@ class AegisApp:
         ):
             return
         self._status("Przywracanie pliku z kwarantanny...")
-        self.controller.run_background(self.controller.restore, entry_id, label="przywrócenie")
+        self._carry_out("przywrócenie pliku", self.controller.restore, entry_id)
 
     def on_quarantine_delete(self) -> None:
         entry_id = self._selected(self.quarantine_tree)
@@ -1452,7 +1654,7 @@ class AegisApp:
         if not messagebox.askyesno("Usuwanie", "Usunąć ten wpis trwale?"):
             return
         self._status("Usuwanie wpisu kwarantanny...")
-        self.controller.run_background(self.controller.delete, entry_id, label="usunięcie wpisu")
+        self._carry_out("usunięcie wpisu", self.controller.delete, entry_id)
 
     def on_quarantine_rescan(self) -> None:
         entry_id = self._selected(self.quarantine_tree)
@@ -1460,8 +1662,8 @@ class AegisApp:
             messagebox.showinfo("Kwarantanna", "Zaznacz wpis w tabeli.")
             return
         self._status("Ponowna analiza próbki z kwarantanny...")
-        self.controller.run_background(
-            self.controller.rescan_quarantine_entry, entry_id, label="ponowna analiza"
+        self._carry_out(
+            "ponowna analiza", self.controller.rescan_quarantine_entry, entry_id
         )
 
     def on_quarantine_details(self, event: Any = None) -> None:
@@ -1480,7 +1682,7 @@ class AegisApp:
         ):
             return
         self._status("Czyszczenie kwarantanny...")
-        self.controller.run_background(self.controller.purge_quarantine, label="czyszczenie")
+        self._carry_out("czyszczenie kwarantanny", self.controller.purge_quarantine)
 
     # ==================================================================
     # Commands - realtime paths
@@ -1563,7 +1765,9 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self.controller.run_background(self.controller.export_database, path, label="eksport bazy")
+            self._carry_out(
+                "eksport bazy", self._copy_database, self.controller.export_database, path
+            )
 
     def on_import_db(self) -> None:
         path = filedialog.askopenfilename(
@@ -1571,7 +1775,13 @@ class AegisApp:
             filetypes=[("Plik JSON", "*.json"), ("Wszystkie pliki", "*.*")],
         )
         if path:
-            self.controller.run_background(self.controller.import_database, path, label="import bazy")
+            self._carry_out(
+                "import bazy", self._copy_database, self.controller.import_database, path
+            )
+
+    def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
+        """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
+        return self._last_warning() if copy(path) is None else None
 
     # ==================================================================
     # Commands - log / settings
@@ -1598,12 +1808,14 @@ class AegisApp:
         if not path:
             return
         if self.controller.export_log(path):
-            messagebox.showinfo("Dziennik", f"Dziennik zapisany:\n{path}")
+            messagebox.showinfo("Dziennik", f"Dziennik zapisany:\n{one_line(path)}")
         else:
             messagebox.showerror("Dziennik", "Nie udało się zapisać dziennika.")
 
     def on_save_settings(self) -> None:
-        ok, errors = self.controller.apply_settings(self._collect_settings())
+        ok, errors = self.controller.apply_settings(
+            self._collect_settings(), shown=self._settings_shown
+        )
         if not ok:
             self.var_settings_hint.set("Popraw błędy i spróbuj ponownie.")
             messagebox.showerror("Ustawienia", "\n".join(errors))
@@ -1619,9 +1831,10 @@ class AegisApp:
     def on_reset_settings(self) -> None:
         if not messagebox.askyesno("Ustawienia", "Przywrócić ustawienia domyślne?"):
             return
-        self.controller.reset_settings()
-        self._refresh_settings()
-        self.var_settings_hint.set("Przywrócono domyślne (pamiętaj zapisać).")
+        self._fill_settings(self.controller.default_form_values())
+        self.var_settings_hint.set(
+            "Wpisano wartości domyślne. Naciśnij „Zapisz”, aby je zastosować."
+        )
 
     # ==================================================================
     # Lifecycle
@@ -1633,9 +1846,17 @@ class AegisApp:
             "Aegis AV", "Trwa skanowanie. Zakończyć program?"
         ):
             return
-        waiting = self.controller.suspended_rows()
+        guarding = self.controller.realtime_running
+        if any(row["on_trial"] for row in self.controller.suspended_rows()):
+            # Whether it was one of these only turns out when protection ends.  That has to
+            # come before the question, or somebody innocent would be ended as well.
+            self.controller.set_realtime(False)
+        waiting = [
+            row for row in self.controller.suspended_rows()
+            if row["running"] and not row["on_trial"]
+        ]
         if waiting:
-            names = ", ".join(row["name"] for row in waiting)
+            names = ", ".join(one_line(row["name"]) for row in waiting)
             answer = messagebox.askyesnocancel(
                 "Wstrzymane programy",
                 f"Na Twoją decyzję czeka: {names}.\n\n"
@@ -1645,10 +1866,18 @@ class AegisApp:
                 "Anuluj — wróć do okna",
             )
             if answer is None:
+                if guarding:
+                    self._carry_out("włączenie ochrony", self.controller.set_realtime, True)
                 return
             if answer:
                 for row in waiting:
                     self._guard("end_suspended", self.controller.end_suspended, row["pid"])
+        self.leave()
+
+    def leave(self) -> None:
+        """Close for good, and without a question: there may be nobody to answer it."""
+        if self._closing:
+            return
         self._closing = True
         for after_id in list(self._after_ids.values()):
             try:
@@ -1660,6 +1889,8 @@ class AegisApp:
             self.controller.bus.unsubscribe(self._event_token)
         except Exception as exc:  # noqa: BLE001
             self._note_error("unsubscribe", exc)
+        self.controller.set_realtime(False)
+        self._guard("release_suspects", self.controller.release_suspects)
         self.controller.shutdown()
         try:
             self.root.destroy()
@@ -1715,13 +1946,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"Nie udało się zbudować okna: {type(exc).__name__}: {exc}\n")
         return 2
 
+    _leave_on_signals(app)
     try:
-        return app.run()
-    except KeyboardInterrupt:
-        app.on_close()
-        return 0
+        code = app.run()
     finally:
         controller.shutdown()
+    waiting = controller.suspended_rows()
+    if app.told_to_leave and waiting:                # no question has been asked
+        names = ", ".join(one_line(row["name"]) for row in waiting)
+        sys.stderr.write(
+            f"Na decyzję czeka: {names}. Zdecyduj w oknie albo z terminala:\n"
+            "  python3 -m aegis suspended list\n"
+        )
+    return code
+
+
+def _leave_on_signals(app: AegisApp) -> None:
+    """Ctrl+C, `kill`, a closed terminal: leave as tidily as when the window is closed.
+
+    An exception would not do.  Raised while Tk is calling us, which is most of the time, it
+    is printed and forgotten, and leaves a window behind whose timers have stopped.
+    """
+    def leave(*_: Any) -> None:
+        app.told_to_leave = True                     # the pump looks at it soon enough
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:   # nohup, "&"
+            signal.signal(number, leave)
 
 
 if __name__ == "__main__":  # pragma: no cover - run via run_gui.py

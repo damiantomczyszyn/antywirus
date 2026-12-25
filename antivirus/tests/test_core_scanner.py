@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
+import json
 import math
 import os
+import shutil
+import sys
+import tarfile
+import tempfile
 import threading
 import time
 import zipfile
@@ -115,6 +121,15 @@ def test_benign_file_is_clean(scanner: Scanner, samples) -> None:
     assert verdict.is_threat is False
 
 
+def test_an_empty_file_is_clean_whatever_a_list_says(scanner: Scanner, db, tmp_path) -> None:
+    """One careless row, and every __init__.py would end up in quarantine."""
+    for name in ("sha256", "sha1", "md5"):
+        db.add(Indicator(kind=IndicatorKind(name), value=hashlib.new(name).hexdigest(), source="x"))
+    (tmp_path / "__init__.py").touch()
+    assert scanner.scan_file(tmp_path / "__init__.py").severity is Severity.CLEAN
+    assert scanner.scan_bytes(b"").severity is Severity.CLEAN
+
+
 def test_scan_bytes(scanner: Scanner, eicar_bytes) -> None:
     verdict = scanner.scan_bytes(eicar_bytes, "probka-w-pamieci")
     assert verdict.path == "probka-w-pamieci"
@@ -155,11 +170,44 @@ def test_internal_paths_are_skipped(scanner: Scanner, config, eicar_bytes) -> No
 
 
 def test_excluded_directory_is_not_walked(scanner: Scanner, samples, eicar_bytes) -> None:
+    scanner.config.excluded_names = ["__pycache__"]
     cache = samples / "__pycache__"
     cache.mkdir()
     (cache / "x.pyc").write_bytes(eicar_bytes)
     paths = {os.path.basename(v.path) for v in scanner.scan_paths([samples]).verdicts}
     assert "x.pyc" not in paths
+
+
+@pytest.mark.parametrize(
+    "folder", ["node_modules/left-pad", "venv/bin", ".git/hooks", "__pycache__", ".cache",
+               ".venv/lib/python3.12/site-packages/zly"],
+)
+def test_no_folder_is_left_out_for_what_it_is_called(
+    scanner: Scanner, tmp_path, eicar_bytes, folder
+) -> None:
+    """Anybody can call one "venv", and packages are a usual way in.  Four viruses in a
+    project, and "Obiekty czyste"."""
+    place = tmp_path / "projekt" / folder
+    place.mkdir(parents=True)
+    (place / "setup.exe").write_bytes(eicar_bytes)
+    for start in (tmp_path / "projekt", tmp_path / "projekt" / folder.split("/")[0], place):
+        assert [v.path for v in scanner.scan_paths([start]).threats] == [str(place / "setup.exe")]
+
+
+def test_what_the_settings_leave_out_is_named(scanner: Scanner, samples, monkeypatch) -> None:
+    """One mention for each folder, however many other things are left out as well."""
+    monkeypatch.setattr("aegis.core.scanner._KEEP_SKIPPED", 0)
+    scanner.config.excluded_names = ["node_modules"]
+    scanner.config.excluded_paths = [str(samples / "archiwum")]
+    folders = [samples / "sub" / "node_modules", samples / "node_modules", samples / "archiwum"]
+    for folder in folders:
+        (folder / "node_modules").mkdir(parents=True)
+        (folder / "a.js").write_text("1")
+    result = scanner.scan_paths([samples], keep_clean=False)
+    assert sorted(v.path for v in result.left_out) == sorted(map(str, folders))
+    assert not any(v.was_checked or v.is_threat for v in result.left_out)
+    assert (result.stats.files_scanned, result.stats.files_skipped) == (3, 3)
+    assert scanner.scan_paths([samples / "sub"], recursive=False).left_out == []
 
 
 def test_excluded_paths_from_config(scanner: Scanner, samples) -> None:
@@ -619,6 +667,58 @@ def test_unreadable_cache_file_is_ignored(db, config, samples) -> None:
     assert Scanner(db, config).scan_paths([samples]).stats.files_scanned == 3
 
 
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_name_that_is_not_utf8_does_not_cost_the_scan_its_result(
+    db, config, bus, samples
+) -> None:
+    """One photo from an old disk was enough for every scan to end with nothing."""
+    config.use_scan_cache = True
+    photo = os.fsencode(samples) + "/zdjęcie.jpg".encode("iso-8859-2")
+    with open(photo, "wb") as fh:
+        fh.write(b"wakacje")
+    for remembered in (False, True):
+        bus.clear_history()
+        result = Scanner(db, config, bus).scan_paths([samples])
+        assert len(result.threats) == 2 and result.stats.files_scanned == 4
+        seen = {e.payload["path"]: e.payload["cached"] for e in bus.history()
+                if e.type.value == "scan_file_done"}
+        assert seen[os.fsdecode(photo)] is remembered, "ta sama nazwa, co do bajtu"
+
+
+@pytest.mark.parametrize(
+    "trouble", [OSError(28, "brak miejsca"), ValueError("nie da się zapisać"), RecursionError()],
+    ids=["dysk", "wartość", "co-innego"],
+)
+def test_a_cache_that_cannot_be_saved_does_not_cost_the_scan_its_result(
+    db, config, samples, monkeypatch, trouble
+) -> None:
+    from aegis.core import scanner as module
+
+    config.use_scan_cache = True
+
+    def refuse(*_args, **_kwargs):
+        raise trouble
+
+    monkeypatch.setattr(module.json, "dumps", refuse)
+    scanner = Scanner(db, config)
+    for _ in range(2):
+        assert len(scanner.scan_paths([samples]).threats) == 2
+
+
+@pytest.mark.parametrize("entry", [None, "tekst", [], {}, {"file": None}, {"verdict": 5}])
+def test_nonsense_in_the_cache_file_is_ignored(db, config, samples, entry) -> None:
+    config.use_scan_cache = True
+    Scanner(db, config).scan_paths([samples])
+    saved = json.loads(config.cache_path.read_text())
+    assert len(saved["entries"]) == 3
+    for path, record in saved["entries"].items():
+        saved["entries"][path] = {**record, **entry} if isinstance(entry, dict) and entry else entry
+    config.cache_path.write_text(json.dumps(saved))
+    result = Scanner(db, config).scan_paths([samples])
+    assert (result.stats.files_scanned, result.stats.errors) == (3, 0)
+    assert len(result.threats) == 2
+
+
 # --------------------------------------------------------------------------
 # robustness
 # --------------------------------------------------------------------------
@@ -765,6 +865,85 @@ def test_a_file_the_user_vouched_for_is_left_alone(db, config, bus, samples, eic
     assert scanner.scan_file(target).is_threat
 
 
+def tar(items: dict[str, bytes], mode: str = "w") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
+        for name, payload in items.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def stored(items: dict[str, bytes]) -> bytes:
+    """As zip does it with whatever does not get smaller: it can be seen from outside."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, payload in items.items():
+            archive.writestr(name, payload)
+    return buffer.getvalue()
+
+
+BACKUPS = {
+    "zip": make_zip, "zip-bez-kompresji": stored, "tar": tar, "tar.gz": lambda i: tar(i, "w:gz"),
+    "gz": lambda items: gzip.compress(items["narzedzia/klucz.exe"]),
+    "zip-w-zip": lambda items: stored({"kopia.zip": stored(items), "b.txt": b"nic"}),
+    "tar-w-zip": lambda items: make_zip({"b.txt": b"nic", "kopia.tar": tar(items)}),
+}
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["bez-pamieci", "z-pamiecia"])
+@pytest.mark.parametrize("kind", BACKUPS)
+def test_a_backup_of_a_file_the_user_vouched_for(db, config, tmp_path, eicar_bytes, kind, cached):
+    """It was put away every night, for every new archive has another checksum."""
+    config.use_scan_cache = cached
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known = eicar_bytes + b"\r\nnarzedzie " * 30
+    target = tmp_path / "kopia-zapasowa"
+    target.write_bytes(BACKUPS[kind]({"a.txt": b"notatki", "narzedzia/klucz.exe": known}))
+    scanner = Scanner(db, config)
+    assert scanner.scan_file(target).is_threat              # remembered as a threat, if at all
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    for _ in range(2):
+        verdict = scanner.scan_file(target)
+        assert verdict.detections == [] and verdict.incomplete is None and not verdict.trusted
+        assert not scanner.scan_file(target, data=target.read_bytes()).is_threat, "tak pyta ochrona"
+    config.trusted_files.clear()                                    # it can be withdrawn
+    assert scanner.scan_file(target).is_threat
+
+
+@pytest.mark.parametrize("kind", ["zip", "zip-bez-kompresji", "tar", "zip-w-zip"])
+def test_trust_in_one_file_does_not_cover_what_is_packed_with_it(
+    db, config, tmp_path, eicar_bytes, kind
+) -> None:
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "paczka"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    scanner = Scanner(db, config)
+    vouched = {"narzedzia/klucz.exe": known}
+    for name, more in (("nic", b"nic"), ("to samo inaczej", eicar_bytes), ("wiecej", known + b"!")):
+        target.write_bytes(BACKUPS[kind]({**vouched, "b": more}))
+        assert scanner.scan_file(target).is_threat is (name != "nic"), name
+    # Nor what is in front of the archive, in the program that unpacks it.
+    target.write_bytes(b"MZ" + bytes(99) + eicar_bytes + BACKUPS[kind](vouched))
+    assert scanner.scan_file(target).is_threat
+
+
+def test_a_big_backup_of_a_file_the_user_vouched_for(
+    db, config, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    """It is read from the disk, and only its beginning is held in memory."""
+    monkeypatch.setattr("aegis.core.scanner.ANALYSIS_LIMIT", 1000)
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "duzy.zip"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    noise = os.urandom(3000)
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}))
+    assert Scanner(db, config).scan_file(target).detections == []
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}) + eicar_bytes)
+    assert Scanner(db, config).scan_file(target).is_threat
+
+
 def test_clean_files_need_not_be_kept(scanner: Scanner, samples) -> None:
     """A whole system has a million of them; the counters still know."""
     for number in range(30):
@@ -798,3 +977,160 @@ def test_events_tell_a_scan_from_a_file_checked_in_passing(scanner: Scanner, sam
     scanner.scan_paths([samples])
     asked_for = bus.history(types={EventType.SCAN_FILE_DONE, EventType.THREAT_FOUND})[len(passing):]
     assert asked_for and all(event.payload["job"] is True for event in asked_for)
+
+
+# --------------------------------------------------------------------------
+# What not to look at
+# --------------------------------------------------------------------------
+def test_exclusions_in_the_settings(config, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    config.excluded_names = ["node_modules", "/proc"]
+    config.excluded_paths = ["~/archiwum", str(tmp_path / "jeden.iso")]
+    root = str(tmp_path / "projekty")
+    for path, expected in {
+        f"{root}/node_modules": True, f"{root}/a/node_modules/b/c.js": True,
+        f"{root}/moje_node_modules/x": False, f"{root}/a.txt": False,
+        str(tmp_path / "archiwum" / "stare" / "x.zip"): True, str(tmp_path / "archiwum2"): False,
+        str(tmp_path / "jeden.iso"): True, "/proc/1/maps": True, "/processed/x": False,
+    }.items():
+        assert config.is_excluded(path, below=root) is expected, path
+    # What lies above the folder somebody chose is none of our business.
+    inside = f"{root}/node_modules/pakiet"
+    assert not config.is_excluded(f"{inside}/index.js", below=inside)
+
+
+def test_a_folder_asked_for_by_name_is_scanned(scanner: Scanner, tmp_path, eicar_bytes) -> None:
+    """``aegis scan ./venv`` said "no files" and called it a day."""
+    folder = tmp_path / "venv" / "lib"
+    folder.mkdir(parents=True)
+    (folder / "e.com").write_bytes(eicar_bytes)
+    scanner.config.excluded_names = ["venv"]
+    assert len(scanner.scan_paths([tmp_path / "venv"]).threats) == 1
+    assert len(scanner.scan_paths([folder]).threats) == 1
+    (passed_over,) = scanner.scan_paths([tmp_path]).verdicts
+    assert (passed_over.path, passed_over.skipped) == (
+        str(tmp_path / "venv"), "folder wykluczony ze skanowania"
+    )
+
+
+@pytest.fixture()
+def in_dev_shm(eicar_bytes):
+    """A folder with a threat in it, in a place of the system that anybody may write to."""
+    if not os.access("/dev/shm", os.W_OK):
+        pytest.skip("brak /dev/shm")
+    folder = tempfile.mkdtemp(dir="/dev/shm", prefix="aegis-test-")
+    with open(os.path.join(folder, "e.com"), "wb") as fh:
+        fh.write(eicar_bytes)
+    yield folder
+    shutil.rmtree(folder)
+
+
+def test_a_place_named_explicitly_is_scanned_wherever_it_lies(scanner: Scanner, in_dev_shm) -> None:
+    """``aegis scan /run/media/ja/PENDRIVE`` said nothing, and that all was well."""
+    for named in (in_dev_shm, os.path.join(in_dev_shm, "e.com")):
+        assert len(scanner.scan_paths([named]).threats) == 1
+    # Unless the user has said so.
+    scanner.config.excluded_paths = ["/dev/shm"]
+    result = scanner.scan_paths([in_dev_shm])
+    assert [v.skipped for v in result.verdicts] == ["wykluczony ze skanowania"]
+    assert (result.stats.files_scanned, result.stats.files_skipped) == (0, 1)
+
+
+def test_places_of_the_system_and_what_is_plugged_in(config) -> None:
+    config.excluded_names += ["/opt/cudze", ".git"]
+    for path, start, expected in (
+        ("/run/lock", "/", True), ("/dev/sda", "/", True), ("/snap/x", "/", True),
+        ("/run/user/1000/a", "/run/user/1000", False), ("/dev/shm/a", "/dev/shm", False),
+        ("/run/media", "/", False), ("/run/media/ja/PENDRIVE/a.exe", "/", False),
+        ("/run/media/ja/PENDRIVE/a.exe", "", False), ("/run/mediana", "/", True),
+        ("/run/media/ja/PENDRIVE/.git", "/run/media/ja/PENDRIVE", True),
+        ("/opt/cudze/a", "/", True), ("/opt/cudze/a", "/opt/cudze", True),
+        ("/proc", "/", True), ("/sys/kernel", "/", True),
+    ):
+        assert config.is_excluded(path, below=start) is expected, (path, start)
+    for own in ("/run", "/run/media/ja"):
+        config.excluded_paths = [own]
+        assert config.is_excluded("/run/media/ja/a", below="/run/media/ja/a"), own
+    # They used to be listed one by one, and somebody may have taken one off the list.
+    config.excluded_paths, config.excluded_names = [], ["/proc", "/sys", "/dev", "/run"]
+    assert config.is_excluded("/dev/sda", below="/") and not config.is_excluded("/snap/x", below="/")
+
+
+def test_a_scan_of_everything_includes_what_is_plugged_in(
+    scanner: Scanner, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    run = tmp_path / "run"
+    (run / "media" / "ja" / "PENDRIVE").mkdir(parents=True)
+    (run / "media" / "ja" / "PENDRIVE" / "e.com").write_bytes(eicar_bytes)
+    (run / "inne.com").write_bytes(eicar_bytes)
+    monkeypatch.setattr("aegis.config.SYSTEM_PLACES", (str(run),), raising=False)
+    monkeypatch.setattr("aegis.config.MOUNT_POINTS", (str(run / "media"),), raising=False)
+    result = scanner.scan_paths([tmp_path])
+    assert [v.path for v in result.threats] == [str(run / "media" / "ja" / "PENDRIVE" / "e.com")]
+    assert result.left_out == [], "o tym mówi dokumentacja, nie każdy wynik"
+    scanner.config.excluded_paths = [str(run)]
+    assert scanner.scan_paths([tmp_path]).threats == []
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_a_folder_that_cannot_be_opened_is_reported(
+    scanner: Scanner, samples, monkeypatch, threads
+) -> None:
+    """A cron job took it for clean."""
+    scanner.config.scan_threads = threads
+    shut, scandir = str(samples / "sub"), os.scandir
+
+    def refusing(path="."):
+        if os.fspath(path) == shut or str(path) == shut:
+            raise PermissionError(13, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    for start, scanned in ((samples, 1), (shut, 0)):
+        result = scanner.scan_paths([start], keep_clean=False)
+        assert (result.stats.files_scanned, result.stats.errors) == (scanned, 1)
+        (verdict,) = [v for v in result.verdicts if v.error]
+        assert verdict.path == shut and "katalogu" in verdict.error
+        assert not verdict.was_checked and not verdict.is_threat
+
+
+linux_only = pytest.mark.skipif(not os.path.ismount("/proc"), reason="wymaga /proc")
+
+
+@linux_only
+def test_what_the_kernel_shows_is_not_read(scanner: Scanner, tmp_path, monkeypatch) -> None:
+    """Some of it never ends.  Whoever asks for it is told so."""
+    opened: list[str] = []
+    real = open
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: opened.append(str(path)) or real(path, *a, **k))
+    for named in ("/proc", "/proc/self/maps", "/proc/sys/kernel", "/sys", "/sys/kernel"):
+        result = scanner.scan_paths([named])
+        assert (result.stats.files_scanned, result.stats.errors) == (0, 1), named
+        assert [v.path for v in result.verdicts] == [named]
+        assert "jądr" in result.verdicts[0].error
+    # Come across on the way, under whatever name, it is passed over.
+    (tmp_path / "chroot").mkdir()
+    (tmp_path / "chroot" / "proc").symlink_to("/proc")
+    scanner.config.follow_symlinks = True
+    assert scanner.scan_paths([tmp_path / "chroot"]).stats.files_scanned == 0
+    assert not [
+        path for path in opened
+        if path.startswith(("/proc", "/sys", str(tmp_path))) and path != "/proc/self/mountinfo"
+    ]
+
+
+@linux_only
+def test_a_container_can_be_scanned_from_outside(scanner: Scanner, samples) -> None:
+    """``/proc/PID/root`` leads out of /proc again, to the files another process sees."""
+    assert len(scanner.scan_paths([f"/proc/self/root{samples}"]).threats) == 2
+
+
+@linux_only
+def test_a_device_is_not_read(scanner: Scanner, tmp_path) -> None:
+    result = scanner.scan_paths(["/dev/zero"])
+    assert (result.stats.files_scanned, result.stats.errors) == (0, 1)
+    assert "urządzenie" in result.verdicts[0].error
+    os.mkfifo(tmp_path / "potok")                    # nobody will ever write to it
+    assert scanner.scan_paths([tmp_path / "potok"]).stats.files_skipped == 1
+    assert scanner.scan_paths([tmp_path]).stats.errors == 0

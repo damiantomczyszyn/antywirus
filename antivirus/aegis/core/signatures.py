@@ -2,20 +2,33 @@
 
 Design constraints that shaped this module
 ------------------------------------------
-* **Threat feeds are big.**  A single MalwareBazaar pull is 100k+ rows, so
-  :meth:`SignatureDB.add_many` is one transaction with ``executemany`` and an
-  ``ON CONFLICT`` upsert.  Row-at-a-time inserts turned a 3 second update into
-  minutes.
-* **The realtime monitor queries from worker threads.**  The connection is
-  opened with ``check_same_thread=False`` and every statement runs under a
-  :class:`threading.RLock`, which is what SQLite needs to stay consistent.
+* **Threat feeds are big.**  A list may have 180,000 rows, of which a day later
+  5% are different.  So what has changed is worked out first, and then only that is
+  written, in a single transaction with ``executemany``.
+* **Protection must not wait.**  It asks about every file and every connection, from
+  several threads, and storing a big list takes seconds.  In WAL mode others can read
+  what was there before all the while, so there is one connection that writes, under a
+  lock, and as many as there are threads asking that only read (:class:`_Readers`).
 * **Byte patterns must be fast.**  ``PATTERN`` indicators are compiled once into
-  a handful of big alternation regexes and cached; the cache is invalidated by
-  any mutation.
+  a handful of big alternation regexes and cached until the database changes.
 * **Several processes share one file.**  The window, ``aegis realtime`` and a
-  scheduled ``aegis update`` can all be open at once, so cached state is checked
-  against ``PRAGMA data_version`` before use.  Without that a running window
-  would go on matching yesterday's patterns until it was restarted.
+  scheduled ``aegis update`` can all be open at once, so what is cached is only valid
+  for the revision found in the file, and the file itself may have been replaced.
+  Without that a running window would go on matching yesterday's patterns until it was
+  restarted.
+* **Lists overlap.**  What an indicator is called, how bad it is and whether it is
+  still listed is for each source to say, so there is one row per indicator *and
+  source*.  When one of them withdraws it, it stays for as long as another lists it.
+  Whoever asks gets a single answer (:func:`_best`), and in the numbers shown to the
+  user it is one indicator, however many sources know it.
+* **Disks get full.**  Whatever is changed is on the disk twice for a while, in the
+  journal and in the database, so before writing much we see whether there is room
+  (:meth:`SignatureDB._claim`).  And as SQLite cannot open a file on a disk that is full,
+  not even for reading, a copy in memory has to do then (:meth:`SignatureDB._make_do`).
+* **Files get damaged.**  Everything in this one can be had again, from the program
+  itself and from the next update, whereas an antivirus without its database is of no
+  use to anybody.  So a damaged file is put aside and a new one begun, whether that is
+  noticed on opening it or months later (:meth:`SignatureDB._start_over`).
 
 A ``PATTERN`` may carry modifiers in its tags.  ``nocase`` ignores ASCII case
 (Windows commands are case-insensitive, so any capitalisation has to match) and
@@ -29,23 +42,54 @@ anything that just needs a scratch store.
 
 from __future__ import annotations
 
+import functools
+import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass, replace
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO, TypeVar
+from urllib.parse import quote_from_bytes
 
 from ..events import EventBus, EventType
-from ..models import Indicator, IndicatorKind, Severity
+from ..locking import SharedLock
+from ..models import (
+    HASH_KINDS,
+    NETWORK_KINDS,
+    SEVERITY_ORDER,
+    Indicator,
+    IndicatorKind,
+    Severity,
+)
+from .addresses import (
+    MAX_PLACES,
+    addresses_in,
+    is_named_everywhere,
+    is_number,
+    is_shared_host,
+    is_somebodys_host,
+    normalise_host,
+    normalise_url,
+)
+from .hashing import hash_bytes
 
 __all__ = [
     "SignatureDB",
+    "NoRoomError",
+    "DISK_FULL",
+    "acceptable",
     "compile_pattern",
+    "respelled",
     "pattern_literal",
     "PatternError",
     "PATTERN_CHUNK",
@@ -72,16 +116,46 @@ MIN_PATTERN_SPECIFICITY = 2
 #: Window used by :meth:`SignatureDB.match_stream`.
 _STREAM_WINDOW = 8 << 20
 
+#: Rows fetched at a time when going through all of them.
+_BATCH = 1000
+
 #: Seconds to wait for another process to finish writing.  A 100k-row feed
 #: import holds the write lock for about a second.
 _BUSY_TIMEOUT = 15.0
 
-#: Rows shipped with the product.  A feed may not rename, downgrade or take over
-#: one of these: ``clear_source(feed)`` would then delete it with the feed.
+#: What the user is told when there is no room left at all, and how little counts as that.
+DISK_FULL = (
+    "Dysk jest pełny. Skanowanie i ochrona działają z bazą, która jest, ale dopóki nie zwolnisz "
+    "miejsca, Aegis jej nie zaktualizuje ani nie przeniesie niczego do kwarantanny."
+)
+_NOTHING_LEFT = 1 << 20
+
+#: Bytes to be left for everybody else after writing a lot.
+_SPARE = 16 << 20
+
+#: What a row takes up besides its text, and how much of a database is its main index.
+#: Measured with 90,000 addresses and 180,000 hashes, laid out like the real lists.
+_ROW_OVERHEAD = 64
+_INDEX_SHARE = 0.4
+_PAGE = 4096
+
+#: SQLite begins at the front of the journal again once it has got to this size, so it is
+#: only bigger after a big list.
+_BIG_JOURNAL = 4 << 20
+
+#: Seconds between two looks whether there is room again.
+_LOOK_AGAIN = 5.0
+
+#: Rows shipped with the product.  A feed may not rename or downgrade one of these,
+#: nor take off the tags that keep a pattern away from documents, so where there is
+#: such a row it answers, whatever anybody else says.
 _BUILTIN = "builtin"
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS indicators (
+#: Source of imported rows that name none.
+_BY_HAND = "import"
+
+_INDICATORS = """
+CREATE TABLE indicators (
     kind        TEXT NOT NULL,
     value       TEXT NOT NULL,
     name        TEXT NOT NULL DEFAULT 'Unnamed.Threat',
@@ -90,28 +164,103 @@ CREATE TABLE IF NOT EXISTS indicators (
     tags        TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     added_at    REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (kind, value)
-);
-CREATE INDEX IF NOT EXISTS idx_indicators_value  ON indicators(value);
-CREATE INDEX IF NOT EXISTS idx_indicators_source ON indicators(source);
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+    PRIMARY KEY (kind, value, source)
+)
 """
+_META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 _COLUMNS = "kind, value, name, severity, source, tags, description, added_at"
 
-_ON_CONFLICT = (
-    "ON CONFLICT(kind, value) DO UPDATE SET "
-    "name=excluded.name, severity=excluded.severity, source=excluded.source, "
-    "tags=excluded.tags, description=excluded.description, added_at=excluded.added_at "
-    f"WHERE indicators.source IS NOT '{_BUILTIN}' OR excluded.source IS '{_BUILTIN}'"
+_LOOKUP = f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=? ORDER BY source"
+
+#: The tables, and the least each of them must have to be ours.
+_TABLES = {"indicators": set(_COLUMNS.split(", ")), "meta": {"key", "value"}}
+
+#: What a source may change its mind about, and where that is found in a row.
+_CONTENT = ("name", "severity", "tags", "description")
+_said = itemgetter(4, 2, 3, 5, 6)                       # by whom, and what
+
+_SAID = f"SELECT source, {', '.join(_CONTENT)} FROM indicators WHERE kind=? AND value=?"
+
+_UPSERT = (
+    f"INSERT INTO indicators ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(kind, value, source) DO UPDATE SET "
+    + ", ".join(f"{column}=excluded.{column}" for column in (*_CONTENT, "added_at"))
 )
+
+_T = TypeVar("_T")
+
+#: What sources write when all they know about a threat is that it is one.
+_NO_FAMILY = frozenset(
+    {"c2", "download", "ioc", "malware", "malwareurl", "sample", "threat", "unknown"}
+)
+
+
+#: The digests of no bytes at all, and no digest.
+_NOTHING = frozenset(("", hash_bytes(b"").sha256, hash_bytes(b"").sha1, hash_bytes(b"").md5))
+
+_DIGEST_LENGTH = {IndicatorKind.SHA256: 64, IndicatorKind.SHA1: 40, IndicatorKind.MD5: 32}
+
+#: Tag of a digest that is not one of a file, but of a server's certificate, say.
+_NO_FILE = "not-a-file-hash"
+
+
+def respelled(indicator: Indicator) -> Indicator:
+    """An address the way it will be looked up, however somebody has written it down."""
+    if indicator.kind not in NETWORK_KINDS:
+        return indicator
+    if indicator.kind is IndicatorKind.IPV4:
+        # A port may go, but "93.184.215.0/24" must not become its first address.
+        value = normalise_host(indicator.value)
+    else:
+        url, host = normalise_url(indicator.value)
+        value = url if indicator.kind is IndicatorKind.URL else host
+    return indicator if value == indicator.value else replace(indicator, value=value)
+
+
+def acceptable(indicator: Indicator) -> bool:
+    """Leave out what would do more harm than good, whoever publishes it.
+
+    Everything from outside has to pass here, downloaded or imported by hand.
+    """
+    if indicator.is_too_generic or not indicator.value:
+        return False
+    if indicator.kind in HASH_KINDS:
+        # Listed by mistake now and then, and half of all source trees would be
+        # infected: __init__.py, .gitkeep and every other empty file.
+        if indicator.value in _NOTHING:
+            return False
+        return bool(
+            re.fullmatch(rf"[0-9a-f]{{{_DIGEST_LENGTH[indicator.kind]}}}", indicator.value)
+        )
+    if indicator.kind is IndicatorKind.IPV4:
+        try:
+            address = ipaddress.ip_address(indicator.value)
+        except ValueError:
+            return False
+        # A router at 192.168.1.1 or this very computer is nobody's C2 server.
+        return address.is_global and not address.is_multicast
+    if indicator.kind is IndicatorKind.DOMAIN:
+        host = indicator.value
+        return is_somebodys_host(host) and not (is_shared_host(host) or is_named_everywhere(host))
+    if indicator.kind is IndicatorKind.URL:
+        # Without a path it names a site, not something to fetch.  Most sites on these
+        # lists have been broken into, and the programs of their owners name them, too.
+        netloc, _, path = indicator.value.partition("://")[2].partition("/")
+        host = normalise_host(netloc)
+        return (
+            is_somebodys_host(host) and not is_named_everywhere(host)
+            and (bool(path) or is_number(host))
+        )
+    return True
 
 
 class PatternError(ValueError):
     """Raised for a ``PATTERN`` value that cannot be compiled."""
+
+
+class NoRoomError(sqlite3.OperationalError):
+    """The disk is full, or would be if we went ahead.  Says so in words for the user."""
 
 
 class _PatternChunk:
@@ -266,13 +415,40 @@ def _spellings(ind: Indicator) -> list[tuple[bytes, bytes | None, bool]]:
     return [(b"".join(_escape_byte(b) for b in text), text, folded) for text in texts]
 
 
+def _names_a_family(name: str) -> bool:
+    """``Feodo.QakBot`` says what it is, ``Feodo.C2`` only who says so."""
+    words = name.lower().split(".")
+    return not _NO_FAMILY.issuperset(words[1:] or words)
+
+
+def _severity(text: str) -> Severity:
+    try:
+        return Severity(text)
+    except ValueError:                    # nobody can tell any more, but it had a reason
+        return Severity.HIGH
+
+
+def _best(rows: Sequence[Sequence[Any]]) -> Sequence[Any]:
+    """Of what several sources say about one indicator, the row to go by.
+
+    The product's own if there is one, else the gravest, and of those one that names a
+    family.  *rows* are sorted by source, so the answer is always the same.
+    """
+    return max(
+        rows,
+        key=lambda row: (
+            row[4] == _BUILTIN, SEVERITY_ORDER[_severity(row[3])], _names_a_family(row[2])
+        ),
+    )
+
+
 def _row_to_indicator(row: Sequence[Any]) -> Indicator:
     tags = tuple(t for t in str(row[5] or "").split(",") if t)
     return Indicator(
         kind=IndicatorKind(row[0]),
         value=row[1],
         name=row[2],
-        severity=Severity(row[3]),
+        severity=_severity(row[3]),
         source=row[4],
         tags=tags,
         description=row[6] or "",
@@ -280,17 +456,138 @@ def _row_to_indicator(row: Sequence[Any]) -> Indicator:
     )
 
 
-def _indicator_to_row(ind: Indicator) -> tuple[Any, ...]:
+def _indicator_to_row(ind: Indicator, source: str | None = None) -> tuple[Any, ...]:
     return (
         ind.kind.value,
         ind.value,
         ind.name,
         ind.severity.value,
-        ind.source,
+        ind.source if source is None else source,
         ",".join(ind.tags),
         ind.description,
         ind.added_at or time.time(),
     )
+
+
+def _is_damaged(trouble: Exception) -> bool:
+    """Is it the file as such that is wrong?
+
+    A database that is locked, out of reach or on a full disk is an
+    ``OperationalError``.  Whoever waits, or makes room, has it back as it was.
+    """
+    if isinstance(trouble, UnicodeDecodeError):   # in a message of SQLite's, quoting the file
+        return True
+    code = getattr(trouble, "sqlite_errorcode", None)          # since Python 3.11
+    if code is not None:
+        return code & 0xFF in (11, 26)                         # SQLITE_CORRUPT, SQLITE_NOTADB
+    return type(trouble) is sqlite3.DatabaseError
+
+
+def _decode_anything(raw: bytes) -> str:
+    return raw.decode("utf-8", "replace")
+
+
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """Which file stands under that name right now."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+class _Readers:
+    """Connections that only look things up, each of them lent to one thread at a time."""
+
+    def __init__(self, path: Path) -> None:
+        # As an address, because only that way it can be said that nothing is to be written,
+        # and nothing created if the file has gone.
+        place = os.fsencode(path.absolute().as_posix())
+        if not place.startswith(b"/"):                      # C:/Users/...
+            place = b"/" + place
+        self._address = f"file://{quote_from_bytes(place, safe='/:')}?mode=ro"
+        self.text_factory: Callable[[bytes], str] = str
+        #: Taken from and returned to without a lock, as either is a single step.
+        self._idle: list[sqlite3.Connection] = []
+        self._count = 0                                     # idle or not
+        self._over = False
+        self._fewer = threading.Condition()
+
+    def lend(self) -> sqlite3.Connection | None:
+        """None if there is none to be had any more, or no further file may be opened."""
+        try:
+            conn = self._idle.pop()
+        except IndexError:
+            with self._fewer:
+                if self._over:
+                    return None
+                try:
+                    conn = sqlite3.connect(
+                        self._address, uri=True,
+                        check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT,
+                    )
+                except sqlite3.Error:
+                    return None
+                self._count += 1
+        conn.text_factory = self.text_factory
+        return conn
+
+    def take_back(self, conn: sqlite3.Connection) -> None:
+        self._idle.append(conn)
+        if self._over:                          # not before, or this one would be forgotten
+            self._close_idle()
+
+    def _close_idle(self) -> None:
+        while True:
+            try:
+                conn = self._idle.pop()
+            except IndexError:
+                return
+            conn.close()
+            with self._fewer:
+                self._count -= 1
+                self._fewer.notify_all()
+
+    def dismiss(self, patience: float = 1.0) -> None:
+        """Close them all.  What is lent comes back in a moment, and it matters that it does:
+        Windows does not move a file that is open, and whoever closes the database last
+        tidies up behind everybody."""
+        with self._fewer:
+            self._over = True
+        self._close_idle()
+        with self._fewer:
+            self._fewer.wait_for(lambda: not self._count, patience)
+
+
+@dataclass(frozen=True)
+class _Changes:
+    """What is new in a list, compared to what is on record."""
+
+    write: list[tuple[Any, ...]]               # rows that nobody has, or that say something else
+    growth: int                                # bytes the new ones among them will take up
+    gone: list[tuple[str, str]]                # what its source no longer lists
+    counts: tuple[int, int, int]               # added, updated, removed
+
+
+def _room_taken_by(row: Sequence[Any]) -> int:
+    """In the table and in its two indexes, which repeat the key and the source."""
+    texts = row[:7]
+    return sum(map(len, texts)) + len(row[0]) + len(row[1]) + 2 * len(row[4]) + _ROW_OVERHEAD
+
+
+def _on_sound_data(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Should the database turn out to be damaged, do it again with a new one."""
+
+    @functools.wraps(method)
+    def careful(self: "SignatureDB", *args: Any, **kwargs: Any) -> Any:
+        conn = self._conn
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.DatabaseError as trouble:
+            self._remedy(conn, trouble)
+        return method(self, *args, **kwargs)
+
+    return careful
 
 
 class SignatureDB:
@@ -302,100 +599,436 @@ class SignatureDB:
 
     def __init__(self, path: Path | str | None = None, bus: EventBus | None = None) -> None:
         self._bus = bus
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()       # for the connection that writes
+        self._readers: _Readers | None = None
         self._closed = False
-        self._pattern_cache: list[_PatternChunk] | None = None
-        self._pattern_span = 0        # bytes covered by the longest pattern
+        self._makeshift = False              # is it a copy in memory, for want of room?
+        self._look_again = 0.0               # when to see whether there is room again
+        self._opened = 0                     # how many files this has been by now
+        self._revision = 0                   # of the database, when we last looked
+        self._patterns: tuple[tuple[int, int], list[_PatternChunk]] | None = None
+        self._pattern_span = 0               # bytes covered by the longest pattern
+        self._shipped: list[tuple[Any, ...]] = []     # what the product brings along
+        self._notice = ""
+        #: Where a damaged database has gone, if there was one.
+        self.set_aside: Path | None = None
+        self._conn: sqlite3.Connection = None  # type: ignore[assignment]
 
-        if path is None:
-            self.path: Path | None = None
-            target = ":memory:"
-        else:
-            self.path = Path(path)
+        self.path: Path | None = None if path is None else Path(path)
+        if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            target = str(self.path)
-
-        self._conn = sqlite3.connect(
-            target, check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT
-        )
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        for pragma in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL"):
-            try:
-                self._conn.execute(pragma)
-            except sqlite3.DatabaseError:  # pragma: no cover - exotic filesystems
-                pass
-        self._conn.executescript(_SCHEMA)
-        self._data_version = self._read_data_version()
-        self._revision = self._read_revision()
+        try:
+            self._open()
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as trouble:
+            if self._is_full(trouble):
+                self._make_do(trouble)
+            else:
+                self._start_over(trouble)
+        count = len(self)
         self._publish(
             EventType.DB_LOADED,
-            f"Baza sygnatur gotowa: {len(self)} wskaźników (wersja {self.version()})",
-            count=len(self),
+            f"Baza sygnatur gotowa: {count} wskaźników (wersja {self.version()})",
+            count=count,
             version=self.version(),
             path=str(self.path) if self.path else ":memory:",
         )
 
+    @property
+    def notice(self) -> str:
+        """What the user has to know about the file itself, if anything."""
+        return self._notice or (DISK_FULL if self._free() < _NOTHING_LEFT else "")
+
     # ------------------------------------------------------------------
     # internals
     # ------------------------------------------------------------------
+    def _open(self, copy: sqlite3.Connection | None = None) -> None:
+        """Open the file, or take *copy* in its place."""
+        self._opened += 1
+        self._makeshift = copy is not None
+        self._file = _file_id(self.path) if self.path is not None else None
+        self._conn = copy or sqlite3.connect(
+            str(self.path) if self.path is not None else ":memory:",
+            check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT,
+        )
+        self._conn.text_factory = _decode_anything
+        # There are no secrets in here that would have to be overwritten when a row goes.
+        for pragma in (
+            "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA secure_delete=OFF"
+        ):
+            try:
+                self._conn.execute(pragma)
+            except sqlite3.DatabaseError:  # pragma: no cover - exotic filesystems
+                pass
+        self._up_to_date = False      # have the tables their present form?
+        try:
+            self._prepare()
+        except sqlite3.OperationalError as exc:
+            if not self._key():
+                raise
+            # No room to rebuild it, no right to, or somebody else is writing.  For
+            # looking things up the former tables do as well; the next change tries again.
+            self._tell(
+                f"Nie udało się przebudować bazy sygnatur do nowej postaci ({exc}). "
+                "Wykrywanie działa, ale dopóki się to nie uda, baza nie będzie aktualizowana."
+            )
+        self._revision = self._read_revision()
+        #: Tells this database from any other that has stood, or will stand, in its
+        #: place.  Empty for one begun by a version that did not make the difference.
+        self.identity = self._read_meta("identity") or ""
+        self._conn.text_factory = str                 # much faster, but see _remedy()
+        if self.path is not None and copy is None:
+            self._file = _file_id(self.path)
+            if self._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                self._readers = _Readers(self.path)
+            # Otherwise whoever writes keeps the others out, however many connections
+            # there are, so there might as well be only one.
+
+    def _shut(self) -> None:
+        """Close the file.  Whoever asks from now on waits for the lock, which we hold."""
+        readers, self._readers = self._readers, None
+        if readers is not None:
+            readers.dismiss()
+        if self._conn is not None:
+            self._conn.close()
+
+    def _follow(self) -> None:
+        """Go on with the file that is there now, should it no longer be ours.
+
+        Another Aegis may have put a damaged one aside and begun anew.  Ours would answer
+        for a while yet, but whatever we wrote to it would be lost.
+        """
+        if self.path is None:
+            return
+        if self._makeshift:
+            if time.monotonic() >= self._look_again:
+                self._return_to_the_file()
+        elif _file_id(self.path) not in (None, self._file):
+            with self._lock:
+                if not self._closed and _file_id(self.path) not in (None, self._file):
+                    self._exchange()
+
+    def _exchange(self) -> bool:
+        """Open the file anew, and only then let go of what we have (caller holds the lock)."""
+        conn, readers, makeshift = self._conn, self._readers, self._makeshift
+        self._readers = None
+        try:
+            self._open()
+        except (sqlite3.DatabaseError, UnicodeDecodeError):
+            conn, self._conn = self._conn, conn                 # better the old one than none
+            readers, self._readers = None, readers
+            self._makeshift, worked = makeshift, False
+        else:
+            worked = True
+        if readers is not None:
+            readers.dismiss()
+        conn.close()
+        return worked
+
+    # -- room on the disk ----------------------------------------------
+    def _free(self) -> int:
+        """Bytes left on the disk; plenty if nobody can tell."""
+        try:
+            return shutil.disk_usage(self.path.parent).free if self.path is not None else 1 << 62
+        except OSError:
+            return 1 << 62
+
+    def _is_full(self, trouble: Exception) -> bool:
+        """Is it the disk?  SQLite may call it "disk I/O error" just as well."""
+        return (
+            isinstance(trouble, sqlite3.OperationalError) and not _is_damaged(trouble)
+            and self._free() < _NOTHING_LEFT
+        )
+
+    def _claim(self, need: int) -> None:
+        """Raise :class:`NoRoomError` unless *need* bytes can be written, and some are left."""
+        free = self._free()
+        if free < _NOTHING_LEFT:
+            raise NoRoomError("dysk jest pełny")
+        need += min(need, _SPARE)
+        if free < need:
+            raise NoRoomError(
+                f"za mało miejsca na dysku, potrzeba ok. {need >> 20} MB, a wolne jest {free >> 20} MB"
+            )
+
+    def _needed_for(self, changes: _Changes) -> int:
+        """Bytes that writing *changes* takes at its peak.
+
+        Every page that is touched goes into the journal first: in the index one for each
+        change, as hashes know no order, until all have had their turn; in the table those
+        of the rows that go.  What is new goes into the journal and into the database,
+        unless something else leaves room for it there.
+        """
+        used, unused = self._size()
+        rows = self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0]
+        leaving = len(changes.gone) * used // max(rows, 1)
+        scattered = min(int(used * _INDEX_SHARE), _PAGE * (len(changes.write) + len(changes.gone)))
+        growth = max(0, changes.growth - leaving - unused)
+        return min(used, scattered + leaving) + changes.growth + growth
+
+    def _size(self) -> tuple[int, int]:
+        """Bytes in use in the file, and those that are left over from former rows."""
+        pages, free, size = (
+            int(self._conn.execute(f"PRAGMA {name}").fetchone()[0])
+            for name in ("page_count", "freelist_count", "page_size")
+        )
+        return (pages - free) * size, free * size
+
+    def _tidy(self) -> None:
+        """Have the journal give back what it took: it keeps the size it once had."""
+        if self.path is None or self._makeshift or self._conn.in_transaction:
+            return
+        with suppress(OSError, sqlite3.Error):
+            if os.path.getsize(f"{self.path}-wal") <= _BIG_JOURNAL:
+                return
+            self._conn.execute("PRAGMA busy_timeout=1000")         # it can also wait
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                self._conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT * 1000)}")
+
+    def _make_do(self, trouble: Exception) -> None:
+        """Go on with a copy in memory for as long as the disk is full.
+
+        SQLite wants to have a few kilobytes next to the database even for reading it,
+        unless it has the file all to itself.  So it does, for the moment that copying
+        takes.  Just to declare the file unchangeable would do as well, but then nobody
+        looks at the journal, and there may be a lot in it that found no room elsewhere.
+        """
+        self._shut()
+        assert self.path is not None
+        copy = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
+        try:
+            if self.path.is_file():
+                with closing(
+                    sqlite3.connect(str(self.path), isolation_level=None, timeout=_BUSY_TIMEOUT)
+                ) as there:
+                    there.execute("PRAGMA locking_mode=EXCLUSIVE")
+                    there.backup(copy)
+            self._open(copy)
+        except (sqlite3.DatabaseError, UnicodeDecodeError):
+            copy.close()
+            raise type(trouble)(f"{self.path}: {trouble}") from trouble
+        self._look_again = time.monotonic() + _LOOK_AGAIN
+        self._publish(EventType.LOG, DISK_FULL, level="warning")
+
+    def _return_to_the_file(self) -> None:
+        """Is there room again?  Then the copy in memory has done its duty."""
+        with self._lock:
+            if self._closed or not self._makeshift:
+                return
+            self._look_again = time.monotonic() + _LOOK_AGAIN
+            if self._free() >= _NOTHING_LEFT and self._exchange() and self._shipped:
+                # The version of the program may be one that the file has not met yet.
+                SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
+
+    def _start_over(self, trouble: Exception) -> None:
+        """Put a damaged database aside and begin a new one in its place.
+
+        Raises *trouble*, along with the name of the file, if the content is not what
+        is wrong with it, or if it cannot be replaced.
+        """
+        if self.path is None:
+            raise trouble
+        self._shut()
+        if not _is_damaged(trouble):
+            raise type(trouble)(f"{self.path}: {trouble}") from trouble
+        aside = self.path.with_name(f"{self.path.stem}.uszkodzona{self.path.suffix}")
+        try:
+            with SharedLock(f"{self.path}.lock"):
+                # Another Aegis may have noticed as well.  Then what is there by now is
+                # its new database, and moving that would leave it without one.
+                if _file_id(self.path) == self._file:
+                    # The journal first: SQLite would apply it to the new database.
+                    for part in ("-wal", "-shm", ""):
+                        Path(f"{aside}{part}").unlink(missing_ok=True)
+                        if os.path.exists(f"{self.path}{part}"):
+                            os.replace(f"{self.path}{part}", f"{aside}{part}")
+                self._open()
+        except (OSError, sqlite3.DatabaseError) as exc:
+            # On Windows, for as long as another program has it open.  Until then the
+            # part that can be read is better than nothing.
+            self._shut()
+            with suppress(sqlite3.DatabaseError):
+                self._open()
+            raise sqlite3.DatabaseError(
+                f"{self.path}: {trouble}; nie udało się zacząć nowej bazy: "
+                f"{getattr(exc, 'strerror', None) or exc}"
+            ) from exc
+        self.set_aside = aside
+        if self._shipped:
+            # Not to be tried again: a disk that spoils everything would keep us at it.
+            SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
+        self._tell(
+            f"Baza sygnatur była uszkodzona, więc odłożono ją do pliku {aside} i zaczęto nową, "
+            "na razie tylko ze wskaźnikami wbudowanymi. Resztę przywróci aktualizacja, "
+            "a własne listy trzeba zaimportować ponownie."
+        )
+
+    def _remedy(self, conn: sqlite3.Connection, trouble: sqlite3.DatabaseError) -> None:
+        """Do something about *trouble* with *conn*, so that a second attempt makes sense.
+
+        Raises *trouble* again if there is nothing to be done.
+        """
+        if "decode to UTF-8" in str(trouble):
+            # A flipped bit in one text must not make every row around it unreadable.
+            conn.text_factory = _decode_anything
+            if self._readers is not None:
+                self._readers.text_factory = _decode_anything
+        elif _is_damaged(trouble):
+            with self._lock:
+                if self._conn is conn:             # otherwise another thread was faster
+                    self._start_over(trouble)
+        else:
+            raise trouble
+
+    def _tell(self, notice: str) -> None:
+        self._notice = notice
+        self._publish(EventType.LOG, notice, level="warning")
+
+    def _key(self) -> list[str]:
+        """Columns of the primary key; none while there is no table."""
+        table = self._conn.execute("PRAGMA table_info(indicators)").fetchall()
+        return [column[1] for column in table if column[5]]
+
+    def _prepare(self) -> None:
+        """Create the tables, or rebuild those of the previous version.
+
+        There an indicator belonged to the one source that had listed it last, and
+        went when that source withdrew it.  The rebuilding is a single transaction: it
+        either happens as a whole or, whatever interrupts it, not at all.
+        """
+        found = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master")}
+        for table, columns in _TABLES.items():
+            present = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            if found and not columns <= {column[1] for column in present}:
+                raise sqlite3.DatabaseError(f"brakuje tabeli {table} albo jej kolumn")
+        if "source" not in self._key():
+            if found and not self._makeshift:
+                self._claim(2 * self._size()[0])                 # in the journal and in the file
+            with self._transaction() as run:
+                former = self._key()              # another Aegis may have been faster
+                if "source" not in former:
+                    if former:
+                        run("ALTER TABLE indicators RENAME TO former_indicators")
+                    run(_INDICATORS)
+                    if former:
+                        run(
+                            f"INSERT INTO indicators ({_COLUMNS}) SELECT {_COLUMNS} "
+                            "FROM former_indicators ORDER BY kind, value"
+                        )
+                        run("DROP TABLE former_indicators")
+                    run("CREATE INDEX idx_indicators_source ON indicators(source)")
+                    run(_META)
+                    if not former:
+                        run("INSERT INTO meta VALUES('identity', ?)", (uuid.uuid4().hex,))
+            self._tidy()
+        self._up_to_date = True
+        self._notice = ""
+
     def _publish(self, kind: EventType, message: str, **payload: Any) -> None:
         if self._bus is not None:
             self._bus.publish(kind, message, **payload)
 
+    def _read_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
     def _read_revision(self) -> int:
-        cur = self._conn.execute("SELECT value FROM meta WHERE key='revision'")
-        row = cur.fetchone()
         try:
-            return int(row[0]) if row else 0
-        except (TypeError, ValueError):  # pragma: no cover - corrupted meta
+            return int(self._read_meta("revision") or 0)
+        except ValueError:  # pragma: no cover - corrupted meta
             return 0
 
-    def _read_data_version(self) -> int:
-        """SQLite's marker for commits made by *other* connections."""
-        return int(self._conn.execute("PRAGMA data_version").fetchone()[0])
-
-    def _sync(self) -> None:
-        """Drop cached state when another connection or process has written."""
-        marker = self._read_data_version()
-        if marker != self._data_version:
-            self._data_version = marker
-            self._revision = self._read_revision()
-            self._pattern_cache = None
-
     def _bump(self) -> None:
-        """Record a mutation: invalidate caches and move the version forward.
+        """Record a mutation: move the version forward, and thus invalidate caches.
 
         Counts on from the stored value, not from memory: another process may
         have moved it, and two different states sharing one version string
         would defeat the scanner's result cache.
         """
-        self._revision = self._read_revision() + 1
-        self._conn.execute(
-            "INSERT INTO meta(key, value) VALUES('revision', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(self._revision),),
-        )
-        self._conn.execute(
-            "INSERT INTO meta(key, value) VALUES('changed_at', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (repr(time.time()),),
-        )
-        self._pattern_cache = None
+        for key, value in (
+            ("revision", str(self._read_revision() + 1)), ("changed_at", repr(time.time()))
+        ):
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
 
     @contextmanager
-    def _write(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[Callable[..., sqlite3.Cursor]]:
+        """All or nothing.  Hands out :meth:`sqlite3.Connection.execute`."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn.execute
+            self._conn.execute("COMMIT")
+        except BaseException:
+            # After some errors, a full disk for one, SQLite has done it already.
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    @contextmanager
+    def _write(self) -> Iterator[Callable[..., sqlite3.Cursor]]:
         """One write transaction, rolled back as a whole on any error."""
         with self._lock:
-            self._check_open()
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._get_ready()
             try:
-                yield
-                self._conn.execute("COMMIT")
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                self._pattern_cache = None
-                self._revision = self._read_revision()
+                with self._transaction() as run:
+                    yield run
+            except sqlite3.OperationalError as trouble:
+                if self._is_full(trouble):
+                    raise NoRoomError("dysk jest pełny") from trouble
                 raise
+            finally:
+                self._tidy()
+
+    def _must_last(self) -> None:
+        """Changes to a copy in memory would be gone along with the program."""
+        if self._makeshift:
+            raise NoRoomError("dysk jest pełny")
+
+    def _get_ready(self) -> None:
+        """Before writing: is it still the same file, and does it have the present form?"""
+        self._check_open()
+        if self._makeshift:
+            self._return_to_the_file()
+        self._follow()
+        if not self._up_to_date:
+            self._prepare()
+
+    def _read(self, look: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Let *look* have a connection, without waiting for whoever is writing."""
+        self._check_open()
+        readers = self._readers
+        conn = readers.lend() if readers is not None else None
+        if readers is not None and conn is not None:
+            try:
+                return look(conn)
+            finally:
+                readers.take_back(conn)
+        with self._lock:                   # there is only the one that writes, as in memory
+            self._check_open()
+            return look(self._conn)
+
+    def _ask(self, question: str, *about: Any) -> list[tuple[Any, ...]]:
+        """All rows that answer *question*.  This runs for every file and every connection."""
+        writer = self._conn
+        try:
+            return self._read(lambda conn: conn.execute(question, about).fetchall())
+        except sqlite3.DatabaseError as trouble:
+            self._remedy(writer, trouble)
+        return self._read(lambda conn: conn.execute(question, about).fetchall())
+
+    def _state(self) -> tuple[int, int]:
+        """What everything that is cached was made from: which file, and which revision."""
+        self._follow()
+        stored = self._ask("SELECT value FROM meta WHERE key='revision'")
+        try:
+            self._revision = int(stored[0][0]) if stored else 0
+        except ValueError:  # pragma: no cover - corrupted meta
+            self._revision = 0
+        return self._opened, self._revision
 
     def _check_open(self) -> None:
         if self._closed:
@@ -404,29 +1037,27 @@ class SignatureDB:
     # ------------------------------------------------------------------
     # writing
     # ------------------------------------------------------------------
+    @_on_sound_data
     def add(self, indicator: Indicator) -> bool:
-        """Insert or update one indicator.  Returns ``True`` if it was new."""
-        with self._write():
-            cur = self._conn.execute(
+        """Insert or update one row.  Returns ``True`` if nobody listed it before."""
+        with self._write() as run:
+            self._must_last()
+            known = run(
                 "SELECT 1 FROM indicators WHERE kind=? AND value=?",
                 (indicator.kind.value, indicator.value),
-            )
-            is_new = cur.fetchone() is None
-            self._conn.execute(
-                f"INSERT INTO indicators ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?) {_ON_CONFLICT}",
-                _indicator_to_row(indicator),
-            )
+            ).fetchone()
+            run(_UPSERT, _indicator_to_row(indicator))
             self._bump()
-            return is_new
+            return known is None
 
     def add_many(self, indicators: Iterable[Indicator]) -> tuple[int, int]:
         """Bulk upsert in a single transaction.  Returns ``(added, updated)``.
 
-        ``added`` counts rows that did not exist, ``updated`` counts rows that
-        existed *and whose payload actually changed*.  Re-importing an
-        unchanged feed therefore reports ``(0, 0)`` instead of pretending to
-        have done work.  Rows shipped with the product stay as they are: a feed
-        listing the same hash neither renames nor takes them over.
+        ``added`` counts indicators nobody listed before, ``updated`` those that were
+        known and about which something new is on record.  Re-importing an unchanged feed
+        therefore reports ``(0, 0)`` instead of pretending to have done work.  What a
+        feed says about something the product knows itself is recorded, but does not
+        count: nothing changes for whoever asks.
         """
         return self._merge(indicators)[:2]
 
@@ -435,7 +1066,8 @@ class SignatureDB:
 
         For lists that describe the present.  An address dropped by its publisher
         has been cleaned up or given to somebody else, and must stop raising
-        alarms here as well.
+        alarms here as well - unless another source still lists it.  Such an indicator
+        counts as updated; ``removed`` are those that nobody lists any more.
         """
         return self._merge(indicators, replacing=source)
 
@@ -444,75 +1076,108 @@ class SignatureDB:
     ) -> tuple[int, int, int]:
         # Deduplicate inside the batch - feeds happily list the same hash twice
         # and SQLite would otherwise abort the whole executemany.
-        deduped: dict[tuple[str, str], Indicator] = {}
+        deduped: dict[tuple[str, str, str], tuple[Any, ...]] = {}
         for ind in indicators:
-            deduped[(ind.kind.value, ind.value)] = ind
+            row = _indicator_to_row(ind, replacing)
+            deduped[row[0], row[1], row[4]] = row
         if not deduped and replacing is None:
             return (0, 0, 0)
-        rows = [_indicator_to_row(ind) for ind in deduped.values()]
+        rows = list(deduped.values())
+        if replacing == _BUILTIN:
+            self._shipped = rows
+        return self._store(rows, replacing)
+
+    @_on_sound_data
+    def _store(
+        self, rows: Sequence[tuple[Any, ...]], replacing: str | None
+    ) -> tuple[int, int, int]:
+        with self._lock:
+            self._get_ready()
+            seen = self._changes_elsewhere()
+            changes = self._compare(rows, replacing)
+            if not changes.write and not changes.gone:
+                return changes.counts              # as a rule at the start: no need to queue up
+            if replacing != _BUILTIN:              # that comes along at every start anyway
+                self._must_last()
+                need = self._needed_for(changes)
+                if need >= _NOTHING_LEFT:
+                    self._claim(need)
+            with self._write() as run:
+                if self._changes_elsewhere() != seen:
+                    changes = self._compare(rows, replacing)      # another process was faster
+                if replacing is not None and not rows:
+                    run("DELETE FROM indicators WHERE source=?", (replacing,))
+                else:
+                    self._conn.executemany(
+                        "DELETE FROM indicators WHERE kind=? AND value=? AND source=?",
+                        ((*key, replacing) for key in changes.gone),
+                    )
+                self._conn.executemany(_UPSERT, changes.write)
+                if any(changes.counts):
+                    self._bump()
+        return changes.counts
+
+    def _changes_elsewhere(self) -> tuple[int, int]:
+        """Something that is no longer the same once somebody else has written."""
+        return self._opened, self._conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def _compare(self, rows: Sequence[tuple[Any, ...]], replacing: str | None) -> _Changes:
+        """Find out what there is to be written, and what that means for whoever asks.
+
+        Nothing if it is about something the product knows itself: its own row answers.
+        """
+        ask = self._conn.execute
+        shipped = set(ask("SELECT kind, value FROM indicators WHERE source=?", (_BUILTIN,)))
+        write: list[tuple[Any, ...]] = []
+        growth = 0
+        known: dict[tuple[str, str], bool] = {}        # what changes: did anybody list it before?
+        for row in rows:
+            key = row[:2]
+            on_record = ask(_SAID, key).fetchall()
+            if _said(row) in on_record:
+                continue
+            write.append(row)
+            if not any(said[0] == row[4] for said in on_record):
+                growth += _room_taken_by(row)
+            if row[4] == _BUILTIN or key not in shipped:
+                known.setdefault(key, bool(on_record))
+        added = len(known) - sum(known.values())
+        updated = len(known) - added
+        gone: list[tuple[str, str]] = []
         removed = 0
+        if replacing is not None:
+            wanted = {row[:2] for row in rows}
+            mine = ask("SELECT kind, value FROM indicators WHERE source=?", (replacing,))
+            gone = [key for key in mine if key not in wanted]
+            for key in gone:
+                if replacing != _BUILTIN and key in shipped:
+                    continue
+                if len(ask(_SAID, key).fetchall()) > 1:
+                    updated += 1                             # somebody else still lists it
+                else:
+                    removed += 1
+        return _Changes(write, growth, gone, (added, updated, removed))
 
-        with self._write():
-            self._conn.execute("DROP TABLE IF EXISTS temp.incoming")
-            self._conn.execute(
-                "CREATE TEMP TABLE incoming ("
-                "kind TEXT, value TEXT, name TEXT, severity TEXT, source TEXT, "
-                "tags TEXT, description TEXT, added_at REAL, PRIMARY KEY(kind, value))"
-            )
-            self._conn.executemany(
-                f"INSERT OR REPLACE INTO temp.incoming ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)",
-                rows,
-            )
-            added = self._conn.execute(
-                "SELECT COUNT(*) FROM temp.incoming i "
-                "LEFT JOIN indicators x ON x.kind=i.kind AND x.value=i.value "
-                "WHERE x.value IS NULL"
-            ).fetchone()[0]
-            updated = self._conn.execute(
-                "SELECT COUNT(*) FROM temp.incoming i "
-                "JOIN indicators x ON x.kind=i.kind AND x.value=i.value "
-                "WHERE (x.name IS NOT i.name OR x.severity IS NOT i.severity "
-                "OR x.source IS NOT i.source OR x.tags IS NOT i.tags "
-                "OR x.description IS NOT i.description) "
-                f"AND (x.source IS NOT '{_BUILTIN}' OR i.source IS '{_BUILTIN}')"
-            ).fetchone()[0]
-            self._conn.execute(
-                f"INSERT INTO indicators ({_COLUMNS}) "
-                f"SELECT {_COLUMNS} FROM temp.incoming WHERE true {_ON_CONFLICT}"
-            )
-            if replacing is not None:
-                removed = self._conn.execute(
-                    "DELETE FROM indicators WHERE source=? AND NOT EXISTS ("
-                    "SELECT 1 FROM temp.incoming i "
-                    "WHERE i.kind=indicators.kind AND i.value=indicators.value)",
-                    (replacing,),
-                ).rowcount
-            self._conn.execute("DROP TABLE temp.incoming")
-            if added or updated or removed:
-                self._bump()
-        return (int(added), int(updated), int(removed))
-
+    @_on_sound_data
     def remove(self, kind: IndicatorKind, value: str) -> bool:
-        """Delete one indicator.  Returns ``True`` if a row disappeared."""
+        """Delete one indicator, whoever lists it.  ``True`` if there was one."""
         probe = Indicator(kind=kind, value=value)  # reuse value normalisation
-        with self._write():
-            cur = self._conn.execute(
+        with self._write() as run:
+            self._must_last()
+            gone = run(
                 "DELETE FROM indicators WHERE kind=? AND value=?",
                 (probe.kind.value, probe.value),
-            )
-            if cur.rowcount:
+            ).rowcount
+            if gone:
                 self._bump()
-                return True
-            return False
+            return bool(gone)
 
     def clear_source(self, source: str) -> int:
-        """Drop every indicator that came from *source*.  Returns the count."""
-        with self._write():
-            cur = self._conn.execute("DELETE FROM indicators WHERE source=?", (source,))
-            removed = cur.rowcount or 0
-            if removed:
-                self._bump()
-            return removed
+        """Drop everything *source* has provided.
+
+        Returns how many indicators are gone for good, because no other source lists them.
+        """
+        return self._merge((), replacing=source)[2]
 
     # ------------------------------------------------------------------
     # reading
@@ -524,24 +1189,18 @@ class SignatureDB:
         sha1: str | None = None,
         md5: str | None = None,
     ) -> Indicator | None:
-        """Find a known-bad hash.  Strongest digest wins when several match."""
-        candidates = [
-            (IndicatorKind.SHA256, sha256),
-            (IndicatorKind.SHA1, sha1),
-            (IndicatorKind.MD5, md5),
-        ]
-        with self._lock:
-            self._check_open()
-            for kind, digest in candidates:
-                if not digest:
-                    continue
-                cur = self._conn.execute(
-                    f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=?",
-                    (kind.value, digest.strip().lower()),
-                )
-                row = cur.fetchone()
-                if row is not None:
-                    return _row_to_indicator(row)
+        """Find a known-bad hash.  Strongest digest wins when several match.
+
+        An empty file is never one, even if a row that says so was stored long ago.
+        """
+        self._check_open()
+        for kind, digest in (("sha256", sha256), ("sha1", sha1), ("md5", md5)):
+            digest = digest.strip().lower() if digest else ""
+            if digest in _NOTHING:
+                continue
+            found = self._lookup_one(kind, digest)
+            if found is not None:
+                return found
         return None
 
     def lookup_network(
@@ -552,92 +1211,136 @@ class SignatureDB:
         ip: str | None = None,
     ) -> Indicator | None:
         """Find a blocklisted URL, domain (or any parent domain) or IPv4."""
-        with self._lock:
-            self._check_open()
-            if url:
-                for candidate in _url_variants(url):
-                    found = self._lookup_one(IndicatorKind.URL, candidate)
-                    if found:
-                        return found
-                host = host or _host_of(url)
-            if host:
-                for candidate in _domain_parents(host):
-                    found = self._lookup_one(IndicatorKind.DOMAIN, candidate)
-                    if found:
-                        return found
-                if _looks_like_ipv4(host) and not ip:
-                    ip = host
-            if ip:
-                found = self._lookup_one(IndicatorKind.IPV4, ip.strip().lower())
+        self._check_open()
+        if url:
+            for candidate in _url_variants(url):
+                found = self._lookup_one("url", candidate)
                 if found:
                     return found
+            host = host or _host_of(url)
+        if host:
+            for candidate in _domain_parents(host):
+                found = self._lookup_one("domain", candidate)
+                if found:
+                    return found
+            if _looks_like_ipv4(host) and not ip:
+                ip = host
+        if ip:
+            found = self._lookup_one("ipv4", ip.strip().lower())
+            if found:
+                return found
         return None
 
-    def _lookup_one(self, kind: IndicatorKind, value: str) -> Indicator | None:
+    def listed_addresses(
+        self, blocks: Iterable[bytes], *, hosts: bool = False, limit: int = 8
+    ) -> list[tuple[str, Indicator]]:
+        """Listed http(s) addresses in a program, a script or a command.
+
+        Returns at most *limit* pairs of an address and its entry.  Only the very
+        address counts, not its host, which may be a school whose page was broken into
+        once.  With *hosts* a listed host will do, as it does for a connection.
+
+        Nothing is found in what names more than :data:`MAX_PLACES` hosts.  Programs
+        fetch things from a few places; that one keeps a list of them, maybe the very
+        list we are using.
+        """
+        if not hosts and not self._has("url"):
+            return []                                    # as with the default sources
+        found: dict[tuple[str, str], tuple[str, Indicator]] = {}
+        places: set[str] = set()
+        seen: set[str] = set()
+        for readings in addresses_in(blocks):
+            address, host = readings[0]
+            places.add(host)
+            if len(places) > MAX_PLACES:
+                return []
+            if address in seen or len(found) >= limit:
+                continue
+            seen.add(address)
+            hit = self._listed(readings)
+            if hit is None and hosts:
+                known = self.lookup_network(host=host)
+                hit = (address, known) if known is not None else None
+            if hit is not None and acceptable(hit[1]):     # it may be from before that filter
+                found.setdefault(hit[1].key, hit)
+        return list(found.values())
+
+    def _listed(self, readings: Sequence[tuple[str, str]]) -> tuple[str, Indicator] | None:
+        for address, _host in readings:
+            known = self._lookup_one("url", address)
+            if known is not None:
+                return address, known
+        return None
+
+    def _has(self, kind: str) -> bool:
+        return bool(self._ask("SELECT 1 FROM indicators WHERE kind=? LIMIT 1", kind))
+
+    def _lookup_one(self, kind: str, value: str) -> Indicator | None:
         if not value:
             return None
-        cur = self._conn.execute(
-            f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=?",
-            (kind.value, value),
-        )
-        row = cur.fetchone()
-        return _row_to_indicator(row) if row is not None else None
+        rows = self._ask(_LOOKUP, kind, value)
+        if rows:
+            # Saved to a file, a certificate has the very digest it is listed with.
+            rows = [row for row in rows if _NO_FILE not in str(row[5])]
+        if not rows:
+            return None
+        return _row_to_indicator(rows[0] if len(rows) == 1 else _best(rows))
 
     def iter_indicators(self, kind: IndicatorKind | None = None) -> Iterator[Indicator]:
-        """Stream indicators out of the database in batches.
+        """Stream indicators out of the database, each of them once."""
+        for _indicator, rows in groupby(self._rows(kind), key=itemgetter(0, 1)):
+            yield _row_to_indicator(_best(list(rows)))
 
-        The lock is released between batches so a 400k-row export does not
-        block the realtime monitor for the whole walk.
+    def _rows(self, kind: IndicatorKind | None = None) -> Iterator[tuple[Any, ...]]:
+        """What every source says, sorted by kind, value and source, in batches.
+
+        Not in one go, or the journal could not be emptied for as long as an export takes.
+        A batch starts after the last row seen rather than at a count: an update in between
+        must not make us skip any.
         """
-        offset = 0
-        batch = 1000
-        while True:
-            with self._lock:
-                self._check_open()
-                if kind is None:
-                    cur = self._conn.execute(
-                        f"SELECT {_COLUMNS} FROM indicators ORDER BY kind, value "
-                        "LIMIT ? OFFSET ?",
-                        (batch, offset),
-                    )
-                else:
-                    cur = self._conn.execute(
-                        f"SELECT {_COLUMNS} FROM indicators WHERE kind=? ORDER BY value "
-                        "LIMIT ? OFFSET ?",
-                        (IndicatorKind(kind).value, batch, offset),
-                    )
-                rows = cur.fetchall()
-            if not rows:
-                return
-            for row in rows:
-                yield _row_to_indicator(row)
-            if len(rows) < batch:
-                return
-            offset += len(rows)
+        kinds = sorted(IndicatorKind, key=str) if kind is None else [IndicatorKind(kind)]
+        for each in kinds:
+            last = ("", "")
+            while True:
+                rows = self._rows_after(each.value, last)
+                yield from rows
+                if len(rows) < _BATCH:
+                    break
+                last = (rows[-1][1], rows[-1][4])
+
+    def _rows_after(self, kind: str, last: tuple[str, str]) -> list[tuple[Any, ...]]:
+        writer = self._conn
+        try:
+            return self._read(lambda conn: conn.execute(
+                f"SELECT {_COLUMNS} FROM indicators "
+                "WHERE kind = ? AND (value, source) > (?, ?) ORDER BY value, source LIMIT ?",
+                (kind, *last, _BATCH),
+            ).fetchall())
+        except sqlite3.DatabaseError as trouble:
+            self._remedy(writer, trouble)
+            if self._conn is not writer:
+                # No use going on with a new database: half of the rows would pass
+                # for all of them, and replace a former copy that was complete.
+                raise
+            return self._rows_after(kind, last)
 
     # ------------------------------------------------------------------
     # pattern matching
     # ------------------------------------------------------------------
+    @_on_sound_data
     def _compiled_patterns(self) -> list[_PatternChunk]:
         """The compiled pattern set, rebuilt whenever the database has moved."""
         while True:
-            with self._lock:
-                self._check_open()
-                self._sync()
-                if self._pattern_cache is not None:
-                    return self._pattern_cache
-                revision = self._revision
+            now = self._state()
+            cached = self._patterns
+            if cached is not None and cached[0] == now:
+                return cached[1]
             compiled, span = self._compile_patterns()
-            with self._lock:
-                self._check_open()
-                self._sync()
-                # Reading and compiling happen without the lock, so an update
-                # may have landed meanwhile.  Caching the older set then would
-                # leave the new pattern unmatched until the next change.
-                if self._revision == revision:
-                    self._pattern_cache = compiled
-                    self._pattern_span = span
-                    return compiled
+            # An update may have landed meanwhile.  Caching the older set then would
+            # leave the new pattern unmatched until the next change.
+            if self._state() == now:
+                self._patterns, self._pattern_span = (now, compiled), span
+                return compiled
 
     def _compile_patterns(self) -> tuple[list[_PatternChunk], int]:
         """Compile every ``PATTERN`` into chunked alternations, plus the longest span."""
@@ -790,31 +1493,40 @@ class SignatureDB:
     # ------------------------------------------------------------------
     # bookkeeping
     # ------------------------------------------------------------------
+    def count_of(self, source: str) -> int:
+        """How many indicators *source* lists, whoever else may list them."""
+        return int(self._ask("SELECT COUNT(*) FROM indicators WHERE source=?", source)[0][0])
+
+    @_on_sound_data
     def stats(self) -> dict[str, Any]:
-        """Counters for the GUI dashboard."""
-        with self._lock:
-            self._check_open()
-            total = self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0]
-            by_kind = {
-                str(k): int(c)
-                for k, c in self._conn.execute(
-                    "SELECT kind, COUNT(*) FROM indicators GROUP BY kind ORDER BY kind"
-                )
-            }
-            by_source = {
-                str(s): int(c)
-                for s, c in self._conn.execute(
-                    "SELECT source, COUNT(*) FROM indicators GROUP BY source "
-                    "ORDER BY COUNT(*) DESC"
-                )
-            }
-            return {
-                "total": int(total),
-                "by_kind": by_kind,
-                "by_source": by_source,
-                "version": self.version(),
-                "path": str(self.path) if self.path else ":memory:",
-            }
+        """Counters for the GUI dashboard.
+
+        What two sources list is one indicator in ``total`` and ``by_kind``, and one for
+        each of them in ``by_source``.
+        """
+        by_kind, by_source = self._read(self._count)
+        return {
+            "total": sum(by_kind.values()),
+            "by_kind": by_kind,
+            "by_source": by_source,
+            "version": self.version(),
+            "path": str(self.path) if self.path else ":memory:",
+        }
+
+    @staticmethod
+    def _count(conn: sqlite3.Connection) -> tuple[dict[str, int], dict[str, int]]:
+        conn.execute("BEGIN")             # both of the same moment, whoever writes in between
+        try:
+            by_kind = conn.execute(
+                "SELECT kind, COUNT(DISTINCT value) FROM indicators GROUP BY kind ORDER BY kind"
+            ).fetchall()
+            by_source = conn.execute(
+                "SELECT source, COUNT(*) FROM indicators GROUP BY source ORDER BY COUNT(*) DESC"
+            ).fetchall()
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        return dict(by_kind), dict(by_source)
 
     def version(self) -> str:
         """Database version string, e.g. ``"2026.11.14.1532.7"``.
@@ -823,64 +1535,105 @@ class SignatureDB:
         what makes the string change even for two edits in the same minute,
         which the scanner's result cache relies on to invalidate itself.
         """
-        with self._lock:
-            self._check_open()
-            self._sync()
-            row = self._conn.execute("SELECT value FROM meta WHERE key='changed_at'").fetchone()
-            changed_at: float | None = None
-            if row:
-                try:
-                    changed_at = float(row[0])
-                except (TypeError, ValueError):  # pragma: no cover
-                    changed_at = None
-            if changed_at is None:
-                return f"0000.00.00.0000.{self._revision}"
-            stamp = time.strftime("%Y.%m.%d.%H%M", time.localtime(changed_at))
-            return f"{stamp}.{self._revision}"
+        self._follow()
+        known = dict(self._ask("SELECT key, value FROM meta"))
+        revision = known.get("revision", 0)
+        try:
+            changed_at = time.localtime(float(known["changed_at"]))
+        except (KeyError, ValueError, OverflowError):
+            return f"0000.00.00.0000.{revision}"
+        return f"{time.strftime('%Y.%m.%d.%H%M', changed_at)}.{revision}"
 
     def revision(self) -> int:
         """Monotonic mutation counter behind :meth:`version`."""
-        with self._lock:
-            if not self._closed:
-                self._sync()
-            return self._revision
+        return self._revision if self._closed else self._state()[1]
 
     # ------------------------------------------------------------------
     # import / export
     # ------------------------------------------------------------------
     def export_json(self, path: str | os.PathLike[str]) -> int:
-        """Write every indicator to *path* as JSON.  Returns the row count."""
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": self.version(),
-            "exported_at": time.time(),
-            "indicators": [ind.to_dict() for ind in self.iter_indicators()],
-        }
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, target)
-        return len(payload["indicators"])
+        """Write everything to *path* as JSON.  Returns the number of indicators.
 
-    def import_json(self, path: str | os.PathLike[str]) -> tuple[int, int]:
-        """Load indicators written by :meth:`export_json`.  ``(added, updated)``.
-
-        Malformed rows and byte patterns too generic to be safe are dropped.
+        One that several sources list appears once for each of them.  Until the new copy
+        is complete, a former one stays as it is.  What is no ordinary file, a pipe for
+        instance, is written to directly: it must not be replaced by one.
         """
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            rows = raw.get("indicators", [])
-        else:
-            rows = raw
-        indicators: list[Indicator] = []
+        target = Path(os.path.realpath(path))         # a link stays a link
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and not target.is_file():
+            with open(target, "w", encoding="ascii") as out:
+                return self._dump(out)
+        tmp = target.with_name(f".aegis-{uuid.uuid4().hex[:12]}.tmp")
+        try:
+            with open(tmp, "x", encoding="ascii") as out:
+                count = self._dump(out)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return count
+
+    def _dump(self, out: TextIO) -> int:
+        """Row by row, as 400,000 of them would take up a gigabyte at once."""
+        head = {"version": self.version(), "exported_at": time.time()}
+        opened = self._opened
+        out.write(json.dumps(head)[:-1] + ', "indicators": [')
+        count, before = 0, None
+        for row in self._rows():
+            out.write(",\n" if before else "\n")
+            out.write(json.dumps(_row_to_indicator(row).to_dict()))
+            count += row[:2] != before
+            before = row[:2]
+        out.write("\n]}\n")
+        if self._opened != opened:                   # half of one, and half of another
+            raise sqlite3.OperationalError("baza została w tym czasie zastąpiona nową")
+        return count
+
+    @_on_sound_data
+    def import_json(self, path: str | os.PathLike[str]) -> tuple[int, int, int]:
+        """Load indicators written by :meth:`export_json`, or by hand.
+
+        Returns ``(added, updated, left out)``.  Left out are malformed rows and those
+        that are not :func:`acceptable`.  Raises :class:`ValueError`, with a reason for
+        the user, if there is nothing of use in the file.
+
+        A row that does not say where it is from, or claims to come with the product,
+        gets a source of its own.  What really does come with the product is replaced at
+        every start, and the user's own rows would be gone by then.
+        """
+        try:
+            raw = json.loads(Path(path).read_bytes())
+        except UnicodeDecodeError as exc:
+            raise ValueError("plik nie jest zapisany w UTF-8") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"to nie jest poprawny JSON (wiersz {exc.lineno}, znak {exc.colno})"
+            ) from exc
+        except RecursionError as exc:
+            raise ValueError("to nie jest poprawny JSON") from exc
+        rows = raw.get("indicators") if isinstance(raw, dict) else raw
+        if not isinstance(rows, list):
+            raise ValueError("w pliku nie ma listy wskaźników")
+
+        shipped = set(self._ask("SELECT kind, value FROM indicators WHERE source=?", _BUILTIN))
+        wanted: list[Indicator] = []
+        left_out = 0
         for item in rows:
             try:
-                indicator = Indicator.from_dict(item)
+                indicator = respelled(Indicator.from_dict(item))
             except (KeyError, TypeError, ValueError):
-                continue  # one bad row must not abort the import
-            if not indicator.is_too_generic:
-                indicators.append(indicator)
-        return self.add_many(indicators)
+                left_out += 1  # one bad row must not abort the import
+                continue
+            if not acceptable(indicator):
+                left_out += 1
+            elif indicator.source not in ("", _BUILTIN):
+                wanted.append(indicator)
+            elif indicator.key not in shipped:
+                wanted.append(replace(indicator, source=_BY_HAND))
+        if rows and left_out == len(rows):
+            raise ValueError(
+                f"w pliku nie ma ani jednego wskaźnika, który można przyjąć (wierszy: {left_out})"
+            )
+        return (*self.add_many(wanted), left_out)
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -890,17 +1643,15 @@ class SignatureDB:
             if self._closed:
                 return
             self._closed = True
-            self._pattern_cache = None
-            try:
-                self._conn.close()
-            except sqlite3.Error:  # pragma: no cover
-                pass
+            self._patterns = None
+            with suppress(sqlite3.Error):
+                self._shut()
 
     def __len__(self) -> int:
-        with self._lock:
-            if self._closed:
-                return 0
-            return int(self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0])
+        if self._closed:
+            return 0
+        rows = self._ask("SELECT COUNT(*) FROM (SELECT DISTINCT kind, value FROM indicators)")
+        return int(rows[0][0])
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         where = str(self.path) if self.path else ":memory:"
@@ -947,22 +1698,15 @@ def _domain_parents(host: str) -> list[str]:
     return [".".join(parts[i:]) for i in range(0, max(1, len(parts) - 1))]
 
 
-def _url_variants(url: str) -> list[str]:
-    """Normalised spellings of *url* worth probing in the database."""
+def _url_variants(url: str) -> Iterator[str]:
+    """Spellings of *url* worth probing in the database, the likeliest first."""
     raw = url.strip()
+    yield raw
     low = raw.lower()
-    out = [raw, low]
-    for prefix in ("http://", "https://"):
-        if low.startswith(prefix):
-            out.append(low[len(prefix) :])
-    if low.endswith("/"):
-        out.append(low.rstrip("/"))
-    else:
-        out.append(low + "/")
-    seen: set[str] = set()
-    unique = []
-    for item in out:
-        if item and item not in seen:
-            seen.add(item)
-            unique.append(item)
-    return unique
+    others = [normalise_url(raw)[0], low]
+    if low.startswith(("http://", "https://")):
+        others.append(low.partition("://")[2])
+    others.append(low.rstrip("/") if low.endswith("/") else f"{low}/")
+    for other in dict.fromkeys(others):
+        if other != raw:
+            yield other

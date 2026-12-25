@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from aegis.core.signatures import PatternError, SignatureDB, compile_pattern
+from aegis.core import signatures
+from aegis.core.signatures import NoRoomError, PatternError, SignatureDB, compile_pattern
 from aegis.models import Indicator, IndicatorKind, Severity
 
 SHA = "a" * 64
@@ -146,6 +155,960 @@ def test_add_many_is_fast_enough_for_a_real_feed(db: SignatureDB) -> None:
     elapsed = time.perf_counter() - started
     assert (added, updated) == (20000, 0)
     assert elapsed < 10.0, f"add_many(20k) took {elapsed:.1f}s"
+
+
+# --------------------------------------------------------------------------
+# several sources, one indicator
+# --------------------------------------------------------------------------
+ADDRESS = "45.10.0.1"
+
+
+def listed(source: str, name: str = "Feodo.C2", severity: Severity = Severity.MEDIUM, **kwargs):
+    return ind(IndicatorKind.IPV4, ADDRESS, name=name, severity=severity, source=source, **kwargs)
+
+
+def test_a_withdrawal_leaves_alone_what_others_still_list(db: SignatureDB) -> None:
+    """The source updated last used to take the row over, and then to delete it."""
+    db.sync_source("feodo_ipblocklist", [listed("feodo_ipblocklist", "Feodo.QakBot", Severity.HIGH)])
+    db.sync_source("feodo_aggressive", [listed("feodo_aggressive")])
+    assert db.lookup_network(ip=ADDRESS).name == "Feodo.QakBot"
+
+    assert db.sync_source("feodo_aggressive", []) == (0, 1, 0), "wskaźnik został, zmienił się wpis"
+    found = db.lookup_network(ip=ADDRESS)
+    assert found is not None and found.source == "feodo_ipblocklist"
+    assert db.sync_source("feodo_ipblocklist", []) == (0, 0, 1)
+    assert db.lookup_network(ip=ADDRESS) is None and len(db) == 0
+
+
+LISTINGS = [
+    # what two sources say about the same thing, the one that should answer first
+    (("a", "Feodo.QakBot", Severity.MEDIUM), ("b", "Feodo.C2", Severity.MEDIUM)),
+    (("a", "ThreatFox.Cobalt.Strike", Severity.HIGH), ("b", "URLhaus.malware.download", Severity.HIGH)),
+    (("a", "Emotet", Severity.HIGH), ("b", "Unnamed.Threat", Severity.HIGH)),
+    (("a", "Feodo.C2", Severity.HIGH), ("b", "Feodo.QakBot", Severity.MEDIUM)),
+    (("a", "ThreatFox.IOC", Severity.CRITICAL), ("b", "ClamAV.Win.Trojan.X", Severity.LOW)),
+    # what ships with the product keeps its name and its tags whatever a list says
+    (("builtin", "Wbudowana", Severity.LOW), ("b", "Zmyslona.Groza", Severity.CRITICAL)),
+    # nothing to choose between them, but the answer must not change from day to day
+    (("a", "Pierwsza.Nazwa", Severity.HIGH), ("b", "Druga.Nazwa", Severity.HIGH)),
+]
+
+
+@pytest.mark.parametrize("first, second", LISTINGS)
+@pytest.mark.parametrize("order", [1, -1])
+def test_the_gravest_and_most_telling_listing_answers(db: SignatureDB, first, second, order) -> None:
+    for source, name, severity in (first, second)[::order]:
+        db.sync_source(source, [listed(source, name, severity)])
+    assert db.lookup_network(ip=ADDRESS).source == first[0]
+    assert [i.source for i in db.iter_indicators()] == [first[0]]
+
+
+def test_files_and_patterns_are_judged_the_same_way(db: SignatureDB) -> None:
+    text = Indicator.pattern_from_text("ZLY-NAPIS")
+    for source, name, tags in (("a", "Lista.Sample", ()), ("builtin", "Nasza.Nazwa", ("runnable",))):
+        db.sync_source(
+            source,
+            [ind(IndicatorKind.MD5, MD5, name=name), ind(IndicatorKind.PATTERN, text, name=name, tags=tags)],
+        )
+    assert db.lookup_hash(md5=MD5).name == "Nasza.Nazwa"
+    # The tag keeps the pattern away from documents, so no feed may take it off.
+    assert [(i.name, i.tags) for i, _ in db.match_bytes(b"..ZLY-NAPIS..")] == [
+        ("Nasza.Nazwa", ("runnable",))
+    ]
+
+
+def test_two_listings_are_still_one_indicator(tmp_path, db: SignatureDB) -> None:
+    both = [ind(IndicatorKind.SHA256, f"{n:064x}", source=s) for s in "ab" for n in range(1500)]
+    assert db.add_many(both) == (1500, 0)
+    assert db.add_many(both) == (0, 0)
+    assert db.add(ind(IndicatorKind.SHA256, f"{7:064x}", source="c")) is False
+    assert len(db) == 1500 == sum(1 for _ in db.iter_indicators())
+    stats = db.stats()
+    assert stats["total"] == 1500 and stats["by_kind"] == {"sha256": 1500}
+    assert stats["by_source"] == {"a": 1500, "b": 1500, "c": 1}
+    assert db.count_of("a") == 1500 and db.count_of("nie ma takiego") == 0
+
+    # A copy keeps who said what, or a later withdrawal would hit the wrong one.
+    assert db.export_json(tmp_path / "kopia.json") == 1500
+    with SignatureDB(None) as copy:
+        assert copy.import_json(tmp_path / "kopia.json") == (1500, 0, 0)
+        assert copy.stats()["by_source"] == stats["by_source"]
+        assert copy.clear_source("a") == 0 and len(copy) == 1500
+        assert copy.clear_source("b") == 1499 and len(copy) == 1
+
+
+def test_an_unchanged_list_writes_nothing(db: SignatureDB) -> None:
+    rows = [listed("a", added_at=1.0), ind(IndicatorKind.MD5, MD5, source="a", added_at=1.0)]
+    db.sync_source("a", rows)
+    before = db.version(), db._conn.total_changes                      # noqa: SLF001
+    assert db.sync_source("a", [listed("a", added_at=2.0), rows[1]]) == (0, 0, 0)
+    assert (db.version(), db._conn.total_changes) == before            # noqa: SLF001
+    assert db.lookup_network(ip=ADDRESS).added_at == 1.0, "od kiedy go znamy"
+
+
+# --------------------------------------------------------------------------
+# databases of the previous version
+# --------------------------------------------------------------------------
+#: Word for word what the version before sources became part of the key wrote.
+FORMER_SCHEMA = """
+CREATE TABLE indicators (
+    kind        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT 'Unnamed.Threat',
+    severity    TEXT NOT NULL DEFAULT 'high',
+    source      TEXT NOT NULL DEFAULT 'builtin',
+    tags        TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    added_at    REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, value)
+);
+CREATE INDEX idx_indicators_value  ON indicators(value);
+CREATE INDEX idx_indicators_source ON indicators(source);
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT INTO meta VALUES('revision', '41');
+INSERT INTO meta VALUES('changed_at', '1798168952.4209445');
+"""
+FORMER_ROWS = [
+    ("ipv4", ADDRESS, "Feodo.QakBot", "high", "feodo_ipblocklist", "c2,network", "Serwer C2", 12.5),
+    ("sha256", SHA, "Zażółć.Gęślą", "critical", "moje", "", "", 1.0),
+    ("pattern", Indicator.pattern_from_text("STARY-WZORZEC"), "Stary", "high", "x", "nocase", "", 1.0),
+    *(("md5", f"{n:032x}", f"M{n}", "low", "malwarebazaar_recent", "", "opis " * 20, 1.0) for n in range(1200)),
+]
+
+
+def former_database(path: Path) -> Path:
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(FORMER_SCHEMA)
+        conn.executemany("INSERT INTO indicators VALUES (?,?,?,?,?,?,?,?)", FORMER_ROWS)
+    conn.close()
+    return path
+
+
+def rows_in(path: Path) -> list[tuple]:
+    conn = sqlite3.connect(path)
+    try:
+        return sorted(conn.execute("SELECT * FROM indicators"))
+    finally:
+        conn.close()
+
+
+def key_of(path: Path) -> list[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(indicators)") if row[5]]
+    finally:
+        conn.close()
+
+
+def test_a_former_database_is_converted_when_opened(tmp_path) -> None:
+    path = former_database(tmp_path / "s.db")
+    with SignatureDB(path) as db:
+        assert len(db) == len(FORMER_ROWS)
+        assert db.revision() == 41, "treść ta sama, więc pamięć podręczna skanera zostaje"
+        assert db.lookup_hash(sha256=SHA).name == "Zażółć.Gęślą"
+        assert [i.name for i, _ in db.match_bytes(b"..stary-wzorzec..")] == ["Stary"]
+        db.sync_source("feodo_aggressive", [listed("feodo_aggressive")])
+        db.sync_source("feodo_aggressive", [])
+        assert db.lookup_network(ip=ADDRESS).tags == ("c2", "network")
+    assert rows_in(path) == sorted(FORMER_ROWS) and key_of(path) == ["kind", "value", "source"]
+    with SignatureDB(path) as db:                      # and only once
+        assert len(db) == len(FORMER_ROWS)
+
+
+#: Dies at the Nth statement of the conversion, as abruptly as in a power cut.  With so
+#: little memory to work in, half-finished pages have reached the disk by then.
+MORTAL = """
+import os, sqlite3, sys
+from aegis.core.signatures import SignatureDB
+connect, left = sqlite3.connect, int(sys.argv[2])
+
+class Mortal(sqlite3.Connection):
+    def execute(self, sql, *args):
+        global left
+        left -= self.in_transaction
+        if left < 0:
+            os._exit(9)
+        return super().execute(sql, *args)
+
+def feeble(*args, **kwargs):
+    conn = connect(*args, factory=Mortal, **kwargs)
+    conn.execute("PRAGMA cache_size=1")
+    return conn
+
+sqlite3.connect = feeble
+SignatureDB(sys.argv[1]).close()
+"""
+
+
+def test_an_interrupted_conversion_loses_nothing(tmp_path) -> None:
+    path = former_database(tmp_path / "s.db")
+    for step in range(50):
+        child = subprocess.run(
+            [sys.executable, "-c", MORTAL, str(path), str(step)],
+            cwd=Path(__file__).resolve().parents[1], timeout=30,
+        )
+        assert rows_in(path) == sorted(FORMER_ROWS), f"po śmierci w kroku {step}"
+        if child.returncode == 0:
+            break
+        assert child.returncode == 9 and key_of(path) in (["kind", "value"], ["kind", "value", "source"])
+    assert step >= 5, "przebudowa ma kilka kroków i każdy trzeba przeżyć"
+    assert key_of(path) == ["kind", "value", "source"]
+    with SignatureDB(path) as db:
+        assert len(db) == len(FORMER_ROWS)
+
+
+@pytest.fixture()
+def pinched(monkeypatch):
+    """Databases opened from now on have no room to grow - until ``.clear()``."""
+    connect, limits = sqlite3.connect, ["full"]
+
+    def open_pinched(path, *args, **kwargs):
+        conn = connect(path, *args, **kwargs)
+        if limits:
+            pages = conn.execute("PRAGMA page_count").fetchone()[0]
+            conn.execute(f"PRAGMA max_page_count={pages}")
+        return conn
+
+    monkeypatch.setattr(signatures.sqlite3, "connect", open_pinched)
+    return limits
+
+
+def test_without_room_to_convert_detection_goes_on(tmp_path, bus, pinched) -> None:
+    """Rebuilding takes as much space again.  Whoever has none still wants protection."""
+    path = former_database(tmp_path / "s.db")
+    with SignatureDB(path, bus) as db:
+        assert db.lookup_network(ip=ADDRESS).name == "Feodo.QakBot"
+        assert len(db) == len(FORMER_ROWS) == sum(1 for _ in db.iter_indicators())
+        assert db.match_bytes(b"STARY-WZORZEC") and db.stats()["by_source"]["x"] == 1
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            db.add_many([listed("feodo_aggressive")])
+        db._conn.execute("PRAGMA max_page_count=1000000")               # noqa: SLF001
+        assert db.add_many([listed("feodo_aggressive")]) == (0, 1), "miejsce się znalazło"
+    assert any("przebudować" in event.message for event in bus.history())
+    assert key_of(path) == ["kind", "value", "source"] and len(rows_in(path)) == len(FORMER_ROWS) + 1
+
+
+def test_while_somebody_else_writes_the_conversion_waits(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    path = former_database(tmp_path / "s.db")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    with SignatureDB(path) as db:
+        assert db.lookup_network(ip=ADDRESS)
+        other.execute("ROLLBACK")
+        assert db.clear_source("moje") == 1
+        # Another Aegis had the same idea at the same time.
+        with SignatureDB(path) as second:
+            assert len(second) == len(db) == len(FORMER_ROWS) - 1
+    other.close()
+
+
+# --------------------------------------------------------------------------
+# damaged databases, and those that only look like it
+# --------------------------------------------------------------------------
+KNOWN = f"{450:032x}"
+
+
+def database(path: Path) -> Path:
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(path) as db:
+        ensure_baseline(db)
+        db.add_many(
+            [ind(IndicatorKind.MD5, f"{n:032x}", source="feed", description="opis " * 10) for n in range(900)]
+        )
+    return path
+
+
+def garbage(path: Path) -> None:
+    path.write_bytes(b"to nie jest baza danych" * 300)
+
+
+def cut_in_half(path: Path) -> None:
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+
+
+def no_beginning(path: Path) -> None:
+    path.write_bytes(bytes(4096) + path.read_bytes()[4096:])
+
+
+def spoil_pages(path: Path, concerned: Callable[[bytes], bool]) -> None:
+    raw = path.read_bytes()
+    pages = [raw[at : at + 4096] for at in range(0, len(raw), 4096)]
+    spoiled = [b"\xa5" * 4096 if n and concerned(page) else page for n, page in enumerate(pages)]
+    assert spoiled != pages
+    path.write_bytes(b"".join(spoiled))
+
+
+def spoiled_index(path: Path) -> None:
+    spoil_pages(path, lambda page: page[0] in (0x02, 0x0A))
+
+
+def spoiled_row(path: Path) -> None:
+    """One page in the middle.  That goes unnoticed when the program starts."""
+    spoil_pages(path, lambda page: page[0] == 0x0D and KNOWN.encode() in page)
+
+
+@pytest.mark.parametrize("damage", [garbage, cut_in_half, no_beginning, spoiled_index])
+def test_a_damaged_database_is_put_aside(tmp_path, bus, damage) -> None:
+    """It used to switch off scanning, protection and updates until somebody had the idea
+    to delete the file, whose name nobody told them."""
+    path = database(tmp_path / "signatures.db")
+    damage(path)
+    wreck = path.read_bytes()
+    with SignatureDB(path, bus) as db:
+        assert db.set_aside == tmp_path / "signatures.uszkodzona.db"
+        assert db.set_aside.read_bytes() == wreck
+        assert len(db) == 0 and db.lookup_hash(md5=KNOWN) is None
+        assert db.add(ind(IndicatorKind.MD5, MD5))
+        assert str(db.set_aside) in db.notice
+        warnings = [event.message for event in bus.history() if event.level == "warning"]
+        assert warnings == [db.notice]
+    with SignatureDB(path) as db:
+        assert db.lookup_hash(md5=MD5) and not db.notice, "drugi raz nie ma o czym mówić"
+
+
+@pytest.mark.parametrize("first", ["file", "walk", "list", "row"])
+def test_damage_that_shows_later_is_dealt_with_on_the_spot(tmp_path, bus, first: str) -> None:
+    from aegis.intel.baseline import SIM_MARKERS, ensure_baseline
+
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path, bus) as db:
+        ensure_baseline(db)
+        shipped, identity = db.count_of("builtin"), db.identity
+        assert not db.set_aside and db.lookup_hash(md5="f" * 32) is None
+        if first == "file":
+            assert db.lookup_hash(md5=KNOWN) is None
+        elif first == "walk":
+            # Half of the rows must not pass for all of them.
+            with pytest.raises(sqlite3.DatabaseError):
+                list(db.iter_indicators())
+            assert len(list(db.iter_indicators())) == shipped
+        elif first == "list":
+            assert db.sync_source("feed", [ind(IndicatorKind.MD5, KNOWN)]) == (1, 0, 0)
+            assert db.lookup_hash(md5=KNOWN).source == "feed"
+        else:
+            assert db.add(ind(IndicatorKind.MD5, KNOWN, source="feed")) is True
+        assert db.match_bytes(next(iter(SIM_MARKERS)).encode()), "ochrona działa dalej"
+        assert db.set_aside and db.identity != identity
+        assert db.count_of("builtin") == shipped == 18
+    assert sum("uszkodzona" in event.message for event in bus.history()) == 1
+
+
+def test_a_replaced_database_is_not_put_aside_by_the_next_one(tmp_path) -> None:
+    """The window and the terminal both have the damaged file open."""
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path) as window, SignatureDB(path) as terminal:
+        assert window.lookup_hash(md5=KNOWN) is None
+        window.add(ind(IndicatorKind.SHA256, SHA, source="moje"))
+        wreck = window.set_aside.read_bytes()
+        assert terminal.lookup_hash(md5=KNOWN) is None
+        assert terminal.lookup_hash(sha256=SHA), "to baza, którą właśnie założyło okno"
+        assert terminal.identity == window.identity and terminal.set_aside
+        assert window.set_aside.read_bytes() == wreck
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["ALTER TABLE indicators RENAME COLUMN description TO descriptiin", "DROP TABLE meta",
+     "ALTER TABLE indicators RENAME TO indicatorr", "ALTER TABLE meta RENAME COLUMN value TO vblue"],
+)
+def test_tables_that_are_not_ours_count_as_damage(tmp_path, damage: str) -> None:
+    """A single flipped bit is enough.  Every query failed from then on."""
+    path = database(tmp_path / "s.db")
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(damage)
+    with SignatureDB(path) as db:
+        assert db.set_aside and db.add(ind(IndicatorKind.MD5, MD5))
+
+
+def test_one_unreadable_row_does_not_stop_the_others(tmp_path) -> None:
+    """Neither the scan of files that have nothing to do with it, nor an export."""
+    path = tmp_path / "s.db"
+    text = Indicator.pattern_from_text("ZLY-NAPIS")
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.PATTERN, text), ind(IndicatorKind.MD5, MD5, name="Zla.Nazwa"),
+                     ind(IndicatorKind.URL, "http://zly.example/a"), ind(IndicatorKind.SHA256, SHA)])
+        db.add(listed("a"))
+        db.add(listed("b", severity=Severity.HIGH))
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE indicators SET value=CAST(x'68ff74' AS TEXT) WHERE kind='url'")
+        conn.execute("UPDATE indicators SET name=CAST(x'5a6cff' AS TEXT), severity='hig(' WHERE kind='md5'")
+        conn.execute("UPDATE indicators SET severity='x' WHERE source='a'")
+    with SignatureDB(path) as db:
+        assert db.match_bytes(b"ZLY-NAPIS") and db.lookup_hash(sha256=SHA)
+        assert db.lookup_hash(md5=MD5).severity is Severity.HIGH
+        assert db.lookup_network(ip=ADDRESS).severity is Severity.HIGH
+        assert db.export_json(tmp_path / "kopia.json") == 5 == len(list(db.iter_indicators()))
+        assert db.set_aside is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie przeniesie otwartego pliku")
+def test_the_journal_of_a_damaged_database_goes_with_it(tmp_path) -> None:
+    """SQLite would apply it to whatever it finds under that name."""
+    path = database(tmp_path / "s.db")
+    crashed = tmp_path / "crashed"
+    crashed.mkdir()
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}") for n in range(300)])
+        for part in tmp_path.glob("s.db*"):
+            (crashed / part.name).write_bytes(part.read_bytes())
+    raw = (crashed / "s.db").read_bytes()
+    (crashed / "s.db").write_bytes(raw[:4096] + b"\xa5" * (len(raw) - 4096))
+    other = sqlite3.connect(crashed / "s.db")          # so that it is not merged on closing
+    assert other.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+    with SignatureDB(crashed / "s.db") as db:
+        assert len(db) == 0 and db.add(ind(IndicatorKind.MD5, MD5))
+        assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"     # noqa: SLF001
+        assert (crashed / "s.uszkodzona.db-wal").stat().st_size > 0
+    other.close()
+
+
+TROUBLES = {
+    "database is locked": "somebody else is writing",
+    "unable to open database file": "no right to",
+    "attempt to write a readonly database": "nor to write",
+    "database or disk is full": "no room",
+    "disk I/O error": "a network drive that is gone",
+}
+
+
+@pytest.mark.parametrize("trouble", TROUBLES)
+def test_a_database_out_of_reach_is_not_a_damaged_one(tmp_path, monkeypatch, trouble: str) -> None:
+    path = database(tmp_path / "s.db")
+    before = path.read_bytes()
+
+    def refuse(self, *args):
+        raise sqlite3.OperationalError(trouble)
+
+    monkeypatch.setattr(SignatureDB, "_key", refuse)
+    with pytest.raises(sqlite3.OperationalError, match=trouble) as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value), "użytkownik ma wiedzieć, o który plik chodzi"
+    monkeypatch.undo()
+    assert path.read_bytes() == before and not list(tmp_path.glob("*uszkodzona*"))
+    with SignatureDB(path) as db:
+        monkeypatch.setattr(db, "_lookup_one", refuse)
+        with pytest.raises(sqlite3.OperationalError):
+            db.lookup_hash(md5=KNOWN)
+        monkeypatch.undo()
+        assert db.lookup_hash(md5=KNOWN) and db.set_aside is None
+
+
+def test_a_locked_database_is_left_alone(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    path = database(tmp_path / "s.db")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("PRAGMA journal_mode=DELETE")
+    other.execute("BEGIN EXCLUSIVE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        SignatureDB(path)
+    other.close()
+    with SignatureDB(path) as db:
+        assert db.lookup_hash(md5=KNOWN)
+
+
+def test_an_export_from_a_damaged_database_does_not_replace_the_former_copy(tmp_path) -> None:
+    """With what is left in the new one, the user would lose the last good copy as well."""
+    path = database(tmp_path / "s.db")
+    copy = tmp_path / "kopia.json"
+    copy.write_text("dobra kopia sprzed tygodnia")
+    spoiled_row(path)
+    with SignatureDB(path) as db:
+        with pytest.raises(sqlite3.DatabaseError):
+            db.export_json(copy)
+        assert copy.read_text() == "dobra kopia sprzed tygodnia"
+        assert db.set_aside, "a baza już jest nowa"
+        (tmp_path / "moje.json").write_text(json.dumps([GOOD]))
+        assert db.import_json(tmp_path / "moje.json") == (1, 0, 0)
+
+
+def refuse_to_move(*args: object) -> None:
+    raise PermissionError(13, "Permission denied")
+
+
+def test_a_damaged_file_that_cannot_be_moved_is_named(tmp_path, monkeypatch) -> None:
+    """Windows does not rename what another program has open."""
+    path = database(tmp_path / "s.db")
+    garbage(path)
+    monkeypatch.setattr(signatures.os, "replace", refuse_to_move)
+    with pytest.raises(sqlite3.DatabaseError, match="not a database") as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value)
+
+
+def test_until_it_can_be_moved_the_sound_part_is_of_use(tmp_path, monkeypatch) -> None:
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path) as db:
+        monkeypatch.setattr(signatures.os, "replace", refuse_to_move)
+        with pytest.raises(sqlite3.DatabaseError, match="Permission denied"):
+            db.lookup_hash(md5=KNOWN)
+        assert db.lookup_hash(md5=f"{1:032x}") and not db.set_aside
+        monkeypatch.undo()
+        assert db.lookup_hash(md5=KNOWN) is None and db.set_aside
+
+
+def test_without_room_for_a_new_database_the_file_is_named(tmp_path, monkeypatch) -> None:
+    path = database(tmp_path / "s.db")
+    garbage(path)
+    genuine = SignatureDB._prepare                                     # noqa: SLF001
+
+    def full(self):
+        genuine(self)                                  # finds the damage, the first time
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(SignatureDB, "_prepare", full)
+    monkeypatch.setattr(SignatureDB, "_key", lambda self: [])
+    with pytest.raises(sqlite3.DatabaseError, match="full") as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value)
+
+
+def test_a_disk_that_spoils_everything_is_not_tried_for_ever(tmp_path, monkeypatch) -> None:
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(database(tmp_path / "s.db")) as db:
+        ensure_baseline(db)
+
+        def spoiled(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(SignatureDB, "_write", spoiled)
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            db.add_many([ind(IndicatorKind.MD5, MD5)])
+
+
+# --------------------------------------------------------------------------
+# little room on the disk, or none
+# --------------------------------------------------------------------------
+#: Run by itself, because it takes away from the whole process the right to write a single
+#: byte - or, where that is allowed, on a small disk of its own that is really full.
+ON_A_FULL_DISK = """
+import collections, os, resource, shutil, sqlite3, subprocess, sys
+from aegis.core import signatures
+from aegis.core.signatures import NoRoomError, SignatureDB
+from aegis.intel.baseline import SIM_MARKERS, ensure_baseline
+from aegis.models import Indicator, IndicatorKind
+
+folder, way, journal = sys.argv[1:4]
+path = folder + "/s.db"
+if way == "real":
+    os.makedirs(folder, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=3m", "tmpfs", folder], check=True)
+
+def rows(first, last):
+    return [Indicator(IndicatorKind.MD5, f"{n:032x}", source="a", added_at=1.0) for n in range(first, last)]
+
+if journal != "no database":
+    with SignatureDB(path) as db:
+        ensure_baseline(db)
+        db.add_many(rows(0, 500))
+if journal == "full":
+    subprocess.run([sys.executable, "-c", sys.argv[4], path])
+    os.unlink(path + "-shm")
+    assert os.path.getsize(path + "-wal") > 0
+
+genuine, limits = shutil.disk_usage, resource.getrlimit(resource.RLIMIT_FSIZE)
+if way == "real":
+    with open(folder + "/zapychacz", "wb", 0) as ballast:
+        for size in (65536, 1):
+            try:
+                while True:
+                    ballast.write(bytes(size))
+            except OSError:
+                pass
+    assert genuine(folder).free == 0
+else:
+    Usage = collections.namedtuple("usage", "total used free")
+    shutil.disk_usage = lambda place: Usage(3 << 20, 3 << 20, 0)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, limits[1]))
+
+with SignatureDB(path) as db:
+    known = "nowy" if journal == "full" else f"{7:032x}"
+    ensure_baseline(db)                                        # nothing new, or for now only
+    assert db.match_bytes(next(iter(SIM_MARKERS)).encode()), "wzorce"
+    assert db.count_of("builtin") == 18 and db.version() and db.stats()["total"] == len(db)
+    if journal != "no database":
+        assert db.lookup_hash(md5=known), "baza, ktora jest"
+        assert db.count_of("a") == (1 if journal == "full" else 500)
+    assert "pe\u0142ny" in db.notice, db.notice
+    before = sorted(os.listdir(folder))
+    for change in (lambda: db.add_many(rows(900, 905)), lambda: db.add(rows(900, 901)[0]),
+                   lambda: db.clear_source("a") if journal != "no database" else db.add(rows(1, 2)[0])):
+        try:
+            change()
+        except NoRoomError as exc:
+            assert "pe\u0142ny" in str(exc)
+        else:
+            raise AssertionError("zapis nie mogl sie udac")
+    assert sorted(os.listdir(folder)) == before
+    # A second program, a scan in the terminal say, while the first one goes on.
+    if journal != "no database":
+        with SignatureDB(path) as second:
+            assert second.lookup_hash(md5=known) and second.count_of("builtin") == 18
+
+    if way == "real":
+        os.unlink(folder + "/zapychacz")
+    else:
+        shutil.disk_usage = genuine
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert db.add_many(rows(900, 905)) == (5, 0), "miejsce sie znalazlo"
+    assert db.notice == "" and db.lookup_hash(md5=f"{904:032x}") and db.count_of("builtin") == 18
+with SignatureDB(path) as db:
+    assert db.lookup_hash(md5=f"{904:032x}"), "zapisane naprawde"
+    assert journal == "no database" or db.lookup_hash(md5=known)
+    assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+print("dobrze")
+"""
+
+
+#: Changes the database and is gone before the journal can be merged into it.
+KILLED = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("DELETE FROM indicators WHERE source='a'")
+conn.execute("INSERT INTO indicators(kind, value, source) VALUES('md5', 'nowy', 'a')")
+os._exit(9)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="wymaga systemu uniksowego")
+@pytest.mark.parametrize("journal", ["empty", "full", "no database"])
+@pytest.mark.parametrize("way", ["real", "imitated"])
+def test_on_a_full_disk_detection_goes_on(tmp_path, way: str, journal: str) -> None:
+    """SQLite cannot even read a database there, for want of 32 KB next to it.  So there was no
+    scanner, no protection, and a message that sounded like a broken disk."""
+    alone = ["unshare", "--map-root-user", "--mount"] if way == "real" else []
+    if alone:
+        try:
+            subprocess.run([*alone, "true"], check=True, timeout=10, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pytest.skip("ten system nie pozwala utworzyć własnego, małego dysku")
+    (tmp_path / "dysk").mkdir()
+    child = subprocess.run(
+        [*alone, sys.executable, "-c", ON_A_FULL_DISK, str(tmp_path / "dysk"), way, journal, KILLED],
+        cwd=Path(__file__).resolve().parents[1], timeout=60, capture_output=True, text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    assert child.stdout.strip() == "dobrze", child.stderr
+
+
+@pytest.fixture()
+def room(monkeypatch):
+    """``room.free`` bytes are left on the disk, as far as anybody can tell."""
+    class Room:
+        free = 1 << 40
+
+    monkeypatch.setattr(
+        signatures.shutil, "disk_usage", lambda place: SimpleNamespace(total=1 << 41, used=0, free=Room.free)
+    )
+    return Room
+
+
+def many(number: int, source: str = "lista", first: int = 0) -> list[Indicator]:
+    return [
+        ind(IndicatorKind.SHA256, hashlib.sha256(b"%d" % n).hexdigest(), name="Lista.Rodzina",
+            source=source, tags=("sample", source), description="Próbka z listy (exe)", added_at=1.0)
+        for n in range(first, first + number)
+    ]
+
+
+def test_a_list_there_is_no_room_for_is_refused(tmp_path, room) -> None:
+    """It used to fill the disk to the last byte, and with it the journal that should have
+    been merged into the database.  Nothing on the computer could be saved any more."""
+    with SignatureDB(tmp_path / "s.db") as db:
+        db.add_many(many(200))
+        room.free = 15 << 20
+        with pytest.raises(NoRoomError, match="za mało miejsca na dysku.*wolne jest 15 MB"):
+            db.sync_source("lista", many(30_000))
+        assert len(db) == 200 and db.lookup_hash(sha256=many(1)[0].value), "zostało, co było"
+        assert not db.notice, "to nie jest kłopot z samą bazą"
+        assert db.sync_source("lista", many(300)) == (100, 0, 0), "na drobne zmiany miejsca starcza"
+        room.free = 60 << 20
+        assert db.sync_source("lista", many(30_000)) == (29_700, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [(0, many(20_000)), (20_000, many(20_000, first=50_000)), (20_000, many(20_000, first=1_000)),
+     (20_000, []), (20_000, [*many(20_000), *many(2_000, first=70_000)])],
+    ids=["first-list", "another-list", "next-day", "switched-off", "additions"],
+)
+def test_the_room_a_list_needs_is_known_beforehand(tmp_path, monkeypatch, before, after) -> None:
+    """Neither too little, which would fill the disk, nor so much that nothing ever fits."""
+    path, asked = tmp_path / "s.db", []
+    genuine = SignatureDB._claim                                       # noqa: SLF001
+    monkeypatch.setattr(SignatureDB, "_claim", lambda self, need: asked.append(need) or genuine(self, need))
+    monkeypatch.setattr(SignatureDB, "_tidy", lambda self: None)
+    with SignatureDB(path) as db:
+        if before:
+            db.sync_source("lista", many(before))
+            db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")        # noqa: SLF001
+        size = path.stat().st_size
+        asked.clear()
+        db.sync_source("lista", after)
+        took = Path(f"{path}-wal").stat().st_size + path.stat().st_size - size
+    assert took <= asked[0] <= 3 * took, f"potrzebne {took >> 10} KB, oszacowane {asked[0] >> 10} KB"
+
+
+def test_the_journal_gives_the_disk_back_what_it_took(tmp_path, monkeypatch) -> None:
+    """It keeps the size it once had: 46 MB, for as long as the window was open."""
+    monkeypatch.setattr(signatures, "_BIG_JOURNAL", 1 << 20)
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db, SignatureDB(path) as window:
+        assert window.version()
+        db.sync_source("lista", many(20_000))
+        assert Path(f"{path}-wal").stat().st_size < 1 << 20
+        assert window.lookup_hash(sha256=many(1)[0].value) and len(window) == 20_000
+        # Nor may what could not be finished stay behind.
+        pages = db._conn.execute("PRAGMA page_count").fetchone()[0]    # noqa: SLF001
+        db._conn.execute(f"PRAGMA max_page_count={pages + 200}")       # noqa: SLF001
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            db.add_many(many(20_000, "inna", first=50_000))
+        assert Path(f"{path}-wal").stat().st_size < 1 << 20 and len(window) == len(db) == 20_000
+
+
+def test_a_disk_that_gets_full_meanwhile_is_no_secret(tmp_path, room) -> None:
+    with SignatureDB(tmp_path / "s.db") as db:
+        assert db.notice == ""
+        room.free = 200 << 10
+        assert "Dysk jest pełny" in db.notice
+        with pytest.raises(NoRoomError, match="^dysk jest pełny$"):
+            db.sync_source("lista", many(10_000))
+        room.free = 200 << 20
+        assert db.notice == "" and db.sync_source("lista", many(10_000)) == (10_000, 0, 0)
+
+
+def test_without_enough_room_a_former_database_is_left_as_it_is(tmp_path, bus, room) -> None:
+    """The mere start of a new version doubled the file, and filled the disk for good."""
+    path = former_database(tmp_path / "s.db")
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO indicators VALUES ('md5', ?, 'X', 'high', 'x', '', ?, 1.0)",
+            ((f"{n:032x}", "opis " * 200) for n in range(5000, 9000)),
+        )
+    before = path.stat().st_size
+    room.free = 2 * before
+    with SignatureDB(path, bus) as db:
+        assert "za mało miejsca" in db.notice and path.stat().st_size == before
+        assert key_of(path) == ["kind", "value"] and db.lookup_network(ip=ADDRESS)
+        with pytest.raises(NoRoomError, match="za mało miejsca"):
+            db.add_many([listed("feodo_aggressive")])
+        room.free = 1 << 30
+        assert db.add_many([listed("feodo_aggressive")]) == (0, 1) and not db.notice
+    assert key_of(path) == ["kind", "value", "source"]
+
+
+# --------------------------------------------------------------------------
+# looking things up while somebody is writing
+# --------------------------------------------------------------------------
+NEEDLE = Indicator.pattern_from_text("IGLA-W-STOGU")
+
+
+@pytest.fixture()
+def stocked(tmp_path) -> Path:
+    path = tmp_path / "signatures.db"
+    with SignatureDB(path) as db:
+        db.add_many([
+            ind(IndicatorKind.SHA256, SHA, name="Znany.Plik", source="a"), listed("a"),
+            ind(IndicatorKind.URL, "http://zly.example/x", source="a"),
+            ind(IndicatorKind.PATTERN, NEEDLE, name="Igla", source="a"),
+        ])
+    return path
+
+
+#: Everything protection and the window ask while they are at work.
+QUESTIONS: dict[str, Callable[[SignatureDB], object]] = {
+    "a file": lambda db: db.lookup_hash(sha256=SHA, sha1=SHA1, md5=MD5).name,
+    "an unknown file": lambda db: db.lookup_hash(sha256=SHA_B, sha1=SHA1, md5=MD5),
+    "a connection": lambda db: db.lookup_network(host=ADDRESS).source,
+    "a command": lambda db: db.listed_addresses([b"curl http://zly.example/x"], hosts=True)[0][0],
+    "patterns": lambda db: [i.name for i, _ in db.match_bytes(b"..IGLA-W-STOGU..")],
+    "version": lambda db: db.version(),
+    "revision": lambda db: db.revision(),
+    "numbers": lambda db: (len(db), db.stats()["total"], db.count_of("a")),
+    "all rows": lambda db: len(list(db.iter_indicators())),
+}
+
+
+def answers(db: SignatureDB) -> dict[str, object]:
+    """What the database says, provided that it says so without waiting."""
+    found: dict[str, object] = {}
+
+    def ask() -> None:
+        for about, question in QUESTIONS.items():
+            found[about] = question(db)
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    asking.join(5)
+    missing = [about for about in QUESTIONS if about not in found]
+    assert not asking.is_alive() and not missing, f"czeka na tego, kto pisze: {missing[0]}"
+    return found
+
+
+def test_lookups_do_not_wait_while_another_thread_stores_a_list(stocked) -> None:
+    """Storing 180,000 rows takes three seconds.  Protection stood still for as long, and
+    an attack that began then cost 200 to 300 documents instead of 34."""
+    with SignatureDB(stocked) as db:
+        before = answers(db)
+        with db._write() as run:                                       # noqa: SLF001
+            run("DELETE FROM indicators")
+            assert answers(db) == before, "póki zapis trwa, obowiązuje to, co było"
+        assert db.lookup_hash(sha256=SHA) is None and len(db) == 0, "a potem to, co jest"
+
+
+def test_lookups_do_not_wait_while_another_process_stores_a_list(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        before = answers(db)
+        with contextlib.closing(sqlite3.connect(stocked, isolation_level=None)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("DELETE FROM indicators")
+            assert answers(db) == before
+            with SignatureDB(stocked) as started_meanwhile:
+                assert answers(started_meanwhile) == before
+            other.execute("ROLLBACK")
+
+
+def test_starting_does_not_wait_for_whoever_is_writing(stocked, monkeypatch) -> None:
+    """What the product brings along is compared at every start, and as a rule it is all
+    there.  That is no reason to queue up behind somebody who is storing a list."""
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(stocked) as db:
+        ensure_baseline(db)
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    with contextlib.closing(sqlite3.connect(stocked, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with SignatureDB(stocked) as db:
+            assert ensure_baseline(db) == 0 and db.count_of("builtin") == 18
+
+
+def test_whoever_asks_never_sees_half_of_a_change(tmp_path) -> None:
+    """Many threads, a list that changes all the time, and every answer is a true one."""
+    rows = [[ind(IndicatorKind.MD5, f"{n:032x}", name=f"Wersja.{turn}", source="a") for n in range(400)]
+            for turn in range(2)]
+    text = Indicator.pattern_from_text("STALY-WZORZEC")
+    with SignatureDB(tmp_path / "s.db") as db:
+        db.sync_source("a", rows[0])
+        db.add(ind(IndicatorKind.PATTERN, text, source="b"))
+        wrong: list[object] = []
+        stop = threading.Event()
+
+        def ask() -> None:
+            try:
+                while not stop.is_set():
+                    stats = db.stats()
+                    names = {db.lookup_hash(md5=f"{n:032x}").name for n in (0, 7, 399)}
+                    if stats["total"] != 401 or stats["by_source"] != {"a": 400, "b": 1}:
+                        wrong.append(stats)
+                    if not names <= {"Wersja.0", "Wersja.1"} or not db.match_bytes(b"STALY-WZORZEC"):
+                        wrong.append(names)
+            except Exception as exc:  # noqa: BLE001
+                wrong.append(exc)
+
+        threads = [threading.Thread(target=ask) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        versions = {db.version()}
+        for turn in range(30):
+            assert db.sync_source("a", rows[(turn + 1) % 2]) == (0, 400, 0)
+            versions.add(db.version())
+        stop.set()
+        for thread in threads:
+            thread.join(10)
+        assert not wrong and len(versions) == 31
+
+
+def test_closing_waits_for_nobody_and_leaves_nothing_behind(tmp_path) -> None:
+    db = SignatureDB(tmp_path / "s.db")
+    db.add_many([ind(IndicatorKind.MD5, f"{n:032x}") for n in range(3000)])
+    ends: list[object] = []
+
+    def ask() -> None:
+        try:
+            while True:
+                len(db) and db.lookup_hash(md5=f"{5:032x}")
+                list(db.iter_indicators())
+        except Exception as exc:  # noqa: BLE001
+            ends.append(exc)
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    db.close()
+    for thread in threads:
+        thread.join(10)
+    assert [str(end) for end in ends] == ["SignatureDB jest zamknięta"] * 4
+    assert [path.name for path in tmp_path.iterdir()] == ["s.db"], "dziennik został scalony"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zastąpi otwartego pliku")
+@pytest.mark.parametrize("first", ["version", "patterns", "writing"])
+def test_a_database_replaced_by_another_process_is_followed(tmp_path, first: str) -> None:
+    """The terminal has put a damaged file aside and begun a new one.  The window went on
+    with the old one, and wrote its updates to a file nobody would ever open again."""
+    path = database(tmp_path / "s.db")
+    with SignatureDB(path) as window:
+        assert window.lookup_hash(md5=KNOWN) and not window.match_bytes(b"IGLA-W-STOGU")
+        for part in tmp_path.glob("s.db*"):
+            part.rename(tmp_path / part.name.replace("s.db", "s.uszkodzona.db"))
+        with SignatureDB(path) as terminal:
+            terminal.add(ind(IndicatorKind.PATTERN, NEEDLE, name="Igla"))
+            if first == "version":
+                assert window.version() == terminal.version()
+            elif first == "patterns":
+                assert window.match_bytes(b"IGLA-W-STOGU")
+            assert window.add(ind(IndicatorKind.MD5, MD5)) is True
+            assert terminal.lookup_hash(md5=MD5), "zapis trafił do nowej bazy"
+            assert window.identity == terminal.identity and window.lookup_hash(md5=KNOWN) is None
+            assert len(window) == len(terminal) == 2
+    with SignatureDB(path) as db:
+        assert len(db) == 2 and db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"    # noqa: SLF001
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zastąpi otwartego pliku")
+def test_the_old_database_is_better_than_a_new_one_that_is_of_no_use(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        stocked.rename(stocked.with_name("dawna.db"))
+        stocked.write_bytes(b"to nie jest baza danych" * 300)
+        assert db.version() and db.lookup_hash(sha256=SHA) and db.match_bytes(b"IGLA-W-STOGU")
+        assert db.add(ind(IndicatorKind.MD5, MD5)) and db.lookup_hash(md5=MD5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie usunie otwartego pliku")
+def test_a_database_that_was_deleted_still_answers(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        stocked.unlink()
+        assert db.lookup_hash(sha256=SHA) and db.match_bytes(b"IGLA-W-STOGU") and db.version()
+        assert not stocked.exists(), "zapytanie nie zakłada nowej, pustej bazy"
+
+
+def test_a_place_with_odd_letters_is_fine(tmp_path) -> None:
+    folder = tmp_path / os.fsdecode("ściągnięte #1 100%? a&b=c;".encode())
+    if os.name != "nt":
+        folder = folder / os.fsdecode(b"\xb3\xb1cza")              # not valid UTF-8
+    with SignatureDB(folder / "s.db") as db:
+        db.add(ind(IndicatorKind.MD5, MD5))
+        with db._write():                                              # noqa: SLF001
+            assert answers_about(db, MD5)
+    assert [path.name for path in folder.iterdir()] == ["s.db"]
+
+
+def answers_about(db: SignatureDB, md5: str) -> bool:
+    found: list[object] = []
+    asking = threading.Thread(target=lambda: found.append(db.lookup_hash(md5=md5)), daemon=True)
+    asking.start()
+    asking.join(5)
+    return found != [] and found[0] is not None
 
 
 # --------------------------------------------------------------------------
@@ -311,13 +1274,131 @@ def test_nocase_and_wide_patterns(db: SignatureDB) -> None:
     assert db.match_bytes(b"ScIsLy") and not db.match_bytes(b"scisly")
 
 
+def imported(db: SignatureDB, tmp_path: Path, content: object) -> tuple[int, int, int]:
+    raw = content if isinstance(content, bytes) else json.dumps(content).encode()
+    (tmp_path / "x.json").write_bytes(raw)
+    return db.import_json(tmp_path / "x.json")
+
+
+GOOD = {"kind": "md5", "value": MD5, "name": "Moj.Wirus"}
+
+
 def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB) -> None:
     """One row like that would send the user's own files to quarantine."""
-    import json
-
     rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
-    (tmp_path / "x.json").write_text(json.dumps(rows), encoding="utf-8")
-    assert db.import_json(tmp_path / "x.json") == (1, 0)
+    assert imported(db, tmp_path, rows) == (1, 0, 3)
+
+
+@pytest.mark.parametrize(
+    "kind, value",
+    [
+        ("ipv4", "192.168.1.1"), ("ipv4", "127.0.0.1"), ("ipv4", "999.1.1.1"), ("ipv4", "224.0.0.1"),
+        ("domain", "github.com"), ("domain", "www.dropbox.com"), ("domain", "localhost"),
+        ("sha256", hashlib.sha256(b"").hexdigest()), ("sha1", hashlib.sha1(b"").hexdigest()),
+        ("md5", hashlib.md5(b"").hexdigest()), ("md5", hashlib.md5(b"").hexdigest().upper()),
+        ("md5", "a" * 31), ("sha256", MD5), ("sha1", "g" * 40), ("sha256", ""),
+    ],
+)
+def test_import_leaves_out_what_would_do_more_harm_than_good(tmp_path, db, kind, value) -> None:
+    """The router, GitHub, every empty file - and digests nothing can ever have."""
+    row = {"kind": kind, "value": value, "source": "moje"}
+    assert imported(db, tmp_path, [GOOD, row]) == (1, 0, 1)
+    assert [i.value for i in db.iter_indicators()] == [MD5]
+
+
+@pytest.mark.parametrize("digest", ["md5", "sha1", "sha256"])
+def test_an_empty_file_is_never_a_known_threat(db: SignatureDB, digest: str) -> None:
+    """Even if a row that says so was stored before anybody refused it."""
+    value = hashlib.new(digest).hexdigest()
+    db.add(ind(IndicatorKind(digest), value, name="Kazdy.Pusty.Plik"))
+    assert db.lookup_hash(**{digest: value}) is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"kind": "md5", "value": 123}, {"kind": "md5", "value": None}, {"kind": "md5"},
+        {"value": MD5}, {"kind": 7, "value": MD5}, {"kind": "md5", "value": "d" * 32, "name": 5},
+        {"kind": "md5", "value": "d" * 32, "name": ["x"]}, {"kind": "md5", "value": "d" * 32, "tags": [1]},
+        {"kind": "md5", "value": "d" * 32, "tags": "abc"}, {"kind": "md5", "value": "d" * 32, "tags": 5},
+        {"kind": "md5", "value": "d" * 32, "severity": "straszna"},
+        {"kind": "md5", "value": "d" * 32, "description": {"pl": "x"}},
+        {"kind": "md5", "value": "d" * 32, "source": 1},
+        {"kind": "md5", "value": "d" * 32, "name": "\ud800"}, None, 42, "tekst", [], {},
+    ],
+)
+def test_one_bad_row_does_not_spoil_an_import(tmp_path, db: SignatureDB, row: object) -> None:
+    """The whole list used to be dropped, without a word why."""
+    assert imported(db, tmp_path, [row, GOOD]) == (1, 0, 1)
+    assert db.lookup_hash(md5=MD5).name == "Moj.Wirus"
+
+
+def test_what_a_row_leaves_open_is_filled_in(tmp_path, db: SignatureDB) -> None:
+    nothing = {key: None for key in ("name", "severity", "tags", "description", "added_at", "source")}
+    odd = [{"kind": "md5", "value": f"{n:032x}", "added_at": time} for n, time in
+           enumerate(["wczoraj", float("inf"), float("nan"), -1, 10**400])]
+    assert imported(db, tmp_path, [{"kind": "md5", "value": MD5, **nothing}, *odd]) == (6, 0, 0)
+    found = db.lookup_hash(md5=MD5)
+    assert (found.name, found.severity, found.tags) == ("Unnamed.Threat", Severity.HIGH, ())
+    assert all(0 < indicator.added_at < 1e11 for indicator in db.iter_indicators())
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_files_from_windows_editors_can_be_imported(tmp_path, db: SignatureDB, encoding: str) -> None:
+    text = json.dumps([{**GOOD, "name": "Żółw.Zły"}], ensure_ascii=False)
+    assert imported(db, tmp_path, text.encode(encoding)) == (1, 0, 0)
+    assert db.lookup_hash(md5=MD5).name == "Żółw.Zły"
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        (b"to nie json", "JSON"), (b"", "JSON"), (b"[" * 100_000, "JSON"),
+        ('[{"name": "Żółw"}]'.encode("cp1250"), "UTF-8"),
+        (b"7", "listy wskaźników"), (b"null", "listy wskaźników"), (b'{"theme": "dark"}', "listy wskaźników"),
+        (b'{"indicators": 5}', "listy wskaźników"), (b"[1, 2]", "ani jednego"),
+        (b'[{"kind": "ipv4", "value": "10.0.0.1"}]', "ani jednego"),
+    ],
+    ids=["text", "nothing", "nested", "cp1250", "number", "null", "settings", "no-list", "junk", "router"],
+)
+def test_an_import_that_brings_nothing_says_why(tmp_path, db, content: bytes, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        imported(db, tmp_path, content)
+    assert len(db) == 0
+
+
+def test_an_empty_list_is_a_successful_import(tmp_path, db: SignatureDB) -> None:
+    assert db.export_json(tmp_path / "pusta.json") == 0
+    assert db.import_json(tmp_path / "pusta.json") == (0, 0, 0) == imported(db, tmp_path, [])
+
+
+@pytest.mark.parametrize(
+    "claim, source",
+    [({}, "import"), ({"source": "builtin"}, "import"), ({"source": ""}, "import"), ({"source": "moje"}, "moje")],
+)
+def test_what_was_imported_by_hand_is_there_to_stay(tmp_path, db, claim: dict, source: str) -> None:
+    """Rows without a source passed for the product's own, which are replaced at every
+    start: "1 new", and gone by the next command."""
+    from aegis.intel.baseline import ensure_baseline
+
+    ensure_baseline(db)
+    assert imported(db, tmp_path, [{**GOOD, **claim}]) == (1, 0, 0)
+    ensure_baseline(db)
+    found = db.lookup_hash(md5=MD5)
+    assert found is not None and found.source == source, "po następnym uruchomieniu"
+    assert imported(db, tmp_path, [{**GOOD, **claim}]) == (0, 0, 0)
+
+
+def test_an_import_does_not_touch_what_the_product_ships(tmp_path, db: SignatureDB) -> None:
+    """A copy made with another version has its own idea of the built-in rows."""
+    from aegis.intel.baseline import builtin_indicators, ensure_baseline
+
+    ensure_baseline(db)
+    before = list(db.iter_indicators())
+    copy = [{**i.to_dict(), "name": "Dawna.Nazwa", "tags": []} for i in builtin_indicators()]
+    assert imported(db, tmp_path, [*copy, GOOD]) == (1, 0, 0)
+    assert [i for i in db.iter_indicators() if i.source == "builtin"] == before
+    assert db.stats()["by_source"] == {"builtin": len(before), "import": 1}
 
 
 def test_malformed_pattern_rows_do_not_break_matching(db: SignatureDB) -> None:
@@ -450,12 +1531,83 @@ def test_export_import_roundtrip(tmp_path, db: SignatureDB) -> None:
 
     other = SignatureDB(None)
     try:
-        assert other.import_json(target) == (2, 0)
+        assert other.import_json(target) == (2, 0, 0)
         assert other.lookup_hash(sha256=SHA).tags == ("x", "y")
         assert other.lookup_network(host="evil.example").severity is Severity.MEDIUM
-        assert other.import_json(target) == (0, 0)
+        assert other.import_json(target) == (0, 0, 0)
     finally:
         other.close()
+
+
+def test_a_copy_can_be_read_anywhere(tmp_path, db: SignatureDB) -> None:
+    db.add(ind(IndicatorKind.MD5, MD5, name="Żółw.Zły", description="opis\u2028\x85"))
+    db.export_json(tmp_path / "kopia.json")
+    raw = (tmp_path / "kopia.json").read_bytes()
+    assert raw.isascii() and json.loads(raw)["indicators"][0]["name"] == "Żółw.Zły"
+
+
+def blocked_by_a_folder(tmp_path: Path) -> Path:
+    (tmp_path / "kopia.json").mkdir()
+    return tmp_path / "kopia.json"
+
+
+def below_a_file(tmp_path: Path) -> Path:
+    (tmp_path / "plik").write_text("x")
+    return tmp_path / "plik" / "kopia.json"
+
+
+@pytest.mark.parametrize("target", [blocked_by_a_folder, below_a_file])
+def test_a_failed_export_leaves_nothing_behind(tmp_path, db: SignatureDB, target) -> None:
+    path = target(tmp_path)
+    before = sorted(tmp_path.rglob("*"))
+    with pytest.raises(OSError):
+        db.export_json(path)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_an_export_interrupted_half_way_keeps_the_former_copy(tmp_path, db, monkeypatch) -> None:
+    db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}") for n in range(3)])
+    (tmp_path / "kopia.json").write_text("poprzednia kopia")
+    (tmp_path / "kopia.json.tmp").write_text("cudzy plik")
+    genuine = db._rows                                                 # noqa: SLF001
+
+    def breaks(*args):
+        yield next(genuine(*args))
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "_rows", breaks)
+    with pytest.raises(sqlite3.OperationalError):
+        db.export_json(tmp_path / "kopia.json")
+    monkeypatch.undo()
+    assert {p.name: p.read_text() for p in tmp_path.iterdir()} == {
+        "kopia.json": "poprzednia kopia", "kopia.json.tmp": "cudzy plik",
+    }
+    assert db.export_json(tmp_path / "kopia.json") == 3
+    assert (tmp_path / "kopia.json.tmp").read_text() == "cudzy plik"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="wymaga systemu uniksowego")
+def test_an_export_does_not_replace_what_is_no_ordinary_file(tmp_path, db: SignatureDB) -> None:
+    """``db export /dev/stdout | gzip`` - and /dev/null has to stay what it is."""
+    db.add(ind(IndicatorKind.MD5, MD5))
+    pipe = tmp_path / "rura"
+    os.mkfifo(pipe)
+    received: list[bytes] = []
+    reader = threading.Thread(target=lambda: received.append(pipe.read_bytes()), daemon=True)
+    reader.start()
+    assert db.export_json(pipe) == 1
+    reader.join(5)
+    assert pipe.is_fifo() and json.loads(received[0])["indicators"][0]["value"] == MD5
+    link, real = tmp_path / "najnowsza.json", tmp_path / "kopia-1.json"
+    real.write_text("stara")
+    link.symlink_to(real)
+    mask = os.umask(0o022)
+    try:
+        db.export_json(link)
+    finally:
+        os.umask(mask)
+    assert link.is_symlink() and MD5 in real.read_text()
+    assert real.stat().st_mode & 0o777 == 0o644, "kopię mógł dotąd czytać także inny użytkownik"
 
 
 def test_import_json_tolerates_broken_rows(tmp_path, db: SignatureDB) -> None:
@@ -464,7 +1616,7 @@ def test_import_json_tolerates_broken_rows(tmp_path, db: SignatureDB) -> None:
         '{"indicators": [{"kind": "sha256", "value": "' + SHA + '"}, {"kind": "???"}, 42]}',
         encoding="utf-8",
     )
-    assert db.import_json(broken) == (1, 0)
+    assert db.import_json(broken) == (1, 0, 2)
 
 
 def test_close_is_idempotent_and_blocks_further_use(db: SignatureDB) -> None:

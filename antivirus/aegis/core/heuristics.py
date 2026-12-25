@@ -22,7 +22,6 @@ import math
 import os
 import re
 import struct
-import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -36,7 +35,7 @@ from ..models import (
     Detection,
     DetectionLayer,
 )
-from .archives import zip_directory
+from .archives import ZipEntry, archive_kind, zip_directory
 
 __all__ = [
     "shannon_entropy",
@@ -67,9 +66,10 @@ _HEAD = 4096                  # bytes considered "the header" by several rules
 
 # EICAR is split so that this source file does not itself contain the
 # contiguous test string - otherwise Aegis would flag its own engine (and so
-# would every other scanner on the machine).
-_EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR" + r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+# would every other scanner on the machine).  Joined by a call, because the
+# compiler evaluates a "+" and puts the whole string into the .pyc file.
+_EICAR = "".join(
+    (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR", r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
 ).encode("ascii")
 
 _EXEC_EXTENSIONS = frozenset(
@@ -328,6 +328,34 @@ def analyze(
 # --------------------------------------------------------------------------
 # shared, lazily computed facts
 # --------------------------------------------------------------------------
+def _compressed_debug_info(data: bytes, source: Path | None) -> list[tuple[int, int]]:
+    """Where an ELF file has sections that are compressed and never loaded.
+
+    They are marked as such or, in older files, begin with ``ZLIB``.  Fedora adds a
+    list of functions that is an xz file.
+    """
+    wide, order = data[4:5] == b"\x02", ">" if data[5:6] == b"\x02" else "<"
+    found = []
+    try:
+        (table,) = struct.unpack_from(order + ("Q" if wide else "L"), data, 40 if wide else 32)
+        size, count = struct.unpack_from(order + "HH", data, 58 if wide else 46)
+        headers = data[table : table + size * count]
+        if source is not None:                              # it is at the end, as a rule
+            with open(source, "rb") as fh:
+                fh.seek(table)
+                headers = fh.read(size * count)
+        for at in range(4, size * count, size):
+            _kind, flags, _address, start, length = struct.unpack_from(
+                order + ("LQQQQ" if wide else "5L"), headers, at
+            )
+            packed = flags & 0x800 or data.startswith((b"ZLIB", b"\xfd7zXZ"), start)
+            if packed and not flags & 0x2:
+                found.append((start, start + length))
+    except (struct.error, OSError, ValueError, OverflowError):
+        return []
+    return sorted(found)
+
+
 @dataclass
 class _Section:
     name: str
@@ -409,14 +437,27 @@ class _FileFacts:
 
     # -- entropy -------------------------------------------------------
     @cached_property
+    def debug_info(self) -> list[tuple[int, int]]:
+        """``(start, end)`` of what a compiler has compressed, in the order of the file.
+
+        That can be nine tenths of a library.  It is never loaded when the program
+        runs, so it looks random without saying anything about the program.
+        """
+        return _compressed_debug_info(self.data, self.source) if self.file_type == "elf" else []
+
+    @cached_property
     def entropy(self) -> float:
         """Whole-file entropy, computed on a bounded sample of big files."""
-        if self.size <= _ENTROPY_SAMPLE:
-            return shannon_entropy(self.data)
+        data = self.data
+        if self.debug_info:
+            starts = [0, *(end for _, end in self.debug_info)]
+            ends = [*(start for start, _ in self.debug_info), self.size]
+            data = b"".join(data[start:end] for start, end in zip(starts, ends, strict=True))
+        if len(data) <= _ENTROPY_SAMPLE:
+            return shannon_entropy(data)
         third = _ENTROPY_SAMPLE // 3
-        middle = (self.size - third) // 2
-        sample = self.data[:third] + self.data[middle : middle + third] + self.data[-third:]
-        return shannon_entropy(sample)
+        middle = (len(data) - third) // 2
+        return shannon_entropy(data[:third] + data[middle : middle + third] + data[-third:])
 
     @cached_property
     def window_entropies(self) -> list[tuple[int, float]]:
@@ -426,19 +467,17 @@ class _FileFacts:
         count = self.size // _WINDOW_SIZE
         step = max(1, count // _MAX_WINDOWS)
         out: list[tuple[int, float]] = []
-        for index in range(0, count, step):
-            offset = index * _WINDOW_SIZE
-            out.append((offset, shannon_entropy(self.data[offset : offset + _WINDOW_SIZE])))
+        for offset in range(0, count * _WINDOW_SIZE, step * _WINDOW_SIZE):
+            end = offset + _WINDOW_SIZE
+            if not any(start < end and offset < stop for start, stop in self.debug_info):
+                out.append((offset, shannon_entropy(self.data[offset:end])))
         return out
 
     # -- text ----------------------------------------------------------
     @cached_property
     def printable_ratio(self) -> float:
         sample = self.data[: 1 << 20]
-        if not sample:
-            return 1.0
-        printable = sum(sample.count(b) for b in _PRINTABLE_BYTES)
-        return printable / len(sample)
+        return (len(sample) - _unprintable(sample)) / len(sample) if sample else 1.0
 
     @cached_property
     def is_texty(self) -> bool:
@@ -479,7 +518,7 @@ class _FileFacts:
         return _parse_pe(self.data)
 
     @cached_property
-    def zip_entries(self) -> list[zipfile.ZipInfo]:
+    def zip_entries(self) -> list[ZipEntry]:
         if self.file_type != "zip":
             return []
         return zip_directory(self.source if self.source is not None else self.data)
@@ -515,6 +554,11 @@ class _FileFacts:
 _PRINTABLE_BYTES = bytes(range(0x20, 0x7F)) + b"\t\n\r\f\v"
 
 
+def _unprintable(data: bytes) -> int:
+    """How many bytes there are that do not belong to a plain text."""
+    return len(data.translate(None, _PRINTABLE_BYTES))
+
+
 def _is_texty(head: bytes) -> bool:
     if not head:
         return False
@@ -522,8 +566,7 @@ def _is_texty(head: bytes) -> bool:
         return True
     if b"\x00" in head[:512] and head[:2] not in (b"\xff\xfe", b"\xfe\xff"):
         return False
-    printable = sum(head.count(b) for b in _PRINTABLE_BYTES)
-    return printable / len(head) >= 0.90
+    return (len(head) - _unprintable(head)) / len(head) >= 0.90
 
 
 def _decode_head(data: bytes) -> str:
@@ -692,8 +735,22 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
     if _looks_compressed(facts.head):
         return []
 
+    program = kind in ("pe", "elf", "macho")
+    # The hundred printable characters are too few for a window to look random, even with
+    # one in five of another kind.  That settles it for texts, and costs next to nothing.
+    if not program and _unprintable(facts.data) < _WINDOW_SIZE // 5:
+        return []
     whole = facts.entropy
-    if kind in ("pe", "elf", "macho") and whole >= ENTROPY_PACKED:
+    program = program and whole >= ENTROPY_PACKED
+    if whole >= ENTROPY_CALM and not program:
+        return []
+    windows = facts.window_entropies
+    hot = [(off, ent) for off, ent in windows if ent >= ENTROPY_WINDOW]
+    # A lot of tables next to each other use all bytes equally often, although not
+    # one of them looks random.  Only a tiny file has no windows to ask.
+    if len(hot) < 0.08 * len(windows):
+        return []
+    if program:
         return [
             facts.detection(
                 "high_entropy",
@@ -704,14 +761,7 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
                 f"(próg {ENTROPY_PACKED}) - plik jest najpewniej upakowany lub zaszyfrowany.",
             )
         ]
-
-    if whole >= ENTROPY_CALM:
-        return []
-    windows = facts.window_entropies
-    if not windows:
-        return []
-    hot = [(off, ent) for off, ent in windows if ent >= ENTROPY_WINDOW]
-    if not hot or len(hot) / len(windows) < 0.08:
+    if not hot:
         return []
     first = hot[0]
     return [
@@ -828,8 +878,11 @@ def _rule_suspicious_api_strings(facts: _FileFacts) -> list[Detection]:
     ]
 
 
-_RE_BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{240,}={0,2}")
-_RE_HEX_BLOB = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{240,}(?![0-9A-Za-z])")
+_BLOB = 240                          # so many letters and digits in a row
+_RE_BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % _BLOB)
+_RE_HEX_BLOB = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{%d,}(?![0-9A-Za-z])" % _BLOB)
+#: Makes a dot of whatever a blob may consist of, and a blank of everything else.
+_DOTS = bytes(ord("." if re.match("[A-Za-z0-9+/]", chr(byte)) else " ") for byte in range(256))
 _RE_CHARCODE = re.compile(r"(?:chr|chrw|fromcharcode|char)\s*\(", re.IGNORECASE)
 _RE_ESCAPES = re.compile(r"\\x[0-9a-fA-F]{2}|%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}")
 _DECODE_EXEC = (
@@ -838,6 +891,11 @@ _DECODE_EXEC = (
     "eval(gzinflate(", "eval(str_rot13(", "exec(__import__", "settimeout(atob",
     "new function(", "wscript.shell", "document.write(unescape(",
 )
+
+
+def _may_hold_blob(text: str) -> bool:
+    """Is there a run long enough for one?  Told in a twentieth of the time a search takes."""
+    return b"." * _BLOB in text.encode("latin-1", "replace").translate(_DOTS)
 
 
 def _blob_like(match: "re.Match[str] | None", distinct: int) -> bool:
@@ -867,7 +925,9 @@ def _rule_script_obfuscation(facts: _FileFacts) -> list[Detection]:
     primary: list[str] = []
     supporting: list[str] = []
 
-    if _blob_like(_RE_BASE64_BLOB.search(text), 16):
+    if not _may_hold_blob(text):
+        pass
+    elif _blob_like(_RE_BASE64_BLOB.search(text), 16):
         primary.append("długi blok base64")
     elif _blob_like(_RE_HEX_BLOB.search(text), 8):
         # A hex blob also matches the base64 character class, so only one of the
@@ -876,9 +936,14 @@ def _rule_script_obfuscation(facts: _FileFacts) -> list[Detection]:
     found_exec = [needle for needle in _DECODE_EXEC if needle in low]
     if found_exec:
         primary.append(f"wykonanie zdekodowanego kodu ({found_exec[0]})")
-    if len(_RE_CHARCODE.findall(text)) >= 12 or len(_RE_ESCAPES.findall(text)) >= 80:
+    # Counting what they begin with is far quicker, and as a rule there is not enough of it.
+    codes = low.count("chr") + low.count("char")
+    escapes = text.count("\\x") + text.count("\\u") + text.count("%")
+    if (codes >= 12 and len(_RE_CHARCODE.findall(text)) >= 12) or (
+        escapes >= 80 and len(_RE_ESCAPES.findall(text)) >= 80
+    ):
         primary.append("budowanie tekstu z kodów znaków / sekwencji ucieczki")
-    longest = max((len(line) for line in facts.lines), default=0)
+    longest = max(map(len, facts.lines), default=0)
     if longest >= 2000:
         supporting.append(f"bardzo długa linia ({longest} znaków)")
     if facts.printable_ratio < 0.85:
@@ -1031,15 +1096,18 @@ def _rule_embedded_executable(facts: _FileFacts) -> list[Detection]:
             found.append(f"nagłówek MZ/PE na pozycji {position}")
         position = facts.data.find(b"MZ", position + 2)
 
+    library = facts.data.startswith(b"!<arch>\n")
     position = facts.data.find(b"\x7fELF", 1024)
     while position != -1 and len(found) < 4:
-        if facts.data[position + 4 : position + 5] in (b"\x01", b"\x02") and facts.data[
-            position + 5 : position + 6
-        ] in (b"\x01", b"\x02"):
+        kind_of_elf = facts.data[position + 4 : position + 6]                # width, byte order
+        if len(kind_of_elf) == 2 and set(kind_of_elf) <= {1, 2} and (
+            not library or _is_program_in_library(facts.data, position)
+        ):
             found.append(f"nagłówek ELF na pozycji {position}")
         position = facts.data.find(b"\x7fELF", position + 4)
 
-    if not found:
+    # Members of a tar are scanned separately, too.
+    if not found or archive_kind(facts.head) == "tar":
         return []
     return [
         facts.detection(
@@ -1050,6 +1118,16 @@ def _rule_embedded_executable(facts: _FileFacts) -> list[Detection]:
             f"Plik typu '{kind}' zawiera osadzony program: " + "; ".join(found) + ".",
         )
     ]
+
+
+def _is_program_in_library(data: bytes, offset: int) -> bool:
+    """A static library consists of object files.  They cannot be started, and some have
+    the magic number among their constants; only the first bytes of a member count.
+
+    Anywhere else an object file can be a kernel module, so it is reported there.
+    """
+    object_file = data[offset + 16 : offset + 18] in (b"\x01\x00", b"\x00\x01")
+    return data[offset - 2 : offset] == b"`\n" and not object_file
 
 
 def _looks_like_pe_at(data: bytes, offset: int) -> bool:

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,9 +32,12 @@ from aegis.models import (
     Indicator,
     IndicatorKind,
     Severity,
+    ProcessVerdict,
 )
 from aegis.engine.verdict import apply_to_file_verdict
-from aegis.realtime.attribution import ProcessInfo, WriterTracker
+from aegis.realtime.attribution import (
+    ProcessInfo, WriterTracker, describe_process, wall_clock,
+)
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
@@ -41,12 +46,15 @@ from aegis.realtime.watcher import (
     RealtimeMonitor,
 )
 
-EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR"          # in two pieces, or every
-    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"        # antivirus would take this file away
-).encode()
+EICAR = "".join((
+    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR",         # in two pieces, also once compiled,
+    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
+)).encode()
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
+
+#: Linux never gives out a higher process number than four million and some.
+NOBODY = 2**22 + 1
 
 
 # --------------------------------------------------------------------------
@@ -268,8 +276,7 @@ def test_rename_is_passed_through_as_a_rename(config, bus, tmp_path):
         harness.monitor.submit(new, BehaviorKind.FILE_RENAME, old_path=old)
         assert harness.monitor.drain_once() == 1
         state = harness.behavior._actors[None]          # noqa: SLF001
-        assert len(state.renames) == 1
-        assert state.renames[0][1] == ".locked"
+        assert [extension for _when, extension in state.renames.values()] == [".locked"]
     finally:
         harness.stop()
 
@@ -329,14 +336,19 @@ def test_start_skips_a_watched_path_inside_our_own_data_dir(config, bus):
 
 
 def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
+    """Nothing to wait for, either: the user has named a file."""
+    (tmp_path / "plik.txt").write_text("to nie katalog")
     monitor = RealtimeMonitor(FakeScanner(), config, bus, backend="polling")
-    monitor.start([str(tmp_path / "nie-ma-takiego-katalogu")])
-    assert not monitor.is_running
+    monitor.start([str(tmp_path / "plik.txt"), str(config.quarantine_dir)])
+    assert not monitor.is_running and monitor.paths == []
     assert not bus.history(types={EventType.REALTIME_STARTED})
+    logs = [e.message for e in bus.history(types={EventType.LOG})]
+    assert any("plik.txt" in message and "nie jest katalog" in message for message in logs)
 
 
 def test_excluded_directory_names_are_skipped(harness):
     monitor = harness.monitor
+    harness.config.excluded_names = ["__pycache__"]
     monitor.start(background=False)
     path = harness.write("__pycache__/mod.pyc", b"skompilowane")
     assert monitor.submit(path, BehaviorKind.FILE_CREATE) is False
@@ -429,6 +441,10 @@ def test_threat_below_min_severity_is_not_quarantined(config, bus):
         harness.stop()
 
 
+def warnings(bus) -> list[str]:
+    return [event.message for event in bus.history() if event.level == "warning"]
+
+
 def test_oversized_files_are_not_scanned_but_still_observed(config, bus):
     config.max_file_size = 16
     harness = Harness(config, bus, "polling")
@@ -441,8 +457,94 @@ def test_oversized_files_are_not_scanned_but_still_observed(config, bus):
         assert monitor.status()["skipped_large"] == 1
         state = harness.behavior._actors[None]         # noqa: SLF001
         assert any(p == path for _, p in state.writes)
+        # A film that is being downloaded changes all the time.  Once is enough.
+        harness.write("huge.bin", b"y" * 2048)
+        assert monitor.drain_once() == 1
+        assert [text for text in warnings(bus) if path in text] == [
+            f"Nie sprawdzono pliku {path}: jest większy niż limit w ustawieniach (0 MB)."
+        ]
     finally:
         harness.stop()
+
+
+def test_what_was_only_looked_at_in_part_is_said(config, bus):
+    """An archive with a password, say."""
+
+    class Partly(FakeScanner):
+        def scan_file(self, path, *, data=None):
+            verdict = super().scan_file(path, data=data)
+            verdict.incomplete = "archiwum z hasłem"
+            return verdict
+
+    harness = Harness(config, bus, "polling", scanner=Partly())
+    try:
+        harness.monitor.start(background=False)
+        path = harness.write("tajne.zip", b"PK")
+        harness.monitor.drain_once()
+        assert warnings(bus) == [f"Plik {path} sprawdzono tylko częściowo: archiwum z hasłem."]
+    finally:
+        harness.stop()
+
+
+class Patient(FakeScanner):
+    """Takes its time with everything called wielki."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.begun, self.enough = threading.Event(), threading.Event()
+
+    def scan_file(self, path, *, data=None):
+        if "wielki" in str(path):
+            self.begun.set()
+            self.enough.wait(10)
+        return super().scan_file(path, data=data)
+
+
+def test_everything_else_goes_on_while_a_file_is_checked(config, bus):
+    harness = Harness(config, bus, "polling", scanner=Patient())
+    monitor, scanner = harness.monitor, harness.scanner
+    try:
+        monitor.start()
+        harness.write("wielki.zip", b"PK\x03\x04" + b"x" * 5000)
+        assert scanner.begun.wait(5)
+        virus = harness.write("wirus.txt", EICAR)
+        end = time.monotonic() + 5
+        while virus not in harness.quarantine.calls:
+            assert time.monotonic() < end, scanner.scanned
+            time.sleep(0.01)
+        assert not any("wielki" in path for path in scanner.scanned)
+        # We have taken it away ourselves, on the side.  Nobody has deleted anything.
+        seen = monitor.status()["processed"]
+        harness.write("inny.txt", b"x")
+        while monitor.status()["processed"] == seen:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        assert monitor.status()["deleted"] == 0
+        for name in ("wielki2.zip", "wielki3.zip"):
+            harness.write(name, b"PK\x03\x04" + b"x" * 5000)
+        while monitor.status()["unchecked"] < 2:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+    finally:
+        threading.Timer(0.2, scanner.enough.set).start()
+        harness.stop()
+    assert "Nie zdążono sprawdzić 2 plików, bo ochrona została wyłączona." in warnings(bus)
+
+
+def test_a_verdict_that_comes_too_late_changes_nothing(config, bus):
+    """Protection has been switched off, so nothing is taken away any more."""
+    harness = Harness(config, bus, "polling", scanner=Patient())
+    harness.monitor.start()
+    path = harness.write("wielki.txt", EICAR)
+    assert harness.scanner.begun.wait(5)
+    threading.Timer(0.2, harness.scanner.enough.set).start()
+    harness.stop()
+    end = time.monotonic() + 5
+    while path not in harness.scanner.scanned:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert harness.quarantine.calls == [] and os.path.exists(path)
 
 
 def test_a_crashing_scanner_does_not_stop_the_monitor(config, bus):
@@ -585,7 +687,7 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
         harness.behavior.observe(
             BehaviorEvent(
                 kind=BehaviorKind.PROCESS_START,
-                pid=31337,
+                pid=NOBODY,
                 process="cmd.exe",
                 cmdline="vssadmin delete shadows /all /quiet",
             )
@@ -595,23 +697,23 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
                 BehaviorEvent(
                     kind=BehaviorKind.FILE_MODIFY,
                     path=f"/home/u/docs/f{i}.dat",
-                    pid=31337,
+                    pid=NOBODY,
                     process="cmd.exe",
                     size=4_096,
                     entropy=5.0,
                 )
             )
-        verdict = harness.behavior.verdict_for(31337)
+        verdict = harness.behavior.verdict_for(NOBODY)
         assert verdict.severity in (Severity.HIGH, Severity.CRITICAL), verdict.score
 
         assert monitor.drain_once() == 0          # still zero files
         actions = [
             e
             for e in bus.history(types={EventType.ACTION_TAKEN})
-            if e.payload.get("pid") == 31337
+            if e.payload.get("pid") == NOBODY
         ]
         assert actions, "werdykt procesowy nie dotarł do modułu reakcji"
-        # A made-up pid: nobody can confirm who that is now, so nothing is touched.
+        # There is no such process: nobody can confirm who that is now, so nothing is touched.
         assert actions[0].payload["ok"] is False
         assert "ten sam proces" in actions[0].payload["detail"]
         assert monitor.status()["actions"] >= 1
@@ -626,6 +728,7 @@ class FakeTracker:
     """Answers with whatever the test has decided."""
 
     backend = "fake"
+    seen_with: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         self.by_name: dict[str, ProcessInfo] = {}
@@ -647,6 +750,8 @@ class FakeTracker:
     def poke(self): ...
     def look(self, now=None): ...
     def info(self, pid): return None
+    def joined(self): return []
+    def members(self, pid): return [pid]
 
 
 def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
@@ -671,6 +776,79 @@ def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
         assert harness.monitor.drain_once() == 1
         assert len(actors[1].writes) == 13 and not actors[None].writes
         assert len(actors[os.getppid()].writes) == 1
+    finally:
+        harness.stop()
+
+
+def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monkeypatch):
+    """Catching up with thousands of changes takes far longer than making them."""
+    config.realtime_queue_size = 6
+    clock = SimpleNamespace(late=0.0, time=lambda: time.time() + clock.late,
+                            monotonic=time.monotonic)
+    monkeypatch.setattr("aegis.realtime.watcher.time", clock)
+    monkeypatch.setattr("aegis.realtime.watcher._MAX_FILE_STATE", 8)      # it forgets, too
+    harness = Harness(config, bus, "polling")
+    names = {f"p{number}.txt" for number in range(40)}
+    for name in sorted(names):
+        harness.monitor.submit(harness.write(name, b"tresc"), BehaviorKind.FILE_CREATE)
+    for _ in range(30):
+        harness.monitor.drain_once()
+        clock.late += 10
+    assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
+    assert harness.monitor.status()["catching_up"] == 0
+
+
+def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
+    """Scanning dozens of big files takes longer than encrypting them."""
+    harness = Harness(config, bus, "polling")
+    order: list[str] = []
+    try:
+        harness.monitor.start(background=False)
+        monkeypatch.setattr(harness.monitor, "_check_process_threats", lambda: order.append("sąd"))
+        scan = harness.scanner.scan_file
+        monkeypatch.setattr(
+            harness.scanner, "scan_file", lambda *a, **k: order.append("skan") or scan(*a, **k)
+        )
+        for number in range(3):
+            harness.write(f"plik{number}.txt", b"tresc")
+        harness.monitor.drain_once()
+        assert order == ["sąd", "skan", "skan", "skan"]
+    finally:
+        harness.stop()
+
+
+def test_who_changed_a_file_is_asked_before_it_is_clear_what_became_of_it(config, bus):
+    """A document of nothing but zeros may be one that somebody is about to write.  The
+    author is told by how much was written at that moment, together with the other files,
+    so by the time that is settled it would be too late to ask."""
+    asked: list[list[str]] = []
+
+    class Listener(FakeTracker):
+        def authors(self, changes, topic=""):
+            if topic:
+                asked.append(sorted(os.path.basename(change.path) for change in changes))
+            return super().authors(changes, topic)
+
+    config.realtime_debounce_ms = 1
+    tracker = Listener()
+    tracker.by_name["wyzerowany.pdf"] = ProcessInfo(1, "sprawca", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    try:
+        for name in ("wyzerowany.pdf", "zaszyfrowany.pdf"):
+            harness.write(name, b"%PDF-1.7 umowa najmu" * 200)
+        harness.monitor.start(background=False)
+        harness.write("wyzerowany.pdf", bytes(4000))
+        harness.write("zaszyfrowany.pdf", bytes(range(256)) * 16)
+        time.sleep(0.02)
+        harness.monitor.drain_once(force=False)
+        assert asked == [["wyzerowany.pdf", "zaszyfrowany.pdf"]]
+        assert not harness.behavior.lost_files(1), "może ktoś go właśnie zapisuje"
+        deadline = time.monotonic() + 5
+        while not harness.behavior.lost_files(1) and time.monotonic() < deadline:
+            time.sleep(0.02)
+            harness.monitor.drain_once(force=False)
+        assert list(map(os.path.basename, harness.behavior.lost_files(1))) == ["wyzerowany.pdf"]
+        assert len(asked) == 1, "pytanie o to samo później dałoby inną odpowiedź"
     finally:
         harness.stop()
 
@@ -719,3 +897,108 @@ def test_integration_with_the_real_scanner(config, bus):
     finally:
         monitor.stop(timeout=5)
         db.close()
+
+
+def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
+    """A program saving photos wrote over some that had just been encrypted.  Each of them
+    was held against it once more, so it was found guilty when the culprit was long gone."""
+    tracker = FakeTracker()
+    tracker.busy = ProcessInfo(os.getppid(), "album", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    harm: list[str] = []
+    try:
+        photo = b"\xff\xd8\xff\xe0" + os.urandom(3000)
+        path = harness.write("IMG_1.jpg", photo)
+        harness.monitor.start(background=False)
+        monkeypatch.setattr(
+            harness.monitor._trial, "harm", lambda path, *_, **__: harm.append(path)       # noqa: SLF001
+        )
+        harness.write("IMG_1.jpg", os.urandom(3000))
+        harness.monitor.drain_once()
+        assert harm == [path] and harness.behavior.spoiled(path, os.getppid())
+        for size in (3100, 3200):
+            harness.write("IMG_1.jpg", b"\xff\xd8\xff\xe0" + os.urandom(size))
+            harness.monitor.drain_once()
+        assert harm == [path]
+    finally:
+        harness.stop()
+
+
+def test_protection_goes_on_whatever_goes_wrong(config, bus, monkeypatch):
+    """One exception while keeping an eye on a suspended program used to end it for good."""
+    harness = Harness(config, bus, "polling")
+    asked = threading.Event()
+
+    def trouble() -> list:
+        asked.set()
+        raise RuntimeError("coś poszło nie tak")
+
+    try:
+        monkeypatch.setattr(Responder, "holding", True)
+        monkeypatch.setattr(harness.responder, "enforce", trouble)
+        harness.monitor.start()
+        assert asked.wait(5)
+        time.sleep(0.3)
+        assert harness.monitor.is_running
+        assert any("coś poszło nie tak" in event.message for event in bus.history())
+    finally:
+        monkeypatch.undo()
+        harness.stop()
+
+
+def test_a_clock_put_back_does_not_hold_anything_up(config, bus, monkeypatch):
+    """What was seen before lies in the future then.  Files stayed unexamined for as long."""
+    wall, ahead = time.time, [7200.0]
+    monkeypatch.setattr(time, "time", lambda: wall() + ahead[0])
+    harness = Harness(config, bus, "polling")
+    try:
+        harness.monitor.start(background=False)
+        harness.write("stary.txt", b"tekst")
+        harness.monitor._poll_filesystem()                           # noqa: SLF001
+        assert harness.monitor.status()["pending"] == 1
+        ahead[0] = 0.0
+        harness.monitor._mind_the_clock()                            # noqa: SLF001
+        time.sleep(harness.config.realtime_debounce_ms / 1000 + 0.1)
+        assert harness.monitor.drain_once(force=False) == 1
+        assert any("cofnięty" in event.message for event in bus.history())
+        # Putting it forward, or waking up from sleep, needs nothing of the kind.
+        ahead[0] = 7200.0
+        before = len(bus.history())
+        harness.monitor._mind_the_clock()                            # noqa: SLF001
+        assert len(bus.history()) == before
+    finally:
+        harness.stop()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="wymaga /proc")
+def test_nobody_is_judged_by_what_happened_before_he_was_there(config, bus):
+    """The number may have belonged to somebody else then."""
+    me = describe_process(os.getpid())
+    tracker = FakeTracker()
+    tracker.info = lambda pid: me                                    # type: ignore[method-assign]
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    for since_start, counts in ((-100.0, False), (5.0, True)):
+        verdict = ProcessVerdict(pid=me.pid, first_seen=wall_clock(me.created) + since_start)
+        harness.monitor._add_static_evidence(verdict)                # noqa: SLF001
+        assert (verdict.created == me.created) is counts
+
+
+def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
+    """Without news from the kernel each round comes too late for some of them.  But not
+    at any price: a tenth of a core has to do, however many files there are."""
+    harness = Harness(config, bus, "polling", tracker=FakeTracker())
+    monitor = harness.monitor
+    monitor.start(background=False)
+    try:
+        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        harness.write("umowa.docx", b"PK\x03\x04" + bytes(4000))
+        monitor.drain_once(force=True)
+        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        time.sleep(0.02)
+        harness.write("umowa.docx", os.urandom(4000))
+        monitor.drain_once(force=True)
+        assert monitor._pause() < 0.2                                # noqa: SLF001
+        monitor._poll_cost = 0.1                                     # noqa: SLF001
+        assert monitor._pause() == pytest.approx(0.9)                # noqa: SLF001
+    finally:
+        monitor.stop()

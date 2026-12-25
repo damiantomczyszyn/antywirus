@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import io
 import json
 import os
 import stat
+import sys
+import tarfile
+import threading
+import time
 
 import pytest
 
 from aegis.core import quarantine as module
-from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine
+from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine, delete_file
+from aegis.core.scanner import Scanner
+from aegis.core.signatures import SignatureDB
+from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, FileVerdict, Severity
 
 
@@ -261,6 +270,57 @@ def test_list_is_newest_first(vault: Quarantine, tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
+# names that are not valid UTF-8
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_name_that_is_not_utf8_survives_the_vault(config, tmp_path, eicar_bytes) -> None:
+    """Such a file was recognised as a threat, and then left where it was."""
+    folder = os.fsencode(tmp_path) + "/ściągnięte".encode("iso-8859-2")
+    os.mkdir(folder)
+    name = "zażółć.com".encode("iso-8859-2")
+    with open(folder + b"/" + name, "wb") as fh:
+        fh.write(eicar_bytes)
+    path = os.fsdecode(folder + b"/" + name)
+
+    entry_id = quarantine_one(Quarantine(config), path)
+    assert os.listdir(folder) == []
+    later = Quarantine(config)                       # reads what the first one has written
+    assert [e.original_path for e in later.list()] == [path]
+    assert later.restore(entry_id).ok
+    assert os.listdir(folder) == [name], "ta sama nazwa, co do bajtu"
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_an_archive_with_such_a_name_inside_can_be_quarantined(
+    vault, config, tmp_path, eicar_bytes
+) -> None:
+    """Whoever packs the archive chooses the names in it."""
+    target = tmp_path / "faktury.tar.gz"
+    member = tarfile.TarInfo(os.fsdecode("wrześniowa.com".encode("iso-8859-2")))
+    member.size = len(eicar_bytes)
+    with tarfile.open(target, "w:gz") as archive:
+        archive.addfile(member, io.BytesIO(eicar_bytes))
+    with SignatureDB(None) as db:
+        ensure_baseline(db)
+        verdict = Scanner(db, config).scan_file(target)
+    assert verdict.severity is Severity.CRITICAL
+
+    entry_id = vault.quarantine(target, verdict).detail
+    assert not target.exists()
+    assert member.name in str(Quarantine(config).get(entry_id).detections[0]["detail"])
+
+
+def test_descriptions_written_without_escapes_can_still_be_read(config, tmp_path) -> None:
+    target = tmp_path / "zażółć gęślą 🎄.bin"
+    target.write_bytes(b"stary wpis")
+    entry_id = quarantine_one(Quarantine(config), target)
+    meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"
+    meta.write_text(json.dumps(json.loads(meta.read_text()), ensure_ascii=False), encoding="utf-8")
+    assert Quarantine(config).restore(entry_id).ok
+    assert target.read_bytes() == b"stary wpis"
+
+
+# --------------------------------------------------------------------------
 # restore
 # --------------------------------------------------------------------------
 def test_restore_puts_the_file_back(vault: Quarantine, victim, eicar_bytes) -> None:
@@ -311,6 +371,9 @@ def test_restore_reports_a_missing_vault_file(vault: Quarantine, victim) -> None
 
 def test_restore_works_without_hard_links(vault, victim, eicar_bytes, monkeypatch) -> None:
     """FAT drives and some network shares do not support them."""
+    if getattr(os, "geteuid", lambda: 1)() == 0:
+        os.chown(victim, 54321, 54321)
+    owner = os.stat(victim).st_uid
     entry_id = quarantine_one(vault, victim)
     calls: list[int] = []
 
@@ -323,6 +386,7 @@ def test_restore_works_without_hard_links(vault, victim, eicar_bytes, monkeypatc
     assert calls, "test nie wymusił ścieżki awaryjnej"
     assert open(victim, "rb").read() == eicar_bytes
     assert stat.S_IMODE(os.stat(victim).st_mode) == 0o644
+    assert os.stat(victim).st_uid == owner
     assert os.listdir(os.path.dirname(victim)) == ["eicar.com"]
 
 
@@ -344,7 +408,7 @@ def test_restore_never_replaces_a_file_that_just_appeared(
     monkeypatch.setattr(vault, "read_payload", user_saves_meanwhile)
     if not hard_links:
         monkeypatch.setattr(
-            module.os, "link", lambda *_: (_ for _ in ()).throw(OSError(errno.EPERM, "nie"))
+            module.os, "link", lambda *_, **__: (_ for _ in ()).throw(OSError(errno.EPERM, "nie"))
         )
     result = vault.restore(entry_id)
     assert result.ok is False
@@ -499,11 +563,9 @@ def test_failure_to_describe_the_entry_keeps_the_original(vault, victim, monkeyp
 
 
 def test_checksum_describes_what_was_stored(vault, victim) -> None:
-    """The file may change between the scan and the quarantine."""
-    import hashlib
-
-    stale = FileVerdict(path=str(victim), sha256="0" * 64, severity=Severity.HIGH)
-    entry_id = vault.quarantine(victim, stale).detail
+    """Nobody has to have scanned the file: it may be that of a program that was stopped."""
+    unread = FileVerdict(path=str(victim), severity=Severity.HIGH)
+    entry_id = vault.quarantine(victim, unread).detail
     assert vault.get(entry_id).sha256 == hashlib.sha256(vault.read_payload(entry_id)).hexdigest()
     assert vault.restore(entry_id).ok
 
@@ -515,7 +577,7 @@ def test_failure_to_remove_the_original_rolls_back(vault, victim, monkeypatch) -
     def fail_unlink(path, *args, **kwargs):
         # Only the original is write-protected, as it would be on a read-only
         # mount; the rollback of the vault copy must still succeed.
-        if str(path) == str(victim):
+        if os.path.basename(path) == victim.name:
             raise OSError(errno.EACCES, "Permission denied")
         return real_unlink(path, *args, **kwargs)
 
@@ -525,6 +587,306 @@ def test_failure_to_remove_the_original_rolls_back(vault, victim, monkeypatch) -
     assert os.path.exists(victim)
     assert vault.list() == []
     assert not list(vault.vault_dir.glob(f"*{ENTRY_SUFFIX}")), "skarbiec musi być posprzątany"
+
+
+# --------------------------------------------------------------------------
+# somebody saves the file while it is being taken away
+# --------------------------------------------------------------------------
+def meanwhile(vault, monkeypatch, action, times: int = 1) -> None:
+    """Have *action* happen between the copy to the vault and the end of the original."""
+    describe, left = vault._write_meta, [times]
+
+    def busy(record):
+        describe(record)
+        if left[0]:
+            left[0] -= 1
+            action()
+
+    monkeypatch.setattr(vault, "_write_meta", busy)
+
+
+def test_a_new_version_saved_meanwhile_is_left_alone(vault, victim, monkeypatch) -> None:
+    """Most programs write a new file and put it in the place of the old one.  It was
+    deleted, unseen, and existed nowhere any more."""
+    def save() -> None:
+        fresh = victim.with_name("nowy.tmp")
+        fresh.write_bytes(b"nowa, dobra wersja")
+        os.replace(fresh, victim)
+
+    meanwhile(vault, monkeypatch, save)
+    result = vault.quarantine(victim)
+    assert result.ok is False and "na nowo" in result.detail
+    assert victim.read_bytes() == b"nowa, dobra wersja"
+    assert vault.list() == [] and list(vault.vault_dir.iterdir()) == []
+
+
+def test_what_is_written_into_the_file_meanwhile_is_not_lost(vault, victim, monkeypatch) -> None:
+    meanwhile(vault, monkeypatch, lambda: victim.write_bytes(b"dopisane w ostatniej chwili"))
+    entry_id = quarantine_one(vault, victim)
+    assert not victim.exists()
+    assert vault.read_payload(entry_id) == b"dopisane w ostatniej chwili"
+    assert len(vault.list()) == 1 and len(list(vault.vault_dir.iterdir())) == 2
+    assert vault.restore(entry_id).ok
+
+
+def test_a_file_that_never_stops_changing_is_taken_nevertheless(vault, victim, monkeypatch) -> None:
+    """Or writing to itself would be all a threat has to do."""
+    def write() -> None:
+        with open(victim, "ab") as fh:
+            fh.write(b".")
+
+    meanwhile(vault, monkeypatch, write, times=10**6)
+    monkeypatch.setattr(module, "_PATIENCE", 0.2)
+    started = time.monotonic()
+    quarantine_one(vault, victim)
+    assert not victim.exists() and time.monotonic() - started < 5
+
+
+# --------------------------------------------------------------------------
+# the file has changed since it was scanned
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def scanner(config, bus):
+    config.use_scan_cache = False
+    with SignatureDB(None) as db:
+        ensure_baseline(db)
+        yield Scanner(db, config, bus)
+
+
+@pytest.fixture()
+def judging(config, bus, scanner) -> Quarantine:
+    """A vault that can have a file scanned again."""
+    return Quarantine(config, bus, scanner)
+
+
+SOUND = "Umowa z kopii zapasowej, zdrowa.\n".encode()
+
+
+@pytest.mark.parametrize("content", [SOUND, b"", b"wget -q; chmod +x a # WScript.Shell"])
+def test_a_file_repaired_since_the_scan_stays(judging, scanner, victim, bus, content) -> None:
+    """It was taken for what it had been, up to hours before, and the sound version lay in
+    quarantine under the name of the virus."""
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(content)
+    result = judging.quarantine(victim, verdict)
+    assert result.ok and result.kind is ActionKind.REPORT, "nic się nie nie udało"
+    assert "zmienił się" in result.note and result.note in result.describe()
+    assert victim.read_bytes() == content
+    assert judging.list() == [] and list(judging.vault_dir.iterdir()) == []
+
+
+def test_another_threat_is_taken_under_its_own_name(judging, scanner, victim) -> None:
+    verdict = scanner.scan_file(victim)
+    other = b"-".join((b"AEGIS-SIM", b"RANSOM-NOTE"))
+    victim.write_bytes(other)
+    entry = judging.get(judging.quarantine(victim, verdict).detail)
+    assert not victim.exists() and judging.read_payload(entry.entry_id) == other
+    assert entry.threat_name == "Sim.Ransom.Marker"
+    assert [d["threat_name"] for d in entry.detections] == ["Sim.Ransom.Marker"]
+    assert entry.sha256 == hashlib.sha256(other).hexdigest()
+
+
+def test_what_the_user_has_vouched_for_meanwhile_stays(judging, scanner, config, victim) -> None:
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(victim.read_bytes() + b" moje")
+    config.trusted_files.append(hashlib.sha256(victim.read_bytes()).hexdigest())
+    assert judging.quarantine(victim, verdict).kind is ActionKind.REPORT and victim.exists()
+
+
+@pytest.mark.parametrize("trouble", ["bez skanera", "za duży"])
+def test_what_cannot_be_judged_again_is_not_taken(vault, judging, scanner, victim, trouble) -> None:
+    verdict = scanner.scan_file(victim)
+    victim.write_bytes(b"nowa tresc" * 100)
+    if trouble == "za duży":
+        vault, judging.config.max_file_size = judging, 500
+    result = vault.quarantine(victim, verdict)
+    assert result.ok is False and "zmienił się" in result.detail
+    assert victim.exists() and list(vault.vault_dir.iterdir()) == []
+
+
+def test_a_scanned_file_that_never_stops_changing_is_taken(
+    judging, scanner, victim, monkeypatch
+) -> None:
+    """Every version is judged anew, but not until all eternity."""
+    verdict = scanner.scan_file(victim)
+
+    def write() -> None:
+        with open(victim, "ab") as fh:
+            fh.write(b".")
+
+    write()
+    meanwhile(judging, monkeypatch, write, times=10**6)
+    monkeypatch.setattr(module, "_PATIENCE", 0.2)
+    started = time.monotonic()
+    entry = judging.get(judging.quarantine(victim, verdict).detail)
+    assert not victim.exists() and time.monotonic() - started < 5
+    assert entry.severity is not Severity.CLEAN and entry.detections
+
+
+def test_the_vault_can_be_looked_at_while_a_file_is_scanned_again(
+    judging, scanner, victim, tmp_path, monkeypatch
+) -> None:
+    """A big archive takes many seconds, and the window would stand still all that time."""
+    (tmp_path / "x").write_bytes(b"x")
+    entry_id = quarantine_one(judging, tmp_path / "x")
+    verdict, genuine = scanner.scan_file(victim), scanner.scan_file
+    victim.write_bytes(SOUND)
+    seen = []
+
+    def slow(path, *, data=None):
+        looking = threading.Thread(target=lambda: seen.append(judging.list()))
+        looking.start()
+        looking.join(5)
+        return genuine(path, data=data)
+
+    monkeypatch.setattr(scanner, "scan_file", slow)
+    judging.quarantine(victim, verdict)
+    assert [[entry.entry_id for entry in entries] for entries in seen] == [[entry_id]]
+
+
+def test_other_names_of_the_same_file_are_mentioned(vault, victim, tmp_path) -> None:
+    """With a hard link the file is still there, under the other name."""
+    other = tmp_path / "kopia.com"
+    os.link(victim, other)
+    result = vault.quarantine(victim, threat_name="Sim.Eicar")
+    assert result.ok and vault.get(result.detail) is not None
+    assert "pod 1 inną nazwą" in result.describe() and "pod 1 inną nazwą" in str(result.to_dict())
+    last = vault.quarantine(other, threat_name="Sim.Eicar")
+    assert last.describe("Sim.Eicar") == f"Przeniesiono do kwarantanny: {other} (Sim.Eicar)"
+
+
+# --------------------------------------------------------------------------
+# folders that were replaced by links
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def link_by_somebody_else(monkeypatch):
+    """Makes a link that belongs neither to us nor to the system."""
+    def make(link, target) -> None:
+        link.symlink_to(target)
+        if os.geteuid() == 0:
+            os.lchown(link, 54321, 54321)
+        else:
+            monkeypatch.setattr(module.os, "geteuid", lambda: 54321)
+
+    if not hasattr(os, "geteuid"):
+        pytest.skip("wymaga właścicieli plików")
+    return make
+
+
+@pytest.mark.parametrize("described_by", ["tę wersję", "poprzednią"])
+def test_restore_is_not_led_elsewhere(
+    vault, config, victim, tmp_path, link_by_somebody_else, described_by
+) -> None:
+    """Run by root, it let a user put a file of their own into any folder."""
+    entry_id = quarantine_one(vault, victim)
+    if described_by == "poprzednią":
+        meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"
+        saved = json.loads(meta.read_text())
+        saved.pop("folder", None)
+        meta.write_text(json.dumps(saved))
+        vault = Quarantine(config)
+    elsewhere = tmp_path / "cron.d"
+    elsewhere.mkdir()
+    victim.parent.rmdir()
+    link_by_somebody_else(victim.parent, elsewhere)
+
+    result = vault.restore(entry_id)
+    assert result.ok is False and str(elsewhere) in result.detail
+    assert list(elsewhere.iterdir()) == []
+    victim.parent.unlink()
+    assert vault.restore(entry_id).ok, "a bez dowiązania plik wraca"
+    assert victim.exists()
+
+
+@pytest.mark.skipif(not module._CAN_HOLD, reason="system nie pozwala trzymać folderu")
+@pytest.mark.parametrize("restoring", [True, False], ids=["przywracanie", "kwarantanna"])
+def test_a_folder_swapped_at_the_last_moment_is_not_followed(
+    vault, victim, tmp_path, monkeypatch, restoring
+) -> None:
+    """Whoever owns a folder above can do that at any time, also after it was checked."""
+    entry_id = quarantine_one(vault, victim) if restoring else ""
+    elsewhere, aside = tmp_path / "gdzie-indziej", tmp_path / "na-bok"
+    elsewhere.mkdir()
+    if not restoring:
+        (elsewhere / victim.name).write_bytes(b"cudzy")
+    genuine = module._resolve
+
+    def and_then_swapped(path):
+        found = genuine(path)
+        victim.parent.rename(aside)
+        victim.parent.symlink_to(elsewhere)
+        return found
+
+    monkeypatch.setattr(module, "_resolve", and_then_swapped)
+    before = {path.name for path in elsewhere.iterdir()}
+    result = vault.restore(entry_id) if restoring else vault.quarantine(victim)
+    assert result.ok is False
+    assert {path.name for path in elsewhere.iterdir()} == before
+
+
+def test_links_that_were_there_all_along_are_no_obstacle(
+    vault, tmp_path, eicar_bytes, link_by_somebody_else
+) -> None:
+    """A home on another disk, a folder kept in the cloud."""
+    real = tmp_path / "dysk" / "ja"
+    (real / "Pobrane").mkdir(parents=True)
+    link_by_somebody_else(tmp_path / "home", tmp_path / "dysk")
+    known_as = tmp_path / "home" / "ja" / "Pobrane" / "e.com"
+    known_as.write_bytes(eicar_bytes)
+    os.lchown(real / "Pobrane" / "e.com", *os.lstat(tmp_path / "home")[4:6])
+    entry_id = quarantine_one(vault, known_as)
+    assert vault.get(entry_id).original_path == str(known_as)
+    (real / "Pobrane").rmdir()
+    assert vault.restore(entry_id).ok
+    assert (real / "Pobrane" / "e.com").read_bytes() == eicar_bytes
+
+
+def test_a_folder_that_was_moved_may_be_replaced_by_a_link_of_ones_own(
+    vault, victim, tmp_path, eicar_bytes
+) -> None:
+    """The usual way to make room on a full disk."""
+    entry_id = quarantine_one(vault, victim)
+    bigger = tmp_path / "wiekszy-dysk"
+    victim.parent.rename(bigger)
+    victim.parent.symlink_to(bigger)
+    assert vault.restore(entry_id).ok
+    assert (bigger / victim.name).read_bytes() == eicar_bytes
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() != 0, reason="tylko root ma cudze pliki")
+def test_quarantine_is_not_led_elsewhere(vault, victim, tmp_path, link_by_somebody_else) -> None:
+    """Between a scan and the quarantine there may be minutes."""
+    elsewhere = tmp_path / "etc"
+    elsewhere.mkdir()
+    (elsewhere / victim.name).write_bytes(b"plik systemowy")
+    victim.unlink()
+    victim.parent.rmdir()
+    link_by_somebody_else(victim.parent, elsewhere)
+    for path in (victim, tmp_path / "wprost"):
+        if path != victim:
+            link_by_somebody_else(path, elsewhere / victim.name)
+        assert vault.quarantine(path).ok is False
+        assert (elsewhere / victim.name).read_bytes() == b"plik systemowy"
+    assert vault.list() == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/root"), reason="wymaga /proc")
+def test_a_file_in_another_container_is_not_mistaken_for_one_here(
+    vault, victim, monkeypatch
+) -> None:
+    """``/proc/PID/root/home/ja/x`` says that it leads to /home/ja/x."""
+    theirs, known_as, genuine = victim.with_name("ich.com"), f"/proc/self/root{victim}", os.stat
+    theirs.write_bytes(b"co innego pod ta sama nazwa")
+    monkeypatch.setattr(
+        module.os, "stat",
+        lambda path, *args, **kwargs: genuine(
+            theirs if str(path) == known_as else path, *args, **kwargs
+        ),
+    )
+    assert vault.quarantine(known_as).ok is False
+    assert victim.exists() and theirs.exists()
+    monkeypatch.undo()
+    assert vault.quarantine(known_as).ok, "a ten jest naprawdę nasz"
 
 
 # --------------------------------------------------------------------------
@@ -554,3 +916,40 @@ def test_stats(vault: Quarantine, victim, eicar_bytes) -> None:
 
 def test_quarantine_without_a_bus_works(config, victim) -> None:
     assert Quarantine(config).quarantine(victim).ok is True
+
+
+# --------------------------------------------------------------------------
+# Deleting for good
+# --------------------------------------------------------------------------
+def test_deleting_removes_what_a_link_leads_to(tmp_path):
+    target, link = tmp_path / "wirus.com", tmp_path / "skrot"
+    target.write_bytes(b"zly")
+    link.symlink_to(target)
+    assert delete_file(link) is None
+    assert not target.exists()
+    assert delete_file(link), "nie ma już czego usuwać"
+
+
+def test_what_has_changed_since_is_not_deleted(tmp_path):
+    """There is no way back.  The new version may be the user's own work."""
+    target = tmp_path / "raport.docm"
+    target.write_bytes(b"zly")
+    known = hashlib.sha256(b"zly").hexdigest()
+    target.write_bytes(b"nowa wersja")
+    assert "zmienił się" in delete_file(target, known) and target.read_bytes() == b"nowa wersja"
+    target.write_bytes(b"zly")
+    assert delete_file(target, known) is None and not target.exists()
+
+
+def test_a_folder_is_not_deleted(tmp_path):
+    assert "folder" in delete_file(tmp_path) and tmp_path.is_dir()
+
+
+def test_nobody_leads_us_to_a_file_that_is_none_of_theirs(tmp_path, monkeypatch):
+    """Somebody makes a folder with a virus in it and swaps it for a link to another one.
+    Aegis run by root used to delete whatever had the same name there."""
+    target = tmp_path / "passwd"
+    target.write_bytes(b"root:x:0:0")
+    real = module._resolve
+    monkeypatch.setattr(module, "_resolve", lambda path: (real(path)[0], {os.geteuid() + 1}))
+    assert "dowiązanie" in delete_file(target) and target.exists()

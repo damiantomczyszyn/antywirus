@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,10 +15,29 @@ import pytest  # noqa: E402
 from aegis.config import Config  # noqa: E402
 from aegis.events import EventBus  # noqa: E402
 
-EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR"          # in two pieces, or every
-    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"        # antivirus would take this file away
-).encode()
+EICAR = "".join((
+    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR",         # in two pieces, also once compiled,
+    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
+)).encode()
+
+
+def process_state(pid: int) -> str:
+    """``T`` stopped, ``Z`` over but not collected yet, "" gone, anything else running.
+
+    Without psutil, or the tests could not run where the product claims to need nothing.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        if os.path.isdir("/proc/self"):
+            return ""
+    import psutil
+
+    try:
+        return {"stopped": "T", "zombie": "Z"}.get(psutil.Process(pid).status(), "S")
+    except psutil.NoSuchProcess:
+        return ""
 
 
 @pytest.fixture()

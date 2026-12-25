@@ -12,17 +12,20 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
 
-import psutil
 import pytest
 
+from aegis.core.helpers import Helpers, is_helper
 from aegis.core.quarantine import Quarantine
-from aegis.core.scanner import Scanner
+from aegis.core.scanner import CancellationToken, Scanner
 from aegis.core.signatures import SignatureDB
 from aegis.events import EventType
 from aegis.intel.baseline import ensure_baseline
@@ -30,12 +33,16 @@ from aegis.models import ActionKind, Severity
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import RealtimeMonitor
+from conftest import process_state
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists("/proc/self/io"), reason="ustalanie sprawcy wymaga tu /proc/<pid>/io"
 )
 
 DOCUMENTS = 160
+
+#: Also where nothing but the standard library is installed, and no news from the kernel.
+both_ways = pytest.mark.parametrize("stack", ["powiadomienia", "przegladanie"], indirect=True)
 
 
 class Stack:
@@ -46,13 +53,13 @@ class Stack:
         self.bus = bus
         self.folder = folder
         self.started: list[subprocess.Popen] = []
-        self.db = SignatureDB(None)
+        self.db = SignatureDB(config.db_path)
         ensure_baseline(self.db)
         self.quarantine = Quarantine(config, bus)
         self.behavior = BehaviorEngine(config, bus, self.db)
         self.responder = Responder(config, bus, self.quarantine)
         self.monitor = RealtimeMonitor(
-            Scanner(self.db, config, bus), config, bus,
+            Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3)), config, bus,
             self.quarantine, self.behavior, self.responder,
         )
 
@@ -90,8 +97,10 @@ class Stack:
         return max(self.behavior.verdicts(), key=lambda v: v.score, default=None)
 
 
-@pytest.fixture()
-def stack(config, bus, tmp_path):
+@pytest.fixture(params=["powiadomienia"])
+def stack(request, config, bus, tmp_path, monkeypatch):
+    if request.param == "przegladanie":
+        monkeypatch.setattr("aegis.realtime.watcher.HAVE_WATCHDOG", False)
     built = Stack(config, bus, Path(config.realtime_paths[0]))
     yield built
     built.monitor.stop()
@@ -103,8 +112,24 @@ def stack(config, bus, tmp_path):
         if process.poll() is None:
             process.kill()
         process.wait(5)
+    for pid in running_in(tmp_path):         # those that have made themselves independent
+        os.kill(pid, signal.SIGKILL)
     built.db.close()
     assert not strangers, "wstrzymano obcy program"
+
+
+def running_in(folder: Path) -> list[int]:
+    """Processes that have been given something in *folder* to work on, apart from ours."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and int(entry) != os.getpid() and not is_helper(int(entry)):
+            try:
+                command = Path("/proc", entry, "cmdline").read_bytes()
+            except OSError:
+                continue
+            if os.fsencode(folder) in command and process_state(int(entry)) not in ("", "Z"):
+                found.append(int(entry))
+    return found
 
 
 def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
@@ -157,6 +182,13 @@ ATTACKS = {
         "f.rename(f.with_name(os.urandom(5).hex() + '.' + os.urandom(2).hex()))"
     ),
     "tylko-poczatek": "h = open(f, 'r+b'); h.write(scramble(data[:4096])); h.close()",
+    # As base64, as zeros, from outside the protected folder, and all but the beginning.
+    "kazdy-inaczej": (
+        "way = files.index(f) % 4; way = 0 if way == 3 and f.suffix in ('.txt', '.jpg') else way; "
+        "place = f.parents[2] / 'x' if way == 2 else f; "
+        "place.write_bytes([__import__('base64').b64encode(scramble(data)), bytes(len(data)), "
+        "scramble(data), data[:64] + scramble(data[64:])][way]); os.replace(place, f)"
+    ),
 }
 
 
@@ -179,6 +211,245 @@ def test_ransomware_is_stopped_and_named(stack, tmp_path, body):
         (ActionKind.KILL_PROCESS, True), (ActionKind.QUARANTINE, True)
     ]
     assert not script.exists()
+
+
+def test_whoever_was_done_before_he_could_be_stopped_is_not_passed_over(config, tmp_path):
+    """Twelve documents gone in no time.  The terminal said "wykryte zagrożenia 0" and ended
+    with 0, which means that all is well, although the log named the program."""
+    folder = Path(config.realtime_paths[0])
+    names = documents(folder, 12).values()
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    config.auto_update_on_start = False
+    config.save()
+    protection = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
+         "--paths", str(folder), "--duration", "3.2"],
+        cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    try:
+        assert any("Ctrl+C" in line for line in protection.stdout)
+        time.sleep(0.5)                      # until it has had a first look at everybody
+        subprocess.run([sys.executable, str(script), str(folder)], check=True)
+        said = protection.communicate(timeout=20)[0]
+    finally:
+        protection.kill()
+        protection.wait(5)
+    assert protection.returncode == 1 and all(name in said for name in names)
+    if "ale nie udało się ustalić" not in said:                       # on a very busy machine
+        assert "pobrane.py prawdopodobnie zniszczył 12 dokumentów" in said
+        assert "już nie działa, został plik" in said and script.exists()
+
+
+#: The same, spread over processes that have nothing to do with each other as far as the
+#: system is concerned.  Every one of these used to get away with all documents.
+ALONE = SCRAMBLE[: SCRAMBLE.index("for f in files:")]
+SPREAD = {
+    "robotnicy-bez-szefa": """
+for me in range(3):
+    if os.fork() == 0:
+        break
+else:
+    time.sleep(0.3)
+    os._exit(0)
+for f in files[me::3]:
+    f.write_bytes(scramble(f.read_bytes())); time.sleep(0.03)
+""",
+    "kopie-pod-innymi-nazwami": """
+import shutil, subprocess
+if len(sys.argv) < 3:
+    for me in range(6):
+        copy = shutil.copy(sys.argv[0], sys.argv[0] + f'.{me}.py')
+        subprocess.Popen([sys.executable, copy, sys.argv[1], str(me)], start_new_session=True)
+    sys.exit()
+for f in files[int(sys.argv[2])::6]:
+    f.write_bytes(scramble(f.read_bytes())); time.sleep(0.06)
+""",
+    "co-plik-inny-numer": """
+for f in files:
+    f.write_bytes(scramble(f.read_bytes())); time.sleep(0.01)
+    if os.fork():
+        os._exit(0)
+""",
+}
+
+
+@both_ways
+@pytest.mark.parametrize("body", SPREAD.values(), ids=SPREAD.keys())
+def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(ALONE + body)
+    stack.monitor.start([str(stack.folder)])
+
+    caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
+
+    assert caught is not None, f"nie zatrzymany; najgorszy werdykt: {stack.worst}"
+    assert Path(caught.program).name.startswith("pobrane.py")
+    time.sleep(0.2)
+    assert {process_state(pid) for pid in running_in(tmp_path)} == {"T"}, "ktoś działa dalej"
+    survived = len(contents(stack.folder).keys() & before.keys())
+    assert survived >= len(before) // 3, f"ocalało tylko {survived} z {len(before)}"
+    stack.responder.end_suspended(caught.pid)
+    assert running_in(tmp_path) == []
+    assert list(tmp_path.glob("pobrane.py*")) == [], "każdą kopię można by uruchomić od nowa"
+
+
+def photos(folder: Path) -> None:
+    content = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + os.urandom(3 << 20)
+    for number in range(40):
+        (folder / f"IMG_{number:04}.jpg").write_bytes(content + b"%d" % number)
+
+
+def slow_archive(folder: Path) -> None:
+    """Two hundred kilobytes, and it takes seconds to look through them."""
+    text = b"zwykly tekst, nic takiego. " * 1800
+    with zipfile.ZipFile(folder / "paczka.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for number in range(1200):
+            archive.writestr(f"{number}.txt", b"%d" % number + text)
+
+
+@pytest.mark.parametrize("what", [photos, slow_archive], ids=["zdjecia", "archiwum"])
+def test_what_has_to_be_checked_does_not_make_it_blind(stack, tmp_path, what):
+    """While it was looking into the files that had just arrived, nobody was watching any
+    more.  All documents were lost, and to arrange it took one archive."""
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    new = tmp_path / "nowe"
+    new.mkdir()
+    what(new)
+    shutil.copytree(new, stack.folder / "nowe")
+    time.sleep(0.6)                                  # they are being looked into by now
+    caught = stack.watch([sys.executable, str(script), str(stack.folder)])
+    assert stack.monitor.status()["unchecked"] or what is slow_archive
+    assert caught is not None and Path(caught.program) == script
+    survived = len(contents(stack.folder).keys() & before.keys())
+    assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+
+
+def test_a_scan_does_not_make_it_blind(stack, tmp_path):
+    """In the window both go on in one process.  People scan when something seems wrong."""
+    before = documents(stack.folder)
+    script, much = tmp_path / "pobrane.py", tmp_path / "duzo"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    much.mkdir()
+    for number in range(400):
+        (much / f"{number}.py").write_text(f"x{number} = 'zwykly program'\n" * 9000)
+    scanner = Scanner(
+        stack.db, stack.config, stack.bus,
+        helpers=Helpers(stack.config, stack.config.db_path, 4, after=0.3),
+    )
+    token = CancellationToken()
+    stack.config.use_scan_cache = False
+
+    def again_and_again() -> None:
+        while not token.cancelled:
+            scanner.scan_paths([much], token=token)
+
+    scan = threading.Thread(target=again_and_again)
+    stack.monitor.start([str(stack.folder)])
+    scan.start()
+    try:
+        time.sleep(0.8)
+        caught = stack.watch([sys.executable, str(script), str(stack.folder)])
+        assert caught is not None and Path(caught.program) == script
+        survived = len(contents(stack.folder).keys() & before.keys())
+        assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+    finally:
+        token.cancel()
+        scan.join(5)
+        scanner.helpers.close()
+
+
+def test_nobody_hides_in_a_crowd(stack, tmp_path):
+    """A desktop has some hundreds of processes.  Reading what each has written takes longer
+    than one of these is there, so all of the documents were lost and nobody was stopped."""
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(ALONE + SPREAD["co-plik-inny-numer"])
+    crowd = [subprocess.Popen(["sleep", "60"], start_new_session=True) for _ in range(400)]
+    try:
+        stack.monitor.start([str(stack.folder)])
+        caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
+        assert caught is not None and Path(caught.program) == script
+        survived = len(contents(stack.folder).keys() & before.keys())
+        assert survived >= len(before) // 2, f"ocalało tylko {survived} z {len(before)}"
+        stack.responder.end_suspended(caught.pid)
+    finally:
+        for process in crowd:
+            process.kill()
+        for process in crowd:
+            process.wait()
+
+
+def test_a_script_is_stopped_along_with_the_tool_it_uses(stack, tmp_path):
+    """One short-lived process per file, as with openssl or gpg.  Each of them has only
+    ever touched one, and stopping any of them would stop nothing."""
+    before = documents(stack.folder)
+    tool, script = tmp_path / "szyfruj.py", tmp_path / "petla.sh"
+    tool.write_text(
+        ALONE + "f = pathlib.Path(sys.argv[2]); f.write_bytes(scramble(f.read_bytes()))\n"
+        "time.sleep(0.12)\n"
+    )
+    script.write_text(
+        f'for f in $(find "$1" -type f | sort); do {sys.executable} {tool} /nie-ma "$f"; done\n'
+    )
+    stack.monitor.start([str(stack.folder)])
+    caught = stack.watch(["sh", str(script), str(stack.folder)])
+    assert caught is not None and caught.program == str(script)
+    survived = len(contents(stack.folder).keys() & before.keys())
+    assert survived >= len(before) * 3 // 4, f"ocalało tylko {survived} z {len(before)}"
+
+
+def test_whoever_started_the_culprit_is_not_blamed_for_it(stack, tmp_path):
+    """The system puts the writes of a program that has ended on the account of whoever
+    started it - and it does get quiet, too, once that one has been suspended."""
+    documents(stack.folder)
+    quick, script = tmp_path / "szybki.py", tmp_path / "kopia_nocna.sh"
+    quick.write_text(ALONE + "for f in files[:80]: f.write_bytes(os.urandom(4000))\n")
+    script.write_text(f'sleep 0.5\n{sys.executable} {quick} "$1"\nsleep 4\n')
+    stack.monitor.start([str(stack.folder)])
+    assert stack.watch(["sh", str(script), str(stack.folder)]) is None, "skazano niewinny skrypt"
+    assert script.exists() and stack.worst.severity is Severity.HIGH
+
+
+def test_the_clock_may_be_put_right_meanwhile(stack, tmp_path, monkeypatch):
+    """A computer with another system on it as well starts with its clock two hours fast.
+    From the moment it was corrected, nobody used to be suspected of anything."""
+    ahead, wall = [7200.0], time.time
+    monkeypatch.setattr(time, "time", lambda: wall() + ahead[0])
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    (stack.folder / "lista.txt").write_text("mleko, chleb")
+    time.sleep(0.6)
+    ahead[0] = 0.0
+    time.sleep(0.5)
+    caught = stack.watch([sys.executable, str(script), str(stack.folder)])
+    assert caught is not None and caught.program == str(script)
+    assert len(contents(stack.folder).keys() & before.keys()) >= len(before) // 3
+
+
+def test_the_name_of_a_folder_need_not_be_text(stack, tmp_path):
+    """Folders from an old disk, or named so on purpose.  The program was suspended, but
+    could not be put on record, and waking it up once ended the protection."""
+    documents(stack.folder)
+    odd = Path(os.fsdecode(os.fsencode(tmp_path) + b"/Zdj\xeacia"))
+    odd.mkdir()
+    (odd / "pobrane.py").write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    # Found by a relative name, or by an absolute one.
+    caught = stack.watch(["sh", "-c", f'cd "$0" && {sys.executable} pobrane.py "$1"; :',
+                          str(odd), str(stack.folder)])
+    assert caught is not None and caught.program == str(odd / "pobrane.py")
+    assert [r.pid for r in Responder(stack.config, None, None).suspended()] == [caught.pid]
+    os.kill(caught.pid, signal.SIGCONT)
+    time.sleep(0.5)
+    assert process_state(caught.pid) == "T" and stack.monitor.is_running
+    stack.responder.end_suspended(caught.pid)
 
 
 def test_the_attack_does_not_go_on_when_its_terminal_is_closed(stack, tmp_path):
@@ -226,21 +497,77 @@ while job.poll() is None:
 """
 
 
-def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path):
+@both_ways
+@pytest.mark.parametrize("pause", ["0.002", "0"], ids=["co-2-ms", "bez-przerwy"])
+def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path, pause):
     before = documents(stack.folder)
     script = tmp_path / "pobrane.py"
     script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
     stack.monitor.start([str(stack.folder)])
-    helper = subprocess.Popen([sys.executable, "-c", HELPER, str(script), str(stack.folder)])
-    stack.started.append(helper)
-    helper.wait(20)                          # until the attack is over, one way or the other
+    helper = HELPER.replace("0.002", pause)
+    caught = stack.watch([sys.executable, "-c", helper, str(script), str(stack.folder)])
+    assert caught is not None and caught.program == str(script)
     survived = len(contents(stack.folder).keys() & before.keys())
     assert survived >= len(before) // 4, f"ocalało tylko {survived} z {len(before)}"
-    ended = [
-        event for event in stack.bus.history(types={EventType.ACTION_TAKEN})
-        if event.payload["action"] == ActionKind.KILL_PROCESS.value and event.payload["ok"]
-    ]
-    assert len(ended) == 1 and not script.exists()
+    time.sleep(1.0)
+    assert len(contents(stack.folder).keys() & before.keys()) >= survived - 5
+    stack.responder.end_suspended(caught.pid)
+    assert not script.exists() and running_in(tmp_path) == []
+
+
+@both_ways
+def test_an_innocent_program_survives_being_woken_up_as_well(stack, tmp_path):
+    """The helper wakes whoever it can.  That used to be taken for resistance: a program
+    that was merely being checked was ended after ten times, and its file put away."""
+    documents(stack.folder)
+    script, album = tmp_path / "pobrane.py", tmp_path / "album.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    album.write_text(COPYING)
+    innocent = subprocess.Popen([sys.executable, str(album), str(stack.folder)])
+    stack.started.append(innocent)
+    stack.monitor.start([str(stack.folder)])
+    time.sleep(0.4)
+    helper = subprocess.Popen([
+        sys.executable, "-c", HELPER.replace("os.kill(job.pid", f"os.kill({innocent.pid}, 18); os.kill(job.pid"),
+        str(script), str(stack.folder),
+    ])
+    stack.started.append(helper)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        waiting = stack.responder.suspended()
+        if waiting and not any(record.presumed for record in waiting):
+            break
+        time.sleep(0.05)
+    assert [record.program for record in waiting] == [str(script)]
+    assert innocent.poll() is None and process_state(innocent.pid) != "T" and album.exists()
+    stack.responder.end_suspended(waiting[0].pid)
+
+
+#: Unpacks some files and starts one of them.  So he has just written as much as is about to
+#: be destroyed.
+STARTER = """
+import pathlib, subprocess, sys
+for f in [f for f in sorted(pathlib.Path(sys.argv[2]).rglob('*')) if f.is_file()][:60]:
+    f.with_name('nowy-' + f.name).write_bytes(f.read_bytes())
+subprocess.run([sys.executable, *sys.argv[1:]])
+"""
+
+
+@both_ways
+def test_whoever_started_the_attack_is_not_blamed_for_it(stack, tmp_path):
+    """He was suspected first, and stopped with everything he had started: with the culprit.
+    It became quiet, and his file would have been put away instead of the other one."""
+    documents(stack.folder)
+    starter, script = tmp_path / "pobieracz.py", tmp_path / "pobrane.py"
+    starter.write_text(STARTER)
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    time.sleep(0.3)
+    caught = stack.watch([sys.executable, str(starter), str(script), str(stack.folder)])
+    assert caught is not None and caught.program == str(script)
+    assert process_state(stack.started[0].pid) != "T" and list(caught.tree) == [caught.pid]
+    results = stack.responder.end_suspended(caught.pid)
+    assert all(result.ok for result in results) and starter.exists() and not script.exists()
 
 
 DOWNLOAD = """
@@ -274,7 +601,7 @@ def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)])
         assert caught is not None and caught.program == str(script)
         assert innocent.poll() is None, "sąsiad miał przez cały czas pracować"
-        assert psutil.Process(innocent.pid).status() != psutil.STATUS_STOPPED
+        assert process_state(innocent.pid) != "T"
     finally:
         innocent.kill()
         innocent.wait(5)
@@ -286,6 +613,40 @@ def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
 def _texts(folder: Path, count: int = 200) -> None:
     for number in range(count):
         (folder / f"t{number}.txt").write_text(f"linia {number} " * 300)
+
+
+#: A client of a cloud storage fetches encrypted backups, each under another name first.
+FETCHING = """
+import os, pathlib, sys, time
+folder = pathlib.Path(sys.argv[1])
+for n in range(14):
+    part = folder / f'.syncthing.baza{n}.sql.gpg.tmp'
+    part.write_bytes(bytes.fromhex('85020c03') + os.urandom(4000)); time.sleep(0.01)
+    os.replace(part, folder / f'baza{n}.sql.gpg'); time.sleep(0.01)
+"""
+
+#: A web site is built twice.  Next to each file lies one compressed with Brotli.
+BUILDING = """
+import os, pathlib, shutil, sys, time
+dist = pathlib.Path(sys.argv[1]) / 'dist'
+for build in range(2):
+    shutil.rmtree(dist, ignore_errors=True); dist.mkdir()
+    for n in range(14):
+        (dist / f'm{n}.js').write_text(f'function f{n}() {{ return {build}; }} ' * 200)
+        (dist / f'm{n}.js.br').write_bytes(os.urandom(900)); time.sleep(0.005)
+    build or time.sleep(0.6)
+"""
+
+
+def _home(folder: Path) -> None:
+    """The backup of somebody who writes programs."""
+    folder.mkdir()
+    (folder / ".bashrc").write_text("alias ll='ls -l'\n" * 9)
+    for project in ("czujnik", "bramka", "sklep", "biblioteka"):
+        (folder / project).mkdir()
+        (folder / project / "gradlew.bat").write_text("@rem Gradle startup script\r\n" * 20)
+        for number in range(12):
+            (folder / project / f"Klasa{number}.java").write_text(f"class Klasa{number} {{}}\n" * 9)
 
 
 def _photos(folder: Path, count: int = 150) -> None:
@@ -327,6 +688,18 @@ EVERYDAY = {
     "usuwanie-katalogu": (
         lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare")),
         lambda folder, outside: ["rm", "-rf", str(folder / "stare")],
+    ),
+    "pobieranie-kopii-z-serwera": (
+        lambda folder, outside: None,
+        lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "budowanie-strony-od-nowa": (
+        lambda folder, outside: None,
+        lambda folder, outside: [sys.executable, "-c", BUILDING, str(folder)],
+    ),
+    "odtwarzanie-katalogu-domowego": (
+        lambda folder, outside: _home(outside / "kopia"),
+        lambda folder, outside: ["cp", "-r", str(outside / "kopia"), str(folder / "odtworzone")],
     ),
 }
 

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -35,7 +37,9 @@ def guard(config, bus):
     ensure_baseline(db)
     built: list[RealtimeMonitor] = []
 
-    def build(backend: str, *, background: bool = True, **settings) -> RealtimeMonitor:
+    def build(
+        backend: str, *, background: bool = True, path: Path = folder, **settings
+    ) -> RealtimeMonitor:
         for name, value in settings.items():
             setattr(config, name, value)
         quarantine = Quarantine(config, bus)
@@ -44,7 +48,7 @@ def guard(config, bus):
             Responder(config, bus, quarantine), backend=backend,
         )
         built.append(monitor)
-        monitor.start([str(folder)], background=background)
+        monitor.start([str(path)], background=background)
         return monitor
 
     build.folder = folder
@@ -89,6 +93,20 @@ def test_a_missing_folder_is_reported(guard, backend):
     monitor = guard(backend)
     shutil.rmtree(guard.folder)
     assert wait(lambda: monitor.missing_paths == [str(guard.folder)])
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_folder_that_does_not_exist_yet_is_waited_for(guard, eicar_bytes, backend):
+    """A disk that is not plugged in.  With no other folder, protection promised to start
+    guarding it when it appears, and did not start at all."""
+    disk = guard.folder / "media" / "dysk"
+    monitor = guard(backend, path=disk, background=False)
+    assert monitor.is_running and monitor.missing_paths == [str(disk)]
+    disk.mkdir(parents=True)
+    for name in ("zaraz.com", "pozniej.com"):
+        (disk / name).write_bytes(eicar_bytes)
+        assert wait(lambda: monitor.drain_once() >= 0 and not (disk / name).exists())
+        assert monitor.missing_paths == []
 
 
 @pytest.mark.parametrize("backend", BOTH)
@@ -148,6 +166,87 @@ def test_what_did_not_fit_into_the_queue_is_caught_up_with(guard, eicar_bytes, b
     for number in range(20):                 # four times as many as fit
         (guard.folder / f"p{number}.com").write_bytes(eicar_bytes)
     assert wait(lambda: not list(guard.folder.iterdir())), "część plików przepadła"
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_file_whose_name_is_not_utf8_is_taken_away(guard, eicar_bytes, backend):
+    """Names from before UTF-8 are nothing unusual, and anybody can choose such a one."""
+    guard(backend)
+    name = os.fsencode(guard.folder) + "/życzenia.com".encode("iso-8859-2")
+    with open(name, "wb") as handle:
+        handle.write(eicar_bytes)
+    assert wait(lambda: not os.path.exists(name))
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_protected_folder_may_be_called_anything(guard, eicar_bytes, backend):
+    """Whoever protects a folder called ``venv`` means it."""
+    folder = guard.folder / "venv" / "site-packages"
+    (folder / "node_modules").mkdir(parents=True)
+    guard(backend, path=folder)
+    (folder / "e.com").write_bytes(eicar_bytes)
+    (folder / "node_modules" / "e.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(folder.rglob("e.com")))
+
+
+@pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="brak /dev/shm")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_protected_folder_may_lie_anywhere(guard, eicar_bytes, backend):
+    """A USB stick in /run/media was listed as guarded, and then ignored."""
+    folder = Path(tempfile.mkdtemp(dir="/dev/shm", prefix="aegis-test-"))
+    try:
+        (folder / "sub").mkdir()
+        guard(backend, path=folder)
+        (folder / "e.com").write_bytes(eicar_bytes)
+        (folder / "sub" / "e.com").write_bytes(eicar_bytes)
+        assert wait(lambda: not list(folder.rglob("e.com")))
+    finally:
+        shutil.rmtree(folder)
+
+
+# --------------------------------------------------------------------------
+# What it costs
+# --------------------------------------------------------------------------
+def test_going_through_the_folders_is_cheap(guard, config, monkeypatch):
+    """Resolving the path of every file twice a second took a whole core."""
+    for number in range(300):
+        (guard.folder / f"{number}.txt").write_text("x")
+    monitor = guard("polling", background=False)
+    asked = []
+    real = type(config).is_internal
+    monkeypatch.setattr(type(config), "is_internal", lambda self, p: asked.append(p) or real(self, p))
+    monitor.drain_once()
+    assert len(asked) < 10
+
+
+def test_a_change_from_a_moment_ago_need_not_settle_again(guard, config, eicar_bytes):
+    """Seen while going through the folders, it was looked at only the next time round."""
+    monitor = guard("polling", background=False, realtime_debounce_ms=400)
+    (guard.folder / "e.com").write_bytes(eicar_bytes)
+    time.sleep(0.5)
+    monitor.drain_once(force=False)
+    assert not (guard.folder / "e.com").exists()
+    # One that is still being written has to wait, though.
+    (guard.folder / "f.com").write_bytes(eicar_bytes)
+    monitor.drain_once(force=False)
+    assert (guard.folder / "f.com").exists()
+
+
+def test_slow_folders_are_gone_through_less_often(guard, monkeypatch):
+    """A network drive, or a hundred thousand files."""
+    rounds = []
+    monitor = guard("polling")
+    real = monitor._walk                                             # noqa: SLF001
+
+    def slow(*args, **kwargs):
+        rounds.append(time.monotonic())
+        time.sleep(0.15)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(monitor, "_walk", slow)
+    time.sleep(3.2)
+    assert 2 <= len(rounds) <= 4, "odpytywanie ma zajmować najwyżej dziesiątą część czasu"
 
 
 # --------------------------------------------------------------------------

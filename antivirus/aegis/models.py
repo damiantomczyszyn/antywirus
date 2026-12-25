@@ -210,15 +210,39 @@ class Indicator:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Indicator":
+        """Rebuild an Indicator from :meth:`to_dict`, or from what somebody has typed.
+
+        A field that is missing or ``null`` gets its default, and so does a time that
+        cannot be one.  Anything else that is not what it should be raises
+        :class:`TypeError`, :class:`ValueError` or :class:`KeyError`: whoever reads a
+        list skips such a row, whereas further on it would bring down the whole of it.
+        """
+        if not isinstance(data, dict):
+            raise TypeError(f"{data!r} is not a row")
+        given = {key: value for key, value in data.items() if value is not None}
+        texts = {
+            "value": given["value"],
+            "name": given.get("name", "Unnamed.Threat"),
+            "source": given.get("source", "builtin"),
+            "description": given.get("description", ""),
+        }
+        tags = given.get("tags", ())
+        if isinstance(tags, str):
+            raise TypeError(f"{tags!r} is not a list")
+        tags = tuple(tags)
+        for text in (*texts.values(), *tags):
+            if not isinstance(text, str):
+                raise TypeError(f"{text!r} is not a string")
+            text.encode("utf-8")                  # half a character cannot be stored
+        added_at = given.get("added_at", 0.0)
+        if not isinstance(added_at, (int, float)) or not 0 <= added_at < 1e11:
+            added_at = 0.0
         return cls(
-            kind=IndicatorKind(data["kind"]),
-            value=data["value"],
-            name=data.get("name", "Unnamed.Threat"),
-            severity=Severity(data.get("severity", Severity.HIGH)),
-            source=data.get("source", "builtin"),
-            tags=tuple(data.get("tags", ())),
-            description=data.get("description", ""),
-            added_at=float(data.get("added_at", 0.0) or 0.0),
+            kind=IndicatorKind(given["kind"]),
+            severity=Severity(given.get("severity", Severity.HIGH)),
+            tags=tags,
+            added_at=float(added_at),
+            **texts,
         )
 
     @property
@@ -327,6 +351,7 @@ class FileVerdict:
     skipped: str | None = None      # reason if the file was not analysed
     incomplete: str | None = None   # reason if only part of it was analysed
     trusted: bool = False           # the user vouched for exactly this content
+    let_through: bool = False       # and here for something that is packed in it
 
     @property
     def is_threat(self) -> bool:
@@ -547,6 +572,7 @@ class ActionResult:
     ok: bool
     detail: str = ""
     timestamp: float = field(default_factory=time.time)
+    note: str = ""                  # what the user should know although it worked
 
     def __post_init__(self) -> None:
         self.kind = ActionKind(self.kind)
@@ -563,8 +589,8 @@ class ActionResult:
             ActionKind.DELETE: f"Usunięto trwale: {subject}{name}",
         }
         if self.ok and self.kind in done and not self.detail.startswith("["):   # [próba]
-            return done[self.kind]
-        return f"{subject}: {self.detail}" if self.detail else subject
+            return f"{done[self.kind]}. {self.note}" if self.note else done[self.kind]
+        return f"{subject}: {self.detail or self.note}" if self.detail or self.note else subject
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -572,6 +598,7 @@ class ActionResult:
             "target": self.target,
             "ok": self.ok,
             "detail": self.detail,
+            "note": self.note,
             "timestamp": self.timestamp,
         }
 
