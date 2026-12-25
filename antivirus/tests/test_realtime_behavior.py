@@ -1040,3 +1040,29 @@ def test_deleting_other_files_does_not_make_a_copy_suspicious(config):
             )
         )
     assert ENCRYPT not in rules_fired(engine, 77)
+
+
+# --------------------------------------------------------------------------
+# What only looks like an attack
+# --------------------------------------------------------------------------
+def changed(engine: BehaviorEngine, kind: str, path: str, when: float, pid=None, **extra) -> None:
+    """One file change with *noise* or something *sound* in it, as the watcher reports it."""
+    noise = extra.get("noise", False)
+    engine.observe(
+        BehaviorEvent(
+            kind=BehaviorKind(f"file_{kind}"), timestamp=when, path=path, pid=pid,
+            process="program" if pid else None, size=5000, entropy=7.95 if noise else 4.5,
+            old_path=extra.pop("old_path", None),
+            extra={"noise": noise, "sound": not noise, "fits_name": None if noise else True,
+                   "recognised": not noise, **extra},
+        )
+    )
+
+
+@pytest.mark.parametrize("extension", [".nef", ".kra", ".webm"])
+def test_a_type_that_is_known_is_not_an_odd_name(config, extension):
+    engine = BehaviorEngine(config)
+    for number in range(30):
+        changed(engine, "rename", f"/z/Wakacje {number}{extension}", 1e6 + number, 86,
+                old_path=f"/z/IMG_{number}.jpg")
+    assert RENAME_EXT not in rules_fired(engine, 86)

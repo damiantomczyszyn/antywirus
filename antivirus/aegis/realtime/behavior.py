@@ -618,6 +618,10 @@ def _extension(path: str | None) -> str:
     return "." + name.rsplit(".", 1)[-1].lower()
 
 
+def _is_usual(extension: str) -> bool:
+    return extension in _COMMON_EXTENSIONS or bool(known_extension(f"x{extension}"))
+
+
 def _norm_name(name: str | None) -> str:
     """Normalise a process name: basename, lowercase, no ``.exe``."""
     if not name:
@@ -1130,12 +1134,8 @@ class BehaviorEngine:
         if known is not None and path not in self._path_info:
             self._remember_path(path, *known)
         old, new = _extension(old_path), _extension(path)
-        if (
-            new != old
-            and old in _COMMON_EXTENSIONS
-            and old not in _TRANSIENT_EXTENSIONS
-            and new not in _COMMON_EXTENSIONS
-        ):
+        was_usual = _is_usual(old) and old not in _TRANSIENT_EXTENSIONS
+        if new != old and was_usual and not _is_usual(new):
             state.renames.append((now, new))
 
     def _check_copy(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
