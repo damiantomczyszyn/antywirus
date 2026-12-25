@@ -90,7 +90,8 @@ hosty i zbyt ogólne wzorce są odrzucane, skądkolwiek przyszły.
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
 pobieranie jest powtarzane, a gdy to nie pomoże, baza zostaje taka, jaka była.
-Klucz API jest wycinany z komunikatów o błędach.
+Odpowiedź, która wcale nie jest listą (strona logowania, „zbyt wiele zapytań”), to
+błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o błędach.
 
 ## Ochrona w czasie rzeczywistym — `aegis/realtime/`
 

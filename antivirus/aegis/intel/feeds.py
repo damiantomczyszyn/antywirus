@@ -418,7 +418,12 @@ def _first_token(line: str) -> str:
 
 def _decode(raw: bytes) -> str:
     """Feeds are ASCII/UTF-8 in practice; never raise on a stray byte."""
-    return raw.decode("utf-8", "replace")
+    return raw.decode("utf-8-sig", "replace")
+
+
+def _first_char(raw: bytes) -> str:
+    """What tells JSON, a web page and a plain list apart."""
+    return _decode(raw.lstrip()[:16]).lstrip()[:1]
 
 
 def _iter_lines(raw: bytes) -> Iterator[str]:
@@ -428,6 +433,20 @@ def _iter_lines(raw: bytes) -> Iterator[str]:
         if not line or line.startswith("#"):
             continue
         yield line
+
+
+def _is_empty_list(raw: bytes) -> bool:
+    """A list without entries, as opposed to an answer that is no list at all.
+
+    Such as ``[]``, or nothing but comments.  "Too many requests" is not empty.
+    """
+    if _first_char(raw) in ("[", "{"):
+        try:
+            data = json.loads(_decode(raw))
+        except ValueError:
+            return False
+        return not (data.get("indicators", data) if isinstance(data, dict) else data)
+    return next(_iter_lines(raw), None) is None
 
 
 def _csv_rows(raw: bytes) -> Iterator[list[str]]:
@@ -633,6 +652,8 @@ def _parse_urlhaus_text(spec: FeedSpec, raw: bytes, *, now: float) -> list[Indic
     """URLhaus plain text: one URL per line."""
     out: list[Indicator] = []
     for line in _iter_lines(raw):
+        if "://" not in line and "." not in line.split("/", 1)[0]:
+            continue                                     # "Forbidden" is no address
         out.extend(
             _url_indicators(spec, line, name=f"{spec.threat_prefix}.MalwareURL", now=now)
         )
@@ -918,7 +939,13 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
     CVD, or a web page saying that the service has moved.  *limit* spares the work
     of reading more than will be used.
     """
-    if raw.lstrip()[:1] == b"<":
+    return _wanted(spec, _read_entries(spec, raw, limit))
+
+
+def _read_entries(spec: FeedSpec, raw: bytes, limit: int | None) -> list[Indicator]:
+    """Everything in *raw* that could be read, whether we want it or not."""
+    first = _first_char(raw)
+    if first == "<":
         raise ValueError("zamiast listy przyszła strona WWW")
     now = time.time()
     if spec.id == "github_curated":
@@ -942,15 +969,14 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
     elif spec.id == "threatfox_recent":
         indicators = (
             _parse_threatfox_json(spec, raw, now=now)
-            if raw.lstrip()[:1] in (b"{", b"[") else _parse_threatfox_csv(spec, raw, now=now)
+            if first in ("{", "[") else _parse_threatfox_csv(spec, raw, now=now)
         )
     elif spec.id == "clamav_daily":
         indicators = _parse_clamav_cvd(spec, raw, now=now, limit=limit)
     else:
         # Unknown feed: fall back to a format sniff so a spec added later still
         # yields something useful.
-        head = raw.lstrip()[:1]
-        if head in (b"{", b"["):
+        if first in ("{", "["):
             indicators = _parse_curated_json(spec, raw, now=now) or _parse_threatfox_json(
                 spec, raw, now=now
             )
@@ -960,7 +986,10 @@ def parse_feed(spec: FeedSpec, raw: bytes, limit: int | None = None) -> list[Ind
             indicators = _ip_indicators(spec, raw, now=now)
         else:
             indicators = _parse_hash_list(spec, raw, now=now)
+    return indicators
 
+
+def _wanted(spec: FeedSpec, indicators: list[Indicator]) -> list[Indicator]:
     # Every indicator must carry the feed id so clear_source() can roll it back.
     return [
         ind if ind.source == spec.id else _retag(ind, spec.id)
@@ -1539,7 +1568,11 @@ class IntelUpdater:
 
         limit = _budget if _budget is not None else max(0, int(self.config.feed_max_indicators))
         try:
-            indicators = parse_feed(spec, body, limit=limit + 1)
+            entries = _read_entries(spec, body, limit + 1)
+            if not entries and not _is_empty_list(body):
+                # Otherwise "too many requests" would make an old database look fresh.
+                raise ValueError("odpowiedź nie jest listą wskaźników")
+            indicators = _wanted(spec, entries)
         except Exception as exc:  # noqa: BLE001 - malformed payload is not a crash
             return self._finish(
                 spec,
@@ -1551,7 +1584,7 @@ class IntelUpdater:
                 ),
             )
 
-        complete = meta.get("truncated") != "1" and len(indicators) <= limit
+        complete = meta.get("truncated") != "1" and len(entries) <= limit
         if meta.get("truncated") == "1":
             self._publish(
                 EventType.LOG,
@@ -1559,14 +1592,14 @@ class IntelUpdater:
                 level="warning",
             )
 
-        if len(indicators) > limit:
+        if len(entries) > limit:
+            indicators = indicators[:limit]
             self._publish(
                 EventType.LOG,
-                f"{spec.name}: przyjęto tylko {limit} wskaźników, bo limit na jedną "
+                f"{spec.name}: przyjęto tylko {len(indicators)} wskaźników, bo limit na jedną "
                 f"aktualizację to {self.config.feed_max_indicators}",
                 level="warning",
             )
-            indicators = indicators[:limit]
 
         added = updated = removed = 0
         if indicators:

@@ -1077,6 +1077,86 @@ def test_a_web_page_is_not_an_empty_list(
     assert entry["last_error"] and not entry["last_success"]
 
 
+GOOD_LISTS = {
+    "github_curated": json.dumps([{"kind": "sha256", "value": "a" * 64}]).encode(),
+    "feodo_ipblocklist": FEODO_JSON,
+    "feodo_aggressive": FEODO_TXT,
+    "sslbl_certs": SSLBL_CERTS_CSV,
+    "malwarebazaar_recent": BAZAAR_CSV,
+    "urlhaus_online": URLHAUS_CSV,
+    "threatfox_recent": THREATFOX_CSV,
+}
+
+
+def aged(config: Any, days: float) -> None:
+    """As if everything the updater remembers had happened *days* ago."""
+    state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
+    state["last_update"] -= days * 86400
+    for entry in state["feeds"].values():
+        entry["last_success"] -= days * 86400
+    config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+@pytest.mark.parametrize("feed_id", GOOD_LISTS)
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b'{"error":"rate limit exceeded"}', b"Service temporarily unavailable", b"Forbidden",
+        b'{"query_status": "unknown_auth_key"}', b"404: Not Found", b"[1, 2, 3]", b"\x00\x01\x02",
+        b'[{"ip_address": "45.10.0.1", "port": 44',
+    ],
+)
+def test_an_answer_that_is_no_list_is_an_error(
+    monkeypatch, real_db, config, feed_id: str, answer: bytes
+) -> None:
+    """A stale database passed for fresh, and the next update waited another day."""
+    config.abuse_ch_key = "k"
+    lists(monkeypatch, GOOD_LISTS[feed_id], answer)
+    IntelUpdater(real_db, config).update([feed_id])
+    before = real_db.stats()["by_source"]
+    assert before[feed_id], "dobra lista musi się wczytać"
+    aged(config, days=10)
+
+    updater = IntelUpdater(real_db, config)
+    result = updater.update([feed_id])[0]
+    assert not result.ok and "nie jest listą" in result.error
+    assert time.time() - updater.last_update() > 9 * 86400
+    entry = next(row for row in updater.available() if row["id"] == feed_id)
+    assert "nie jest listą" in entry["last_error"]
+    assert time.time() - entry["last_success"] > 9 * 86400
+    assert real_db.stats()["by_source"] == before
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"[]", b" []\n", b"\xef\xbb\xbf[]", b"{}", b'{"version": "1", "indicators": []}', b"", b"\n \n",
+     b"# same komentarze\n#\n", SSLBL_IP_CSV],
+)
+@pytest.mark.parametrize("feed_id", GOOD_LISTS)
+def test_an_empty_list_is_fine(monkeypatch, real_db, config, feed_id: str, answer: bytes) -> None:
+    config.abuse_ch_key = "k"
+    lists(monkeypatch, GOOD_LISTS[feed_id], answer)
+    updater = IntelUpdater(real_db, config)
+    updater.update([feed_id])
+    before = real_db.stats()["by_source"]
+    aged(config, days=10)
+    result = updater.update([feed_id])[0]
+    assert result.ok and not result.error
+    assert time.time() - updater.last_update() < 60
+    assert real_db.stats()["by_source"] == before, "pusta lista niczego nie wycofuje"
+
+
+def test_a_list_of_nothing_we_want_is_still_a_list(monkeypatch, real_db, config) -> None:
+    lists(monkeypatch, b"192.168.1.1\n10.0.0.1\n")
+    assert IntelUpdater(real_db, config).update_feed("feodo_aggressive").ok
+
+
+def test_the_mark_some_editors_put_in_front_does_not_hide_the_list() -> None:
+    mark = b"\xef\xbb\xbf"
+    assert values("feodo_ipblocklist", mark + FEODO_JSON) == {"162.243.103.246", "50.16.16.211"}
+    assert values("feodo_aggressive", mark + b"93.184.216.34\n") == {"93.184.216.34"}
+
+
 # ==========================================================================
 # Downloading
 # ==========================================================================
