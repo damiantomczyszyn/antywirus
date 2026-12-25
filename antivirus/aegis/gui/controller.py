@@ -1780,6 +1780,18 @@ class AegisController:
             )
         return self.responder.resume_process(int(pid))
 
+    def release_suspects(self) -> None:
+        """Let everybody go who stands still on mere suspicion, with nobody to clear them.
+
+        Protection does that itself when it ends.  This is for whoever it leaves behind if
+        it is killed.  Where another Aegis is keeping watch, they are its own affair.
+        """
+        if self.responder is None or self.realtime_running or self.guarded_by() is not None:
+            return
+        for row in self.suspended_rows():
+            if row["on_trial"]:
+                self.responder.release(row["pid"], "nikt już nie sprawdza, czy to jego sprawka")
+
     def behavior_status(self) -> dict[str, Any]:
         engine = self.behavior
         verdicts = self._live_verdicts()

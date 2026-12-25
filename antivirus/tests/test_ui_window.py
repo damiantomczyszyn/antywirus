@@ -7,9 +7,14 @@ Skipped on a machine without Tk or without a screen.  To run it there anyway::
 
 from __future__ import annotations
 
+import gc
+import json
 import os
+import signal
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +33,9 @@ def window(config, bus, monkeypatch):
     """The window with a controller, without background work of its own."""
     config.realtime_enabled = False
     config.auto_update_on_start = False
+    # The windows of earlier tests, before a thread of this one comes across them: Tcl aborts
+    # the process if they are cleared away anywhere but in the main thread.
+    gc.collect()
     try:
         root = tk.Tk()
     except tk.TclError as exc:
@@ -499,11 +507,107 @@ def test_closing_does_not_forget_about_suspended_programs(window, suspended):
     assert suspended.wait(5) is not None, "odpowiedź brzmiała: zakończ"
 
 
+def state(process) -> str:
+    with open(f"/proc/{process.pid}/stat", encoding="ascii") as handle:
+        return handle.read().rsplit(")", 1)[1].split()[0]
+
+
+@pytest.fixture()
+def suspect(window, suspended):
+    """Another one, but this one is only being checked and may well be innocent."""
+    process = subprocess.Popen(["sleep", "60"])
+    responder = window.controller.responder
+    responder._freeze(process.pid)                                   # noqa: SLF001
+    responder._suspended[process.pid] = SuspendedProcess(            # noqa: SLF001
+        pid=process.pid, created=0.0, name="porządny", presumed=True, since=time.time(),
+    )
+    yield process
+    process.kill()
+    process.wait(5)
+
+
+@pytest.mark.parametrize("protection", [True, False], ids=["ochrona", "bez-ochrony"])
+@pytest.mark.parametrize("answer", [True, False], ids=["zakończ", "zostaw"])
+def test_closing_does_no_harm_to_a_mere_suspect(window, suspended, suspect, protection, answer,
+                                                monkeypatch):
+    """It was ended along with the culprit and its file taken away - or, if the answer was
+    no and nobody was left to clear it, it stood still for good."""
+    asked = []
+    monkeypatch.setattr(
+        app_mod.messagebox, "askyesnocancel", lambda title, text: asked.append(text) or answer
+    )
+    if protection:
+        assert window.controller.set_realtime(True)
+    window.on_close()
+    assert len(asked) == 1 and "sleep" in asked[0] and "porządny" not in asked[0]
+    assert suspect.poll() is None and state(suspect) != "T"
+    assert (suspended.poll() is not None or state(suspended) == "Z") is answer
+
+
+def test_whoever_stays_after_all_stays_protected(window, suspended, suspect, monkeypatch):
+    """To learn what to ask about, protection has to come to its conclusions first."""
+    monkeypatch.setattr(app_mod.messagebox, "askyesnocancel", lambda title, text: None)
+    assert window.controller.set_realtime(True)
+    window.on_close()
+    settle(window, lambda: window.controller.realtime_running)
+    assert not window._closing                                       # noqa: SLF001
+
+
+def test_a_suspect_of_another_aegis_is_its_own_affair(window, suspect, suspended, monkeypatch):
+    monkeypatch.setattr(window.controller, "guarded_by", lambda: 4321)
+    monkeypatch.setattr(app_mod.messagebox, "askyesnocancel", lambda title, text: True)
+    window.on_close()
+    assert suspect.poll() is None and state(suspect) == "T", "ktoś go właśnie sprawdza"
+
+
+def test_a_window_that_is_told_to_end_does_so_tidily(config, eicar_bytes):
+    """``kill``, a closed terminal, Ctrl+C.  Tk swallowed the last one now and then, and what
+    remained was a window in which nothing happened any more."""
+    pytest.importorskip("tkinter")
+    config.auto_update_on_start = False
+    config.save()
+    suspect = subprocess.Popen(["sleep", "60"])
+    aegis = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "gui"],
+        cwd=Path(__file__).resolve().parents[1], stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not list(config.data_dir.glob("realtime-*.json")):
+            if aegis.poll() == 2:
+                pytest.skip("brak ekranu")
+            assert time.monotonic() < deadline and aegis.poll() is None
+            time.sleep(0.02)
+        os.kill(suspect.pid, signal.SIGSTOP)
+        held = SuspendedProcess(pid=suspect.pid, created=0.0, tree=[suspect.pid], presumed=True)
+        (config.data_dir / "suspended.json").write_text(
+            json.dumps({"suspended": [held.to_dict()], "cleared": []})
+        )
+        aegis.terminate()
+        assert aegis.wait(10) == 0
+        assert aegis.stderr.read() == b""
+        assert list(config.data_dir.glob("realtime-*.json")) == []
+        assert state(suspect) != "T", "nikt go już nie sprawdzi, więc nie może tak stać"
+    finally:
+        for process in (aegis, suspect):
+            process.kill()
+            process.wait(5)
+        aegis.stderr.close()
+
+
 def test_protection_in_a_terminal_is_not_called_switched_off(window, monkeypatch):
     monkeypatch.setattr(window.controller, "guarded_by", lambda: 4321)
     window._refresh_dashboard()                                      # noqa: SLF001
     for said in (window.var_realtime_detail.get(), window.var_status.get()):
         assert "włączona (w procesie 4321)" in said and "wyłączona" not in said
+
+
+def test_an_error_behind_a_button_gets_into_the_log(window, capfd):
+    """Tk prints it on a terminal that nobody may be looking at, if there is one."""
+    window.root.after(0, lambda: {}["brak"])
+    settle(window, lambda: "KeyError" in window.log_text.get("1.0", "end"))
+    assert window.ui_errors.pop().startswith("callback: KeyError") and not window.ui_errors
+    assert "Traceback" in capfd.readouterr().err, "przyda się programiście"
 
 
 def test_events_reach_the_window(window, bus):

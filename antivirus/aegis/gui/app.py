@@ -29,7 +29,10 @@ import argparse
 import bisect
 import os
 import queue
+import signal
 import sys
+import threading
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -165,6 +168,8 @@ class AegisApp:
         self.controller = controller if controller is not None else AegisController()
         self.root = root if root is not None else tk.Tk()
         self.ui_errors: list[str] = []
+        self.root.report_callback_exception = self._callback_failed
+        self.told_to_leave = False                   # by a signal; see main()
 
         self._closing = False
         self._dashboard: dict[str, Any] = {}
@@ -201,6 +206,10 @@ class AegisApp:
             self.controller.run_background(
                 self.controller.set_realtime, True, label="ochrona w czasie rzeczywistym"
             )
+        else:
+            self.controller.run_background(
+                self.controller.release_suspects, label="wznowienie sprawdzanych programów"
+            )
 
     # ==================================================================
     # Infrastructure
@@ -225,6 +234,13 @@ class AegisApp:
             )
         except Exception:  # noqa: BLE001
             pass
+
+    def _callback_failed(self, kind: Any, exc: BaseException, trace: Any) -> None:
+        """A button that leads to an error must not look like one that does nothing."""
+        if self._closing:
+            return                                   # a box was open when the window went away
+        self._note_error("callback", exc)
+        traceback.print_exception(kind, exc, trace)
 
     def _guard(self, where: str, func: Callable[..., Any], *args: Any) -> Any:
         try:
@@ -1267,6 +1283,9 @@ class AegisApp:
     def _pump(self) -> None:
         if self._closing:
             return
+        if self.told_to_leave:
+            self.leave()
+            return
         batch: list[Event] = []
         while len(batch) < MAX_EVENTS_PER_TICK:
             try:
@@ -1764,7 +1783,12 @@ class AegisApp:
             "Aegis AV", "Trwa skanowanie. Zakończyć program?"
         ):
             return
-        waiting = self.controller.suspended_rows()
+        guarding = self.controller.realtime_running
+        if any(row["on_trial"] for row in self.controller.suspended_rows()):
+            # Whether it was one of these only turns out when protection ends.  That has to
+            # come before the question, or somebody innocent would be ended as well.
+            self.controller.set_realtime(False)
+        waiting = [row for row in self.controller.suspended_rows() if not row["on_trial"]]
         if waiting:
             names = ", ".join(one_line(row["name"]) for row in waiting)
             answer = messagebox.askyesnocancel(
@@ -1776,10 +1800,18 @@ class AegisApp:
                 "Anuluj — wróć do okna",
             )
             if answer is None:
+                if guarding:
+                    self._carry_out("włączenie ochrony", self.controller.set_realtime, True)
                 return
             if answer:
                 for row in waiting:
                     self._guard("end_suspended", self.controller.end_suspended, row["pid"])
+        self.leave()
+
+    def leave(self) -> None:
+        """Close for good, and without a question: there may be nobody to answer it."""
+        if self._closing:
+            return
         self._closing = True
         for after_id in list(self._after_ids.values()):
             try:
@@ -1791,6 +1823,8 @@ class AegisApp:
             self.controller.bus.unsubscribe(self._event_token)
         except Exception as exc:  # noqa: BLE001
             self._note_error("unsubscribe", exc)
+        self.controller.set_realtime(False)
+        self._guard("release_suspects", self.controller.release_suspects)
         self.controller.shutdown()
         try:
             self.root.destroy()
@@ -1846,13 +1880,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"Nie udało się zbudować okna: {type(exc).__name__}: {exc}\n")
         return 2
 
+    _leave_on_signals(app)
     try:
-        return app.run()
-    except KeyboardInterrupt:
-        app.on_close()
-        return 0
+        code = app.run()
     finally:
         controller.shutdown()
+    waiting = controller.suspended_rows()
+    if app.told_to_leave and waiting:                # no question has been asked
+        names = ", ".join(one_line(row["name"]) for row in waiting)
+        sys.stderr.write(
+            f"Na decyzję czeka: {names}. Zdecyduj w oknie albo z terminala:\n"
+            "  python3 -m aegis suspended list\n"
+        )
+    return code
+
+
+def _leave_on_signals(app: AegisApp) -> None:
+    """Ctrl+C, `kill`, a closed terminal: leave as tidily as when the window is closed.
+
+    An exception would not do.  Raised while Tk is calling us, which is most of the time, it
+    is printed and forgotten, and leaves a window behind whose timers have stopped.
+    """
+    def leave(*_: Any) -> None:
+        app.told_to_leave = True                     # the pump looks at it soon enough
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:   # nohup, "&"
+            signal.signal(number, leave)
 
 
 if __name__ == "__main__":  # pragma: no cover - run via run_gui.py
