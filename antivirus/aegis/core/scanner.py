@@ -257,7 +257,7 @@ class Scanner:
                 return verdict
 
             cached = self._cache_get(str(path_obj), stat_result)
-            if cached is not None:
+            if cached is not None and not self._vouched_for_since(cached):
                 if self.config.is_trusted(cached.sha256):
                     cached.detections, cached.trusted = [], True
                     apply_to_file_verdict(cached)
@@ -288,16 +288,20 @@ class Scanner:
         verdict.sha256 = hashes.sha256
         verdict.md5 = hashes.md5
         verdict.trusted = self.config.is_trusted(hashes.sha256)
+        let_through: list[bytes] = []
         if not verdict.trusted:
-            self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
+            self._analyse(
+                verdict, data=data, hashes=hashes, source=source, token=token,
+                let_through=let_through,
+            )
         verdict.duration_ms = (time.perf_counter() - started) * 1000
 
         # A cancelled scan leaves archive members unread.  Remembering that as
         # the file's verdict would hide whatever they contain from every later
         # scan, so only a finished analysis is stored.
-        # Nor is trust: it can be withdrawn.
+        # Nor is trust, be it in the file or in something packed in it: it can be withdrawn.
         interrupted = token is not None and token.cancelled
-        if stat_result is not None and not interrupted and not verdict.trusted:
+        if stat_result is not None and not (interrupted or verdict.trusted or let_through):
             self._cache_put(str(path_obj), stat_result, verdict, stamp)
         self._announce(verdict, job=token is not None)
         return verdict
@@ -314,6 +318,12 @@ class Scanner:
         verdict.duration_ms = (time.perf_counter() - started) * 1000
         self._announce(verdict)
         return verdict
+
+    def _vouched_for_since(self, cached: FileVerdict) -> bool:
+        """Might what was found in an archive count as harmless by now?  Then look again."""
+        return bool(self.config.trusted_files) and any(
+            detection.detail.startswith(_IN_ARCHIVE) for detection in cached.detections
+        )
 
     def _safe_scan_file(self, path: Path, token: CancellationToken | None = None) -> FileVerdict:
         """Pool entry point: an unexpected bug must not abort the whole scan."""
@@ -426,40 +436,47 @@ class Scanner:
         hashes: FileHashes,
         source: Path | None = None,
         token: CancellationToken | None = None,
+        let_through: list[bytes] | None = None,
     ) -> None:
         """Run every static layer over one blob and fill in *verdict*.
 
         ``verdict.path`` is what findings are attributed to: a real path for a
         file on disk, ``"<memory>"`` for a buffer.  *source* is set when *data*
         holds only the beginning of a file too big to keep in memory; the layers
-        that must see everything then read it from disk.
+        that must see everything then read it from disk.  *let_through* receives what
+        was found in an archive and has been vouched for by the user.
         """
         label = verdict.path
-        detections = self._signature_detections(data, hashes, label, source, name=label)
-        detections.extend(self._address_detections(data, label, source, name=label))
-        hints = heuristics.analyze(label, data, config=self.config, source=source)
-        if hints and not is_own_program(label):
-            detections.extend(hints)
+        let_through = [] if let_through is None else let_through
+        in_members: list[Detection] = []
         if self.config.scan_archives:
             budget = archives.ArchiveBudget(
                 members_left=max(0, self.config.archive_max_members),
                 bytes_left=max(0, self.config.archive_max_uncompressed),
             )
-            detections.extend(
-                _summarise_members(
-                    self._scan_archive(
-                        content=source if source is not None else data,
-                        name=os.path.basename(label),
-                        outer_path=label,
-                        depth=0,
-                        budget=budget,
-                        token=token,
-                        prefix="",
-                    )
+            in_members = _summarise_members(
+                self._scan_archive(
+                    content=source if source is not None else data,
+                    name=os.path.basename(label),
+                    outer_path=label,
+                    depth=0,
+                    budget=budget,
+                    token=token,
+                    prefix="",
+                    let_through=let_through,
                 )
             )
             verdict.incomplete = "; ".join(sorted(budget.notes)) or None
-        verdict.detections = detections
+        window, whole = data, source
+        if let_through:
+            data, source = _without(let_through, data, source)
+            window = data if whole is None else data[:ANALYSIS_LIMIT]
+        detections = self._signature_detections(data, hashes, label, source, name=label)
+        detections.extend(self._address_detections(data, label, source, name=label))
+        hints = heuristics.analyze(label, window, config=self.config, source=whole)
+        if hints and not is_own_program(label):
+            detections.extend(hints)
+        verdict.detections = detections + in_members
         apply_to_file_verdict(verdict)
 
     def _signature_detections(
@@ -551,12 +568,17 @@ class Scanner:
         budget: archives.ArchiveBudget,
         token: CancellationToken | None,
         prefix: str,
+        let_through: list[bytes],
     ) -> Iterator[list[Detection]]:
         """Scan the members of an archive, yielding the findings of each one.
 
         A member's findings are attributed to the *outer* file (that is the
         thing on disk the user can act on); the member name goes into
         ``Detection.detail``.
+
+        What the user has vouched for is harmless in an archive as well, or every new
+        backup of it would be put away.  Its content is added to *let_through*, since it
+        may also be seen in the archive as a whole.
         """
         if archives.archive_kind(content, name) is None:
             return
@@ -575,27 +597,36 @@ class Scanner:
             if not payload:
                 continue
             label = f"{prefix}{member}"
-            found = self._signature_detections(
-                payload, hash_bytes(payload), outer_path, name=member
+            hashes = hash_bytes(payload)
+            if self.config.is_trusted(hashes.sha256):
+                let_through.append(payload)
+                continue
+            before = len(let_through)
+            nested = list(
+                self._scan_archive(
+                    content=payload,
+                    name=member,
+                    outer_path=outer_path,
+                    depth=depth + 1,
+                    budget=budget,
+                    token=token,
+                    prefix=f"{label}!/",
+                    let_through=let_through,
+                )
             )
+            if len(let_through) > before:
+                payload, _ = _without(let_through[before:], payload)
+            found = self._signature_detections(payload, hashes, outer_path, name=member)
             found.extend(self._address_detections(payload, outer_path, name=member))
             found.extend(
                 heuristics.analyze(label, payload[:ANALYSIS_LIMIT], config=self.config)
             )
             for detection in found:
                 detection.path = outer_path
-                detection.detail = f"[w archiwum: {label}] {detection.detail}".strip()
+                detection.detail = f"{_IN_ARCHIVE}{label}] {detection.detail}".strip()
             if found:
                 yield found
-            yield from self._scan_archive(
-                content=payload,
-                name=member,
-                outer_path=outer_path,
-                depth=depth + 1,
-                budget=budget,
-                token=token,
-                prefix=f"{label}!/",
-            )
+            yield from nested
 
     # ------------------------------------------------------------------
     # walking
@@ -1005,6 +1036,32 @@ def _blocks(data: bytes, source: Path | None) -> Iterator[bytes]:
     except OSError:
         return                                    # gone meanwhile: use what was read
 
+
+#: Less than this cannot be told from what is there by chance.
+_LEAST_VOUCHED = 16
+
+
+def _without(
+    vouched: Iterable[bytes], data: bytes, source: Path | None = None
+) -> tuple[bytes, Path | None]:
+    """An archive, *data* and *source* as above, with zeros where a trusted file is stored.
+
+    What does not get any smaller is not compressed, and in a tar nothing is.  So the bytes
+    of such a file would be found in the archive after all.
+    """
+    if source is not None:
+        try:
+            data, source = source.read_bytes(), None
+        except (OSError, MemoryError):
+            return data, source
+    for content in set(vouched):
+        if len(content) >= _LEAST_VOUCHED:
+            data = data.replace(content, bytes(len(content)))
+    return data, source
+
+
+#: How a finding begins that is about something in an archive.
+_IN_ARCHIVE = "[w archiwum: "
 
 #: Most signature hits kept for one archive.  They saturate the score long
 #: before this; the rest would only bloat the report.

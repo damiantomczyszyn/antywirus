@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import math
 import os
 import shutil
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -861,6 +863,85 @@ def test_a_file_the_user_vouched_for_is_left_alone(db, config, bus, samples, eic
     target.write_bytes(eicar_bytes)
     config.trusted_files.clear()
     assert scanner.scan_file(target).is_threat
+
+
+def tar(items: dict[str, bytes], mode: str = "w") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
+        for name, payload in items.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def stored(items: dict[str, bytes]) -> bytes:
+    """As zip does it with whatever does not get smaller: it can be seen from outside."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, payload in items.items():
+            archive.writestr(name, payload)
+    return buffer.getvalue()
+
+
+BACKUPS = {
+    "zip": make_zip, "zip-bez-kompresji": stored, "tar": tar, "tar.gz": lambda i: tar(i, "w:gz"),
+    "gz": lambda items: gzip.compress(items["narzedzia/klucz.exe"]),
+    "zip-w-zip": lambda items: stored({"kopia.zip": stored(items), "b.txt": b"nic"}),
+    "tar-w-zip": lambda items: make_zip({"b.txt": b"nic", "kopia.tar": tar(items)}),
+}
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["bez-pamieci", "z-pamiecia"])
+@pytest.mark.parametrize("kind", BACKUPS)
+def test_a_backup_of_a_file_the_user_vouched_for(db, config, tmp_path, eicar_bytes, kind, cached):
+    """It was put away every night, for every new archive has another checksum."""
+    config.use_scan_cache = cached
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known = eicar_bytes + b"\r\nnarzedzie " * 30
+    target = tmp_path / "kopia-zapasowa"
+    target.write_bytes(BACKUPS[kind]({"a.txt": b"notatki", "narzedzia/klucz.exe": known}))
+    scanner = Scanner(db, config)
+    assert scanner.scan_file(target).is_threat              # remembered as a threat, if at all
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    for _ in range(2):
+        verdict = scanner.scan_file(target)
+        assert verdict.detections == [] and verdict.incomplete is None and not verdict.trusted
+        assert not scanner.scan_file(target, data=target.read_bytes()).is_threat, "tak pyta ochrona"
+    config.trusted_files.clear()                                    # it can be withdrawn
+    assert scanner.scan_file(target).is_threat
+
+
+@pytest.mark.parametrize("kind", ["zip", "zip-bez-kompresji", "tar", "zip-w-zip"])
+def test_trust_in_one_file_does_not_cover_what_is_packed_with_it(
+    db, config, tmp_path, eicar_bytes, kind
+) -> None:
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "paczka"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    scanner = Scanner(db, config)
+    vouched = {"narzedzia/klucz.exe": known}
+    for name, more in (("nic", b"nic"), ("to samo inaczej", eicar_bytes), ("wiecej", known + b"!")):
+        target.write_bytes(BACKUPS[kind]({**vouched, "b": more}))
+        assert scanner.scan_file(target).is_threat is (name != "nic"), name
+    # Nor what is in front of the archive, in the program that unpacks it.
+    target.write_bytes(b"MZ" + bytes(99) + eicar_bytes + BACKUPS[kind](vouched))
+    assert scanner.scan_file(target).is_threat
+
+
+def test_a_big_backup_of_a_file_the_user_vouched_for(
+    db, config, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    """It is read from the disk, and only its beginning is held in memory."""
+    monkeypatch.setattr("aegis.core.scanner.ANALYSIS_LIMIT", 1000)
+    db.add(Indicator(IndicatorKind.PATTERN, eicar_bytes.hex(), "Wzorzec.Eicar"))
+    known, target = eicar_bytes + b" znany" * 20, tmp_path / "duzy.zip"
+    config.trusted_files.append(hashlib.sha256(known).hexdigest())
+    noise = os.urandom(3000)
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}))
+    assert Scanner(db, config).scan_file(target).detections == []
+    target.write_bytes(stored({"szum": noise, "klucz.exe": known}) + eicar_bytes)
+    assert Scanner(db, config).scan_file(target).is_threat
 
 
 def test_clean_files_need_not_be_kept(scanner: Scanner, samples) -> None:
