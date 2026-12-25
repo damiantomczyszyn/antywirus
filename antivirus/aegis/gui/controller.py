@@ -391,7 +391,8 @@ class AegisController:
         try:
             self.config.data_dir.mkdir(parents=True, exist_ok=True)
             handler = logging.handlers.RotatingFileHandler(
-                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8", delay=True
+                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8",
+                errors="backslashreplace", delay=True,        # not every file name is valid UTF-8
             )
         except OSError:
             return None
@@ -2240,7 +2241,7 @@ class AegisController:
 
     def export_log(self, path: str) -> bool:
         try:
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "w", encoding="utf-8", errors="backslashreplace") as handle:
                 for event in self.log_history(self.MAX_LOG):
                     handle.write(self.format_event(event) + "\n")
         except OSError as exc:

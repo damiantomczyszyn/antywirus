@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import stat
+import sys
+import tarfile
 
 import pytest
 
@@ -258,6 +261,61 @@ def test_list_is_newest_first(vault: Quarantine, tmp_path) -> None:
         ids.append(quarantine_one(vault, target))
     assert [e.entry_id for e in vault.list()] == list(reversed(ids))
     assert len(vault) == 3
+
+
+# --------------------------------------------------------------------------
+# names that are not valid UTF-8
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_name_that_is_not_utf8_survives_the_vault(config, tmp_path, eicar_bytes) -> None:
+    """Such a file was recognised as a threat, and then left where it was."""
+    folder = os.fsencode(tmp_path) + "/ściągnięte".encode("iso-8859-2")
+    os.mkdir(folder)
+    name = "zażółć.com".encode("iso-8859-2")
+    with open(folder + b"/" + name, "wb") as fh:
+        fh.write(eicar_bytes)
+    path = os.fsdecode(folder + b"/" + name)
+
+    entry_id = quarantine_one(Quarantine(config), path)
+    assert os.listdir(folder) == []
+    later = Quarantine(config)                       # reads what the first one has written
+    assert [e.original_path for e in later.list()] == [path]
+    assert later.restore(entry_id).ok
+    assert os.listdir(folder) == [name], "ta sama nazwa, co do bajtu"
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_an_archive_with_such_a_name_inside_can_be_quarantined(
+    vault, config, tmp_path, eicar_bytes
+) -> None:
+    """Whoever packs the archive chooses the names in it."""
+    from aegis.core.scanner import Scanner
+    from aegis.core.signatures import SignatureDB
+    from aegis.intel.baseline import ensure_baseline
+
+    target = tmp_path / "faktury.tar.gz"
+    member = tarfile.TarInfo(os.fsdecode("wrześniowa.com".encode("iso-8859-2")))
+    member.size = len(eicar_bytes)
+    with tarfile.open(target, "w:gz") as archive:
+        archive.addfile(member, io.BytesIO(eicar_bytes))
+    with SignatureDB(None) as db:
+        ensure_baseline(db)
+        verdict = Scanner(db, config).scan_file(target)
+    assert verdict.severity is Severity.CRITICAL
+
+    entry_id = vault.quarantine(target, verdict).detail
+    assert not target.exists()
+    assert member.name in str(Quarantine(config).get(entry_id).detections[0]["detail"])
+
+
+def test_descriptions_written_without_escapes_can_still_be_read(config, tmp_path) -> None:
+    target = tmp_path / "zażółć gęślą 🎄.bin"
+    target.write_bytes(b"stary wpis")
+    entry_id = quarantine_one(Quarantine(config), target)
+    meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"
+    meta.write_text(json.dumps(json.loads(meta.read_text()), ensure_ascii=False), encoding="utf-8")
+    assert Quarantine(config).restore(entry_id).ok
+    assert target.read_bytes() == b"stary wpis"
 
 
 # --------------------------------------------------------------------------

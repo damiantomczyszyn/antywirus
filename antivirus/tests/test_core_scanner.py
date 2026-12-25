@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
+import sys
 import threading
 import time
 import zipfile
@@ -617,6 +619,58 @@ def test_unreadable_cache_file_is_ignored(db, config, samples) -> None:
     config.use_scan_cache = True
     config.cache_path.write_text("{to nie jest json", encoding="utf-8")
     assert Scanner(db, config).scan_paths([samples]).stats.files_scanned == 3
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_name_that_is_not_utf8_does_not_cost_the_scan_its_result(
+    db, config, bus, samples
+) -> None:
+    """One photo from an old disk was enough for every scan to end with nothing."""
+    config.use_scan_cache = True
+    photo = os.fsencode(samples) + "/zdjęcie.jpg".encode("iso-8859-2")
+    with open(photo, "wb") as fh:
+        fh.write(b"wakacje")
+    for remembered in (False, True):
+        bus.clear_history()
+        result = Scanner(db, config, bus).scan_paths([samples])
+        assert len(result.threats) == 2 and result.stats.files_scanned == 4
+        seen = {e.payload["path"]: e.payload["cached"] for e in bus.history()
+                if e.type.value == "scan_file_done"}
+        assert seen[os.fsdecode(photo)] is remembered, "ta sama nazwa, co do bajtu"
+
+
+@pytest.mark.parametrize(
+    "trouble", [OSError(28, "brak miejsca"), ValueError("nie da się zapisać"), RecursionError()],
+    ids=["dysk", "wartość", "co-innego"],
+)
+def test_a_cache_that_cannot_be_saved_does_not_cost_the_scan_its_result(
+    db, config, samples, monkeypatch, trouble
+) -> None:
+    from aegis.core import scanner as module
+
+    config.use_scan_cache = True
+
+    def refuse(*_args, **_kwargs):
+        raise trouble
+
+    monkeypatch.setattr(module.json, "dumps", refuse)
+    scanner = Scanner(db, config)
+    for _ in range(2):
+        assert len(scanner.scan_paths([samples]).threats) == 2
+
+
+@pytest.mark.parametrize("entry", [None, "tekst", [], {}, {"file": None}, {"verdict": 5}])
+def test_nonsense_in_the_cache_file_is_ignored(db, config, samples, entry) -> None:
+    config.use_scan_cache = True
+    Scanner(db, config).scan_paths([samples])
+    saved = json.loads(config.cache_path.read_text())
+    assert len(saved["entries"]) == 3
+    for path, record in saved["entries"].items():
+        saved["entries"][path] = {**record, **entry} if isinstance(entry, dict) and entry else entry
+    config.cache_path.write_text(json.dumps(saved))
+    result = Scanner(db, config).scan_paths([samples])
+    assert (result.stats.files_scanned, result.stats.errors) == (3, 0)
+    assert len(result.threats) == 2
 
 
 # --------------------------------------------------------------------------

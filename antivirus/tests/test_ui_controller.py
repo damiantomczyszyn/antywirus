@@ -380,6 +380,20 @@ def test_delete_and_ignore_paths(ctrl, samples):
     assert "Nie można usunąć" in failed.detail
 
 
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+def test_a_file_whose_name_is_not_utf8_can_be_ignored(ctrl, config, samples, capfd):
+    target = os.fsdecode(os.fsencode(samples) + "/zdjęcie.jpg".encode("iso-8859-2"))
+    Path(target).write_bytes(b"wakacje")
+    assert ctrl.ignore_path(target).ok
+    assert Config.load(config.config_path).excluded_paths == [target]
+    # The log on disk cannot hold such a name as it is, but it has to be told apart.
+    exported = config.data_dir.parent / "dziennik.log"
+    assert ctrl.export_log(str(exported))
+    for log in (config.log_path, exported):
+        assert r"zdj\udceacie.jpg" in log.read_text(encoding="utf-8")
+    assert "Traceback" not in capfd.readouterr().err
+
+
 def test_actions_publish_action_taken(ctrl, samples):
     ctrl.ignore_path(str(samples / "czysty.txt"))
     kinds = [

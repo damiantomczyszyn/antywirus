@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -150,6 +151,17 @@ def test_what_did_not_fit_into_the_queue_is_caught_up_with(guard, eicar_bytes, b
     for number in range(20):                 # four times as many as fit
         (guard.folder / f"p{number}.com").write_bytes(eicar_bytes)
     assert wait(lambda: not list(guard.folder.iterdir())), "część plików przepadła"
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="nazwy są tam zawsze w Unicode")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_file_whose_name_is_not_utf8_is_taken_away(guard, eicar_bytes, backend):
+    """Names from before UTF-8 are nothing unusual, and anybody can choose such a one."""
+    guard(backend)
+    name = os.fsencode(guard.folder) + "/życzenia.com".encode("iso-8859-2")
+    with open(name, "wb") as handle:
+        handle.write(eicar_bytes)
+    assert wait(lambda: not os.path.exists(name))
 
 
 @pytest.mark.parametrize("backend", BOTH)

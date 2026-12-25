@@ -307,7 +307,8 @@ class Config:
         """Atomically persist settings."""
         target = Path(path).expanduser() if path else self.config_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+        # With escapes, because an excluded name need not be valid UTF-8.
+        payload = json.dumps(self.to_dict(), indent=2)
         fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cfg-", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:

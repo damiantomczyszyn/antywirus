@@ -798,7 +798,7 @@ class Scanner:
                 stored = raw.get("entries") if isinstance(raw, dict) else None
                 if isinstance(stored, dict) and raw.get("stamp") == stamp:
                     entries = stored
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 pass
         self._cache = entries
         self._cache_stamp = stamp
@@ -810,12 +810,12 @@ class Scanner:
             return None
         with self._cache_lock:
             record = self._cache_entries().get(path)
-            if not record or record.get("file") != _fingerprint(stat_result):
-                return None
             try:
+                if not record or record["file"] != _fingerprint(stat_result):
+                    return None
                 return _verdict_from_cache(path, record)
-            except (KeyError, TypeError, ValueError):
-                return None
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return None               # not something we have written
 
     def _cache_put(
         self, path: str, stat_result: os.stat_result, verdict: FileVerdict, stamp: str
@@ -837,31 +837,38 @@ class Scanner:
             self._cache_dirty = True
 
     def _cache_save(self) -> None:
+        """Spare the next scan some work, if possible.
+
+        Called when a scan is over and has its results, which must not be lost over
+        a full disk, a read-only data directory or anything else that happens here.
+        """
         if not self._cache_enabled():
             return
         with self._cache_lock:
             if not self._cache_dirty or self._cache is None:
                 return
-            payload = {
-                "stamp": self._cache_stamp,
-                "saved_at": time.time(),
-                "entries": self._cache,
-            }
+            self._cache_dirty = False
             try:
+                # With escapes, because a file name need not be valid UTF-8.
+                payload = json.dumps(
+                    {
+                        "stamp": self._cache_stamp,
+                        "saved_at": time.time(),
+                        "entries": self._cache,
+                    }
+                )
                 target = self.config.cache_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cache-", suffix=".tmp")
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(json.dumps(payload, ensure_ascii=False))
+                        fh.write(payload)
                     os.replace(tmp, target)
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
-                self._cache_dirty = False
-            except OSError:
-                # A read-only data directory must not break scanning.
-                self._cache_dirty = False
+            except Exception:  # noqa: BLE001
+                pass
 
     def clear_cache(self) -> None:
         """Forget cached verdicts (used after a database update)."""

@@ -232,7 +232,11 @@ class Quarantine:
         )
 
     def _write_meta(self, record: _Record) -> None:
-        """Write one description atomically, readable by the owner only."""
+        """Write one description atomically, readable by the owner only.
+
+        With escapes, because the name of the file, or of something in the archive,
+        need not be valid UTF-8.  They come back as exactly the same bytes.
+        """
         payload = json.dumps(
             {
                 "format": _FORMAT,
@@ -241,7 +245,6 @@ class Quarantine:
                 "mtime_ns": record.mtime_ns,
                 "owner": list(record.owner) if record.owner else None,
             },
-            ensure_ascii=False,
             indent=1,
         )
         fd, tmp = tempfile.mkstemp(dir=str(self.vault_dir), prefix=".meta-", suffix=".tmp")
