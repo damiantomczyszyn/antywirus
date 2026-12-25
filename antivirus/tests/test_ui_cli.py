@@ -321,6 +321,15 @@ def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     assert "krytyczny" in out
 
 
+@requires_scanner
+def test_another_name_of_a_quarantined_file_is_mentioned(run_cli, eicar_dir, tmp_path):
+    os.link(eicar_dir / "eicar.com", tmp_path / "kopia-zapasowa.com")
+    _code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")
+    assert "nadal na dysku pod 1 inną nazwą" in out
+    _code, out, _err = run_cli("scan", str(tmp_path / "kopia-zapasowa.com"), "--quarantine")
+    assert "Wykonane akcje" in out and "nadal na dysku" not in out
+
+
 # --------------------------------------------------------------------------
 # quarantine
 # --------------------------------------------------------------------------

@@ -36,20 +36,25 @@ converted on first use; see :meth:`Quarantine._migrate`.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from ..config import Config
+from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
 from ..models import ActionKind, ActionResult, FileVerdict, QuarantineEntry, Severity
 
@@ -64,6 +69,10 @@ _META_NAME = re.compile(r"([0-9a-f]{16})\.json")
 
 _KEYSTREAM_BLOCK = 64          # BLAKE2b digest size used per keystream block
 _CHUNK = 1 << 20               # obfuscate 1 MiB at a time
+
+#: How long to wait for somebody who is writing to the file, and between two looks.
+_PATIENCE = 1.0
+_PAUSE = 0.05
 
 
 def _keystream(key: bytes, length: int, start_block: int = 0) -> bytes:
@@ -103,7 +112,123 @@ def _xor_at(key: bytes, offset: int, data: bytes) -> bytes:
     return _xor(data, stream)
 
 
-def _place_new(src: Path, dst: Path) -> None:
+# --------------------------------------------------------------------------
+# Files in folders that may belong to somebody else
+# --------------------------------------------------------------------------
+class _Refused(Exception):
+    """Why something is not done, in words meant for the user."""
+
+
+class _Unsettled(Exception):
+    """Somebody has just written to the file that is being taken away."""
+
+
+def _reason(exc: Exception) -> str:
+    return getattr(exc, "strerror", None) or str(exc)
+
+
+@contextmanager
+def _saying(what: str) -> Iterator[None]:
+    """Tell the user what did not work, and why in place of the braces."""
+    try:
+        yield
+    except (OSError, ValueError, TypeError) as exc:
+        raise _Refused(what.format(_reason(exc))) from exc
+
+
+#: Can a folder be held on to here?  Without O_PATH that takes the right to list it.
+_CAN_HOLD = (
+    {os.open, os.mkdir, os.stat, os.link, os.unlink} <= os.supports_dir_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and (hasattr(os, "O_PATH") or os.geteuid() == 0)
+)
+
+
+def _resolve(path: str | os.PathLike[str]) -> tuple[str, set[int]]:
+    """Where *path* leads, and who, apart from the system and us, made links on the way.
+
+    Both in one go, as the links may be different ones by the time of a second look.
+    """
+    start = os.fspath(Path(path).absolute())
+    if os.name == "nt":  # pragma: no cover - ownership means something else there
+        return os.path.realpath(start), set()
+    at, rest = "/", start.split("/")[::-1]
+    makers: list[int] = []
+    while rest:
+        part = rest.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            at = os.path.dirname(at)
+            continue
+        step = os.path.join(at, part)
+        try:
+            info = os.lstat(step)
+            target = os.readlink(step) if stat.S_ISLNK(info.st_mode) else None
+        except OSError:
+            target = None                        # nothing there, so nothing to follow
+        if target is None:
+            at = step
+            continue
+        makers.append(info.st_uid)
+        if len(makers) > 40:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP))
+        rest += target.split("/")[::-1]
+        if target.startswith("/"):
+            at = "/"
+    return at, set(makers) - {0, os.geteuid()}
+
+
+@contextmanager
+def _held(folder: str, *, create: bool = False) -> Iterator[int | None]:
+    """Hold on to a folder itself rather than to its name.
+
+    Whoever may write to one of the folders above can put a link in its place at any
+    moment, also between a check and what follows it.  Aegis run by root would then
+    create or delete a file wherever that somebody wants.  So the way there is taken
+    step by step, and a link on it is an error; *folder* comes from :func:`_resolve`.
+    None where the system has nothing of the kind.
+    """
+    if not _CAN_HOLD:  # pragma: no cover - Windows
+        if create:
+            os.makedirs(folder, exist_ok=True)
+        yield None
+        return
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    at = os.open("/", flags)
+    try:
+        for part in Path(folder).parts[1:]:
+            try:
+                inner = os.open(part, flags, dir_fd=at)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with suppress(FileExistsError):              # somebody was faster
+                    os.mkdir(part, dir_fd=at)
+                inner = os.open(part, flags, dir_fd=at)
+            os.close(at)
+            at = inner
+        yield at
+    finally:
+        os.close(at)
+
+
+def _name(path: str | os.PathLike[str], at: int | None) -> str:
+    """What to call a file for the system: just its name, once its folder is held."""
+    return os.fspath(path) if at is None else os.path.basename(path)
+
+
+def _open(path: str | os.PathLike[str], mode: str, at: int | None) -> IO[bytes]:
+    """``open()`` in a folder that is held, neither through a link nor waiting for a pipe."""
+    extra = 0 if at is None else os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def opener(_path: str, flags: int) -> int:
+        return os.open(_name(path, at), flags | extra, 0o600, dir_fd=at)
+
+    return open(path, mode, opener=opener)
+
+
+def _place_new(src: str, dst: str, at: int | None) -> None:
     """Move *src* to *dst* without ever replacing an existing file.
 
     Raises :class:`FileExistsError` if *dst* exists - including when it appeared
@@ -113,30 +238,36 @@ def _place_new(src: Path, dst: Path) -> None:
         os.rename(src, dst)
         return
     try:
-        os.link(src, dst)
+        if at is None:
+            os.link(src, dst)
+        else:
+            os.link(
+                _name(src, at), _name(dst, at), src_dir_fd=at, dst_dir_fd=at, follow_symlinks=False
+            )
     except FileExistsError:
         raise
     except OSError:
         # No hard links here (FAT, some network shares): create exclusively.
-        with open(src, "rb") as data, open(dst, "xb") as out:
+        with _open(src, "rb", at) as data, _open(dst, "xb", at) as out:
             try:
                 shutil.copyfileobj(data, out, _CHUNK)
+                out.flush()
+                like = os.fstat(data.fileno())
+                with suppress(OSError):                      # only root may give files away
+                    os.chown(out.fileno(), like.st_uid, like.st_gid)
+                os.chmod(out.fileno(), stat.S_IMODE(like.st_mode))
+                os.utime(out.fileno(), ns=(like.st_atime_ns, like.st_mtime_ns))
             except OSError:
-                _remove(dst)
+                _remove(dst, at)
                 raise
-        shutil.copystat(src, dst)
-    os.unlink(src)
+    os.unlink(_name(src, at), dir_fd=at)
 
 
-def _remove(path: Path) -> None:
+def _remove(path: str | os.PathLike[str], at: int | None = None) -> None:
     try:
-        os.unlink(path)
+        os.unlink(_name(path, at), dir_fd=at)
     except OSError:
         pass
-
-
-def _reason(exc: Exception) -> str:
-    return getattr(exc, "strerror", None) or str(exc)
 
 
 @dataclass(slots=True)
@@ -147,6 +278,20 @@ class _Record:
     key: bytes
     mtime_ns: int | None = None
     owner: tuple[int, int] | None = None
+    #: The folder it came from, with all links followed.  ``entry.original_path`` is the
+    #: name the user knows; entries of older versions have nothing but that.
+    folder: str | None = None
+
+
+@dataclass(slots=True)
+class _Suspect:
+    """A file that is to be taken away."""
+
+    known_as: Path                  # what the user calls it
+    real: Path                      # where it is, with all links followed
+    makers: set[int]                # whose links those are, see _resolve()
+    verdict: FileVerdict | None
+    threat_name: str
 
 
 class Quarantine:
@@ -223,12 +368,13 @@ class Quarantine:
         entry = QuarantineEntry.from_dict(raw["entry"])
         if entry.entry_id != entry_id:
             raise ValueError("opis należy do innego wpisu")
-        owner = raw.get("owner")
+        owner, folder = raw.get("owner"), raw.get("folder")
         return _Record(
             entry=entry,
             key=bytes.fromhex(raw["key"]),
             mtime_ns=raw.get("mtime_ns"),
             owner=(int(owner[0]), int(owner[1])) if owner else None,
+            folder=folder if isinstance(folder, str) else None,
         )
 
     def _write_meta(self, record: _Record) -> None:
@@ -244,6 +390,7 @@ class Quarantine:
                 "key": record.key.hex(),
                 "mtime_ns": record.mtime_ns,
                 "owner": list(record.owner) if record.owner else None,
+                "folder": record.folder,
             },
             indent=1,
         )
@@ -306,102 +453,150 @@ class Quarantine:
     ) -> ActionResult:
         """Move *path* into the vault.  ``ActionResult.detail`` holds the entry id."""
         source = Path(path)
-
-        def failed(detail: str) -> ActionResult:
-            return ActionResult(
-                kind=ActionKind.QUARANTINE, target=str(source), ok=False, detail=detail
-            )
-
+        name = threat_name or (verdict.threat_name if verdict else "") or "Nieznane.Zagrozenie"
         with self._lock:
             try:
-                # The dangerous content is in the file a link points to; moving
-                # just the link would report success and leave that file live.
-                if source.is_symlink():
-                    source = source.resolve(strict=True)
-                info = source.stat()
-            except (OSError, RuntimeError) as exc:
-                return failed(f"Nie można odczytać pliku: {_reason(exc)}")
-            if not source.is_file():
-                return failed("Obiekt nie jest zwykłym plikiem - pomijam.")
-            if self.config.is_internal(source):
-                return failed("Plik należy do danych roboczych Aegis - nie poddaję kwarantannie.")
-
-            entry_id = secrets.token_hex(8)
-            key = secrets.token_bytes(32)
-            payload = self._payload_path(entry_id)
-            try:
-                self._ensure_vault()
-                digest, size = self._store(source, payload, key)
-            except OSError as exc:
-                return failed(f"Zapis do skarbca nie udał się: {_reason(exc)}")
-
-            name = threat_name or (verdict.threat_name if verdict else "") or "Nieznane.Zagrozenie"
-            record = _Record(
-                entry=QuarantineEntry(
-                    entry_id=entry_id,
-                    original_path=str(source.absolute()),
-                    vault_name=payload.name,
-                    size=size,
-                    # Of the bytes actually stored: the file may have changed
-                    # since it was scanned, and restore() relies on this.
-                    sha256=digest,
-                    threat_name=name,
-                    severity=verdict.severity if verdict else Severity.HIGH,
-                    quarantined_at=time.time(),
-                    detections=[d.to_dict() for d in verdict.detections] if verdict else [],
-                    original_mode=info.st_mode & 0o7777,
-                ),
-                key=key,
-                mtime_ns=info.st_mtime_ns,
-                owner=(info.st_uid, info.st_gid) if hasattr(os, "chown") else None,
-            )
-
-            # Describe the entry BEFORE removing the original.  The other way
-            # round, a full disk loses the user's file: the original is gone and
-            # nothing says what the blob in the vault is.  The price is a moment
-            # in which the file is both live and listed, which at least shows.
-            try:
-                self._write_meta(record)
-            except (OSError, ValueError, TypeError) as exc:
-                _remove(payload)
-                return failed(
-                    f"Nie udało się zapisać opisu kwarantanny ({_reason(exc)}); "
-                    "oryginał pozostawiony nietknięty."
+                with _saying("Nie można odczytać pliku: {}"):
+                    real, makers = _resolve(source)
+                    # The dangerous content is in the file a link points to; moving
+                    # just the link would report success and leave that file live.
+                    info, same = os.stat(source), os.stat(real)
+                    if source.is_symlink():
+                        source = Path(real)
+                if not stat.S_ISREG(info.st_mode):
+                    raise _Refused("Obiekt nie jest zwykłym plikiem - pomijam.")
+                if not os.path.samestat(info, same):
+                    # /proc/PID/root says that it leads to "/", but means another one.
+                    raise _Refused("Nie udało się ustalić, gdzie naprawdę leży ten plik.")
+                if self.config.is_internal(real):
+                    raise _Refused("Plik należy do danych roboczych Aegis - nie poddaję kwarantannie.")
+                entry_id, others = self._take_when_settled(
+                    _Suspect(source, Path(real), makers, verdict, name)
                 )
-            try:
-                os.unlink(source)
-            except OSError as exc:
-                _remove(self._meta_path(entry_id))
-                _remove(payload)
-                return failed(f"Nie można usunąć oryginału: {_reason(exc)}")
+            except _Refused as exc:
+                return ActionResult(
+                    kind=ActionKind.QUARANTINE, target=str(source), ok=False, detail=str(exc)
+                )
             count = len(self._refresh())
 
         self._changed(
             count, f"Do kwarantanny trafił plik {source.name} ({name}).",
             path=str(source), entry_id=entry_id, threat_name=name,
         )
+        note = ""
+        if others:
+            names = count_pl(others, "inną nazwą", "innymi nazwami", "innymi nazwami")
+            note = f"Ten sam plik jest nadal na dysku pod {names} (twarde dowiązanie)."
         return ActionResult(
-            kind=ActionKind.QUARANTINE, target=str(source.absolute()), ok=True, detail=entry_id
+            kind=ActionKind.QUARANTINE, target=str(source.absolute()), ok=True, detail=entry_id,
+            note=note,
         )
 
-    def _store(self, source: Path, payload: Path, key: bytes) -> tuple[str, int]:
-        """Copy *source* into the vault, obfuscated.  ``(sha256, size)`` of the original."""
+    def _take_when_settled(self, suspect: _Suspect) -> tuple[str, int]:
+        """:meth:`_take`, once more for as long as somebody keeps writing to the file.
+
+        But not forever, or writing to itself would be all a threat has to do.
+        """
+        until = time.monotonic() + _PATIENCE
+        with _saying("Nie można odczytać pliku: {}"), _held(str(suspect.real.parent)) as at:
+            while True:
+                insist = time.monotonic() >= until
+                try:
+                    return self._take(suspect, at, insist=insist)
+                except _Unsettled:
+                    time.sleep(_PAUSE)
+
+    def _take(self, suspect: _Suspect, at: int | None, *, insist: bool) -> tuple[str, int]:
+        """Store a file, describe it and only then remove the original.
+
+        The other way round, a full disk loses the user's file: the original is gone and
+        nothing says what the blob in the vault is.  The price is a moment in which the
+        file is both live and listed, which at least shows.
+
+        Returns the entry id and the number of other names the file has.
+        """
+        real, verdict = suspect.real, suspect.verdict
+        entry_id, key = secrets.token_hex(8), secrets.token_bytes(32)
+        payload = self._payload_path(entry_id)
+        try:
+            with _saying("Nie można odczytać pliku: {}"):
+                src = _open(real, "rb", at)
+            with src:
+                info = os.fstat(src.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise _Refused("Obiekt nie jest zwykłym plikiem - pomijam.")
+                if suspect.makers - {info.st_uid}:
+                    # Found in somebody's own folder, which they have since swapped for a
+                    # link to where a file of the same name is none of theirs.
+                    raise _Refused(
+                        f"Ścieżka prowadzi przez dowiązanie do {real}, a założył je ktoś inny "
+                        "niż właściciel tego pliku - nie ruszam go."
+                    )
+                with _saying("Zapis do skarbca nie udał się: {}"):
+                    self._ensure_vault()
+                    digest, size = self._store(src, payload, key)
+                record = _Record(
+                    entry=QuarantineEntry(
+                        entry_id=entry_id,
+                        original_path=str(suspect.known_as.absolute()),
+                        vault_name=payload.name,
+                        size=size,
+                        # Of the bytes actually stored: the file may have changed
+                        # since it was scanned, and restore() relies on this.
+                        sha256=digest,
+                        threat_name=suspect.threat_name,
+                        severity=verdict.severity if verdict else Severity.HIGH,
+                        quarantined_at=time.time(),
+                        detections=[d.to_dict() for d in verdict.detections] if verdict else [],
+                        original_mode=stat.S_IMODE(info.st_mode),
+                    ),
+                    key=key,
+                    mtime_ns=info.st_mtime_ns,
+                    owner=(info.st_uid, info.st_gid) if hasattr(os, "chown") else None,
+                    folder=str(real.parent),
+                )
+                with _saying(
+                    "Nie udało się zapisać opisu kwarantanny ({}); oryginał pozostawiony nietknięty."
+                ):
+                    self._write_meta(record)
+                # Is what we are about to delete still what we have stored?
+                with _saying("Nie można usunąć oryginału: {}"):
+                    now = os.stat(_name(real, at), dir_fd=at, follow_symlinks=False)
+                if (now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                ):
+                    if not os.path.samestat(now, info):
+                        raise _Refused(
+                            "W trakcie przenoszenia ktoś zapisał ten plik na nowo. Nowa wersja "
+                            "została na miejscu - przeskanuj ją."
+                        )
+                    if not insist:
+                        raise _Unsettled
+            with _saying("Nie można usunąć oryginału: {}"):
+                os.unlink(_name(real, at), dir_fd=at)
+        except Exception:
+            _remove(self._meta_path(entry_id))
+            _remove(payload)
+            raise
+        return entry_id, now.st_nlink - 1
+
+    def _store(self, src: IO[bytes], payload: Path, key: bytes) -> tuple[str, int]:
+        """Copy *src* into the vault, obfuscated.  ``(sha256, size)`` of the original."""
         digest = hashlib.sha256()
         size = 0
-        with open(source, "rb") as src:
-            fd, tmp = tempfile.mkstemp(dir=str(self.vault_dir), prefix=".q-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as dst:
-                    while chunk := src.read(_CHUNK):
-                        digest.update(chunk)
-                        dst.write(_xor_at(key, size, chunk))
-                        size += len(chunk)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, payload)
-            finally:
-                _remove(Path(tmp))
+        fd, tmp = tempfile.mkstemp(dir=str(self.vault_dir), prefix=".q-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                while chunk := src.read(_CHUNK):
+                    digest.update(chunk)
+                    dst.write(_xor_at(key, size, chunk))
+                    size += len(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, payload)
+        finally:
+            _remove(tmp)
         return digest.hexdigest(), size
 
     def restore(self, entry_id: str) -> ActionResult:
@@ -439,24 +634,18 @@ class Quarantine:
             exists = "W miejscu docelowym już istnieje plik - przywrócenie przerwane."
             if os.path.lexists(destination):
                 return failed(exists)
-            tmp: Path | None = None
             try:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                fd, name = tempfile.mkstemp(dir=str(destination.parent), prefix=".restore-")
-                tmp = Path(name)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                self._restore_attributes(tmp, record)
-                _place_new(tmp, destination)
+                folder, makers = _resolve(destination.parent)
+                if makers and folder != record.folder:
+                    return failed(
+                        f"Folder, z którego pochodzi ten plik, zastąpiono dowiązaniem do {folder}. "
+                        "Plik pozostaje w kwarantannie - usuń dowiązanie i spróbuj ponownie."
+                    )
+                self._put_back(folder, destination.name, payload, record)
             except FileExistsError:
                 return failed(exists)
             except OSError as exc:
                 return failed(f"Zapis pliku nie udał się: {_reason(exc)}")
-            finally:
-                if tmp is not None:
-                    _remove(tmp)      # never leave the sample lying around
             _remove(self._payload_path(entry_id))
             _remove(self._meta_path(entry_id))
             count = len(self._refresh())
@@ -469,17 +658,37 @@ class Quarantine:
             kind=ActionKind.RESTORE, target=entry.original_path, ok=True, detail=entry_id
         )
 
+    def _put_back(self, folder: str, name: str, payload: bytes, record: _Record) -> None:
+        tmp = os.path.join(folder, f".restore-{secrets.token_hex(8)}")
+        with _held(folder, create=True) as at:
+            try:
+                with _open(tmp, "xb", at) as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    if os.utime in os.supports_fd:
+                        self._restore_attributes(fh.fileno(), record)
+                if os.utime not in os.supports_fd:  # pragma: no cover - Windows
+                    self._restore_attributes(tmp, record)
+                _place_new(tmp, os.path.join(folder, name), at)
+            finally:
+                _remove(tmp, at)              # never leave the sample lying around
+
     @staticmethod
-    def _restore_attributes(path: Path, record: _Record) -> None:
-        """Give a restored file its owner, mode and date back, as far as allowed."""
+    def _restore_attributes(file: int | str, record: _Record) -> None:
+        """Give a restored file its owner, mode and date back, as far as allowed.
+
+        *file* is open wherever possible.  Under its name there may be another one by
+        now, and root would give that away.
+        """
         if record.owner is not None:
             try:
-                os.chown(path, *record.owner)
+                os.chown(file, *record.owner)
             except OSError:
                 pass                      # only root may give files away
-        os.chmod(path, record.entry.original_mode or 0o600)
+        os.chmod(file, record.entry.original_mode or 0o600)
         if record.mtime_ns is not None:
-            os.utime(path, ns=(record.mtime_ns, record.mtime_ns))
+            os.utime(file, ns=(record.mtime_ns, record.mtime_ns))
 
     def delete(self, entry_id: str) -> ActionResult:
         """Destroy a quarantined sample for good."""

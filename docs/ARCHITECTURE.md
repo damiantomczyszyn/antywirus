@@ -85,6 +85,10 @@ liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
   uszkodzenie jednego wpisu nie szkodzi innym, a okno i terminal mogą odkładać
   pliki jednocześnie. Zawartość jest zaciemniona XOR-em: nie dla tajności (klucz
   leży obok), tylko żeby próbki nie dało się uruchomić dwuklikiem.
+* **Tylko ten plik i tylko to miejsce.** Oryginał znika dopiero wtedy, gdy jego kopia
+  leży w skarbcu; wersja zapisana w międzyczasie zostaje na miejscu. Przywrócony plik
+  wraca tam, skąd go zabrano. Jeśli ktoś inny podstawił po drodze dowiązanie, Aegis
+  odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu.
 
 ## Baza wirusów — `aegis/intel/`
 

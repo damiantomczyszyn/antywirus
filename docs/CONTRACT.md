@@ -38,6 +38,8 @@ Quarantine(config, bus=None)
 * Wzorzec to zapis szesnastkowy, w którym `??` oznacza dowolny bajt.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.
+* `ActionResult.note` mówi, o czym użytkownik powinien wiedzieć, choć się udało, na
+  przykład że plik ma jeszcze inną nazwę (twarde dowiązanie).
 * Zdarzenia skanera mają pole `job`: `False` oznacza plik sprawdzony przy okazji
   przez ochronę, którego nie należy liczyć do trwającego skanowania.
 

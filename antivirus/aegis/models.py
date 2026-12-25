@@ -547,6 +547,7 @@ class ActionResult:
     ok: bool
     detail: str = ""
     timestamp: float = field(default_factory=time.time)
+    note: str = ""                  # what the user should know although it worked
 
     def __post_init__(self) -> None:
         self.kind = ActionKind(self.kind)
@@ -563,7 +564,7 @@ class ActionResult:
             ActionKind.DELETE: f"Usunięto trwale: {subject}{name}",
         }
         if self.ok and self.kind in done and not self.detail.startswith("["):   # [próba]
-            return done[self.kind]
+            return f"{done[self.kind]}. {self.note}" if self.note else done[self.kind]
         return f"{subject}: {self.detail}" if self.detail else subject
 
     def to_dict(self) -> dict[str, Any]:
@@ -572,6 +573,7 @@ class ActionResult:
             "target": self.target,
             "ok": self.ok,
             "detail": self.detail,
+            "note": self.note,
             "timestamp": self.timestamp,
         }
 

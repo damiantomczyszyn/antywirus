@@ -460,7 +460,7 @@ def _print_scan_summary(
                         str(getattr(action, "kind", "?")),
                         getattr(action, "target", ""),
                         "ok" if getattr(action, "ok", False) else "błąd",
-                        getattr(action, "detail", ""),
+                        f'{getattr(action, "detail", "")} {getattr(action, "note", "")}'.strip(),
                     ]
                     for action in actions
                 ],
