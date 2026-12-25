@@ -21,6 +21,10 @@ Design constraints that shaped this module
   source*.  When one of them withdraws it, it stays for as long as another lists it.
   Whoever asks gets a single answer (:func:`_best`), and in the numbers shown to the
   user it is one indicator, however many sources know it.
+* **Disks get full.**  Whatever is changed is on the disk twice for a while, in the
+  journal and in the database, so before writing much we see whether there is room
+  (:meth:`SignatureDB._claim`).  And as SQLite cannot open a file on a disk that is full,
+  not even for reading, a copy in memory has to do then (:meth:`SignatureDB._make_do`).
 * **Files get damaged.**  Everything in this one can be had again, from the program
   itself and from the next update, whereas an antivirus without its database is of no
   use to anybody.  So a damaged file is put aside and a new one begun, whether that is
@@ -43,12 +47,13 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from itertools import groupby
 from operator import itemgetter
@@ -80,6 +85,8 @@ from .hashing import hash_bytes
 
 __all__ = [
     "SignatureDB",
+    "NoRoomError",
+    "DISK_FULL",
     "acceptable",
     "compile_pattern",
     "respelled",
@@ -115,6 +122,29 @@ _BATCH = 1000
 #: Seconds to wait for another process to finish writing.  A 100k-row feed
 #: import holds the write lock for about a second.
 _BUSY_TIMEOUT = 15.0
+
+#: What the user is told when there is no room left at all, and how little counts as that.
+DISK_FULL = (
+    "Dysk jest pełny. Skanowanie i ochrona działają z bazą, która jest, ale dopóki nie zwolnisz "
+    "miejsca, Aegis jej nie zaktualizuje ani nie przeniesie niczego do kwarantanny."
+)
+_NOTHING_LEFT = 1 << 20
+
+#: Bytes to be left for everybody else after writing a lot.
+_SPARE = 16 << 20
+
+#: What a row takes up besides its text, and how much of a database is its main index.
+#: Measured with 90,000 addresses and 180,000 hashes, laid out like the real lists.
+_ROW_OVERHEAD = 64
+_INDEX_SHARE = 0.4
+_PAGE = 4096
+
+#: SQLite begins at the front of the journal again once it has got to this size, so it is
+#: only bigger after a big list.
+_BIG_JOURNAL = 4 << 20
+
+#: Seconds between two looks whether there is room again.
+_LOOK_AGAIN = 5.0
 
 #: Rows shipped with the product.  A feed may not rename or downgrade one of these,
 #: nor take off the tags that keep a pattern away from documents, so where there is
@@ -227,6 +257,10 @@ def acceptable(indicator: Indicator) -> bool:
 
 class PatternError(ValueError):
     """Raised for a ``PATTERN`` value that cannot be compiled."""
+
+
+class NoRoomError(sqlite3.OperationalError):
+    """The disk is full, or would be if we went ahead.  Says so in words for the user."""
 
 
 class _PatternChunk:
@@ -530,8 +564,15 @@ class _Changes:
     """What is new in a list, compared to what is on record."""
 
     write: list[tuple[Any, ...]]               # rows that nobody has, or that say something else
+    growth: int                                # bytes the new ones among them will take up
     gone: list[tuple[str, str]]                # what its source no longer lists
     counts: tuple[int, int, int]               # added, updated, removed
+
+
+def _room_taken_by(row: Sequence[Any]) -> int:
+    """In the table and in its two indexes, which repeat the key and the source."""
+    texts = row[:7]
+    return sum(map(len, texts)) + len(row[0]) + len(row[1]) + 2 * len(row[4]) + _ROW_OVERHEAD
 
 
 def _on_sound_data(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -561,13 +602,14 @@ class SignatureDB:
         self._lock = threading.RLock()       # for the connection that writes
         self._readers: _Readers | None = None
         self._closed = False
+        self._makeshift = False              # is it a copy in memory, for want of room?
+        self._look_again = 0.0               # when to see whether there is room again
         self._opened = 0                     # how many files this has been by now
         self._revision = 0                   # of the database, when we last looked
         self._patterns: tuple[tuple[int, int], list[_PatternChunk]] | None = None
         self._pattern_span = 0               # bytes covered by the longest pattern
         self._shipped: list[tuple[Any, ...]] = []     # what the product brings along
-        #: What the user has to know about the file itself, if anything.
-        self.notice = ""
+        self._notice = ""
         #: Where a damaged database has gone, if there was one.
         self.set_aside: Path | None = None
         self._conn: sqlite3.Connection = None  # type: ignore[assignment]
@@ -578,7 +620,10 @@ class SignatureDB:
         try:
             self._open()
         except (sqlite3.DatabaseError, UnicodeDecodeError) as trouble:
-            self._start_over(trouble)
+            if self._is_full(trouble):
+                self._make_do(trouble)
+            else:
+                self._start_over(trouble)
         count = len(self)
         self._publish(
             EventType.DB_LOADED,
@@ -588,19 +633,28 @@ class SignatureDB:
             path=str(self.path) if self.path else ":memory:",
         )
 
+    @property
+    def notice(self) -> str:
+        """What the user has to know about the file itself, if anything."""
+        return self._notice or (DISK_FULL if self._free() < _NOTHING_LEFT else "")
+
     # ------------------------------------------------------------------
     # internals
     # ------------------------------------------------------------------
-    def _open(self) -> None:
+    def _open(self, copy: sqlite3.Connection | None = None) -> None:
+        """Open the file, or take *copy* in its place."""
         self._opened += 1
+        self._makeshift = copy is not None
         self._file = _file_id(self.path) if self.path is not None else None
-        self._conn = sqlite3.connect(
+        self._conn = copy or sqlite3.connect(
             str(self.path) if self.path is not None else ":memory:",
             check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT,
         )
         self._conn.text_factory = _decode_anything
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        for pragma in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL"):
+        # There are no secrets in here that would have to be overwritten when a row goes.
+        for pragma in (
+            "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA secure_delete=OFF"
+        ):
             try:
                 self._conn.execute(pragma)
             except sqlite3.DatabaseError:  # pragma: no cover - exotic filesystems
@@ -622,7 +676,7 @@ class SignatureDB:
         #: place.  Empty for one begun by a version that did not make the difference.
         self.identity = self._read_meta("identity") or ""
         self._conn.text_factory = str                 # much faster, but see _remedy()
-        if self.path is not None:
+        if self.path is not None and copy is None:
             self._file = _file_id(self.path)
             if self._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
                 self._readers = _Readers(self.path)
@@ -643,21 +697,129 @@ class SignatureDB:
         Another Aegis may have put a damaged one aside and begun anew.  Ours would answer
         for a while yet, but whatever we wrote to it would be lost.
         """
-        if self.path is None or _file_id(self.path) in (None, self._file):
+        if self.path is None:
             return
-        with self._lock:
-            if self._closed or _file_id(self.path) in (None, self._file):
+        if self._makeshift:
+            if time.monotonic() >= self._look_again:
+                self._return_to_the_file()
+        elif _file_id(self.path) not in (None, self._file):
+            with self._lock:
+                if not self._closed and _file_id(self.path) not in (None, self._file):
+                    self._exchange()
+
+    def _exchange(self) -> bool:
+        """Open the file anew, and only then let go of what we have (caller holds the lock)."""
+        conn, readers, makeshift = self._conn, self._readers, self._makeshift
+        self._readers = None
+        try:
+            self._open()
+        except (sqlite3.DatabaseError, UnicodeDecodeError):
+            conn, self._conn = self._conn, conn                 # better the old one than none
+            readers, self._readers = None, readers
+            self._makeshift, worked = makeshift, False
+        else:
+            worked = True
+        if readers is not None:
+            readers.dismiss()
+        conn.close()
+        return worked
+
+    # -- room on the disk ----------------------------------------------
+    def _free(self) -> int:
+        """Bytes left on the disk; plenty if nobody can tell."""
+        try:
+            return shutil.disk_usage(self.path.parent).free if self.path is not None else 1 << 62
+        except OSError:
+            return 1 << 62
+
+    def _is_full(self, trouble: Exception) -> bool:
+        """Is it the disk?  SQLite may call it "disk I/O error" just as well."""
+        return (
+            isinstance(trouble, sqlite3.OperationalError) and not _is_damaged(trouble)
+            and self._free() < _NOTHING_LEFT
+        )
+
+    def _claim(self, need: int) -> None:
+        """Raise :class:`NoRoomError` unless *need* bytes can be written, and some are left."""
+        free = self._free()
+        if free < _NOTHING_LEFT:
+            raise NoRoomError("dysk jest pełny")
+        need += min(need, _SPARE)
+        if free < need:
+            raise NoRoomError(
+                f"za mało miejsca na dysku, potrzeba ok. {need >> 20} MB, a wolne jest {free >> 20} MB"
+            )
+
+    def _needed_for(self, changes: _Changes) -> int:
+        """Bytes that writing *changes* takes at its peak.
+
+        Every page that is touched goes into the journal first: in the index one for each
+        change, as hashes know no order, until all have had their turn; in the table those
+        of the rows that go.  What is new goes into the journal and into the database,
+        unless something else leaves room for it there.
+        """
+        used, unused = self._size()
+        rows = self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0]
+        leaving = len(changes.gone) * used // max(rows, 1)
+        scattered = min(int(used * _INDEX_SHARE), _PAGE * (len(changes.write) + len(changes.gone)))
+        growth = max(0, changes.growth - leaving - unused)
+        return min(used, scattered + leaving) + changes.growth + growth
+
+    def _size(self) -> tuple[int, int]:
+        """Bytes in use in the file, and those that are left over from former rows."""
+        pages, free, size = (
+            int(self._conn.execute(f"PRAGMA {name}").fetchone()[0])
+            for name in ("page_count", "freelist_count", "page_size")
+        )
+        return (pages - free) * size, free * size
+
+    def _tidy(self) -> None:
+        """Have the journal give back what it took: it keeps the size it once had."""
+        if self.path is None or self._makeshift or self._conn.in_transaction:
+            return
+        with suppress(OSError, sqlite3.Error):
+            if os.path.getsize(f"{self.path}-wal") <= _BIG_JOURNAL:
                 return
-            conn, readers = self._conn, self._readers
-            self._readers = None
+            self._conn.execute("PRAGMA busy_timeout=1000")         # it can also wait
             try:
-                self._open()
-            except (sqlite3.DatabaseError, UnicodeDecodeError):
-                conn, self._conn = self._conn, conn             # better the old one than none
-                readers, self._readers = None, readers
-            if readers is not None:
-                readers.dismiss()
-            conn.close()
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                self._conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT * 1000)}")
+
+    def _make_do(self, trouble: Exception) -> None:
+        """Go on with a copy in memory for as long as the disk is full.
+
+        SQLite wants to have a few kilobytes next to the database even for reading it,
+        unless it has the file all to itself.  So it does, for the moment that copying
+        takes.  Just to declare the file unchangeable would do as well, but then nobody
+        looks at the journal, and there may be a lot in it that found no room elsewhere.
+        """
+        self._shut()
+        assert self.path is not None
+        copy = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
+        try:
+            if self.path.is_file():
+                with closing(
+                    sqlite3.connect(str(self.path), isolation_level=None, timeout=_BUSY_TIMEOUT)
+                ) as there:
+                    there.execute("PRAGMA locking_mode=EXCLUSIVE")
+                    there.backup(copy)
+            self._open(copy)
+        except (sqlite3.DatabaseError, UnicodeDecodeError):
+            copy.close()
+            raise type(trouble)(f"{self.path}: {trouble}") from trouble
+        self._look_again = time.monotonic() + _LOOK_AGAIN
+        self._publish(EventType.LOG, DISK_FULL, level="warning")
+
+    def _return_to_the_file(self) -> None:
+        """Is there room again?  Then the copy in memory has done its duty."""
+        with self._lock:
+            if self._closed or not self._makeshift:
+                return
+            self._look_again = time.monotonic() + _LOOK_AGAIN
+            if self._free() >= _NOTHING_LEFT and self._exchange() and self._shipped:
+                # The version of the program may be one that the file has not met yet.
+                SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
 
     def _start_over(self, trouble: Exception) -> None:
         """Put a damaged database aside and begin a new one in its place.
@@ -720,7 +882,7 @@ class SignatureDB:
             raise trouble
 
     def _tell(self, notice: str) -> None:
-        self.notice = notice
+        self._notice = notice
         self._publish(EventType.LOG, notice, level="warning")
 
     def _key(self) -> list[str]:
@@ -741,6 +903,8 @@ class SignatureDB:
             if found and not columns <= {column[1] for column in present}:
                 raise sqlite3.DatabaseError(f"brakuje tabeli {table} albo jej kolumn")
         if "source" not in self._key():
+            if found and not self._makeshift:
+                self._claim(2 * self._size()[0])                 # in the journal and in the file
             with self._transaction() as run:
                 former = self._key()              # another Aegis may have been faster
                 if "source" not in former:
@@ -757,8 +921,9 @@ class SignatureDB:
                     run(_META)
                     if not former:
                         run("INSERT INTO meta VALUES('identity', ?)", (uuid.uuid4().hex,))
+            self._tidy()
         self._up_to_date = True
-        self.notice = ""
+        self._notice = ""
 
     def _publish(self, kind: EventType, message: str, **payload: Any) -> None:
         if self._bus is not None:
@@ -808,12 +973,26 @@ class SignatureDB:
         """One write transaction, rolled back as a whole on any error."""
         with self._lock:
             self._get_ready()
-            with self._transaction() as run:
-                yield run
+            try:
+                with self._transaction() as run:
+                    yield run
+            except sqlite3.OperationalError as trouble:
+                if self._is_full(trouble):
+                    raise NoRoomError("dysk jest pełny") from trouble
+                raise
+            finally:
+                self._tidy()
+
+    def _must_last(self) -> None:
+        """Changes to a copy in memory would be gone along with the program."""
+        if self._makeshift:
+            raise NoRoomError("dysk jest pełny")
 
     def _get_ready(self) -> None:
         """Before writing: is it still the same file, and does it have the present form?"""
         self._check_open()
+        if self._makeshift:
+            self._return_to_the_file()
         self._follow()
         if not self._up_to_date:
             self._prepare()
@@ -862,6 +1041,7 @@ class SignatureDB:
     def add(self, indicator: Indicator) -> bool:
         """Insert or update one row.  Returns ``True`` if nobody listed it before."""
         with self._write() as run:
+            self._must_last()
             known = run(
                 "SELECT 1 FROM indicators WHERE kind=? AND value=?",
                 (indicator.kind.value, indicator.value),
@@ -917,6 +1097,11 @@ class SignatureDB:
             changes = self._compare(rows, replacing)
             if not changes.write and not changes.gone:
                 return changes.counts              # as a rule at the start: no need to queue up
+            if replacing != _BUILTIN:              # that comes along at every start anyway
+                self._must_last()
+                need = self._needed_for(changes)
+                if need >= _NOTHING_LEFT:
+                    self._claim(need)
             with self._write() as run:
                 if self._changes_elsewhere() != seen:
                     changes = self._compare(rows, replacing)      # another process was faster
@@ -944,6 +1129,7 @@ class SignatureDB:
         ask = self._conn.execute
         shipped = set(ask("SELECT kind, value FROM indicators WHERE source=?", (_BUILTIN,)))
         write: list[tuple[Any, ...]] = []
+        growth = 0
         known: dict[tuple[str, str], bool] = {}        # what changes: did anybody list it before?
         for row in rows:
             key = row[:2]
@@ -951,6 +1137,8 @@ class SignatureDB:
             if _said(row) in on_record:
                 continue
             write.append(row)
+            if not any(said[0] == row[4] for said in on_record):
+                growth += _room_taken_by(row)
             if row[4] == _BUILTIN or key not in shipped:
                 known.setdefault(key, bool(on_record))
         added = len(known) - sum(known.values())
@@ -968,13 +1156,14 @@ class SignatureDB:
                     updated += 1                             # somebody else still lists it
                 else:
                     removed += 1
-        return _Changes(write, gone, (added, updated, removed))
+        return _Changes(write, growth, gone, (added, updated, removed))
 
     @_on_sound_data
     def remove(self, kind: IndicatorKind, value: str) -> bool:
         """Delete one indicator, whoever lists it.  ``True`` if there was one."""
         probe = Indicator(kind=kind, value=value)  # reuse value normalisation
         with self._write() as run:
+            self._must_last()
             gone = run(
                 "DELETE FROM indicators WHERE kind=? AND value=?",
                 (probe.kind.value, probe.value),

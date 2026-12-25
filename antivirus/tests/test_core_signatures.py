@@ -12,11 +12,12 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from aegis.core import signatures
-from aegis.core.signatures import PatternError, SignatureDB, compile_pattern
+from aegis.core.signatures import NoRoomError, PatternError, SignatureDB, compile_pattern
 from aegis.models import Indicator, IndicatorKind, Severity
 
 SHA = "a" * 64
@@ -682,6 +683,228 @@ def test_a_disk_that_spoils_everything_is_not_tried_for_ever(tmp_path, monkeypat
         monkeypatch.setattr(SignatureDB, "_write", spoiled)
         with pytest.raises(sqlite3.DatabaseError, match="malformed"):
             db.add_many([ind(IndicatorKind.MD5, MD5)])
+
+
+# --------------------------------------------------------------------------
+# little room on the disk, or none
+# --------------------------------------------------------------------------
+#: Run by itself, because it takes away from the whole process the right to write a single
+#: byte - or, where that is allowed, on a small disk of its own that is really full.
+ON_A_FULL_DISK = """
+import collections, os, resource, shutil, sqlite3, subprocess, sys
+from aegis.core import signatures
+from aegis.core.signatures import NoRoomError, SignatureDB
+from aegis.intel.baseline import SIM_MARKERS, ensure_baseline
+from aegis.models import Indicator, IndicatorKind
+
+folder, way, journal = sys.argv[1:4]
+path = folder + "/s.db"
+if way == "real":
+    os.makedirs(folder, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=3m", "tmpfs", folder], check=True)
+
+def rows(first, last):
+    return [Indicator(IndicatorKind.MD5, f"{n:032x}", source="a", added_at=1.0) for n in range(first, last)]
+
+if journal != "no database":
+    with SignatureDB(path) as db:
+        ensure_baseline(db)
+        db.add_many(rows(0, 500))
+if journal == "full":
+    subprocess.run([sys.executable, "-c", sys.argv[4], path])
+    os.unlink(path + "-shm")
+    assert os.path.getsize(path + "-wal") > 0
+
+genuine, limits = shutil.disk_usage, resource.getrlimit(resource.RLIMIT_FSIZE)
+if way == "real":
+    with open(folder + "/zapychacz", "wb", 0) as ballast:
+        for size in (65536, 1):
+            try:
+                while True:
+                    ballast.write(bytes(size))
+            except OSError:
+                pass
+    assert genuine(folder).free == 0
+else:
+    Usage = collections.namedtuple("usage", "total used free")
+    shutil.disk_usage = lambda place: Usage(3 << 20, 3 << 20, 0)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, limits[1]))
+
+with SignatureDB(path) as db:
+    known = "nowy" if journal == "full" else f"{7:032x}"
+    ensure_baseline(db)                                        # nothing new, or for now only
+    assert db.match_bytes(next(iter(SIM_MARKERS)).encode()), "wzorce"
+    assert db.count_of("builtin") == 18 and db.version() and db.stats()["total"] == len(db)
+    if journal != "no database":
+        assert db.lookup_hash(md5=known), "baza, ktora jest"
+        assert db.count_of("a") == (1 if journal == "full" else 500)
+    assert "pe\u0142ny" in db.notice, db.notice
+    before = sorted(os.listdir(folder))
+    for change in (lambda: db.add_many(rows(900, 905)), lambda: db.add(rows(900, 901)[0]),
+                   lambda: db.clear_source("a") if journal != "no database" else db.add(rows(1, 2)[0])):
+        try:
+            change()
+        except NoRoomError as exc:
+            assert "pe\u0142ny" in str(exc)
+        else:
+            raise AssertionError("zapis nie mogl sie udac")
+    assert sorted(os.listdir(folder)) == before
+    # A second program, a scan in the terminal say, while the first one goes on.
+    if journal != "no database":
+        with SignatureDB(path) as second:
+            assert second.lookup_hash(md5=known) and second.count_of("builtin") == 18
+
+    if way == "real":
+        os.unlink(folder + "/zapychacz")
+    else:
+        shutil.disk_usage = genuine
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert db.add_many(rows(900, 905)) == (5, 0), "miejsce sie znalazlo"
+    assert db.notice == "" and db.lookup_hash(md5=f"{904:032x}") and db.count_of("builtin") == 18
+with SignatureDB(path) as db:
+    assert db.lookup_hash(md5=f"{904:032x}"), "zapisane naprawde"
+    assert journal == "no database" or db.lookup_hash(md5=known)
+    assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+print("dobrze")
+"""
+
+
+#: Changes the database and is gone before the journal can be merged into it.
+KILLED = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("DELETE FROM indicators WHERE source='a'")
+conn.execute("INSERT INTO indicators(kind, value, source) VALUES('md5', 'nowy', 'a')")
+os._exit(9)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="wymaga systemu uniksowego")
+@pytest.mark.parametrize("journal", ["empty", "full", "no database"])
+@pytest.mark.parametrize("way", ["real", "imitated"])
+def test_on_a_full_disk_detection_goes_on(tmp_path, way: str, journal: str) -> None:
+    """SQLite cannot even read a database there, for want of 32 KB next to it.  So there was no
+    scanner, no protection, and a message that sounded like a broken disk."""
+    alone = ["unshare", "--map-root-user", "--mount"] if way == "real" else []
+    if alone:
+        try:
+            subprocess.run([*alone, "true"], check=True, timeout=10, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pytest.skip("ten system nie pozwala utworzyć własnego, małego dysku")
+    (tmp_path / "dysk").mkdir()
+    child = subprocess.run(
+        [*alone, sys.executable, "-c", ON_A_FULL_DISK, str(tmp_path / "dysk"), way, journal, KILLED],
+        cwd=Path(__file__).resolve().parents[1], timeout=60, capture_output=True, text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    assert child.stdout.strip() == "dobrze", child.stderr
+
+
+@pytest.fixture()
+def room(monkeypatch):
+    """``room.free`` bytes are left on the disk, as far as anybody can tell."""
+    class Room:
+        free = 1 << 40
+
+    monkeypatch.setattr(
+        signatures.shutil, "disk_usage", lambda place: SimpleNamespace(total=1 << 41, used=0, free=Room.free)
+    )
+    return Room
+
+
+def many(number: int, source: str = "lista", first: int = 0) -> list[Indicator]:
+    return [
+        ind(IndicatorKind.SHA256, hashlib.sha256(b"%d" % n).hexdigest(), name="Lista.Rodzina",
+            source=source, tags=("sample", source), description="Próbka z listy (exe)", added_at=1.0)
+        for n in range(first, first + number)
+    ]
+
+
+def test_a_list_there_is_no_room_for_is_refused(tmp_path, room) -> None:
+    """It used to fill the disk to the last byte, and with it the journal that should have
+    been merged into the database.  Nothing on the computer could be saved any more."""
+    with SignatureDB(tmp_path / "s.db") as db:
+        db.add_many(many(200))
+        room.free = 15 << 20
+        with pytest.raises(NoRoomError, match="za mało miejsca na dysku.*wolne jest 15 MB"):
+            db.sync_source("lista", many(30_000))
+        assert len(db) == 200 and db.lookup_hash(sha256=many(1)[0].value), "zostało, co było"
+        assert not db.notice, "to nie jest kłopot z samą bazą"
+        assert db.sync_source("lista", many(300)) == (100, 0, 0), "na drobne zmiany miejsca starcza"
+        room.free = 60 << 20
+        assert db.sync_source("lista", many(30_000)) == (29_700, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [(0, many(20_000)), (20_000, many(20_000, first=50_000)), (20_000, many(20_000, first=1_000)),
+     (20_000, []), (20_000, [*many(20_000), *many(2_000, first=70_000)])],
+    ids=["first-list", "another-list", "next-day", "switched-off", "additions"],
+)
+def test_the_room_a_list_needs_is_known_beforehand(tmp_path, monkeypatch, before, after) -> None:
+    """Neither too little, which would fill the disk, nor so much that nothing ever fits."""
+    path, asked = tmp_path / "s.db", []
+    genuine = SignatureDB._claim                                       # noqa: SLF001
+    monkeypatch.setattr(SignatureDB, "_claim", lambda self, need: asked.append(need) or genuine(self, need))
+    monkeypatch.setattr(SignatureDB, "_tidy", lambda self: None)
+    with SignatureDB(path) as db:
+        if before:
+            db.sync_source("lista", many(before))
+            db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")        # noqa: SLF001
+        size = path.stat().st_size
+        asked.clear()
+        db.sync_source("lista", after)
+        took = Path(f"{path}-wal").stat().st_size + path.stat().st_size - size
+    assert took <= asked[0] <= 3 * took, f"potrzebne {took >> 10} KB, oszacowane {asked[0] >> 10} KB"
+
+
+def test_the_journal_gives_the_disk_back_what_it_took(tmp_path, monkeypatch) -> None:
+    """It keeps the size it once had: 46 MB, for as long as the window was open."""
+    monkeypatch.setattr(signatures, "_BIG_JOURNAL", 1 << 20)
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db, SignatureDB(path) as window:
+        assert window.version()
+        db.sync_source("lista", many(20_000))
+        assert Path(f"{path}-wal").stat().st_size < 1 << 20
+        assert window.lookup_hash(sha256=many(1)[0].value) and len(window) == 20_000
+        # Nor may what could not be finished stay behind.
+        pages = db._conn.execute("PRAGMA page_count").fetchone()[0]    # noqa: SLF001
+        db._conn.execute(f"PRAGMA max_page_count={pages + 200}")       # noqa: SLF001
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            db.add_many(many(20_000, "inna", first=50_000))
+        assert Path(f"{path}-wal").stat().st_size < 1 << 20 and len(window) == len(db) == 20_000
+
+
+def test_a_disk_that_gets_full_meanwhile_is_no_secret(tmp_path, room) -> None:
+    with SignatureDB(tmp_path / "s.db") as db:
+        assert db.notice == ""
+        room.free = 200 << 10
+        assert "Dysk jest pełny" in db.notice
+        with pytest.raises(NoRoomError, match="^dysk jest pełny$"):
+            db.sync_source("lista", many(10_000))
+        room.free = 200 << 20
+        assert db.notice == "" and db.sync_source("lista", many(10_000)) == (10_000, 0, 0)
+
+
+def test_without_enough_room_a_former_database_is_left_as_it_is(tmp_path, bus, room) -> None:
+    """The mere start of a new version doubled the file, and filled the disk for good."""
+    path = former_database(tmp_path / "s.db")
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO indicators VALUES ('md5', ?, 'X', 'high', 'x', '', ?, 1.0)",
+            ((f"{n:032x}", "opis " * 200) for n in range(5000, 9000)),
+        )
+    before = path.stat().st_size
+    room.free = 2 * before
+    with SignatureDB(path, bus) as db:
+        assert "za mało miejsca" in db.notice and path.stat().st_size == before
+        assert key_of(path) == ["kind", "value"] and db.lookup_network(ip=ADDRESS)
+        with pytest.raises(NoRoomError, match="za mało miejsca"):
+            db.add_many([listed("feodo_aggressive")])
+        room.free = 1 << 30
+        assert db.add_many([listed("feodo_aggressive")]) == (0, 1) and not db.notice
+    assert key_of(path) == ["kind", "value", "source"]
 
 
 # --------------------------------------------------------------------------

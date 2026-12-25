@@ -125,6 +125,12 @@ zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą res
 Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
 miejscu.
 
+To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
+Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,
+która jest. Na dysku pełnym do ostatniego bajtu nie da się bazy nawet otworzyć do
+odczytu, więc skanowanie i ochrona pracują wtedy na jej kopii w pamięci, dopóki nie
+zwolni się miejsce.
+
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
 pobieranie jest powtarzane, a gdy to nie pomoże, baza zostaje taka, jaka była.
