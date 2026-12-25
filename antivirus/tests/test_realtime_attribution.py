@@ -747,6 +747,17 @@ def test_big_programs_are_told_apart_without_reading_all_of_them(tmp_path):
     assert identity_of(info(tmp_path, str(one))) != identity_of(info(tmp_path, str(three)))
 
 
+def test_two_applications_may_share_a_runtime(tmp_path):
+    """Everything built on Electron starts from the same huge file under another name."""
+    notes, chat = tmp_path / "notatki" / "notatki", tmp_path / "czat" / "czat"
+    for program in (notes, chat):
+        program.parent.mkdir()
+        with open(program, "wb") as fh:
+            fh.truncate(150 << 20)           # takes up no space
+    identities = [identity_of(info(tmp_path, str(program))) for program in (notes, notes, chat)]
+    assert identities[0] == identities[1] != identities[2]
+
+
 def test_who_could_be_ruining_files(tmp_path):
     """Suspending the display server would freeze the very window that asks what to
     do about it - which is exactly what happened while this was being tested."""

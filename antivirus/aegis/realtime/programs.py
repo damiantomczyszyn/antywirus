@@ -63,6 +63,10 @@ _TOOLS = re.compile(
     re.IGNORECASE,
 )
 
+#: Bigger programs are told apart by where they are.  Applications built on Electron all
+#: come with the very same one, 150 MB of it, and have nothing else in common.
+_RUNTIME_SIZE = 64 << 20
+
 _SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/", "/etc/",
            "/system/", "/library/", "/applications/", "c:/windows/", "c:/program files")
 
@@ -111,6 +115,8 @@ def _fingerprint(path: str) -> str:
     """Tells contents apart without reading hundreds of megabytes."""
     try:
         stat = os.stat(path)
+        if stat.st_size > _RUNTIME_SIZE:
+            return path
         return _read_fingerprint(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
     except OSError:
         return path                          # gone, or not for us to read
