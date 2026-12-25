@@ -8,6 +8,7 @@ fixture is rooted in ``tmp_path``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -573,11 +574,36 @@ def test_database_export_import_round_trip(ctrl, tmp_path):
         pytest.skip("aegis.core.signatures jest niedostępna")
     target = tmp_path / "wskazniki.json"
     exported = ctrl.export_database(str(target))
-    assert target.is_file()
-    added, updated = ctrl.import_database(str(target))
-    assert added + updated >= 0
-    assert exported >= 0
-    assert ctrl.import_database(str(tmp_path / "nie-ma.json")) == (0, 0)
+    assert target.is_file() and exported == ctrl.db_stats()["total"]
+    assert ctrl.import_database(str(target)) == (0, 0, 0)
+
+
+def test_an_imported_list_outlives_the_program(config, bus, tmp_path):
+    """The command reported a new indicator, and the next one no longer knew it."""
+    probe = tmp_path / "probka.bin"
+    probe.write_bytes(b"moja wlasna probka")
+    rows = [
+        {"kind": "md5", "value": hashlib.md5(probe.read_bytes()).hexdigest(), "name": "Moj.Wirus"},
+        {"kind": "ipv4", "value": "192.168.1.1", "name": "Moj.Router"},
+    ]
+    (tmp_path / "moje.json").write_text(json.dumps(rows), encoding="utf-8")
+    with AegisController(config, bus) as first:
+        assert first.import_database(str(tmp_path / "moje.json")) == (1, 0, 1)
+    assert any("Pominięto 1" in event.message for event in bus.history(limit=None))
+    with AegisController(config) as second:
+        assert second.scanner.scan_file(probe).threat_name == "Moj.Wirus"
+        assert second.db_stats()["by_source"]["import"] == 1
+
+
+@pytest.mark.parametrize("command", ["import_database", "export_database"])
+def test_a_failed_import_or_export_is_told_apart_from_an_empty_one(ctrl, tmp_path, command):
+    (tmp_path / "zly.json").write_text("<html>404</html>")
+    target = tmp_path / ("zly.json" if command == "import_database" else "zly.json/kopia.json")
+    assert getattr(ctrl, command)(str(target)) is None
+    told = ctrl.log_history(1, min_level="warning")[-1].message
+    assert "nie udał" in told and str(target) in told
+    ctrl.db.close()
+    assert getattr(ctrl, command)(str(tmp_path / "x.json")) is None
 
 
 # --------------------------------------------------------------------------

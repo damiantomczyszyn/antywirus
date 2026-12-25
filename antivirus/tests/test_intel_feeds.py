@@ -1078,6 +1078,12 @@ def hash_kind(digest: str) -> str:
     return {32: "md5", 40: "sha1", 64: "sha256"}[len(digest)]
 
 
+def test_one_bad_row_does_not_spoil_the_curated_list() -> None:
+    rows = [{"kind": "md5", "value": 123}, {"kind": "md5", "value": "ab" * 16, "name": ["x"]},
+            {"kind": "md5", "value": "cd" * 16}]
+    assert values("github_curated", json.dumps({"indicators": rows}).encode()) == {"cd" * 16}
+
+
 @pytest.mark.parametrize(
     "feed_id, bad_line, good_line, expected",
     [

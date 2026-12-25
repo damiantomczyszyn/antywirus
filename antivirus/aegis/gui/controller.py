@@ -248,6 +248,11 @@ def _safe_bool(value: Any) -> bool:
         return False
 
 
+def _reason(exc: BaseException) -> str:
+    """Why something failed, without what only a programmer wants to know."""
+    return str(getattr(exc, "strerror", None) or exc).rstrip(".")
+
+
 def _fmt_timestamp(value: float | None) -> str:
     if not value:
         return "nigdy"
@@ -1933,37 +1938,44 @@ class AegisController:
         with self._lock:
             return list(self._update_results)
 
-    def export_database(self, path: str) -> int:
+    def export_database(self, path: str) -> int | None:
+        """Write a copy; how many indicators it holds.  None means that there is no copy,
+        and the log says why.  Zero is the size of an empty database, not a failure."""
         if self.db is None:
             self._warn(self._unavailable("db", "wyeksportować bazy"))
-            return 0
+            return None
         try:
-            count = int(self.db.export_json(path) or 0)
+            count = int(self.db.export_json(path))
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Eksport bazy nie udał się: {exc}")
-            return 0
+            self._warn(f"Eksport bazy do {path} nie udał się: {_reason(exc)}.")
+            return None
         self.bus.publish(
             EventType.LOG, f"Wyeksportowano {count} wskaźników do {path}.", level="success"
         )
         return count
 
-    def import_database(self, path: str) -> tuple[int, int]:
+    def import_database(self, path: str) -> tuple[int, int, int] | None:
+        """Add a list from a file: ``(new, changed, left out)``.  None means that nothing
+        was imported, and the log says why."""
         if self.db is None:
             self._warn(self._unavailable("db", "zaimportować bazy"))
-            return (0, 0)
+            return None
         try:
-            added, updated = self.db.import_json(path)
+            added, updated, left_out = self.db.import_json(path)
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Import bazy nie udał się: {exc}")
-            return (0, 0)
+            self._warn(f"Import bazy z {path} nie udał się: {_reason(exc)}.")
+            return None
         with self._lock:
             self._db_stats_cache = None
+        message = f"Zaimportowano wskaźniki z {path}: nowych {added}, zmienionych {updated}."
+        if left_out:
+            message += (
+                f" Pominięto {left_out}: są niepoprawne albo wywoływałyby fałszywe alarmy."
+            )
         self.bus.publish(
-            EventType.LOG,
-            f"Zaimportowano wskaźniki z {path}: nowych {added}, zmienionych {updated}.",
-            level="success",
+            EventType.LOG, message, level="warning" if left_out else "success"
         )
-        return (int(added), int(updated))
+        return (added, updated, left_out)
 
     def heuristic_rules(self) -> list[dict[str, Any]]:
         module = getattr(self, "_heuristics", None)

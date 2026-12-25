@@ -373,6 +373,54 @@ def test_db_export_then_import(run_cli, tmp_path):
     assert payload["added"] >= 0 and payload["updated"] >= 0
 
 
+def test_db_import_says_what_it_did(run_cli, tmp_path):
+    rows = [{"kind": "md5", "value": "ab" * 16}, {"kind": "domain", "value": "github.com"}, 7]
+    source = tmp_path / "moje.json"
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    code, out, _err = run_cli("db", "import", str(source))
+    assert code == cli.EXIT_CLEAN and "nowych 1" in out and "pominięto 2" in out.lower()
+    code, out, _err = run_cli("db", "import", str(source), "--json")
+    assert code == cli.EXIT_CLEAN
+    assert json.loads(out) == {"added": 0, "updated": 0, "left_out": 2, "path": str(source)}
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert json.loads(out)["by_source"]["import"] == 1, "następne polecenie też go zna"
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+@pytest.mark.parametrize("content", ["nie json", "[1, 2, 3]", '{"theme": "dark"}'])
+def test_db_import_that_fails_says_so(run_cli, tmp_path, content, extra):
+    """A script went on as if the list had been loaded."""
+    source = tmp_path / "zla.json"
+    source.write_text(content)
+    code, out, err = run_cli("db", "import", str(source), *extra)
+    assert code == cli.EXIT_ERROR
+    assert "nie udał" in err and "Zaimportowano" not in out
+    if extra:
+        assert "nie udał" in json.loads(out)["error"]
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_db_export_that_fails_says_so_even_if_something_is_there(run_cli, tmp_path, extra):
+    """An older copy, or just a folder of that name, passed for a fresh backup."""
+    folder = tmp_path / "kopia.json"
+    folder.mkdir()
+    code, out, err = run_cli("db", "export", str(folder), *extra)
+    assert code == cli.EXIT_ERROR
+    assert "nie udał" in err and "Wyeksportowano" not in out
+    if extra:
+        assert "nie udał" in json.loads(out)["error"]
+
+
+def test_exporting_an_empty_database_is_no_failure(run_cli, tmp_path, monkeypatch):
+    from aegis.intel import baseline
+
+    monkeypatch.setattr(baseline, "ensure_baseline", lambda db: 0)
+    code, out, err = run_cli("db", "export", str(tmp_path / "pusta.json"))
+    assert (code, err) == (cli.EXIT_CLEAN, "") and "wskaźników: 0" in out
+    code, _out, _err = run_cli("db", "import", str(tmp_path / "pusta.json"))
+    assert code == cli.EXIT_CLEAN
+
+
 def test_db_import_of_a_missing_file_fails(run_cli, tmp_path):
     code, _out, err = run_cli("db", "import", str(tmp_path / "nie-ma.json"))
     assert code == cli.EXIT_ERROR

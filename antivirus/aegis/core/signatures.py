@@ -44,10 +44,11 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, TextIO
 
 from ..events import EventBus, EventType
 from ..models import HASH_KINDS, SEVERITY_ORDER, Indicator, IndicatorKind, Severity
@@ -91,6 +92,9 @@ _BUSY_TIMEOUT = 15.0
 #: nor take off the tags that keep a pattern away from documents, so where there is
 #: such a row it answers, whatever anybody else says.
 _BUILTIN = "builtin"
+
+#: Source of imported rows that name none.
+_BY_HAND = "import"
 
 _INDICATORS = """
 CREATE TABLE indicators (
@@ -1029,40 +1033,86 @@ class SignatureDB:
     def export_json(self, path: str | os.PathLike[str]) -> int:
         """Write everything to *path* as JSON.  Returns the number of indicators.
 
-        One that several sources list appears once for each of them.
+        One that several sources list appears once for each of them.  Until the new copy
+        is complete, a former one stays as it is.  What is no ordinary file, a pipe for
+        instance, is written to directly: it must not be replaced by one.
         """
-        target = Path(path)
+        target = Path(os.path.realpath(path))         # a link stays a link
         target.parent.mkdir(parents=True, exist_ok=True)
-        rows = [_row_to_indicator(row) for row in self._rows()]
-        payload = {
-            "version": self.version(),
-            "exported_at": time.time(),
-            "indicators": [ind.to_dict() for ind in rows],
-        }
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, target)
-        return len({ind.key for ind in rows})
+        if target.exists() and not target.is_file():
+            with open(target, "w", encoding="ascii") as out:
+                return self._dump(out)
+        tmp = target.with_name(f".aegis-{uuid.uuid4().hex[:12]}.tmp")
+        try:
+            with open(tmp, "x", encoding="ascii") as out:
+                count = self._dump(out)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return count
 
-    def import_json(self, path: str | os.PathLike[str]) -> tuple[int, int]:
-        """Load indicators written by :meth:`export_json`.  ``(added, updated)``.
+    def _dump(self, out: TextIO) -> int:
+        """Row by row, as 400,000 of them would take up a gigabyte at once."""
+        head = {"version": self.version(), "exported_at": time.time()}
+        out.write(json.dumps(head)[:-1] + ', "indicators": [')
+        count, before = 0, None
+        for row in self._rows():
+            out.write(",\n" if before else "\n")
+            out.write(json.dumps(_row_to_indicator(row).to_dict()))
+            count += row[:2] != before
+            before = row[:2]
+        out.write("\n]}\n")
+        return count
 
-        Malformed rows and byte patterns too generic to be safe are dropped.
+    def import_json(self, path: str | os.PathLike[str]) -> tuple[int, int, int]:
+        """Load indicators written by :meth:`export_json`, or by hand.
+
+        Returns ``(added, updated, left out)``.  Left out are malformed rows and those
+        that are not :func:`acceptable`.  Raises :class:`ValueError`, with a reason for
+        the user, if there is nothing of use in the file.
+
+        A row that does not say where it is from, or claims to come with the product,
+        gets a source of its own.  What really does come with the product is replaced at
+        every start, and the user's own rows would be gone by then.
         """
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            rows = raw.get("indicators", [])
-        else:
-            rows = raw
-        indicators: list[Indicator] = []
+        try:
+            raw = json.loads(Path(path).read_bytes())
+        except UnicodeDecodeError as exc:
+            raise ValueError("plik nie jest zapisany w UTF-8") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"to nie jest poprawny JSON (wiersz {exc.lineno}, znak {exc.colno})"
+            ) from exc
+        except RecursionError as exc:
+            raise ValueError("to nie jest poprawny JSON") from exc
+        rows = raw.get("indicators") if isinstance(raw, dict) else raw
+        if not isinstance(rows, list):
+            raise ValueError("w pliku nie ma listy wskaźników")
+
+        with self._lock:
+            self._check_open()
+            shipped = set(
+                self._conn.execute("SELECT kind, value FROM indicators WHERE source=?", (_BUILTIN,))
+            )
+        wanted: list[Indicator] = []
+        left_out = 0
         for item in rows:
             try:
                 indicator = Indicator.from_dict(item)
             except (KeyError, TypeError, ValueError):
-                continue  # one bad row must not abort the import
-            if not indicator.is_too_generic:
-                indicators.append(indicator)
-        return self.add_many(indicators)
+                left_out += 1  # one bad row must not abort the import
+                continue
+            if not acceptable(indicator):
+                left_out += 1
+            elif indicator.source not in ("", _BUILTIN):
+                wanted.append(indicator)
+            elif indicator.key not in shipped:
+                wanted.append(replace(indicator, source=_BY_HAND))
+        if rows and left_out == len(rows):
+            raise ValueError(
+                f"w pliku nie ma ani jednego wskaźnika, który można przyjąć (wierszy: {left_out})"
+            )
+        return (*self.add_many(wanted), left_out)
 
     # ------------------------------------------------------------------
     # lifecycle

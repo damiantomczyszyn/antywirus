@@ -228,7 +228,7 @@ def test_two_listings_are_still_one_indicator(tmp_path, db: SignatureDB) -> None
     # A copy keeps who said what, or a later withdrawal would hit the wrong one.
     assert db.export_json(tmp_path / "kopia.json") == 1500
     with SignatureDB(None) as copy:
-        assert copy.import_json(tmp_path / "kopia.json")[:2] == (1500, 0)
+        assert copy.import_json(tmp_path / "kopia.json") == (1500, 0, 0)
         assert copy.stats()["by_source"] == stats["by_source"]
         assert copy.clear_source("a") == 0 and len(copy) == 1500
         assert copy.clear_source("b") == 1499 and len(copy) == 1
@@ -568,11 +568,36 @@ def test_nocase_and_wide_patterns(db: SignatureDB) -> None:
     assert db.match_bytes(b"ScIsLy") and not db.match_bytes(b"scisly")
 
 
+def imported(db: SignatureDB, tmp_path: Path, content: object) -> tuple[int, int, int]:
+    raw = content if isinstance(content, bytes) else json.dumps(content).encode()
+    (tmp_path / "x.json").write_bytes(raw)
+    return db.import_json(tmp_path / "x.json")
+
+
+GOOD = {"kind": "md5", "value": MD5, "name": "Moj.Wirus"}
+
+
 def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB) -> None:
     """One row like that would send the user's own files to quarantine."""
     rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
-    (tmp_path / "x.json").write_text(json.dumps(rows), encoding="utf-8")
-    assert db.import_json(tmp_path / "x.json") == (1, 0)
+    assert imported(db, tmp_path, rows) == (1, 0, 3)
+
+
+@pytest.mark.parametrize(
+    "kind, value",
+    [
+        ("ipv4", "192.168.1.1"), ("ipv4", "127.0.0.1"), ("ipv4", "999.1.1.1"), ("ipv4", "224.0.0.1"),
+        ("domain", "github.com"), ("domain", "www.dropbox.com"), ("domain", "localhost"),
+        ("sha256", hashlib.sha256(b"").hexdigest()), ("sha1", hashlib.sha1(b"").hexdigest()),
+        ("md5", hashlib.md5(b"").hexdigest()), ("md5", hashlib.md5(b"").hexdigest().upper()),
+        ("md5", "a" * 31), ("sha256", MD5), ("sha1", "g" * 40), ("sha256", ""),
+    ],
+)
+def test_import_leaves_out_what_would_do_more_harm_than_good(tmp_path, db, kind, value) -> None:
+    """The router, GitHub, every empty file - and digests nothing can ever have."""
+    row = {"kind": kind, "value": value, "source": "moje"}
+    assert imported(db, tmp_path, [GOOD, row]) == (1, 0, 1)
+    assert [i.value for i in db.iter_indicators()] == [MD5]
 
 
 @pytest.mark.parametrize("digest", ["md5", "sha1", "sha256"])
@@ -581,6 +606,93 @@ def test_an_empty_file_is_never_a_known_threat(db: SignatureDB, digest: str) -> 
     value = hashlib.new(digest).hexdigest()
     db.add(ind(IndicatorKind(digest), value, name="Kazdy.Pusty.Plik"))
     assert db.lookup_hash(**{digest: value}) is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"kind": "md5", "value": 123}, {"kind": "md5", "value": None}, {"kind": "md5"},
+        {"value": MD5}, {"kind": 7, "value": MD5}, {"kind": "md5", "value": "d" * 32, "name": 5},
+        {"kind": "md5", "value": "d" * 32, "name": ["x"]}, {"kind": "md5", "value": "d" * 32, "tags": [1]},
+        {"kind": "md5", "value": "d" * 32, "tags": "abc"}, {"kind": "md5", "value": "d" * 32, "tags": 5},
+        {"kind": "md5", "value": "d" * 32, "severity": "straszna"},
+        {"kind": "md5", "value": "d" * 32, "description": {"pl": "x"}},
+        {"kind": "md5", "value": "d" * 32, "source": 1},
+        {"kind": "md5", "value": "d" * 32, "name": "\ud800"}, None, 42, "tekst", [], {},
+    ],
+)
+def test_one_bad_row_does_not_spoil_an_import(tmp_path, db: SignatureDB, row: object) -> None:
+    """The whole list used to be dropped, without a word why."""
+    assert imported(db, tmp_path, [row, GOOD]) == (1, 0, 1)
+    assert db.lookup_hash(md5=MD5).name == "Moj.Wirus"
+
+
+def test_what_a_row_leaves_open_is_filled_in(tmp_path, db: SignatureDB) -> None:
+    nothing = {key: None for key in ("name", "severity", "tags", "description", "added_at", "source")}
+    odd = [{"kind": "md5", "value": f"{n:032x}", "added_at": time} for n, time in
+           enumerate(["wczoraj", float("inf"), float("nan"), -1, 10**400])]
+    assert imported(db, tmp_path, [{"kind": "md5", "value": MD5, **nothing}, *odd]) == (6, 0, 0)
+    found = db.lookup_hash(md5=MD5)
+    assert (found.name, found.severity, found.tags) == ("Unnamed.Threat", Severity.HIGH, ())
+    assert all(0 < indicator.added_at < 1e11 for indicator in db.iter_indicators())
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_files_from_windows_editors_can_be_imported(tmp_path, db: SignatureDB, encoding: str) -> None:
+    text = json.dumps([{**GOOD, "name": "Żółw.Zły"}], ensure_ascii=False)
+    assert imported(db, tmp_path, text.encode(encoding)) == (1, 0, 0)
+    assert db.lookup_hash(md5=MD5).name == "Żółw.Zły"
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        (b"to nie json", "JSON"), (b"", "JSON"), (b"[" * 100_000, "JSON"),
+        ('[{"name": "Żółw"}]'.encode("cp1250"), "UTF-8"),
+        (b"7", "listy wskaźników"), (b"null", "listy wskaźników"), (b'{"theme": "dark"}', "listy wskaźników"),
+        (b'{"indicators": 5}', "listy wskaźników"), (b"[1, 2]", "ani jednego"),
+        (b'[{"kind": "ipv4", "value": "10.0.0.1"}]', "ani jednego"),
+    ],
+    ids=["text", "nothing", "nested", "cp1250", "number", "null", "settings", "no-list", "junk", "router"],
+)
+def test_an_import_that_brings_nothing_says_why(tmp_path, db, content: bytes, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        imported(db, tmp_path, content)
+    assert len(db) == 0
+
+
+def test_an_empty_list_is_a_successful_import(tmp_path, db: SignatureDB) -> None:
+    assert db.export_json(tmp_path / "pusta.json") == 0
+    assert db.import_json(tmp_path / "pusta.json") == (0, 0, 0) == imported(db, tmp_path, [])
+
+
+@pytest.mark.parametrize(
+    "claim, source",
+    [({}, "import"), ({"source": "builtin"}, "import"), ({"source": ""}, "import"), ({"source": "moje"}, "moje")],
+)
+def test_what_was_imported_by_hand_is_there_to_stay(tmp_path, db, claim: dict, source: str) -> None:
+    """Rows without a source passed for the product's own, which are replaced at every
+    start: "1 new", and gone by the next command."""
+    from aegis.intel.baseline import ensure_baseline
+
+    ensure_baseline(db)
+    assert imported(db, tmp_path, [{**GOOD, **claim}]) == (1, 0, 0)
+    ensure_baseline(db)
+    found = db.lookup_hash(md5=MD5)
+    assert found is not None and found.source == source, "po następnym uruchomieniu"
+    assert imported(db, tmp_path, [{**GOOD, **claim}]) == (0, 0, 0)
+
+
+def test_an_import_does_not_touch_what_the_product_ships(tmp_path, db: SignatureDB) -> None:
+    """A copy made with another version has its own idea of the built-in rows."""
+    from aegis.intel.baseline import builtin_indicators, ensure_baseline
+
+    ensure_baseline(db)
+    before = list(db.iter_indicators())
+    copy = [{**i.to_dict(), "name": "Dawna.Nazwa", "tags": []} for i in builtin_indicators()]
+    assert imported(db, tmp_path, [*copy, GOOD]) == (1, 0, 0)
+    assert [i for i in db.iter_indicators() if i.source == "builtin"] == before
+    assert db.stats()["by_source"] == {"builtin": len(before), "import": 1}
 
 
 def test_malformed_pattern_rows_do_not_break_matching(db: SignatureDB) -> None:
@@ -713,12 +825,83 @@ def test_export_import_roundtrip(tmp_path, db: SignatureDB) -> None:
 
     other = SignatureDB(None)
     try:
-        assert other.import_json(target) == (2, 0)
+        assert other.import_json(target) == (2, 0, 0)
         assert other.lookup_hash(sha256=SHA).tags == ("x", "y")
         assert other.lookup_network(host="evil.example").severity is Severity.MEDIUM
-        assert other.import_json(target) == (0, 0)
+        assert other.import_json(target) == (0, 0, 0)
     finally:
         other.close()
+
+
+def test_a_copy_can_be_read_anywhere(tmp_path, db: SignatureDB) -> None:
+    db.add(ind(IndicatorKind.MD5, MD5, name="Żółw.Zły", description="opis\u2028\x85"))
+    db.export_json(tmp_path / "kopia.json")
+    raw = (tmp_path / "kopia.json").read_bytes()
+    assert raw.isascii() and json.loads(raw)["indicators"][0]["name"] == "Żółw.Zły"
+
+
+def blocked_by_a_folder(tmp_path: Path) -> Path:
+    (tmp_path / "kopia.json").mkdir()
+    return tmp_path / "kopia.json"
+
+
+def below_a_file(tmp_path: Path) -> Path:
+    (tmp_path / "plik").write_text("x")
+    return tmp_path / "plik" / "kopia.json"
+
+
+@pytest.mark.parametrize("target", [blocked_by_a_folder, below_a_file])
+def test_a_failed_export_leaves_nothing_behind(tmp_path, db: SignatureDB, target) -> None:
+    path = target(tmp_path)
+    before = sorted(tmp_path.rglob("*"))
+    with pytest.raises(OSError):
+        db.export_json(path)
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_an_export_interrupted_half_way_keeps_the_former_copy(tmp_path, db, monkeypatch) -> None:
+    db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}") for n in range(3)])
+    (tmp_path / "kopia.json").write_text("poprzednia kopia")
+    (tmp_path / "kopia.json.tmp").write_text("cudzy plik")
+    genuine = db._rows                                                 # noqa: SLF001
+
+    def breaks(*args):
+        yield next(genuine(*args))
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "_rows", breaks)
+    with pytest.raises(sqlite3.OperationalError):
+        db.export_json(tmp_path / "kopia.json")
+    monkeypatch.undo()
+    assert {p.name: p.read_text() for p in tmp_path.iterdir()} == {
+        "kopia.json": "poprzednia kopia", "kopia.json.tmp": "cudzy plik",
+    }
+    assert db.export_json(tmp_path / "kopia.json") == 3
+    assert (tmp_path / "kopia.json.tmp").read_text() == "cudzy plik"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="wymaga systemu uniksowego")
+def test_an_export_does_not_replace_what_is_no_ordinary_file(tmp_path, db: SignatureDB) -> None:
+    """``db export /dev/stdout | gzip`` - and /dev/null has to stay what it is."""
+    db.add(ind(IndicatorKind.MD5, MD5))
+    pipe = tmp_path / "rura"
+    os.mkfifo(pipe)
+    received: list[bytes] = []
+    reader = threading.Thread(target=lambda: received.append(pipe.read_bytes()), daemon=True)
+    reader.start()
+    assert db.export_json(pipe) == 1
+    reader.join(5)
+    assert pipe.is_fifo() and json.loads(received[0])["indicators"][0]["value"] == MD5
+    link, real = tmp_path / "najnowsza.json", tmp_path / "kopia-1.json"
+    real.write_text("stara")
+    link.symlink_to(real)
+    mask = os.umask(0o022)
+    try:
+        db.export_json(link)
+    finally:
+        os.umask(mask)
+    assert link.is_symlink() and MD5 in real.read_text()
+    assert real.stat().st_mode & 0o777 == 0o644, "kopię mógł dotąd czytać także inny użytkownik"
 
 
 def test_import_json_tolerates_broken_rows(tmp_path, db: SignatureDB) -> None:
@@ -727,7 +910,7 @@ def test_import_json_tolerates_broken_rows(tmp_path, db: SignatureDB) -> None:
         '{"indicators": [{"kind": "sha256", "value": "' + SHA + '"}, {"kind": "???"}, 42]}',
         encoding="utf-8",
     )
-    assert db.import_json(broken) == (1, 0)
+    assert db.import_json(broken) == (1, 0, 2)
 
 
 def test_close_is_idempotent_and_blocks_further_use(db: SignatureDB) -> None:
