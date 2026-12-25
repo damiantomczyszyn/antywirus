@@ -31,7 +31,8 @@ its own is deliberately worth little:
 2. **Bulk rules need company.**  ``mass_file_modify``, ``mass_delete`` and
    ``self_propagation`` start with a low confidence and only gain weight when a
    specific rule agrees.  Each rule counts once, no matter how long it keeps
-   firing: an hour-long backup is not more suspicious than a short one.
+   firing or how many servers are asked: an hour-long backup is not more
+   suspicious than a short one.
 3. **Actor attribution.** Counters are per pid, so ten processes writing three
    files each never look like one process writing thirty.
 4. **Name allowlist** (:data:`BENIGN_PROCESS_NAMES`, overridable in the config)
@@ -1597,7 +1598,6 @@ class BehaviorEngine:
                 f"(odchylenie {stdev:.2f} s, zmienność {cv * 100:.0f}%)"
             ),
             path=event.path,
-            cooldown_key=host,
         )
 
     # -- detection plumbing ----------------------------------------------

@@ -869,6 +869,26 @@ def test_devices_at_home_are_not_command_servers(config, host, suspicious):
     assert (BEACON in rules_fired(engine, 75)) is suspicious
 
 
+@pytest.mark.parametrize("every", [5, 10, 14])
+def test_asking_many_servers_is_not_more_suspicious_than_asking_one(config, bus, every):
+    """Is the server up?  A home-made monitor asks a dozen of them all day long.
+
+    Each server used to count as another piece of evidence.
+    """
+    engine = BehaviorEngine(config, bus)
+    for turn in range(20):
+        for server in range(12):
+            engine.observe(
+                BehaviorEvent(kind=BehaviorKind.NET_CONNECT, pid=80, process="dostepnosc",
+                              timestamp=1e6 + turn * every + server * 0.05,
+                              remote_host=f"198.51.100.{server}", remote_port=443)
+            )
+    verdict = engine.verdict_for(80)
+    assert [d.rule for d in verdict.detections] == [BEACON]
+    assert verdict.severity is Severity.CLEAN, verdict.score
+    assert len(bus.history(types={EventType.BEHAVIOR_ALERT})) <= 1 + 20 * every // 120
+
+
 def test_counts_are_in_proper_polish():
     from aegis.engine.verdict import count_pl
 
