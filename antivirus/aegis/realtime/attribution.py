@@ -111,6 +111,8 @@ _ALL_THE_TIME = 3
 _LATELY_SEC = 2.0
 #: Changes too small to say anything are put together with earlier ones this recent.
 _TOGETHER_SEC = 10.0
+#: Of so many programs it is remembered where they have been run from.
+_MOST_PROGRAMS = 1024
 #: More threads than this are not worth adding up.
 _MAX_THREADS = 64
 
@@ -368,6 +370,7 @@ class WriterTracker:
         self._joined: list[tuple[int, int]] = []            # the same, for others to catch up
         self._runs: dict[tuple[int, float, str], list[int]] = {}   # who started what, in a row
         self._renewed: dict[int, list[float]] = {}          # when it went on under another number
+        self._files: dict[str, set[str]] = {}               # identity -> where it was run from
         self._above_suspicion: dict[int, float] = {}        # pid -> created
         # Both per topic: whoever is copying photos has no bearing on the question of
         # who is ruining documents.
@@ -609,8 +612,9 @@ class WriterTracker:
         """The leader of all copies of the program *pid* is running."""
         person = self._people.get(pid)
         identity = _identity_of(person) if person is not None else None
-        if identity is None:
+        if person is None or identity is None:
             return pid
+        self._remember_file(person, identity)
         first = self._now_led_by(self._programs.get(identity, pid))
         if first != pid and self._is_alive(first):
             return first
@@ -620,6 +624,25 @@ class WriterTracker:
             if self._last_look is not None:
                 self._renewed.setdefault(pid, []).append(self._last_look)
         return pid
+
+    def _remember_file(self, person: ProcessInfo, identity: str) -> None:
+        from .programs import program_of
+
+        path = program_of(person)
+        if path is not None:
+            if identity not in self._files and len(self._files) >= _MOST_PROGRAMS:
+                del self._files[next(iter(self._files))]
+            self._files.setdefault(identity, set()).add(path)
+
+    def files_of(self, pid: int) -> list[str]:
+        """Every file that the program *pid* stands for has been run from.
+
+        Malware makes copies of itself.  Whichever of them is left can be started again.
+        """
+        with self._lock:
+            person = self._people.get(self._now_led_by(pid))
+            identity = _identity_of(person) if person is not None else None
+            return sorted(self._files.get(identity, ())) if identity is not None else []
 
     def _was_there_lately(self, pid: int) -> bool:
         return self._is_alive(pid) or pid in self._ended or (

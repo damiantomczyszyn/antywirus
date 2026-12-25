@@ -820,6 +820,48 @@ def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
 
 
 @needs_proc
+def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
+    """Any of them could simply be started again.  One used to be taken for all."""
+    original, copy, launcher, other = (tmp_path / f"{n}.py" for n in ("a", "b", "c", "d"))
+    for path in (original, copy, launcher):
+        path.write_text("import time; time.sleep(60)\n")
+    other.write_text("print('kopia zapasowa')\n")
+    crew = [spawn((sys.executable, str(path))) for path in (original, copy)]
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    numbers = [process.pid for process in crew]
+    responder.set_members(
+        lambda pid: numbers if pid in numbers else [pid],
+        lambda pid: [str(original), str(launcher), str(other)],      # run from there before
+    )
+    verdict = process_threat(crew[0].pid)
+    verdict.program = str(original)
+    responder.handle_process_threat(verdict)
+    original.unlink()                        # some delete themselves
+    # From the terminal, where nobody has been watching.
+    results = Responder(config, bus, vault).end_suspended(crew[0].pid)
+    assert [r.kind for r in results][0] is ActionKind.KILL_PROCESS and all(r.ok for r in results)
+    assert sorted(path for path, _threat in vault.calls) == [str(copy), str(launcher)]
+    assert other.exists()
+
+
+def test_the_program_is_looked_for_next_to_where_it_was_run_from(config, bus, tmp_path):
+    """Whoever has started the others may be over in no time."""
+    program, unseen, same_size, link = (tmp_path / n for n in ("a.py", "b.txt", "c.py", "d.py"))
+    program.write_text("import zly\n")
+    unseen.write_text("import zly\n")
+    same_size.write_text("import moj\n")
+    link.symlink_to(same_size)
+    (tmp_path / "pod").mkdir()
+    (tmp_path / "pod" / "e.py").write_text("import zly\n")
+    vault = FakeQuarantine(config)
+    Responder(config, bus, vault)._quarantine_program(               # noqa: SLF001
+        str(program), "Test", Severity.HIGH, 90.0, dry=False
+    )
+    assert sorted(path for path, _threat in vault.calls) == [str(program), str(unseen)]
+
+
+@needs_proc
 def test_somebody_who_cannot_be_stopped_does_not_keep_the_trial_going(config, bus, spawn):
     """Aegis itself, for instance, if it was started by the same script."""
     proc = spawn()

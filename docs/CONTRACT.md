@@ -85,6 +85,7 @@ WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]
     .suspects(exclude, topic) -> list[ProcessInfo]   # kogo liczby nie odróżniają
     .members(pid) -> list[int]             # wszystkie procesy tego samego programu
+    .files_of(pid) -> list[str]            # pliki, z których był uruchamiany
 
 Trial(tracker, behavior, responder)        # czy wstrzymano właściwego?
     .harm(path, when, by=None) / .review(now) / .close(now)

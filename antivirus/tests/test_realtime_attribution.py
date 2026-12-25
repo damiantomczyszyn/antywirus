@@ -519,7 +519,7 @@ def test_whoever_uses_a_tool_again_and_again_answers_for_it(machine):
 def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, together):
     """Several side by side are programs of their own, and so is what the user starts."""
     monkeypatch.setattr(os.path, "isfile", lambda path: True)
-    monkeypatch.setattr("aegis.realtime.programs._fingerprint", lambda path: path)
+    monkeypatch.setattr("aegis.realtime.programs.fingerprint", lambda path: path)
     boss = machine.start(70, *boss)
     for pid in range(71, 75):
         machine.start(pid, OPENSSL, "enc", parent=boss)

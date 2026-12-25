@@ -295,7 +295,7 @@ class RealtimeMonitor:
         # And let it find every process of a program that has to be stopped.
         members = getattr(self._tracker, "members", None)
         if hasattr(responder, "set_members") and members is not None:
-            responder.set_members(members)
+            responder.set_members(members, getattr(self._tracker, "files_of", None))
 
         self._lock = threading.RLock()
         # One event per run.  A thread that outlived stop() keeps its own, set

@@ -254,6 +254,7 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     assert survived >= len(before) // 3, f"ocalało tylko {survived} z {len(before)}"
     stack.responder.end_suspended(caught.pid)
     assert running_in(tmp_path) == []
+    assert list(tmp_path.glob("pobrane.py*")) == [], "każdą kopię można by uruchomić od nowa"
 
 
 def test_a_script_is_stopped_along_with_the_tool_it_uses(stack, tmp_path):

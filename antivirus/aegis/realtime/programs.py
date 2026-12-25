@@ -12,10 +12,13 @@ import os
 import re
 from collections.abc import Iterator
 from functools import lru_cache
+from itertools import islice
 
 from .attribution import ProcessInfo
 
-__all__ = ["could_ruin_files", "identity_of", "is_system_file", "program_of"]
+__all__ = [
+    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "program_of",
+]
 
 _INTERPRETER = re.compile(
     r"(python|pypy|perl|ruby|node|nodejs|deno|bun|php|lua|java|javaw|dotnet|mono|bash|dash|sh|"
@@ -66,6 +69,8 @@ _TOOLS = re.compile(
 #: Bigger programs are told apart by where they are.  Applications built on Electron all
 #: come with the very same one, 150 MB of it, and have nothing else in common.
 _RUNTIME_SIZE = 64 << 20
+#: Copies are looked for among so many files of a folder.
+_MOST_ENTRIES = 5000
 
 _SYSTEM = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/", "/etc/",
            "/system/", "/library/", "/applications/", "c:/windows/", "c:/program files")
@@ -107,12 +112,15 @@ def identity_of(info: ProcessInfo) -> str | None:
     """
     path, code = _file_or_code(info)
     if path is not None:
-        return None if is_system_file(path) else _fingerprint(path)
+        return None if is_system_file(path) else fingerprint(path)
     return f"{info.exe} {code}" if code else None
 
 
-def _fingerprint(path: str) -> str:
-    """Tells contents apart without reading hundreds of megabytes."""
+def fingerprint(path: str) -> str:
+    """The same for files with the same program in them, and the path if that is not clear.
+
+    Without reading hundreds of megabytes.
+    """
     try:
         stat = os.stat(path)
         if stat.st_size > _RUNTIME_SIZE:
@@ -120,6 +128,25 @@ def _fingerprint(path: str) -> str:
         return _read_fingerprint(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
     except OSError:
         return path                          # gone, or not for us to read
+
+
+def copies_in(folder: str, content: str) -> list[str]:
+    """Files right in *folder* with exactly that program in them, see :func:`fingerprint`."""
+    size = content.partition(":")[0]
+    found = []
+    if size.isdigit():
+        try:
+            with os.scandir(folder) as entries:
+                for entry in islice(entries, _MOST_ENTRIES):
+                    if (
+                        entry.is_file(follow_symlinks=False)
+                        and entry.stat(follow_symlinks=False).st_size == int(size)
+                        and fingerprint(entry.path) == content
+                    ):
+                        found.append(entry.path)
+        except OSError:
+            pass
+    return found
 
 
 @lru_cache(maxsize=256)

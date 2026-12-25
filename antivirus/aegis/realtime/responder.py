@@ -52,7 +52,7 @@ from ..models import (
 from .attribution import _stat, boot_id, describe_process, is_kernel_thread
 from .behavior import parse_severity, severity_at_least
 from .grip import Grip, find_waker
-from .programs import is_system_file, program_of
+from .programs import copies_in, fingerprint, is_system_file, program_of
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -138,6 +138,9 @@ class SuspendedProcess:
     wakes: list[tuple[int, float]] = field(default_factory=list)
     # What there is to say about it besides what it has been seen doing to files.
     remarks: list[str] = field(default_factory=list)
+    # What is in its file, see programs.fingerprint(), and where else it has been run from.
+    content: str = ""
+    copies: list[str] = field(default_factory=list)
     # The Aegis that wants to find out whether it was this one; there may be several.
     examiner: tuple[int, float] | None = None
 
@@ -196,6 +199,7 @@ class Responder:
         self.dry_run = bool(dry_run)
         self._counters: dict[str, int] = {}
         self._members: Callable[[int], list[int]] = lambda pid: [pid]
+        self._files: Callable[[int], list[str]] = lambda pid: []
         # Shared, through a file, with every other Aegis of this user: a decision
         # made on the command line has to reach the window and the other way round.
         self._lock = SharedLock(config.data_dir / "suspended.lock")
@@ -225,13 +229,16 @@ class Responder:
     def scanner(self) -> "Scanner | None":
         return self._scanner
 
-    def set_members(self, members: Callable[[int], list[int]]) -> None:
-        """Tell the responder how to find all processes of a program.
+    def set_members(
+        self, members: Callable[[int], list[int]], files: Callable[[int], list[str]] | None = None
+    ) -> None:
+        """Tell the responder how to find all processes of a program, and all copies of it.
 
-        See :meth:`aegis.realtime.attribution.WriterTracker.members`.  Without it
-        only those count that a process has started itself.
+        See :meth:`aegis.realtime.attribution.WriterTracker.members` and ``files_of()``.
+        Without it only those count that a process has started itself.
         """
         self._members = members
+        self._files = files or (lambda pid: [])
 
     @property
     def file_min_severity(self) -> Severity:
@@ -554,6 +561,7 @@ class Responder:
                 )
             self._beyond_reach |= set(self._members(pid)) - record.tree.keys()
             record.since = time.time()
+            self._note_copies(record)
             self._save_suspended()
         return self._bump(
             ActionResult(
@@ -565,6 +573,18 @@ class Responder:
                 ),
             )
         )
+
+    def _note_copies(self, record: SuspendedProcess) -> None:
+        """Later on it may be another Aegis that has to know, or nobody left to be asked."""
+        if record.program and not record.content:
+            record.content = fingerprint(record.program)
+        found = {*record.copies, *self._files(record.pid)}
+        for pid in record.tree:
+            info = describe_process(pid)
+            path = program_of(info) if info is not None else None
+            if path is not None:
+                found.add(path)
+        record.copies = sorted(found - {record.program})
 
     def _chase(self, pid: int) -> int | None:
         """Get hold of a program that keeps going by another number.
@@ -866,6 +886,7 @@ class Responder:
             if record is None or record.proven or not (record.presumed or beyond_doubt):
                 return []
             news, record.presumed, record.proven = record.presumed, False, beyond_doubt
+            self._note_copies(record)
             if evidence is not None and evidence.detections:
                 record.reasons = [*_in_words(evidence), *record.remarks]
                 record.threat_name, record.score = evidence.threat_name, evidence.score
@@ -946,6 +967,7 @@ class Responder:
         if record is None:
             return [self._refuse(f"pid:{pid}", f"proces {pid} nie jest wstrzymany")]
         pid = record.pid
+        self._note_copies(record)
         # This may take a second, and another Aegis cannot wait that long.
         kill = self._kill_tree(
             pid, dry=self.dry_run, force=True, created=record.created,
@@ -960,12 +982,10 @@ class Responder:
                 self._hold_down()
         results = [kill]
         if kill.ok:
-            put_away = self._quarantine_program(
+            results += self._quarantine_program(
                 record.program, record.threat_name, parse_severity(record.severity), record.score,
-                dry=self.dry_run,
+                dry=self.dry_run, copies=record.copies, content=record.content,
             )
-            if put_away is not None:
-                results.append(put_away)
         for result in results:
             self._publish(result, record.threat_name, pid=pid)
         return results
@@ -1057,13 +1077,11 @@ class Responder:
 
     def _clean_after_kill(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """After stopping an actor, put away its program and what it left behind."""
-        results = []
-        program = self._quarantine_program(
+        results = self._quarantine_program(
             verdict.program, verdict.threat_name, verdict.severity, verdict.score, dry=dry,
             detections=verdict.detections,
+            copies=self._files(verdict.pid) if verdict.pid is not None else (),
         )
-        if program is not None:
-            results.append(program)
         results.extend(self._quarantine_touched(verdict, dry=dry))
         return results
 
@@ -1076,19 +1094,31 @@ class Responder:
         *,
         dry: bool,
         detections: Sequence[Any] = (),
-    ) -> ActionResult | None:
+        copies: Iterable[str] = (),
+        content: str = "",
+    ) -> list[ActionResult]:
         """Without this the same program could simply be started again."""
-        if not program or is_system_file(program) or self._config.is_internal(program):
-            return None
-        if not os.path.isfile(program):
-            return None
-        return self._quarantine_file(
-            FileVerdict(
-                path=program, severity=severity, score=score, detections=list(detections)
-            ),
-            dry=dry,
-            threat_name=threat_name,
-        )
+        if not program:
+            return []
+        # Only what is still the same: somebody may have put another file in its place.  The
+        # one that has started all the others may have been over before anybody saw it, but
+        # as a rule it is right next to them.
+        content = content or fingerprint(program)
+        known = [program, *(copy for copy in copies if fingerprint(copy) == content)]
+        folders = dict.fromkeys(os.path.dirname(path) for path in known)
+        alike = [copy for folder in folders for copy in copies_in(folder, content)]
+        return [
+            self._quarantine_file(
+                FileVerdict(
+                    path=path, severity=severity, score=score, detections=list(detections)
+                ),
+                dry=dry,
+                threat_name=threat_name,
+            )
+            for path in dict.fromkeys([*known, *alike])
+            if os.path.isfile(path) and not is_system_file(path)
+            and not self._config.is_internal(path)
+        ]
 
     def _quarantine_touched(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """Quarantine the actor's touched files that still look malicious.

@@ -220,7 +220,8 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik winnego
   dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
-  `python3 zly.py` winny jest `zly.py`.
+  `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
+  samej treści: te, z których był uruchamiany, i te, które leżą obok.
 
 ### Procesy i sieć (`procmon.py`)
 
