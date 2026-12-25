@@ -57,13 +57,31 @@ from typing import Any, BinaryIO, TextIO
 
 from ..events import EventBus, EventType
 from ..locking import SharedLock
-from ..models import HASH_KINDS, SEVERITY_ORDER, Indicator, IndicatorKind, Severity
+from ..models import (
+    HASH_KINDS,
+    NETWORK_KINDS,
+    SEVERITY_ORDER,
+    Indicator,
+    IndicatorKind,
+    Severity,
+)
+from .addresses import (
+    MAX_PLACES,
+    addresses_in,
+    is_named_everywhere,
+    is_number,
+    is_shared_host,
+    is_somebodys_host,
+    normalise_host,
+    normalise_url,
+)
 from .hashing import hash_bytes
 
 __all__ = [
     "SignatureDB",
     "acceptable",
     "compile_pattern",
+    "respelled",
     "pattern_literal",
     "PatternError",
     "PATTERN_CHUNK",
@@ -153,26 +171,23 @@ def _not_shipped(row: str) -> str:
     )
 
 
-#: Services where the path, not the host, says whose content it is.  URLhaus is
-#: full of malware kept on these; blocking the host would mean raising the alarm
-#: about everybody who uses GitHub or Dropbox.
-_SHARED_HOSTS = (
-    "github.com", "githubusercontent.com", "gitlab.com", "bitbucket.org", "sourceforge.net",
-    "drive.google.com", "docs.google.com", "drive.usercontent.google.com",
-    "storage.googleapis.com", "firebasestorage.googleapis.com", "dropbox.com",
-    "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "s3.amazonaws.com",
-    "discord.com", "discordapp.com", "discordapp.net", "t.me", "telegram.org",
-    "pastebin.com", "mediafire.com", "mega.nz", "archive.org", "ipfs.io",
-)
-
 #: The digests of no bytes at all, and no digest.
 _NOTHING = frozenset(("", hash_bytes(b"").sha256, hash_bytes(b"").sha1, hash_bytes(b"").md5))
 
 _DIGEST_LENGTH = {IndicatorKind.SHA256: 64, IndicatorKind.SHA1: 40, IndicatorKind.MD5: 32}
 
 
-def _is_shared_host(host: str) -> bool:
-    return any(host == known or host.endswith(f".{known}") for known in _SHARED_HOSTS)
+def respelled(indicator: Indicator) -> Indicator:
+    """An address the way it will be looked up, however somebody has written it down."""
+    if indicator.kind not in NETWORK_KINDS:
+        return indicator
+    if indicator.kind is IndicatorKind.IPV4:
+        # A port may go, but "93.184.215.0/24" must not become its first address.
+        value = normalise_host(indicator.value)
+    else:
+        url, host = normalise_url(indicator.value)
+        value = url if indicator.kind is IndicatorKind.URL else host
+    return indicator if value == indicator.value else replace(indicator, value=value)
 
 
 def acceptable(indicator: Indicator) -> bool:
@@ -198,7 +213,17 @@ def acceptable(indicator: Indicator) -> bool:
         # A router at 192.168.1.1 or this very computer is nobody's C2 server.
         return address.is_global and not address.is_multicast
     if indicator.kind is IndicatorKind.DOMAIN:
-        return "." in indicator.value and not _is_shared_host(indicator.value)
+        host = indicator.value
+        return is_somebodys_host(host) and not (is_shared_host(host) or is_named_everywhere(host))
+    if indicator.kind is IndicatorKind.URL:
+        # Without a path it names a site, not something to fetch.  Most sites on these
+        # lists have been broken into, and the programs of their owners name them, too.
+        netloc, _, path = indicator.value.partition("://")[2].partition("/")
+        host = normalise_host(netloc)
+        return (
+            is_somebodys_host(host) and not is_named_everywhere(host)
+            and (bool(path) or is_number(host))
+        )
     return True
 
 
@@ -888,6 +913,57 @@ class SignatureDB:
                     return found
         return None
 
+    def listed_addresses(
+        self, blocks: Iterable[bytes], *, hosts: bool = False, limit: int = 8
+    ) -> list[tuple[str, Indicator]]:
+        """Listed http(s) addresses in a program, a script or a command.
+
+        Returns at most *limit* pairs of an address and its entry.  Only the very
+        address counts, not its host, which may be a school whose page was broken into
+        once.  With *hosts* a listed host will do, as it does for a connection.
+
+        Nothing is found in what names more than :data:`MAX_PLACES` hosts.  Programs
+        fetch things from a few places; that one keeps a list of them, maybe the very
+        list we are using.
+        """
+        if not hosts and not self._has("url"):
+            return []                                    # as with the default sources
+        found: dict[tuple[str, str], tuple[str, Indicator]] = {}
+        places: set[str] = set()
+        seen: set[str] = set()
+        for readings in addresses_in(blocks):
+            address, host = readings[0]
+            places.add(host)
+            if len(places) > MAX_PLACES:
+                return []
+            if address in seen or len(found) >= limit:
+                continue
+            seen.add(address)
+            hit = self._listed(readings)
+            if hit is None and hosts:
+                known = self.lookup_network(host=host)
+                hit = (address, known) if known is not None else None
+            if hit is not None and acceptable(hit[1]):     # it may be from before that filter
+                found.setdefault(hit[1].key, hit)
+        return list(found.values())
+
+    def _listed(self, readings: Sequence[tuple[str, str]]) -> tuple[str, Indicator] | None:
+        with self._lock:
+            self._check_open()
+            for address, _host in readings:
+                known = self._lookup_one("url", address)
+                if known is not None:
+                    return address, known
+        return None
+
+    @_on_sound_data
+    def _has(self, kind: str) -> bool:
+        with self._lock:
+            self._check_open()
+            return self._conn.execute(
+                "SELECT 1 FROM indicators WHERE kind=? LIMIT 1", (kind,)
+            ).fetchone() is not None
+
     def _lookup_one(self, kind: str, value: str) -> Indicator | None:
         """The caller holds the lock.  This runs for every file and every connection."""
         if not value:
@@ -1262,7 +1338,7 @@ class SignatureDB:
         left_out = 0
         for item in rows:
             try:
-                indicator = Indicator.from_dict(item)
+                indicator = respelled(Indicator.from_dict(item))
             except (KeyError, TypeError, ValueError):
                 left_out += 1  # one bad row must not abort the import
                 continue
@@ -1348,22 +1424,15 @@ def _domain_parents(host: str) -> list[str]:
     return [".".join(parts[i:]) for i in range(0, max(1, len(parts) - 1))]
 
 
-def _url_variants(url: str) -> list[str]:
-    """Normalised spellings of *url* worth probing in the database."""
+def _url_variants(url: str) -> Iterator[str]:
+    """Spellings of *url* worth probing in the database, the likeliest first."""
     raw = url.strip()
+    yield raw
     low = raw.lower()
-    out = [raw, low]
-    for prefix in ("http://", "https://"):
-        if low.startswith(prefix):
-            out.append(low[len(prefix) :])
-    if low.endswith("/"):
-        out.append(low.rstrip("/"))
-    else:
-        out.append(low + "/")
-    seen: set[str] = set()
-    unique = []
-    for item in out:
-        if item and item not in seen:
-            seen.add(item)
-            unique.append(item)
-    return unique
+    others = [normalise_url(raw)[0], low]
+    if low.startswith(("http://", "https://")):
+        others.append(low.partition("://")[2])
+    others.append(low.rstrip("/") if low.endswith("/") else f"{low}/")
+    for other in dict.fromkeys(others):
+        if other != raw:
+            yield other

@@ -51,7 +51,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
-from ..core.signatures import acceptable
+from ..core.addresses import normalise_host, normalise_url
+from ..core.signatures import acceptable, respelled
 from ..events import EventBus, EventType
 from ..models import FeedResult, Indicator, IndicatorKind, Severity
 
@@ -98,7 +99,6 @@ ABUSE_CH = "abuse.ch"
 ABUSE_CH_ENV = "AEGIS_ABUSE_CH_KEY"
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
-_HOST_RE = re.compile(r"[\w.:-]+")
 _HASH_KIND_BY_LEN = {
     32: IndicatorKind.MD5,
     40: IndicatorKind.SHA1,
@@ -255,7 +255,10 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv",
         description=(
             "Adresy URL, spod których w ostatnich 30 dniach pobierano malware. "
-            "Wymaga darmowego klucza z auth.abuse.ch."
+            "Szukamy ich w skryptach i programach oraz w poleceniach, którymi "
+            "uruchamia się programy. Połączenia widać tylko po numerze IP, więc "
+            "domen z tej listy w nich nie rozpoznamy. Wymaga darmowego klucza "
+            "z auth.abuse.ch."
         ),
         kind=IndicatorKind.URL,
         threat_prefix="URLhaus",
@@ -270,7 +273,10 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip",
         description=(
             "Adresy IP, domeny, adresy URL i skróty z ostatnich 6 miesięcy, z "
-            "nazwami rodzin. Wymaga darmowego klucza z auth.abuse.ch."
+            "nazwami rodzin. Adresy IP porównujemy z połączeniami, skróty z "
+            "plikami, adresy URL ze skryptami, programami i poleceniami, a domeny "
+            "tylko z poleceniami, bo połączenia widać wyłącznie po numerze IP. "
+            "Wymaga darmowego klucza z auth.abuse.ch."
         ),
         kind=IndicatorKind.DOMAIN,          # mixed; every row carries its type
         threat_prefix="ThreatFox",
@@ -324,51 +330,6 @@ def _is_ip(value: str) -> bool:
 def host_indicator_kind(host: str) -> IndicatorKind:
     """Classify a bare host: an IPv4 literal is an IP, anything else a domain."""
     return IndicatorKind.IPV4 if _is_ipv4(host) else IndicatorKind.DOMAIN
-
-
-def _normalise_host(host: str) -> str:
-    """Lowercase, strip the trailing root dot and any default port."""
-    host = host.strip().strip(".").lower()
-    if host.startswith("[") and "]" in host:          # [::1]:443
-        host = host[1 : host.index("]")]
-    elif host.count(":") == 1:
-        host = host.rsplit(":", 1)[0]
-    return host.strip(".")
-
-
-def normalise_url(raw: str) -> tuple[str, str]:
-    """Canonicalise a feed URL.
-
-    Returns ``(url, host)``.  The scheme and host are lowercased, the trailing
-    root dot is dropped and a redundant default port (80 for http, 443 for
-    https) is removed; the path, query and fragment are left byte-for-byte
-    intact because malware URLs are case- and parameter-sensitive.
-    Returns ``("", "")`` when *raw* cannot be understood.
-    """
-    raw = raw.strip().strip('"').strip()
-    if not raw:
-        return "", ""
-    candidate = raw if "://" in raw else f"http://{raw}"
-    try:
-        parts = urllib.parse.urlsplit(candidate)
-    except ValueError:
-        return "", ""
-    scheme = (parts.scheme or "http").lower()
-    host = _normalise_host(parts.hostname or "")
-    if not _HOST_RE.fullmatch(host):
-        return "", ""
-    try:
-        port = parts.port
-    except ValueError:                       # "http://host:99999/"
-        return "", ""
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None and not (
-        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
-    ):
-        netloc = f"{netloc}:{port}"
-    path = parts.path or "/"
-    url = urllib.parse.urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
-    return url, host
 
 
 def _clean_name(raw: str, prefix: str, fallback: str) -> str:
@@ -581,8 +542,9 @@ def _url_indicators(
 ) -> list[Indicator]:
     """Build the URL indicator plus the derived host indicator.
 
-    The behaviour monitor sees connections to *hosts*, not full URLs, so every
-    URL also contributes a DOMAIN (or IPV4, for a bare-IP host) indicator.
+    A connection is only seen by number, and what a command names may be another file
+    on the same server.  So every URL also contributes a DOMAIN (or IPV4, for a bare-IP
+    host) indicator.
     """
     canonical, host = normalise_url(url)
     if not canonical:
@@ -771,7 +733,7 @@ def _threatfox_indicators(
             out.extend(_url_indicators(spec, value, name=name, now=now))
             continue
         if kind is IndicatorKind.IPV4 or ioc_type == "ip:port":
-            host = _normalise_host(value)
+            host = normalise_host(value)
             if not _is_ipv4(host):
                 continue
             kind = IndicatorKind.IPV4
@@ -781,7 +743,7 @@ def _threatfox_indicators(
             if not _HEX_RE.match(value):
                 continue
         elif kind is IndicatorKind.DOMAIN:
-            value = _normalise_host(value)
+            value = normalise_host(value)
             if not value:
                 continue
         else:
@@ -836,7 +798,7 @@ def _parse_curated_json(spec: FeedSpec, raw: bytes, *, now: float) -> list[Indic
         if not isinstance(row, dict):
             continue
         try:
-            indicator = Indicator.from_dict(row)
+            indicator = respelled(Indicator.from_dict(row))
         except (KeyError, TypeError, ValueError):
             continue
         out.append(indicator)

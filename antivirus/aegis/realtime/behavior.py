@@ -197,9 +197,9 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "id": RULE_BLOCKLISTED_CONNECTION,
         "name": "Połączenie z adresem z listy zagrożeń",
         "description": (
-            "Proces łączy się z hostem, adresem IP lub URL-em obecnym w bazie "
-            "wskaźników. Zgłaszane w warstwie intel, więc uruchamia premię za "
-            "zgodność warstw."
+            "Proces łączy się z adresem IP z bazy wskaźników albo dostał w "
+            "poleceniu adres WWW lub domenę, które w niej są. Zgłaszane w "
+            "warstwie intel, więc uruchamia premię za zgodność warstw."
         ),
         "score": SCORE_INTEL_NETWORK,
     },
@@ -531,6 +531,18 @@ _SHELL_CHILDREN: frozenset[str] = frozenset(
         "ruby", "node", "osascript", "schtasks", "at", "reg", "wmic",
     }
 )
+
+#: Programs that search in texts or show them.  Whoever gives one of these an address
+#: is investigating, not going there.
+_ONLY_LOOKING: frozenset[str] = frozenset(
+    {
+        "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk", "mawk", "jq", "echo",
+        "printf", "less", "vi", "vim", "nvim", "nano", "emacs", "logger", "notify-send",
+    }
+)
+
+#: Stands for "somewhere in the command" where a finding about a connection has a host.
+_IN_COMMAND = "://"
 
 _WS_RE = re.compile(r"\s+")
 
@@ -1378,6 +1390,10 @@ class BehaviorEngine:
                 fired.append(det)
 
         if event.kind is BehaviorKind.PROCESS_START:
+            det = self._evaluate_command(state, event, now)
+            if det:
+                fired.append(det)
+
             parent = self._spawn_chain_parent(event)
             if parent:
                 det = self._fire(
@@ -1532,6 +1548,8 @@ class BehaviorEngine:
         if indicator is None:
             return None
         port = f":{event.remote_port}" if event.remote_port else ""
+        # Very likely the place its command named, so this takes the place of that.
+        state.evidence.pop((RULE_BLOCKLISTED_CONNECTION, _IN_COMMAND), None)
         return self._fire(
             state,
             RULE_BLOCKLISTED_CONNECTION,
@@ -1544,6 +1562,50 @@ class BehaviorEngine:
             threat_name=indicator.name or _THREAT_NAMES[RULE_BLOCKLISTED_CONNECTION],
             indicator=indicator,
             cooldown_key=host.lower(),
+        )
+
+    def _evaluate_command(
+        self, state: _ActorState, event: BehaviorEvent, now: float
+    ) -> Detection | None:
+        """``curl http://...`` with a listed address counts like a connection to it.
+
+        Connections are only seen by number, and we never look names up: the servers
+        asked would be the attacker's own.  So a name on a list can only be met here,
+        where somebody has written it down.
+
+        However many a command holds, they are one finding, and none at all once the
+        program was seen going to a listed number.  We cannot tell whether that is the
+        same place, and somebody who clicked on a bad link must not lose the browser.
+        """
+        exe = state.exe.replace("\\", "/").lower()
+        if self._db is None or "://" not in event.cmdline or (
+            _norm_name(event.process) in _ONLY_LOOKING
+            and (not exe or exe.startswith(_TRUSTED_LOCATIONS))
+        ) or any(rule == RULE_BLOCKLISTED_CONNECTION for rule, _key in state.evidence):
+            return None
+        try:
+            command = event.cmdline.encode("utf-8", "replace")
+            listed = self._db.listed_addresses([command], hosts=True)
+        except Exception:  # noqa: BLE001 - intel layer must not break realtime
+            return None
+        if not listed:
+            return None
+        address, indicator = listed[0]
+        # One bad page says less about the rest of the site.  Enough for a warning, but
+        # not to stop "git", in which the scanner always finds some little thing.
+        only_the_site = "derived-from-url" in indicator.tags
+        return self._fire(
+            state,
+            RULE_BLOCKLISTED_CONNECTION,
+            now,
+            confidence=0.8 if only_the_site else 1.0,
+            detail=f"adres w poleceniu: {address} - wskaźnik {indicator.kind}: {indicator.value}",
+            path=event.path,
+            layer=DetectionLayer.INTEL,
+            score=SCORE_INTEL_NETWORK,
+            threat_name=indicator.name or _THREAT_NAMES[RULE_BLOCKLISTED_CONNECTION],
+            indicator=indicator,
+            cooldown_key=_IN_COMMAND,
         )
 
     def _lookup_network(self, host: str, url: Any = None) -> Indicator | None:

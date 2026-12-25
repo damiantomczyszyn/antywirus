@@ -3,12 +3,12 @@
 For every file:
 
 ``stat`` -> skip checks -> read -> hashes -> known-bad hash lookup ->
-byte-pattern match -> heuristics -> archive members (recursively) ->
-:func:`aegis.engine.verdict.apply_to_file_verdict`.
+byte-pattern match -> listed addresses, in scripts and programs -> heuristics ->
+archive members (recursively) -> :func:`aegis.engine.verdict.apply_to_file_verdict`.
 
-Hashes, byte patterns and archive members always cover the whole file, whatever
-its size (up to ``config.max_file_size``).  Only the heuristics work on a window
-of :data:`ANALYSIS_LIMIT` bytes.  When something could not be examined - an
+Hashes, byte patterns, addresses and archive members always cover the whole file,
+whatever its size (up to ``config.max_file_size``).  Only the heuristics work on a
+window of :data:`ANALYSIS_LIMIT` bytes.  When something could not be examined - an
 encrypted member, a limit reached, a scan stopped half way - the verdict says so
 in ``FileVerdict.incomplete`` instead of passing for a clean bill of health.
 
@@ -70,7 +70,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 3
+CACHE_REVISION = 4
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -396,6 +396,7 @@ class Scanner:
         """
         label = verdict.path
         detections = self._signature_detections(data, hashes, label, source, name=label)
+        detections.extend(self._address_detections(data, label, source, name=label))
         detections.extend(heuristics.analyze(label, data, config=self.config, source=source))
         if self.config.scan_archives:
             budget = archives.ArchiveBudget(
@@ -449,6 +450,25 @@ class Scanner:
                 continue
             out.append(self._pattern_detection(indicator, offset, path))
         return out
+
+    def _address_detections(
+        self, data: bytes, path: str | None, source: Path | None = None, *, name: str
+    ) -> list[Detection]:
+        """Listed addresses in something that can be run, and will fetch what is there."""
+        if not _may_fetch(name, data):
+            return []
+        return [
+            Detection(
+                layer=DetectionLayer.INTEL,
+                rule="listed_address",
+                threat_name=known.name,
+                score=known.base_score,
+                detail=f"Zawiera adres z listy zagrożeń: {address} (źródło: {known.source}).",
+                path=path,
+                indicator=known,
+            )
+            for address, known in self.db.listed_addresses(_blocks(data, source))
+        ]
 
     def _match_patterns(self, data: bytes, source: Path | None) -> list[tuple[Indicator, int]]:
         if source is None:
@@ -516,6 +536,7 @@ class Scanner:
             found = self._signature_detections(
                 payload, hash_bytes(payload), outer_path, name=member
             )
+            found.extend(self._address_detections(payload, outer_path, name=member))
             found.extend(
                 heuristics.analyze(label, payload[:ANALYSIS_LIMIT], config=self.config)
             )
@@ -873,6 +894,42 @@ class Scanner:
             except OSError:
                 pass
             self._cache_dirty = False
+
+
+#: First bytes of programs for Windows, Linux and macOS, and of scripts.
+_PROGRAM_BEGINS = (
+    b"MZ", b"#!", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
+)
+
+#: Names under which a text is run as it is.
+_SCRIPT_NAMES = (
+    ".bat", ".cmd", ".hta", ".js", ".jse", ".lnk", ".msi", ".ps1", ".psm1", ".sh", ".vbe",
+    ".vbs", ".wsf", ".wsh",
+)
+
+
+def _may_fetch(name: str, data: bytes) -> bool:
+    """Is this a program or a script - and not merely something that might be one?
+
+    :func:`heuristics.looks_runnable` gives a file without an extension the benefit of
+    the doubt, and one called ``jan@example.com``, too.  Here that would send mailboxes,
+    the history of a browser and lists of addresses to quarantine, for what they mention.
+    """
+    return data.startswith(_PROGRAM_BEGINS) or name.lower().endswith(_SCRIPT_NAMES)
+
+
+def _blocks(data: bytes, source: Path | None) -> Iterator[bytes]:
+    """The whole of a file, of which *data* is only the beginning if there is a *source*."""
+    yield data
+    if source is None:
+        return
+    try:
+        with open(source, "rb") as fh:
+            fh.seek(len(data))
+            while block := fh.read(ANALYSIS_LIMIT):
+                yield block
+    except OSError:
+        return                                    # gone meanwhile: use what was read
 
 
 #: Most signature hits kept for one archive.  They saturate the score long

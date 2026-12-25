@@ -169,6 +169,24 @@ klucza przybywają tylko adresy z Feodo. Darmowy klucz z
 wirusów* albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech
 źródeł.
 
+Z czym porównywane są wskaźniki:
+
+| wskaźnik | z czym |
+|---|---|
+| skrót pliku, wzorzec | z każdym sprawdzanym plikiem |
+| adres IP | z połączeniami działających programów |
+| adres URL | ze skryptami i programami, dokładnie co do znaku, oraz z poleceniami, którymi uruchamia się programy |
+| domena | tylko z adresami w tych poleceniach |
+
+Połączenie widać wyłącznie po numerze IP. O nazwy z listy Aegis nikogo nie pyta, bo
+odpowiadałyby serwery przestępców, więc program, który sam łączy się z domeną
+z listy, nie zostanie po tym rozpoznany. Listę programów przegląda co dwie sekundy,
+więc krótsze polecenie też może mu umknąć.
+
+Sama wzmianka nie wywołuje alarmu: lista adresów, historia przeglądarki, poczta
+i dokumentacja mogą je wymieniać. W skrypcie i w programie liczy się natomiast każdy
+adres URL z listy, nawet w komentarzu.
+
 **Wyłączenie źródła** w zakładce *Baza wirusów* usuwa z bazy to, co podawało tylko
 ono. Wyjątkiem są skróty zebrane z MalwareBazaar i ClamAV. Nie da się ich pobrać
 drugi raz, więc zostają, dopóki nie usunie ich polecenie

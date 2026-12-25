@@ -70,6 +70,10 @@ Plik jest czytany raz: powstają trzy skróty, dopasowywane są wzorce (szesnast
 z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głębokości,
 liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
+* **Adresy z listy zagrożeń** są szukane tylko w tym, co da się uruchomić: w skryptach
+  i programach, także w archiwach. Liczy się dokładnie ten adres, a nie jego serwer,
+  bo ten może należeć do szkoły, na której stronę ktoś się kiedyś włamał. Plik, który
+  wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
   sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
@@ -88,7 +92,8 @@ adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźn
 dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
 ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
 w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
-zbyt ogólne wzorce i skrót pustego pliku są odrzucane, skądkolwiek przyszły.
+strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
+odrzucane, skądkolwiek przyszły.
 
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
@@ -198,6 +203,15 @@ zegarom jądra znany jest moment zamknięcia każdego połączenia, a regularno�
 momentów to właśnie to, po czym poznaje się „beaconing”. Urządzenia w sieci domowej
 nie są brane pod uwagę: regularne odpytywanie czujników to codzienność automatyki
 domowej, a nie sygnał do serwera C2.
+
+Połączenie widać po numerze IP, nigdy po nazwie, a sprawdzanie nazw z listy byłoby
+pytaniem zadanym serwerom przestępców. Nazwy i adresy URL porównuje się więc
+z poleceniem, którym uruchomiono program: `curl http://…` z adresem z listy liczy się
+tak samo jak połączenie z nim. Osobno daje to poziom *średni*, czyli ostrzeżenie.
+Nazwa w poleceniu i połączenie z numerem z listy to razem nadal jedna poszlaka, bo
+najpewniej chodzi o to samo miejsce, a kto kliknął zły link, nie może stracić całej
+przeglądarki. Programy, które tylko przeszukują albo pokazują tekst, jak `grep`, są
+pomijane, a te, które skończą się między dwoma porównaniami listy, mogą umknąć.
 
 ## Kilka procesów Aegis naraz
 
