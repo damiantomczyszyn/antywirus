@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import select
 import subprocess
 import sys
 import time
@@ -17,8 +19,10 @@ import pytest
 from aegis.core.heuristics import HEURISTIC_RULES
 from aegis.core.scanner import Scanner
 from aegis.core.signatures import SignatureDB
+from aegis.events import EventType
 from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, Severity
+from aegis.realtime import filetypes
 from aegis.realtime.behavior import BEHAVIOR_RULES
 from aegis.realtime.procmon import ProcessMonitor
 from test_realtime_attacks import Stack, contents
@@ -60,6 +64,52 @@ def simulate(what: str, folder: Path, *options: str) -> str:
     return done.stdout
 
 
+class Terminal:
+    """A shell that somebody types into, and that whatever it runs is booked on."""
+
+    def __init__(self, folder: Path) -> None:
+        self.shell = subprocess.Popen(
+            ["bash"], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+    def enter(self, line: str) -> None:
+        self.shell.stdin.write(f"{line}\necho koniec: $?\n".encode())
+        self.shell.stdin.flush()
+
+    def read(self, limit: float = 20.0) -> tuple[int, str]:
+        """What the oldest command nobody has read about yet has said, and how it ended."""
+        said, deadline = "", time.monotonic() + limit
+        while time.monotonic() < deadline:
+            if select.select([self.shell.stdout], [], [], 0.1)[0]:
+                said += os.read(self.shell.stdout.fileno(), 65536).decode()
+            if end := re.search(r"^koniec: (\d+)\n", said, re.M):
+                return int(end[1]), said[: end.start()]
+        pytest.fail(f"terminal nie odpowiada od {limit} s: {said}")
+
+    def type(self, line: str) -> tuple[int, str]:
+        self.enter(line)
+        return self.read()
+
+    def close(self) -> None:
+        self.shell.kill()
+        self.shell.communicate()
+
+
+@pytest.fixture()
+def terminal():
+    """Opens one after another; at the end of the test all of them are closed."""
+    opened: list[Terminal] = []
+
+    def open_one(folder: Path) -> Terminal:
+        opened.append(Terminal(folder))
+        return opened[-1]
+
+    yield open_one
+    for each in opened:
+        each.close()
+
+
 def test_ransomware_is_stopped_ended_and_undone(lab):
     before = contents(lab.folder / "dokumenty")
     attack = subprocess.Popen(
@@ -86,6 +136,69 @@ def test_ransomware_is_stopped_ended_and_undone(lab):
     lab.monitor.stop()
     assert "niezgodne sumy kontrolne: 0" in simulate("restore", lab.folder)
     assert before.keys() <= contents(lab.folder / "dokumenty").keys()
+
+
+def test_the_demonstration_can_be_played_again_and_again(lab, bus, terminal, monkeypatch):
+    """With protection on all the time.  Documents that were laid out anew used to pass for
+    ones that somebody had just ruined, and as often as not the shell was suspended for it."""
+    monkeypatch.setattr("aegis.realtime.watcher._ROOT_CHECK_SEC", 0.2)
+    first, third = terminal(SIMULATOR), terminal(SIMULATOR)
+    simulator, sandbox = f"{sys.executable} -m simulator", f"--sandbox {lab.folder}"
+
+    def settled() -> bool:
+        """Has Aegis noticed whether the folder is there, and looked at all that is in it?"""
+        state = lab.monitor.status()
+        there = lab.folder.is_dir() and not state["missing"]
+        gone = not lab.folder.exists() and state["missing"]
+        return bool(there or gone) and not state["pending"] and not state["catching_up"]
+
+    def wait_for_aegis() -> None:
+        quiet, deadline = 0, time.monotonic() + 10
+        while quiet < 8 and time.monotonic() < deadline:
+            quiet = quiet + 1 if settled() else 0
+            time.sleep(0.05)
+        assert quiet == 8, "Aegis nadal zajęty"
+
+    def alarms() -> list[str]:
+        return [
+            event.message for event in bus.history(types={EventType.BEHAVIOR_ALERT})
+            if event.payload["rule"] == "encrypt_in_place"
+        ]
+
+    def play(*steps: str) -> None:
+        wait_for_aegis()
+        before = alarms()
+        for what in steps:
+            code, said = first.type(f"{simulator} {what} {sandbox}")
+            assert code == 0, said
+            wait_for_aegis()
+            assert alarms() == before, f"po {what} alarm, choć nikt niczego nie zniszczył"
+            innocent = [said for said in lab.ever_suspended if "atrapa_ransomware.py" not in said]
+            assert innocent == [], f"po {what} wstrzymano kogoś niewinnego"
+
+    play("prepare", "clean --confirm", "prepare")
+    third.enter(f"{simulator} run ransomware --confirm {sandbox}")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not (
+        waiting := [record for record in lab.responder.suspended() if not record.presumed]
+    ):
+        time.sleep(0.05)
+    assert [Path(record.program).name for record in waiting] == ["atrapa_ransomware.py"]
+    lab.responder.end_suspended(waiting[0].pid)
+    code, said = third.read()
+    assert code == 0 and "ZAKOŃCZYŁ ATRAPĘ" in said, said
+    play("restore", "clean --confirm", "prepare")
+
+
+def test_every_decoy_is_a_document_to_aegis_too(lab):
+    documents = [path for path in (lab.folder / "dokumenty").rglob("*") if path.is_file()]
+    assert len(documents) == 60
+    for path in documents:
+        data = path.read_bytes()
+        assert filetypes.content_fits_name(path.name, data), path.name
+        assert not filetypes.falls_apart(data), f"{path.name} wygląda na zniszczony"
+        assert filetypes.expected_end(data) in data[-1024:], path.name
+        assert filetypes.encoded_noise(data) == 0.0 and not filetypes.is_wiped(data), path.name
 
 
 def test_control_group_is_left_alone(lab):
