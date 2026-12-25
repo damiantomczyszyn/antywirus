@@ -514,6 +514,18 @@ def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, mo
                 time.sleep(0.01)
 
 
+@pytest.mark.parametrize("topic, closely", [("", False), ("ruined", True)])
+def test_a_closer_look_is_for_when_it_matters(machine, monkeypatch, topic, closely):
+    """Another user, a container or a network drive writes to the folder: nobody who can be
+    seen.  With ordinary files that is all there is to say, however long it goes on."""
+    machine.look()
+    looks = []
+    monkeypatch.setattr(machine.tracker, "look", lambda now=None: looks.append(now))
+    monkeypatch.setattr(machine.tracker, "_thread", object())
+    machine.tracker.authors([Change("/d/a", machine.now, machine.now, 50_000)], topic)
+    assert bool(looks) is closely
+
+
 def test_the_same_program_started_later_is_judged_on_its_own(machine):
     machine.start(50, PYTHON, "porzadki.py")
     machine.write(50)

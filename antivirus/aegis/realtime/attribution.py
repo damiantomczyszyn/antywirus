@@ -977,7 +977,9 @@ class WriterTracker:
             rest = [change for change in changes if change.path not in out]
             now = max(change.end for change in changes)
             judged = self._together(rest, now, topic) if topic else rest
-        suspects, exact = self._suspects(judged, [c for c in changes if c.path in out], looks)
+        suspects, exact = self._suspects(
+            judged, [c for c in changes if c.path in out], looks, closely=bool(topic)
+        )
         if suspects:
             suspects = self._averaged(suspects, len(judged), now, topic)
         culprit = self._settle(suspects, exact, moved)
@@ -1070,7 +1072,8 @@ class WriterTracker:
         return any(sighting.pid in looks[i].written for i in self._span(change, looks))
 
     def _suspects(
-        self, changes: Sequence[Change], others: Sequence[Change], looks: Sequence[_Look]
+        self, changes: Sequence[Change], others: Sequence[Change], looks: Sequence[_Look],
+        *, closely: bool = False,
     ) -> tuple[dict[int, float], bool]:
         """Who could have written all *changes*, and by how much their numbers are off.
 
@@ -1100,7 +1103,9 @@ class WriterTracker:
         with self._lock:
             able = {pid: s for pid, s in able.items() if pid not in self._above_suspicion}
         if bills and not able:
-            able, exact = dict.fromkeys(self._find_ever_changing(), _EXACT), False
+            # Files written by another user or a container are ordinary, and go on for ever.
+            found = self._find_ever_changing() if closely else self._ever_changing()
+            able, exact = dict.fromkeys(found, _EXACT), False
         return able, exact
 
     def _find_ever_changing(self) -> list[int]:
