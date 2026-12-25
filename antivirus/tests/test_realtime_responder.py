@@ -674,6 +674,66 @@ def test_whoever_wakes_a_suspect_becomes_one(config, bus, spawn):
 
 
 @needs_proc
+def test_whoever_wakes_a_culprit_as_well_is_no_mere_suspect(config, bus, spawn, monkeypatch):
+    """The helper of an attack wakes whoever he can: the culprit, and somebody on trial."""
+    culprit, suspect, helper = spawn(), spawn(), spawn()
+    responder = Responder(config, bus, FakeQuarantine(config))
+    doubtful = process_threat(suspect.pid)
+    doubtful.circumstantial = True
+    responder.handle_process_threat(doubtful)
+    responder.handle_process_threat(process_threat(culprit.pid))
+    asked = []
+    monkeypatch.setattr(
+        "aegis.realtime.responder.find_waker", lambda pid, spare: asked.append(pid) or helper.pid
+    )
+    for record in responder.suspended():
+        record.woken, record.woken_at = 3, time.time()
+    responder._stop_the_waker()                                      # noqa: SLF001
+    assert asked == [culprit.pid]
+    trees = {record.pid: set(record.tree) for record in responder.suspended()}
+    assert trees == {culprit.pid: {culprit.pid, helper.pid}, suspect.pid: {suspect.pid}}
+
+
+@needs_proc
+def test_a_suspect_and_what_he_started_stand_for_themselves(config, bus, spawn):
+    """As long as both are taken for one, there is no telling which of them it is."""
+    boss = spawn(("sh", "-c", "sleep 61 & sleep 62 & wait"))
+    deadline = time.monotonic() + 5
+    while len(children := _children_of(boss.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.set_members(lambda pid: sorted(children) if pid in children else [pid])
+    verdict = process_threat(boss.pid)
+    verdict.circumstantial = True
+    said = responder.handle_process_threat(verdict)[0].detail
+    assert "sleep" in said, "wiadomo, kto jeszcze stoi"
+    first, second = responder.suspended()
+    assert (first.pid, set(first.tree)) == (boss.pid, {boss.pid}) and not first.companion
+    assert (second.pid, set(second.tree)) == (min(children), set(children)) and second.companion
+    assert first.presumed and second.presumed
+    assert all(settled(pid, "T") for pid in (boss.pid, *children))
+
+    # Being woken up changes nothing about who belongs to whom.
+    os.kill(boss.pid, signal.SIGCONT)
+    deadline = time.monotonic() + 5
+    while responder.suspended()[0].woken == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert {r.pid: set(r.tree) for r in responder.suspended()} == {
+        boss.pid: {boss.pid}, min(children): set(children),
+    }
+    # The one is let go, and the other one is not.
+    assert responder.release(boss.pid, "test").ok
+    assert process_state(boss.pid) != "T" and all(settled(pid, "T") for pid in children)
+
+    # Known for what it is, a program is stopped with all it has started.
+    other = Responder(config, bus, FakeQuarantine(config))
+    other.set_members(lambda pid: [pid])
+    assert other.release(min(children), "test").ok
+    other.handle_process_threat(process_threat(boss.pid))
+    assert [set(record.tree) for record in other.suspended()] == [{boss.pid, *children}]
+
+
+@needs_proc
 def test_being_woken_up_does_not_look_like_innocence(config, bus, spawn):
     """Files lost while a suspect was up and running again are no alibi for it."""
     proc = spawn()

@@ -194,7 +194,8 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
 * **Cisza sama z siebie.** Atak mógł się skończyć, bo nie było już czego niszczyć,
   albo tylko zrobić przerwę. Cisza liczy się wtedy, gdy nastała razem ze
   wstrzymaniem. Jeśli nastała wcześniej, to i powrót niszczenia zaraz po czyimś
-  wypuszczeniu może być zwykłym końcem przerwy, więc musi się powtórzyć.
+  wypuszczeniu może być zwykłym końcem przerwy, więc musi się powtórzyć — a
+  podejrzany stoi wtedy dłużej, niż trwała tamta przerwa.
 * **Brak wieści.** O zmianie pliku dowiadujemy się z opóźnieniem, więc cisza jest
   liczona tylko do chwili, o której wszystko już wiadomo.
 * **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
@@ -202,11 +203,11 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
 * **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
   sprawców jest kilku i brakuje jeszcze któregoś. Alibi dotyczy tylko tego jednego
   ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą.
-* **Pomocnik.** Ktoś, kto uporczywie budzi podejrzanego, też zostaje wstrzymany, a
-  z nim programy, które uruchomił. Każdy z nich odpowiada za siebie: gdyby uchodzili
-  za jeden, cisza po wstrzymaniu ich wszystkich obciążyłaby tego, kogo budzono, choćby
-  był tylko w pobliżu. Pomocnik stoi, dopóki stoi ktoś, kogo by obudził, a na koniec
-  dzieli los winnego.
+* **Kto stał razem z nim.** Podejrzany staje z tym, co uruchomił, więc cisza może być
+  zasługą kogoś z nich: program, który rozpakował pliki i włączył szkodnika, zapisał
+  przed chwilą równie dużo co on. Dlatego każdy program odpowiada za siebie, także
+  pomocnik, który uporczywie budzi podejrzanego. Ten stoi, dopóki stoi ktoś, kogo by
+  obudził, a na koniec dzieli los winnego.
 
 Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
 i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.

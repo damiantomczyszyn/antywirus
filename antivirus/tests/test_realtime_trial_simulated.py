@@ -49,6 +49,8 @@ class World:
         # He may be found out.  Then he is a program of his own, or the one who has started
         # the culprits, or a culprit himself.
         self.helper_is = None
+        # An innocent program has started the culprits, and is suspected before them.
+        self.started_by_another = False
         self.alike = False                   # everybody writes exactly like the culprit
         self.kills = False                   # the user wants dangerous programs ended
         for name, value in given.items():
@@ -67,6 +69,10 @@ class World:
         if self.helper_is:
             self.people.append(ProcessInfo(5, "pomocnik", "/dom/pomocnik", (), "/", 1.0))
         self.sharing: dict[int, int] = {}    # helper -> whose fate he shares
+        self.starter = 6 if self.started_by_another else None
+        if self.starter:
+            self.people.append(ProcessInfo(6, "pobieracz", "/dom/pobieracz", (), "/", 1.0))
+            self.likeness[6] = min(self.likeness.values()) - 0.1
         self.records: dict[int, SuspendedProcess] = {}
         self.ended: set[int] = set()
         self.on_the_way: list[tuple[float, str, float, int | None]] = []
@@ -196,11 +202,19 @@ class World:
         return False
 
     def handle_process_threat(self, verdict: ProcessVerdict) -> list[ActionResult]:
-        assert verdict.pid not in self.records, "dwa razy ten sam"
+        if verdict.pid in self.records:
+            assert self.records[verdict.pid].companion, "dwa razy ten sam"
+            return [ActionResult(ActionKind.REPORT, f"pid:{verdict.pid}", True)]
         self.orders += 1
         self.records[verdict.pid] = SuspendedProcess(
             pid=verdict.pid, created=1.0, name=verdict.process, since=self.now, presumed=True,
         )
+        for pid in self.culprits if verdict.pid == self.starter else ():
+            if self._is_running(pid):
+                self.records[pid] = SuspendedProcess(
+                    pid=pid, created=1.0, name=f"program{pid}", since=self.now, presumed=True,
+                    companion=True,
+                )
         return [ActionResult(ActionKind.SUSPEND_PROCESS, f"pid:{verdict.pid}", True)]
 
     def release(self, pid: int, why: str) -> ActionResult:
@@ -360,6 +374,16 @@ def test_a_helper_who_is_found_out_confuses_nobody(investigations, helper_is):
         assert max(world.orders for world in worlds) <= 60
 
 
+@pytest.mark.parametrize("named", [0.0, 0.3])
+def test_whoever_started_the_culprit_is_not_blamed(investigations, named):
+    """He is suspected first, and whatever he has started is stopped along with him."""
+    worlds = investigations(
+        range(400), culprits=1, left=100_000, woken="nobody", named=named, started_by_another=True
+    )
+    assert not [world.story for world in worlds if wronged(world)]
+    assert sum(map(caught, worlds)) >= 0.97 * len(worlds)
+
+
 def test_it_became_quiet_when_he_was_first_stopped(investigations):
     """And not when he was stopped for good, once it was known who kept waking him up.  The
     one who had gone unnoticed all the while used to look more suspicious than that."""
@@ -392,6 +416,16 @@ def test_the_end_of_a_pause_is_no_proof(investigations):
     assert sum(map(caught, worlds)) >= 0.9 * len(worlds)
 
 
+def test_the_same_coincidence_does_not_happen_twice(investigations):
+    """The pauses are as regular as the experiments, so it very well did.  The second one
+    has to be different: longer than the pause that may have come to its end."""
+    worlds = investigations(
+        range(50, 350), culprits=1, left=100_000, burst="any", pace=0.01, woken="nobody",
+        started_by_another=True,
+    )
+    assert not [world.story for world in worlds if wronged(world)]
+
+
 def test_lookalikes(investigations):
     """Everybody writes exactly like the culprit; only the experiment can tell."""
     worlds = investigations(
@@ -401,12 +435,16 @@ def test_lookalikes(investigations):
 
 
 def test_working_in_bursts_does_not_help(investigations):
-    """Always suspended in a pause, when it is quiet anyway."""
+    """Always suspended in a pause, when it is quiet anyway.  It takes longer to be sure
+    then, but not many more documents."""
     worlds = investigations(
-        range(300), culprits=1, left=100_000, burst=(25, 2.5), pace=0.01, woken="nobody"
+        range(300), seconds=60.0, culprits=1, left=100_000, burst=(25, 2.5), pace=0.01,
+        woken="nobody",
     )
     assert not [world.story for world in worlds if wronged(world)]
-    assert sum(map(caught, worlds)) >= 0.95 * len(worlds)
+    assert sum(map(caught, worlds)) >= 0.98 * len(worlds)
+    lost = sorted(len(world.lost) for world in worlds)
+    assert lost[len(lost) // 2] <= 50 and lost[int(len(lost) * 0.95)] <= 110
 
 
 def test_an_attack_that_is_over_is_not_put_down_to_anybody(investigations):

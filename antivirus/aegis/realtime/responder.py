@@ -136,6 +136,7 @@ class SuspendedProcess:
     formerly: list[tuple[int, float]] = field(default_factory=list)
     # Whom it kept waking up, or would, given the chance: the same two of each.
     wakes: list[tuple[int, float]] = field(default_factory=list)
+    companion: bool = False          # stopped only along with somebody who is suspected
     # What there is to say about it besides what it has been seen doing to files.
     remarks: list[str] = field(default_factory=list)
     # What is in its file, see programs.fingerprint(), and where else it has been run from.
@@ -550,7 +551,8 @@ class Responder:
             # without anybody knowing.
             self._suspended[pid] = record
             self._save_suspended()
-            record.tree = self._freeze(pid)
+            stopped = self._freeze(pid)
+            record.tree = stopped
             if pid not in record.tree:
                 del self._suspended[pid]
                 self._save_suspended()
@@ -559,20 +561,68 @@ class Responder:
                     "nie udało się wstrzymać procesu (brak uprawnień albo już się zakończył)",
                     kind=ActionKind.SUSPEND_PROCESS,
                 )
+            companions: list[SuspendedProcess] = []
+            if record.presumed:
+                record.tree, *others = self._by_program(stopped, first=pid)
+                companions = self._try_as_well(
+                    others, record, f"uruchomił go {record.label}, na którego wskazują poszlaki"
+                )
             self._beyond_reach |= set(self._members(pid)) - record.tree.keys()
-            record.since = time.time()
-            self._note_copies(record)
+            for stopped_now in (record, *companions):
+                stopped_now.since = time.time()
+                self._note_copies(stopped_now)
             self._save_suspended()
+        started = f", a z nim: {', '.join(c.label for c in companions)}" if companions else ""
         return self._bump(
             ActionResult(
                 kind=ActionKind.SUSPEND_PROCESS, target=target, ok=True,
-                detail=f"wstrzymano {record.label} (procesów: {len(record.tree)}) - "
+                detail=f"wstrzymano {record.label} (procesów: {len(record.tree)}{started}) - "
                 + (
                     "wskazują na niego poszlaki, więc sprawdzam, czy to naprawdę on"
                     if record.presumed else "czeka na decyzję: zakończyć albo wznowić"
                 ),
             )
         )
+
+    def _by_program(self, stopped: dict[int, float], first: int) -> list[dict[int, float]]:
+        """Those who have been stopped together, each program by itself, that of *first* first."""
+        elsewhere = {
+            member for record in self._suspended.values() if record.pid != first
+            for member in record.tree
+        }
+        left = {pid: created for pid, created in stopped.items() if pid not in elsewhere}
+        programs = []
+        while left:
+            pid = first if first in left else next(iter(left))
+            members = [other for other in self._members(pid) if other in left]
+            order = [pid, *(m for m in members if m != pid)] if pid == first else members or [pid]
+            programs.append({member: left.pop(member) for member in order})
+        return programs
+
+    def _try_as_well(
+        self, programs: Iterable[dict[int, float]], suspect: SuspendedProcess, remark: str
+    ) -> list[SuspendedProcess]:
+        """Programs that had to be stopped along with *suspect* stand trial for themselves.
+
+        If they were taken for one, that it became quiet when all of them were stopped would
+        speak against the one that was suspected first, though it may have been another one:
+        whoever has unpacked and started the culprit, say.
+        """
+        added = []
+        for tree in programs:
+            leader = next(iter(tree))
+            info = describe_process(leader)
+            added.append(SuspendedProcess(
+                pid=leader, created=tree[leader],
+                name=info.name if info else self._process_name(leader),
+                cmdline=info.cmdline if info else "",
+                program=program_of(info) if info else None,
+                threat_name=suspect.threat_name, score=suspect.score, severity=suspect.severity,
+                reasons=[remark], remarks=[remark], tree=tree, presumed=True, companion=True,
+                examiner=suspect.examiner,
+            ))
+            self._suspended[leader] = added[-1]
+        return added
 
     def _note_copies(self, record: SuspendedProcess) -> None:
         """Later on it may be another Aegis that has to know, or nobody left to be asked."""
@@ -712,6 +762,8 @@ class Responder:
                 continue
             if woken or not stirred:
                 before, stopped = record.tree, self._freeze(pid)
+                if record.presumed:
+                    stopped = self._by_program(stopped, first=pid)[0] if stopped else {}
                 record.tree = {**before, **stopped}
                 self._beyond_reach |= set(self._members(pid)) - record.tree.keys()
                 if woken or stopped.keys() - before.keys():
@@ -779,37 +831,19 @@ class Responder:
     def _suspect_as_well(
         self, waker: int, stopped: dict[int, float], woken: Sequence[SuspendedProcess]
     ) -> None:
-        """He may be behind it all, merely help, or have started the culprit.
-
-        So he and every program he has started stand trial, each for itself.  As long as
-        they were taken for one with whoever is being woken up, that it became quiet when
-        they were stopped would speak against that one, who may just have been near.
-        """
+        """He may be behind it all, merely help, or have started the culprit."""
         label, name = woken[0].label, self._process_name(waker)
-        held = {member for record in self._suspended.values() for member in record.tree}
-        programs: dict[int, dict[int, float]] = {}
-        for pid in sorted(stopped.keys() - held, key=lambda pid: pid != waker):
-            leader = next(iter(self._members(pid)), pid)
-            programs.setdefault(leader if leader in stopped else pid, {})[pid] = stopped[pid]
-        for leader, tree in programs.items():
-            info = describe_process(leader)
-            remark = (
-                f"uporczywie wznawiał wstrzymany program {label}" if waker in tree else
-                f"uruchomił go {name}, który uporczywie wznawiał wstrzymany program {label}"
-            )
-            self._suspended[leader] = SuspendedProcess(
-                pid=leader, created=stopped[leader],
-                name=info.name if info else self._process_name(leader),
-                cmdline=info.cmdline if info else "",
-                program=program_of(info) if info else None,
-                threat_name=woken[0].threat_name, score=woken[0].score,
-                severity=woken[0].severity, reasons=[remark], remarks=[remark],
-                tree=tree, presumed=True, examiner=woken[0].examiner,
-                wakes=[
-                    *((record.pid, record.created) for record in woken),
-                    *((pid, stopped[pid]) for pid in programs if pid != leader),
-                ] if waker in tree else [],
-            )
+        his, *others = self._by_program(stopped, first=waker)
+        records = [
+            *self._try_as_well(
+                [his], woken[0], f"uporczywie wznawiał wstrzymany program {label}"
+            ),
+            *self._try_as_well(
+                others, woken[0],
+                f"uruchomił go {name}, który uporczywie wznawiał wstrzymany program {label}",
+            ),
+        ]
+        records[0].wakes = [(record.pid, record.created) for record in [*woken, *records[1:]]]
 
     def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
         """Is another Aegis about to find out whether it was this one?"""

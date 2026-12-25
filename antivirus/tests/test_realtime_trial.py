@@ -519,6 +519,22 @@ def test_an_experiment_is_not_cut_short(court, programs):
     assert court.waiting() == {suspect.pid: True}, "ale za pierwszym razem to może być przypadek"
 
 
+def test_a_document_or_two_are_no_proof_of_innocence(court, programs):
+    """An attack that works in bursts had two left to do when it was stopped.  It did those
+    as soon as it was let go, and paused.  So did the others, one after another."""
+    likelier, culprit, _other = programs
+    court.tracker.alike = 2
+    now = court.attack()
+    court.trial.accuse_next(now)
+    court.trial._one_by_one = True                                   # noqa: SLF001
+    results = court.trial.review(now + 0.6)
+    assert [r.target for r in results] == [f"pid:{culprit.pid}"]
+    court.documents_lost(2, now + 0.595)     # the clock of files is a little behind
+    assert court.trial.review(now + 0.7) == []
+    court.trial.review(now + 3.0)
+    assert court.waiting() == {culprit.pid: False}
+
+
 def test_nobody_is_killed_as_long_as_the_verdict_may_be_wrong(court, config, programs):
     """Even if the user wants dangerous programs ended at once.  Quiet alone is no more
     than a good reason: an attack that merely pauses looks just the same."""
@@ -668,7 +684,7 @@ def test_with_whom_it_came_back_is_the_likeliest(court, programs):
     court.tracker.alike = 2
     court.attack()
     court.trial.accuse_next(time.time())
-    court.trial._came_back[(first.pid, first.created)] = time.time()             # noqa: SLF001
+    court.trial._came_back[(first.pid, first.created)] = time.time(), 0.0        # noqa: SLF001
     court.trial.review(time.time() + 0.6)
     assert court.waiting() == {first.pid: True}, "ten drugi może iść"
 

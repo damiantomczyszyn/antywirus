@@ -416,6 +416,33 @@ def test_an_innocent_program_survives_being_woken_up_as_well(stack, tmp_path):
     stack.responder.end_suspended(waiting[0].pid)
 
 
+#: Unpacks some files and starts one of them.  So he has just written as much as is about to
+#: be destroyed.
+STARTER = """
+import pathlib, subprocess, sys
+for f in [f for f in sorted(pathlib.Path(sys.argv[2]).rglob('*')) if f.is_file()][:60]:
+    f.with_name('nowy-' + f.name).write_bytes(f.read_bytes())
+subprocess.run([sys.executable, *sys.argv[1:]])
+"""
+
+
+@both_ways
+def test_whoever_started_the_attack_is_not_blamed_for_it(stack, tmp_path):
+    """He was suspected first, and stopped with everything he had started: with the culprit.
+    It became quiet, and his file would have been put away instead of the other one."""
+    documents(stack.folder)
+    starter, script = tmp_path / "pobieracz.py", tmp_path / "pobrane.py"
+    starter.write_text(STARTER)
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    time.sleep(0.3)
+    caught = stack.watch([sys.executable, str(starter), str(script), str(stack.folder)])
+    assert caught is not None and caught.program == str(script)
+    assert process_state(stack.started[0].pid) != "T" and list(caught.tree) == [caught.pid]
+    results = stack.responder.end_suspended(caught.pid)
+    assert all(result.ok for result in results) and starter.exists() and not script.exists()
+
+
 DOWNLOAD = """
 import os, sys, time
 with open(sys.argv[1] + '/film.mkv.part', 'wb') as f:
