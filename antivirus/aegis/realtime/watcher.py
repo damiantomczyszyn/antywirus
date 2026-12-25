@@ -19,9 +19,9 @@ Backends
 ``watchdog``
     Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).
 ``polling``
-    A snapshot differ: walk the watched trees, keep a ``path -> (size,
-    mtime_ns)`` map and diff it on an interval.  Slower, but it needs nothing
-    but the standard library.
+    A snapshot differ: walk the watched trees, keep a map of size and time
+    stamps, and diff it on an interval.  Slower, but it needs nothing but the
+    standard library.
 
 Safety properties
 -----------------
@@ -141,8 +141,9 @@ _MAX_WAIT_FIRST = 2.0
 _MAX_WAIT_LONGEST = 60.0
 
 
-#: What a change of a file can be told by: its size, and when it was written to.
-_Stamp = tuple[int, int]
+#: What a change of a file can be told by: its size, when it was written to, when anything
+#: about it was changed, and what else there is to change - rights, owner, links.
+_Stamp = tuple[int, int, int, int]
 
 
 @dataclass(slots=True)
@@ -168,7 +169,7 @@ class _Finding:
     item: _Pending
     kind: BehaviorKind
     size: int = 0
-    stamp: _Stamp = (0, 0)
+    stamp: _Stamp = (0, 0, 0, 0)
     touched: float = 0.0             # when it was last changed, by its own clock
     entropy: float | None = None
     noise: bool = False              # no meaningful content, though there should be some
@@ -235,7 +236,8 @@ def _external_entropy() -> Callable[[bytes], float] | None:
 
 
 def _stamp(stat: os.stat_result) -> _Stamp:
-    return int(stat.st_size), int(stat.st_mtime_ns)
+    others = hash((stat.st_mode, stat.st_uid, stat.st_gid, stat.st_nlink))
+    return int(stat.st_size), int(stat.st_mtime_ns), int(stat.st_ctime_ns), others
 
 
 def _touched(stat: os.stat_result) -> float:
@@ -936,12 +938,8 @@ class RealtimeMonitor:
                 since = self._overflow.pop(directory)
             deep = any(root.path == directory for root in self._roots)
             for path, stamp in self._walk([directory], recursive=deep).files.items():
-                try:
-                    changed = max(stamp[1], os.stat(path).st_ctime_ns) / 1e9
-                except OSError:
-                    continue
                 known = self._last_handled.get(path)
-                if changed < since - 5.0 or (known and known[1] == stamp):
+                if max(stamp[1:3]) / 1e9 < since - 5.0 or (known and known[1][:3] == stamp[:3]):
                     continue
                 if not self.submit(path, BehaviorKind.FILE_CREATE):
                     return                    # full again; the directory is back on the list
@@ -1367,13 +1365,26 @@ class RealtimeMonitor:
             self._take_down(current)
             return 0  # the files that already existed are not changes
 
-        changes = []
+        changes, touched = [], []
         for path, seen in current.items():
             before = previous.get(path)
             if before is None:
                 changes.append((path, BehaviorKind.FILE_CREATE))
-            elif before != seen:
+            elif before[:2] != seen[:2]:
                 changes.append((path, BehaviorKind.FILE_MODIFY))
+            elif before != seen and before[3] == seen[3] and path in self._documents:
+                touched.append(path)
+        # Something was done to these, but their size and date are what they were.  That is how
+        # it looks if somebody has put the date back so as not to be noticed - or only after
+        # reading, and ``chmod -R`` does the same to files that had these rights already.  It
+        # takes a look at the content to tell, though not at all of them in one go.  If most
+        # are fine, nobody has ruined the others, either: they were like that before.
+        sample = touched[:: len(touched) // _BATCH + 1]
+        ruined = [path for path in sample if self._is_ruined(path, current[path][0])]
+        if len(ruined) * 2 > len(sample):
+            changes.extend((path, BehaviorKind.FILE_MODIFY) for path in ruined)
+            for path in set(touched).difference(sample):
+                current[path] = previous[path]       # next time
         changes.extend((path, BehaviorKind.FILE_DELETE) for path in gone)
         queued = 0
         for path, kind in changes:
@@ -1399,6 +1410,12 @@ class RealtimeMonitor:
         for folder, paths in itertools.groupby(files, key=os.path.dirname):
             self._documents.listed(folder, map(os.path.basename, paths))
         self._documents.all_listed()
+
+    def _is_ruined(self, path: str, size: int) -> bool:
+        """Is there only noise left of this document?"""
+        item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
+        data, _complete = self._read_prefix(path, size)
+        return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
 
     @staticmethod
     def _is_gone(directory: str, listed: set[str]) -> bool:

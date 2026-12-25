@@ -138,6 +138,13 @@ def from_outside(path: Path, folder: Folder) -> None:
     os.replace(temporary, path)
 
 
+def from_outside_with_its_date(path: Path, folder: Folder) -> None:
+    temporary, stat = folder.outside / "x", path.stat()
+    temporary.write_bytes(noise(stat.st_size))
+    os.utime(temporary, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(temporary, path)
+
+
 def out_and_back(path: Path, folder: Folder) -> None:
     temporary = folder.outside / "x"
     os.replace(path, temporary)
@@ -154,6 +161,12 @@ def with_zeros(path: Path, folder: Folder) -> None:
     path.write_bytes(bytes(path.stat().st_size))
 
 
+def time_put_back(path: Path, folder: Folder) -> None:
+    stat = path.stat()
+    path.write_bytes(noise(stat.st_size))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
 def by_a_copy(path: Path, folder: Folder) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_bytes(noise(path.stat().st_size))
@@ -168,7 +181,8 @@ def by_a_copy_and_emptied(path: Path, folder: Folder) -> None:
 
 DESTROYED = {
     "w-base64": in_letters, "podmiana-z-zewnatrz": from_outside,
-    "tam-i-z-powrotem": out_and_back, "bez-poczatku": but_the_beginning, "zerami": with_zeros,
+    "podmiana-ze-stara-data": from_outside_with_its_date, "tam-i-z-powrotem": out_and_back,
+    "bez-poczatku": but_the_beginning, "zerami": with_zeros, "z-cofnietym-czasem": time_put_back,
     "kopia-i-kasowanie": by_a_copy,
     "kopia-i-oproznienie": by_a_copy_and_emptied,
 }
@@ -391,13 +405,19 @@ def new_rights_for_everybody(folder: Folder) -> None:
     (folder.path / "zaszyfrowany.txt").chmod(0o600)
 
 
+def the_same_rights_again(folder: Folder) -> None:
+    """``chmod -R`` and ``chown -R`` also touch files that are the way they should be."""
+    for path in folder.path.rglob("*"):
+        path.chmod(path.stat().st_mode & 0o777)
+
+
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
     "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
     "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
     "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
-    "chmod": new_rights_for_everybody,
+    "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
 }
 
 
@@ -515,6 +535,21 @@ def test_a_drive_seen_for_the_first_time(folder):
     (drive / "dobra.docx").write_bytes(noise(5000))
     folder.look()
     assert folder.lost == ["dobra.docx"]
+
+
+def test_many_files_with_the_time_put_back(config, bus):
+    """Only a few are looked at each time round, or going through the folders would last."""
+    folder = Folder(config, bus, "polling")
+    count = module._BATCH + 20                                            # noqa: SLF001
+    paths = folder.fill([f"notatka{number}.txt" for number in range(count)])
+    folder.monitor.start(background=False)
+    for path in paths:
+        time_put_back(path, folder)
+    folder.look()
+    assert 0 < len(folder.lost) <= module._BATCH                          # noqa: SLF001
+    folder.look()
+    assert len(folder.lost) == count
+    folder.monitor.stop()
 
 
 # --------------------------------------------------------------------------
