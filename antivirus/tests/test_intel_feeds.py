@@ -1450,6 +1450,21 @@ def real_db():
     database.close()
 
 
+def test_the_print_of_a_certificate_is_not_that_of_a_file(real_db) -> None:
+    """A certificate in a file of its own has the very same SHA-1.  It harms nobody, and the
+    description of the source promises that no file will be taken for a threat."""
+    prints = parse_feed(AVAILABLE_FEEDS["sslbl_certs"], SSLBL_CERTS_CSV)
+    real_db.add_many(prints)
+    assert real_db.lookup_hash(sha1=prints[0].value) is None
+    assert real_db.count_of("sslbl_certs") == 2
+    # The word of another source that this is a file, and a bad one, still counts.
+    real_db.add_many(parse_feed(
+        AVAILABLE_FEEDS["malwarebazaar_recent"],
+        b'"2026-12-24","%s","","","","","","","Dridex"\n' % prints[0].value.encode(),
+    ))
+    assert real_db.lookup_hash(sha1=prints[0].value).source == "malwarebazaar_recent"
+
+
 def test_withdrawn_addresses_stop_raising_alarms(monkeypatch, real_db, config) -> None:
     lists(monkeypatch, b"93.184.216.34\n93.184.215.14\n", b"93.184.215.14\n")
     updater = IntelUpdater(real_db, config)

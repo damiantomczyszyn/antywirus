@@ -521,8 +521,8 @@ def _parse_sslbl_certs_csv(spec: FeedSpec, raw: bytes, *, now: float) -> list[In
                 name=_clean_name(family, spec.threat_prefix, "C2"),
                 severity=spec.severity,
                 source=spec.id,
-                # Tagged so a future TLS-inspection layer can tell these apart
-                # from genuine file hashes.
+                # With this tag no file is compared with it, and a future TLS-inspection
+                # layer can tell these apart from genuine file hashes.
                 tags=("ssl-cert", "c2", "not-a-file-hash"),
                 description=f"Odcisk SHA1 certyfikatu TLS serwera C2 ({reason or 'C&C'})",
                 added_at=now,

@@ -176,6 +176,9 @@ _NOTHING = frozenset(("", hash_bytes(b"").sha256, hash_bytes(b"").sha1, hash_byt
 
 _DIGEST_LENGTH = {IndicatorKind.SHA256: 64, IndicatorKind.SHA1: 40, IndicatorKind.MD5: 32}
 
+#: Tag of a digest that is not one of a file, but of a server's certificate, say.
+_NO_FILE = "not-a-file-hash"
+
 
 def respelled(indicator: Indicator) -> Indicator:
     """An address the way it will be looked up, however somebody has written it down."""
@@ -973,6 +976,9 @@ class SignatureDB:
         except sqlite3.DatabaseError as trouble:
             self._remedy(self._conn, trouble)
             rows = self._conn.execute(_LOOKUP, (kind, value)).fetchall()
+        if rows:
+            # Saved to a file, a certificate has the very digest it is listed with.
+            rows = [row for row in rows if _NO_FILE not in str(row[5])]
         if not rows:
             return None
         return _row_to_indicator(rows[0] if len(rows) == 1 else _best(rows))
