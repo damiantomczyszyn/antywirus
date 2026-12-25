@@ -46,10 +46,10 @@ from aegis.realtime.watcher import (
     RealtimeMonitor,
 )
 
-EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR"          # in two pieces, or every
-    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"        # antivirus would take this file away
-).encode()
+EICAR = "".join((
+    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR",         # in two pieces, also once compiled,
+    r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
+)).encode()
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
 

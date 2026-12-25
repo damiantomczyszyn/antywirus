@@ -458,7 +458,7 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     config.save()
     folder = tmp_path / "zarazone"
     folder.mkdir()
-    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"AEGIS-SIM-" + b"RANSOM-NOTE"}
+    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"-".join((b"AEGIS-SIM", b"RANSOM-NOTE"))}
     for name, content in harmful.items():
         (folder / name).write_bytes(content)
     # Suspicious for the way it is built, and nothing else speaks against it.

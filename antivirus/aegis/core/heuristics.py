@@ -66,9 +66,10 @@ _HEAD = 4096                  # bytes considered "the header" by several rules
 
 # EICAR is split so that this source file does not itself contain the
 # contiguous test string - otherwise Aegis would flag its own engine (and so
-# would every other scanner on the machine).
-_EICAR = (
-    r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR" + r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+# would every other scanner on the machine).  Joined by a call, because the
+# compiler evaluates a "+" and puts the whole string into the .pyc file.
+_EICAR = "".join(
+    (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR", r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
 ).encode("ascii")
 
 _EXEC_EXTENSIONS = frozenset(

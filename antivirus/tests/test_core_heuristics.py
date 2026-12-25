@@ -251,7 +251,9 @@ def _all_samples() -> list[tuple[str, bytes]]:
 
 
 def _eicar() -> bytes:
-    return (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR" + r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*").encode()
+    return "".join(
+        (r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR", r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+    ).encode()
 
 
 def _obfuscated_js() -> bytes:

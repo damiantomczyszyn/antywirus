@@ -99,12 +99,8 @@ def test_eicar_also_shipped_as_a_content_pattern(eicar_bytes: bytes) -> None:
 # ==========================================================================
 def test_all_six_simulator_markers_are_present() -> None:
     expected = {
-        "AEGIS-" "SIM-PAYLOAD-MARKER",
-        "AEGIS-" "SIM-RANSOM-NOTE",
-        "AEGIS-" "SIM-BEACON",
-        "AEGIS-" "SIM-PERSISTENCE",
-        "AEGIS-" "SIM-EXFIL",
-        "AEGIS-" "SIM-DROPPER",
+        "-".join(("AEGIS", "SIM", name))
+        for name in ("PAYLOAD-MARKER", "RANSOM-NOTE", "BEACON", "PERSISTENCE", "EXFIL", "DROPPER")
     }
     assert set(baseline.SIM_MARKERS) == expected
 
@@ -341,11 +337,12 @@ def test_ensure_baseline_against_real_signature_db(eicar_bytes: bytes) -> None:
         assert any(i.name == "EICAR.Test.File" for i, _ in matches)
 
         # A simulator sample is detected by its marker, at the right offset.
-        sample = b"junk header " + b"AEGIS-SIM-" + b"BEACON" + b" trailing bytes"
+        beacon = b"-".join((b"AEGIS", b"SIM", b"BEACON"))
+        sample = b"junk header " + beacon + b" trailing bytes"
         hits = db.match_bytes(sample)
         assert any(i.name == "Sim.Beacon.Marker" for i, _ in hits)
         offset = next(off for i, off in hits if i.name == "Sim.Beacon.Marker")
-        assert sample[offset : offset + 16] == b"AEGIS-" b"SIM-BEACON"
+        assert sample[offset : offset + 16] == beacon
 
         # And the whole baseline can be rolled back by source.
         assert db.clear_source("builtin") == added
