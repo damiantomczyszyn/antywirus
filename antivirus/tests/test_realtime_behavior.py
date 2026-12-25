@@ -877,3 +877,54 @@ def test_counts_are_in_proper_polish():
         "0 plików", "1 plik", "2 pliki", "4 pliki", "5 plików", "12 plików", "14 plików",
         "21 plików", "22 pliki", "112 plików", "124 pliki",
     ]
+
+
+@pytest.mark.parametrize("copies_first", [True, False], ids=["kopia-potem-kasowanie", "odwrotnie"])
+def test_it_does_not_matter_who_deleted_the_originals(config, bus, copies_first):
+    """Without the watchdog package, renaming looks like a new file and a deletion that
+    nobody can be found to have made.  The two were never put together."""
+    engine = BehaviorEngine(config, bus)
+    now = 1e6
+
+    def copy(number: int) -> None:
+        engine.observe(
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_CREATE, timestamp=now, path=f"/d/umowa{number}.pdf.locked",
+                pid=76, process="zly", size=5000, entropy=7.95,
+                extra={"fits_name": False, "recognised": False},
+            )
+        )
+
+    def delete(number: int) -> None:
+        engine.observe(
+            BehaviorEvent(kind=BehaviorKind.FILE_DELETE, timestamp=now, path=f"/d/umowa{number}.pdf")
+        )
+
+    for step in (copy, delete) if copies_first else (delete, copy):
+        for number in range(12):
+            step(number)
+            now += 0.01
+    assert {ENCRYPT, RENAME_EXT} <= rules_fired(engine, 76)
+    assert len(engine.lost_files(76)) == 12
+    assert severity_at_least(engine.verdict_for(76).severity, Severity.HIGH)
+    assert ENCRYPT not in rules_fired(engine, None)
+    assert any(event.payload.get("pid") == 76 for event in bus.history())
+
+
+def test_deleting_other_files_does_not_make_a_copy_suspicious(config):
+    """Somebody encrypts a copy of a few files, somebody else empties a folder."""
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        engine.observe(
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_CREATE, timestamp=1e6 + number, pid=77, process="gpg2",
+                path=f"/d/umowa{number}.pdf.tajne", size=5000, entropy=7.95,
+                extra={"fits_name": False, "recognised": False},
+            )
+        )
+        engine.observe(
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_DELETE, timestamp=1e6 + number, path=f"/d/stare{number}.pdf"
+            )
+        )
+    assert ENCRYPT not in rules_fired(engine, 77)

@@ -179,6 +179,19 @@ def test_going_through_the_folders_is_cheap(guard, config, monkeypatch):
     assert len(asked) < 10
 
 
+def test_a_change_from_a_moment_ago_need_not_settle_again(guard, config, eicar_bytes):
+    """Seen while going through the folders, it was looked at only the next time round."""
+    monitor = guard("polling", background=False, realtime_debounce_ms=400)
+    (guard.folder / "e.com").write_bytes(eicar_bytes)
+    time.sleep(0.5)
+    monitor.drain_once(force=False)
+    assert not (guard.folder / "e.com").exists()
+    # One that is still being written has to wait, though.
+    (guard.folder / "f.com").write_bytes(eicar_bytes)
+    monitor.drain_once(force=False)
+    assert (guard.folder / "f.com").exists()
+
+
 def test_slow_folders_are_gone_through_less_often(guard, monkeypatch):
     """A network drive, or a hundred thousand files."""
     rounds = []

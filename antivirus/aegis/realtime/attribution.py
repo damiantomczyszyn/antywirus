@@ -562,16 +562,16 @@ class WriterTracker:
         culprit = self._settle(suspects, exact, moved)
 
         with self._lock:
-            if culprit is None and self._recent and now - self._recent[0] <= _RECENT_TTL:
-                # Renames and deletions write nothing.  When they come right after
-                # changes with a clear author, they are the same piece of work.
-                if not any(change.written for change in changes):
-                    culprit = self._recent[1]
-            if culprit is not None:
-                for change in rest:
+            before = self._recent
+            if culprit is not None and len(rest) >= _SEVERAL:
+                self._recent = (now, culprit)
+            for change in rest:
+                if culprit is not None:
                     out[change.path] = culprit
-                if len(rest) >= _SEVERAL:
-                    self._recent = (now, culprit)
+                elif not change.written and before and now - before[0] <= _RECENT_TTL:
+                    # Renames and deletions write nothing.  When they come right after
+                    # changes with a clear author, they are the same piece of work.
+                    out[change.path] = before[1]
             return {path: self._people[pid] for path, pid in out.items() if pid in self._people}
 
     def suspects(self, exclude: Iterable[int] = (), topic: str = "") -> list[ProcessInfo]:
@@ -672,6 +672,7 @@ class WriterTracker:
         already; the other one also counts terminals and network connections.
         """
         needed = sum(size for size, _ in bills)
+        whole = range(min(span.start for _, span in bills), max(span.stop for _, span in bills))
         able: dict[int, float] = {}
         for counter in (_TO_DISK, _ANYWHERE):
             budgets: dict[int, dict[int, int]] = {}
@@ -690,9 +691,8 @@ class WriterTracker:
                 settled = sum(1 for got, bill in zip(paid, bills) if got >= bill[0] * _ENOUGH)
                 if settled < len(bills) * _ENOUGH:
                     continue
-                for size, span in extra:
-                    if sum(budget.get(index, 0) for index in span) >= size * _ENOUGH:
-                        cls._pay(budget, size, span)
+                for size, _span in extra:
+                    cls._pay_at_once(budget, size, whole)
                 surplus = sum(budget.values()) / needed
                 able[pid] = min(surplus, able.get(pid, surplus))
         return able
@@ -707,6 +707,20 @@ class WriterTracker:
                 budget[index] -= part
                 paid += part
         return paid
+
+    @classmethod
+    def _pay_at_once(cls, budget: dict[int, int], size: int, whole: range) -> None:
+        """Take *size* bytes out of a single moment, if that much was written in it.
+
+        When a file that somebody else keeps writing to was overwritten as well is
+        unknown.  But it was done in one go, which is not what those who write a
+        little all the time look like.
+        """
+        for index in whole:
+            moment = range(index, index + 2)             # it may fall between two looks
+            if sum(budget.get(i, 0) for i in moment) >= size * _ENOUGH:
+                cls._pay(budget, size, moment)
+                return
 
     def _averaged(
         self, suspects: dict[int, float], weight: int, now: float, topic: str

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -624,6 +625,9 @@ def suspect(run_cli, tmp_path):
     Responder(config, bus, Quarantine(config, bus)).handle_process_threat(
         apply_to_process_verdict(verdict)
     )
+    deadline = time.monotonic() + 5          # on a busy machine it takes a moment to obey
+    while state_of(process) != "T" and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert state_of(process) == "T"
     process.program = program
     yield process

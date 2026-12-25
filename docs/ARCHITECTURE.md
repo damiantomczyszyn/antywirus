@@ -123,28 +123,42 @@ powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
 ### Czy to na pewno on? (`trial.py`)
 
 Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
-poszlak. Uznawany jest tylko jeden dowód: **dokumenty są bezpieczne, gdy ten jeden
-program stoi, a wszystkie inne działają.**
+poszlak. Dowodem jest dopiero doświadczenie: **dokumenty są bezpieczne, gdy ten
+program stoi, a giną, gdy działa.**
 
 ```
 1. wstrzymaj naraz wszystkich, których liczby nie odróżniają (najwyżej 4)
-        │
-        ├─ pliki dalej się niszczą ──► to nikt z nich: dołączają następni
+        ├─ pliki dalej giną ──► to nikt z nich: dołączają następni
         ▼
 2. zostaw najbardziej podejrzanego, resztę wznów
-        │
-        ├─ niszczenie wróciło ──► wracają zwolnieni, a on ma alibi
-        ▼
-3. cisza przez 1,5 s ──► to on: pytanie do użytkownika
+        ├─ cisza przez 1,5 s ──► to on
+        ▼ niszczenie wróciło
+3. wstrzymaj wypuszczonych i wypuszczaj ich pojedynczo
+        └─ wróciło zaraz po wypuszczeniu jednego ──► to on, bez wątpliwości
 ```
 
 Wstrzymywanie po jednym byłoby prostsze, ale każdy zły strzał kosztował pół sekundy
-i kilkadziesiąt dokumentów. Cisza liczy się tylko wtedy, gdy nastała *razem* ze
-wstrzymaniem: atak, który skończył się sam, bo nie było już czego niszczyć, o
-niczyjej winie nie świadczy.
+i kilkadziesiąt dokumentów.
 
-Niewinny program stoi zwykle ułamek sekundy, i to tylko wtedy, gdy właśnie giną
-dokumenty.
+Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
+
+* **Cisza sama z siebie.** Atak mógł się skończyć, bo nie było już czego niszczyć,
+  albo tylko zrobić przerwę. Cisza liczy się wtedy, gdy nastała razem ze
+  wstrzymaniem.
+* **Brak wieści.** O zmianie pliku dowiadujemy się z opóźnieniem, więc cisza jest
+  liczona tylko do chwili, o której wszystko już wiadomo.
+* **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
+  obciążają nikogo innego.
+
+Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
+wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
+program stoi zwykle poniżej pół sekundy, a w bardzo zawiłych przypadkach kilka
+sekund, i to tylko wtedy, gdy właśnie giną dokumenty.
+
+Tę logikę sprawdza symulacja tysięcy losowych śledztw
+(`tests/test_realtime_trial_simulated.py`): z sobowtórami, dwoma sprawcami, atakami
+zrywami i spóźnionymi wieściami. Większość powyższych zasad wzięła się z pomyłek,
+które w niej wyszły.
 
 ### Reakcja (`responder.py`)
 

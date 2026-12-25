@@ -194,6 +194,30 @@ def likeliest(tracker, topic: str = "") -> int | None:
     return next((info.pid for info in tracker.suspects(topic=topic)), None)
 
 
+def test_a_download_encrypted_along_the_way_is_no_excuse(tracker):
+    """Ransomware came across a film that is being downloaded and overwrote it as well.
+    Ten times more than the documents explain made it look innocent, and in one attack
+    out of four somebody else was suspended first."""
+    tracker._open["/d/film.mkv.part"] = _Sighting(102, 10.0, 12.5)
+    tracker._held.add("/d/film.mkv.part")
+    film = Change("/d/film.mkv.part", 12.2, 12.4, 1_000_000)
+    documents = [Change(f"/d/{n}", 11.0 + n * 0.07, 11.0 + n * 0.07, 5000) for n in range(20)]
+    for number in range(8):
+        start = 10.9 + number * 0.2
+        mine = 5000 * sum(1 for change in documents if start <= change.end < start + 0.2)
+        written(
+            tracker, start=start, end=start + 0.2,
+            p100=(mine + (1_000_000 if number == 1 else 0),) * 2,
+            p101=(30_000,) * 2,              # writes a little all the time
+            p102=(1_000_000,) * 2,           # the download itself
+        )
+    tracker._last_look = 12.5
+    found = tracker.authors([*documents, film], "ruined")
+    assert {found[change.path].pid for change in documents} == {100}
+    assert found[film.path].pid == 102
+    assert tracker.likelihood("ruined")[0] == 100
+
+
 def test_those_the_numbers_cannot_tell_apart_are_all_suspects(tracker):
     written(
         tracker, p100=(21_000, 21_000), p101=(22_000, 22_000), p102=(90_000, 90_000),
@@ -204,6 +228,17 @@ def test_those_the_numbers_cannot_tell_apart_are_all_suspects(tracker):
     assert [info.pid for info in tracker.suspects({100}, "ruined")] == [101, 103]
     assert [info.pid for info in tracker.suspects({100, 101, 103}, "ruined")] == [102]
     assert tracker.likelihood("ruined") == [100, 101, 103, 102]
+
+
+def test_deletions_belong_to_whoever_was_at_work_just_before(tracker):
+    """Even if something else was written meanwhile that nobody can account for."""
+    written(tracker, p100=(21_000, 21_000))
+    assert named(tracker) == {100}
+    deleted = [Change(f"/d/{n}.pdf", 11.6, 11.6, 0) for n in range(20)]
+    other = Change("/d/dziennik.log", 11.6, 11.6, 90_000_000)
+    found = tracker.authors([*deleted, other])
+    assert {found[change.path].pid for change in deleted} == {100}
+    assert other.path not in found
 
 
 def test_each_question_has_its_own_history(tracker):

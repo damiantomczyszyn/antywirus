@@ -357,7 +357,7 @@ def test_status_shape(config, bus):
 # --------------------------------------------------------------------------
 @pytest.fixture(params=["psutil", "procfs"])
 def monitor_backend(request):
-    if request.param == "psutil" and not _connections_readable():
+    if request.param == "psutil" and not (HAVE_PSUTIL and _connections_readable()):
         pytest.skip("brak dostępu do tablicy połączeń")
     if request.param == "procfs" and not os.path.isfile("/proc/net/tcp"):
         pytest.skip("wymaga /proc")
@@ -490,7 +490,7 @@ def test_restart_does_not_leave_a_second_thread(config, bus, monkeypatch):
 def test_start_times_are_real_dates(config, bus, spawn):
     """They are compared with event times to tell a recycled pid apart."""
     proc = spawn()
-    for backend in ("psutil", "procfs"):
+    for backend in ["procfs"] + (["psutil"] if psutil is not None else []):
         monitor = ProcessMonitor(config, bus, RecordingEngine())
         monitor._backend = backend                                   # noqa: SLF001
         assert abs(monitor._sample_processes()[proc.pid].create_time - time.time()) < 30

@@ -644,6 +644,13 @@ def test_a_stop_that_is_still_on_its_way_is_not_a_wake_up(monkeypatch, tmp_path)
     fake.write_text("".join(f"{k}:\t{v}\n" for k, v in {**status, "ShdPnd": "0"}.items()))
     assert not Responder._is_stopped(4242)                           # noqa: SLF001
 
+    # Read halfway through stopping: not in that state yet, and the order is gone.
+    halfway = iter([False, True])
+    monkeypatch.setattr(
+        Responder, "_stopped_or_ordered_to", staticmethod(lambda pid: next(halfway))
+    )
+    assert Responder._is_stopped(4242)                               # noqa: SLF001
+
 
 @needs_proc
 @pytest.mark.parametrize("action", [ActionKind.SUSPEND_PROCESS, ActionKind.KILL_PROCESS])

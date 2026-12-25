@@ -612,6 +612,16 @@ class Responder:
         self._publish(result, record.threat_name, pid=pid)
         return [result]
 
+    def reconsider(self, pid: int, why: str) -> None:
+        """The verdict was premature: back on trial, as long as nobody has decided."""
+        with self._lock:
+            record = self._suspended.get(pid)
+            if record is None or record.presumed:
+                return
+            record.presumed = True
+            self._save_suspended()
+        self._say(f"Sprawdzam jeszcze raz program {record.label}: {why}.", level="warning")
+
     def release(self, pid: int, why: str) -> ActionResult:
         """It was not this one.  Unlike :meth:`resume_process` this is no blank cheque."""
         return self._resume(pid, why, trusted=False)
@@ -727,22 +737,29 @@ class Responder:
         """Also when it is gone, when that cannot be told, and when the order to stop
         has been given but it is still waiting for a disk."""
         if _HAVE_PROC:
-            try:
-                with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as fh:
-                    fields = dict(line.split(":", 1) for line in fh if ":" in line)
-                ordered = int(fields.get("ShdPnd", "0"), 16) | int(fields.get("SigPnd", "0"), 16)
-                return (
-                    fields["State"].split()[0] in ("T", "t", "Z", "X")
-                    or bool(ordered >> (signal.SIGSTOP - 1) & 1)
-                )
-            except (OSError, ValueError, KeyError, IndexError):
-                return True
+            # The kernel writes down the state first and the orders waiting a moment
+            # later.  A program that stops in between looks like one that is running,
+            # so that has to be seen twice.
+            return any(Responder._stopped_or_ordered_to(pid) for _ in range(2))
         if HAVE_PSUTIL:
             try:
                 return psutil.Process(pid).status() == psutil.STATUS_STOPPED
             except Exception:  # noqa: BLE001 - cannot tell, so leave it as it is
                 pass
         return True
+
+    @staticmethod
+    def _stopped_or_ordered_to(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as fh:
+                fields = dict(line.split(":", 1) for line in fh if ":" in line)
+            ordered = int(fields.get("ShdPnd", "0"), 16) | int(fields.get("SigPnd", "0"), 16)
+            return (
+                fields["State"].split()[0] in ("T", "t", "Z", "X")
+                or bool(ordered >> (signal.SIGSTOP - 1) & 1)
+            )
+        except (OSError, ValueError, KeyError, IndexError):
+            return True
 
     def _clean_after_kill(self, verdict: ProcessVerdict, *, dry: bool) -> list[ActionResult]:
         """After stopping an actor, put away its program and what it left behind."""

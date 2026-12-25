@@ -68,7 +68,7 @@ from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .filetypes import content_fits_name, is_program, is_recognised
 from .programs import program_of
 from .responder import Responder
-from .trial import GRACE, RUINED, Trial
+from .trial import RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -310,7 +310,7 @@ class RealtimeMonitor:
         self._trial = (
             Trial(
                 self._tracker, behavior, responder,
-                complete=self._add_program_evidence, examined=self._examined,
+                complete=self._add_program_evidence, known_until=self._known_until,
             )
             if behavior is not None and responder is not None else None
         )
@@ -597,9 +597,13 @@ class RealtimeMonitor:
     # Event intake
     # ------------------------------------------------------------------
     def submit(
-        self, path: str, kind: BehaviorKind, *, old_path: str | None = None
+        self, path: str, kind: BehaviorKind, *, old_path: str | None = None,
+        changed: float | None = None,
     ) -> bool:
-        """Queue one filesystem change.  Thread-safe; called by both backends."""
+        """Queue one filesystem change.  Thread-safe; called by both backends.
+
+        *changed* says when it happened, if that was not just now.
+        """
         if not path:
             return False
         path = os.path.abspath(path)
@@ -608,6 +612,8 @@ class RealtimeMonitor:
         self._tracker.poke()
 
         now = time.time()
+        if changed is not None and now - _MAX_WAIT_FIRST < changed < now:
+            now = changed         # otherwise a clock that is not ours, or a date somebody set
         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
         with self._lock:
             self._counters["events"] += 1
@@ -740,12 +746,11 @@ class RealtimeMonitor:
     def _on_trial(self) -> bool:
         return self._trial is not None and self._trial.in_progress
 
-    def _examined(self, moment: float) -> bool:
-        """Has every file that changed before *moment*, and not since, been looked at?"""
-        if self._backend == "polling" and self._polled_at <= moment + GRACE:
-            return False
+    def _known_until(self) -> float:
+        """Every change before this moment has been looked at."""
+        latest = self._polled_at if self._backend == "polling" else time.time() - _NOTIFY_DELAY
         with self._lock:
-            return not any(item.last_ts <= moment + GRACE for item in self._pending.values())
+            return min([latest, *(item.last_ts for item in self._pending.values())])
 
     def _handle(self, batch: Sequence[_Pending], debounce: float, now: float) -> int:
         """Examine a batch of changed files, find out who changed them, react."""
@@ -1173,7 +1178,10 @@ class RealtimeMonitor:
                 else:
                     current.pop(path, None)
                 continue
-            queued += int(self.submit(path, kind))
+            # Most have been left alone since long before we came by again, so there
+            # is no point in waiting until next time to look at them.
+            changed = current[path][1] / 1e9 if path in current else None
+            queued += int(self.submit(path, kind, changed=changed))
         return queued
 
     @staticmethod

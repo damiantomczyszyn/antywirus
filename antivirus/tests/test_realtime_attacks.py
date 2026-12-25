@@ -18,7 +18,6 @@ import time
 import zipfile
 from pathlib import Path
 
-import psutil
 import pytest
 
 from aegis.core.quarantine import Quarantine
@@ -30,6 +29,7 @@ from aegis.models import ActionKind, Severity
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import RealtimeMonitor
+from conftest import process_state
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists("/proc/self/io"), reason="ustalanie sprawcy wymaga tu /proc/<pid>/io"
@@ -240,7 +240,10 @@ def test_a_helper_that_keeps_waking_the_attack_does_not_save_it(stack, tmp_path)
         event for event in stack.bus.history(types={EventType.ACTION_TAKEN})
         if event.payload["action"] == ActionKind.KILL_PROCESS.value and event.payload["ok"]
     ]
-    assert len(ended) == 1 and not script.exists()
+    assert len(ended) == 1 and not script.exists(), "\n".join(
+        event.message for event in stack.bus.history()
+        if event.type in (EventType.ACTION_TAKEN, EventType.BEHAVIOR_ALERT)
+    )
 
 
 DOWNLOAD = """
@@ -274,7 +277,7 @@ def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)])
         assert caught is not None and caught.program == str(script)
         assert innocent.poll() is None, "sąsiad miał przez cały czas pracować"
-        assert psutil.Process(innocent.pid).status() != psutil.STATUS_STOPPED
+        assert process_state(innocent.pid) != "T"
     finally:
         innocent.kill()
         innocent.wait(5)

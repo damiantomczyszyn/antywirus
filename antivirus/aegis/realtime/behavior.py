@@ -793,18 +793,25 @@ class BehaviorEngine:
             state.event_count += 1
             self._prune(state, now)
             self._ingest(state, event, now)
-            fired = self._evaluate(state, event, now)
-            if fired:
-                self._fired += len(fired)
-                self._rescore(state)
+            concerned = [state]
+            if event.kind is BehaviorKind.FILE_DELETE and event.path:
+                concerned += self._replaced_by_others(state, event.path, now)
+            results = []
+            for actor in concerned:
+                news = self._evaluate(actor, event, now)
+                if news:
+                    self._fired += len(news)
+                    self._rescore(actor)
+                results.append((actor, news))
             self._since_gc += 1
             if self._since_gc >= _GC_EVERY:
                 self._since_gc = 0
                 self._gc(now)
 
-        for det in fired:  # publish outside the lock: subscribers may be slow
-            self._publish(det, state)
-        return fired
+        for actor, news in results:  # publish outside the lock: subscribers may be slow
+            for det in news:
+                self._publish(det, actor)
+        return [det for _actor, news in results for det in news]
 
     def verdicts(
         self, min_severity: Severity = Severity.LOW, *, now: float | None = None
@@ -1130,7 +1137,11 @@ class BehaviorEngine:
         ext = _extension(event.path)
         original = event.path[: -len(ext)] if ext else ""
         if ext and ext not in _COMMON_EXTENSIONS and _extension(original):
-            if state.removed.pop(original, None) is not None:
+            gone = [actor for actor in self._actors.values() if original in actor.removed]
+            if gone:
+                # Whoever deleted it: that writes nothing, so often nobody can tell.
+                for actor in gone:
+                    del actor.removed[original]
                 self._replaced_by_copy(state, original, ext, now)
             else:
                 state.copies.pop(original, None)
@@ -1138,6 +1149,24 @@ class BehaviorEngine:
             return
         state.noise.pop(event.path, None)
         state.noise[event.path] = now
+
+    def _replaced_by_others(
+        self, state: _ActorState, original: str, now: float
+    ) -> list[_ActorState]:
+        """Somebody else had left an encrypted copy of the document that is gone now.
+
+        What counts is who made the copy.  A deletion writes nothing, so whose work it
+        was is often unknown - and without a notification service every renaming
+        looks like a new file and a deletion.
+        """
+        makers = [
+            actor for actor in self._actors.values()
+            if actor is not state and original in actor.copies
+        ]
+        for maker in makers:
+            state.removed.pop(original, None)
+            self._replaced_by_copy(maker, original, maker.copies.pop(original)[1], now)
+        return makers
 
     @staticmethod
     def _replaced_by_copy(state: _ActorState, original: str, ext: str, now: float) -> None:
