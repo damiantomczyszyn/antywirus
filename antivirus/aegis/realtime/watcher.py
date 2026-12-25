@@ -107,6 +107,11 @@ _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
 #: How often to look after programs that are suspended.
 _GUARD_SEC = 0.1
+#: Break between two rounds through the folders, where the kernel sends no news: usually,
+#: and for a while after documents have been destroyed.
+_ROUND_SEC = 0.5
+_ROUND_ALARM_SEC = 0.15
+_ALARM_SEC = 3.0
 #: A smaller step back is a clock being adjusted and does no harm.
 _CLOCK_PUT_BACK_SEC = 1.0
 
@@ -310,6 +315,7 @@ class RealtimeMonitor:
         self._polled_at = 0.0
         self._clock = (time.time(), time.monotonic())
         self._poll_cost = 0.0                         # seconds one round takes
+        self._alarm_until = 0.0
         self._primed = False
         self._file_state: dict[str, tuple[int, float | None]] = {}
         self._last_handled: dict[str, tuple[float, int, int]] = {}
@@ -511,17 +517,25 @@ class RealtimeMonitor:
         )
 
     def _loop(self, stop: threading.Event) -> None:
-        interval = max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
-        if self._backend == "polling":
-            interval = max(interval, 0.5)
         while not stop.is_set():
             self._survive(self._mind_the_clock)
             self._survive(self.drain_once, False)
-            # Going through the folders again and again must not take more than a
-            # tenth of one core, however many files there are.
-            due = time.monotonic() + max(interval, self._poll_cost * 9)
-            if not self._survive(self._keep_guard, stop, due):
-                stop.wait(interval)
+            pause = self._pause()
+            if not self._survive(self._keep_guard, stop, time.monotonic() + pause):
+                stop.wait(pause)
+
+    def _pause(self) -> float:
+        """How long to wait for something to happen before looking around again."""
+        pause = max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
+        if self._backend != "polling":
+            return pause
+        if self._on_trial or time.monotonic() < self._alarm_until:
+            pause = _ROUND_ALARM_SEC         # each round comes too late for some documents
+        else:
+            pause = max(pause, _ROUND_SEC)
+        # Going through the folders again and again must not take more than a tenth of
+        # one core, however many files there are.
+        return max(pause, self._poll_cost * 9)
 
     def _survive(self, step: Callable[..., object], *args: object) -> bool:
         """Protection has to go on, whatever goes wrong in one of its steps."""
@@ -1031,6 +1045,7 @@ class RealtimeMonitor:
             pid = author.pid if author is not None else None
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
+                self._alarm_until = time.monotonic() + _ALARM_SEC
                 self._trial.harm(path, finding.touched, pid, seen=path in self._caught_with)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:

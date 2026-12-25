@@ -810,3 +810,24 @@ def test_nobody_is_judged_by_what_happened_before_he_was_there(config, bus):
         verdict = ProcessVerdict(pid=me.pid, first_seen=wall_clock(me.created) + since_start)
         harness.monitor._add_static_evidence(verdict)                # noqa: SLF001
         assert (verdict.created == me.created) is counts
+
+
+def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
+    """Without news from the kernel each round comes too late for some of them.  But not
+    at any price: a tenth of a core has to do, however many files there are."""
+    harness = Harness(config, bus, "polling", tracker=FakeTracker())
+    monitor = harness.monitor
+    monitor.start(background=False)
+    try:
+        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        harness.write("umowa.docx", b"PK\x03\x04" + bytes(4000))
+        monitor.drain_once(force=True)
+        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        time.sleep(0.02)
+        harness.write("umowa.docx", os.urandom(4000))
+        monitor.drain_once(force=True)
+        assert monitor._pause() < 0.2                                # noqa: SLF001
+        monitor._poll_cost = 0.1                                     # noqa: SLF001
+        assert monitor._pause() == pytest.approx(0.9)                # noqa: SLF001
+    finally:
+        monitor.stop()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -452,6 +454,36 @@ def test_who_cannot_be_measured_is_a_suspect_all_the_same(machine):
     machine.look()
     assert machine.tracker.authors(changes, "ruined") == {}, "to za mało, żeby kogoś wskazać"
     assert [info.pid for info in machine.tracker.suspects(topic="ruined")] == [150]
+
+
+@needs_proc
+def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, monkeypatch):
+    """Where the kernel sends no news, there has been a look or two by then, and each of
+    them finds it changed once.  Waiting for the next ones used to cost half a second."""
+    script = tmp_path / "robak.py"
+    script.write_text(
+        "import os, time\nend = time.time() + 20\nwhile time.time() < end:\n"
+        "    with open(__file__ + '.txt', 'w') as fh: fh.write('x' * 600)\n"
+        "    time.sleep(0.005)\n    if os.fork(): os._exit(0)\n"
+    )
+    monkeypatch.setattr(WriterTracker, "_able_to_pay", classmethod(lambda *_: {}))
+    tracker = WriterTracker()
+    tracker.start()
+    process = subprocess.Popen([sys.executable, str(script)], start_new_session=True)
+    try:
+        time.sleep(0.4)
+        tracker.look()
+        now = time.time()
+        lost = [Change(f"/dom/{number}", now - 0.1, now - 0.05, 5000) for number in range(5)]
+        assert tracker.authors(lost, "ruined") == {}
+        assert [str(script) in info.argv for info in tracker.suspects(topic="ruined")] == [True]
+    finally:
+        tracker.stop()
+        process.wait(5)
+        with contextlib.suppress(ProcessLookupError):
+            while True:                      # one may just be starting the next
+                os.killpg(process.pid, signal.SIGKILL)
+                time.sleep(0.01)
 
 
 def test_the_same_program_started_later_is_judged_on_its_own(machine):

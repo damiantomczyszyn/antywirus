@@ -1068,9 +1068,28 @@ class WriterTracker:
                 able, exact = self._able_to_pay(bills, extra, looks), False
         with self._lock:
             able = {pid: s for pid, s in able.items() if pid not in self._above_suspicion}
-            if bills and not able:
-                able, exact = dict.fromkeys(self._ever_changing(), _EXACT), False
-            return able, exact
+        if bills and not able:
+            able, exact = dict.fromkeys(self._find_ever_changing(), _EXACT), False
+        return able, exact
+
+    def _find_ever_changing(self) -> list[int]:
+        """The same as :meth:`_ever_changing`, after a closer look if it takes one.
+
+        Each look finds such a program changed once at most, however often it does that.
+        At the usual pace it would take a third of a second to be sure, or more.
+        """
+        started = time.monotonic()
+        while True:
+            with self._lock:
+                found = self._ever_changing()
+            if found or self._thread is None or started < self._rested or (
+                time.monotonic() - started >= CLOSE_WATCH
+            ):
+                break
+            self.look()
+        if self._thread is not None and started >= self._rested:
+            self._rested = time.monotonic() + (time.monotonic() - started) * _CLOSE_WATCH_REST
+        return found
 
     def _ever_changing(self) -> list[int]:
         """Programs that have become another process again and again just now."""
