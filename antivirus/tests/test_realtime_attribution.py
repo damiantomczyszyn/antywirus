@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -34,6 +36,32 @@ needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wym
 def test_growth_is_measured_from_the_previous_look():
     growth = WriterTracker._growth({7: _Total(1.0, 1, 100, 50)}, {7: _Total(1.0, 1, 160, 90)}, 10.0)
     assert growth == ({7: (60, 40)}, {})
+
+
+def test_bills_are_paid_in_the_best_possible_order():
+    """What was written at one moment can only be spent once.  Taking the wrong bill first
+    left a third of them unpaid, and with it the author without a suspicion."""
+    pay = WriterTracker._pay_all                                     # noqa: SLF001
+    assert pay({0: 10, 1: 10, 2: 10}, [(10, range(0, 2)), (10, range(1, 3)), (10, range(2, 3))]) == [
+        10, 10, 10
+    ]
+    # Against every other order, for bills and budgets at random.
+    dice = random.Random(5)
+    for _ in range(300):
+        budget = {index: dice.randint(0, 5) for index in range(4)}
+        begins = sorted(dice.randint(0, 3) for _ in range(4))
+        bills = [(dice.randint(1, 4), range(at, dice.randint(at + 1, 4))) for at in begins]
+        best = 0
+        for order in itertools.permutations(range(4)):
+            for forwards in (True, False):
+                left = dict(budget)
+                for number in order:
+                    size, span = bills[number]
+                    for index in span if forwards else reversed(span):
+                        part = min(size, left[index])
+                        size, left[index] = size - part, left[index] - part
+                best = max(best, sum(budget.values()) - sum(left.values()))
+        assert sum(pay(dict(budget), bills)) == best, (budget, bills)
 
 
 def test_a_program_that_just_appeared_counts_in_full():
@@ -582,6 +610,18 @@ def test_small_files_are_judged_together(machine):
         found.append(machine.tracker.authors([change], "ruined").get(change.path))
         machine.look(after=0.4)
     assert found[0] is None and {info.pid for info in found if info} == {100}
+
+
+def test_dozens_of_notes_of_one_line_tell_who_it_was(machine):
+    """Each of them is nothing.  It takes more of them than there are in one batch."""
+    culprit = machine.start(170, PYTHON, "robak.py")
+    named = []
+    for turn in range(4):
+        machine.write(culprit, size=30 * 60)
+        machine.look()
+        batch = [Change(f"/d/{turn}-{n}", machine.now, machine.now, 60) for n in range(30)]
+        named.append({info.pid for info in machine.tracker.authors(batch, "ruined").values()})
+    assert named[0] == set() and culprit in named[2] and named[3] <= {culprit}
 
 
 def test_a_clock_that_is_put_back_only_costs_the_past(machine):

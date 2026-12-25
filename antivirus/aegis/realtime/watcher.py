@@ -19,9 +19,9 @@ Backends
 ``watchdog``
     Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).
 ``polling``
-    A snapshot differ: walk the watched trees, keep a ``path -> (size,
-    mtime_ns)`` map and diff it on an interval.  Slower, but it needs nothing
-    but the standard library.
+    A snapshot differ: walk the watched trees, keep a map of size and time
+    stamps, and diff it on an interval.  Slower, but it needs nothing but the
+    standard library.
 
 Safety properties
 -----------------
@@ -38,17 +38,23 @@ Safety properties
   re-armed when it comes back, instead of silently watching a deleted inode.
 * **No invented evidence.** A directory that cannot be read right now has not
   been emptied: files are only reported as deleted when their absence was seen.
+  A file that is still being written is not judged by what is missing yet.
+* **What there was before is known.** Whether a change destroyed anything depends on
+  what it replaced, so that is settled when the news comes in, even if there is no
+  room for it in the queue (:mod:`aegis.realtime.documents`).
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from ..config import Config
 from ..engine.verdict import apply_to_process_verdict
@@ -65,7 +71,18 @@ from ..models import (
 )
 from .attribution import Change, ProcessInfo, WriterTracker, wall_clock
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
-from .filetypes import content_fits_name, is_program, is_recognised
+from .documents import Documents
+from .filetypes import (
+    content_fits_name,
+    encoded_noise,
+    expected_end,
+    falls_apart,
+    is_program,
+    is_recognised,
+    is_text,
+    is_wiped,
+    noise_level,
+)
 from .programs import program_of
 from .responder import Responder
 from .trial import RUINED, Trial
@@ -86,12 +103,29 @@ except Exception:  # noqa: BLE001 - watchdog raises more than ImportError
 
 __all__ = ["RealtimeMonitor", "HAVE_WATCHDOG", "ENTROPY_PREFIX_BYTES"]
 
+#: Older versions of watchdog do not tell new rights (chmod) from new content.  On Linux
+#: the difference shows all the same: a file that was written to is closed in the end, and
+#: that is reported as well.
+_RIGHTS_COUNT_AS_CONTENT = (
+    HAVE_WATCHDOG and sys.platform.startswith("linux")
+    and hasattr(FileSystemEventHandler, "on_closed")
+    and not hasattr(FileSystemEventHandler, "on_attrib")
+)
+
 #: How much of a changed file is read to estimate entropy and hash content.
 ENTROPY_PREFIX_BYTES = 64 * 1024
 
+#: The end of an archive may be followed by a comment of 64 KB.
+_END_BYTES = ENTROPY_PREFIX_BYTES + 22
+
 #: The very beginning is judged separately: some ransomware only encrypts that,
-#: because it is enough to make the file useless and much faster.
+#: because it is enough to make the file useless and much faster.  Some leaves just
+#: that alone, so a document is judged by all parts of this size.
 HEAD_BYTES = 4096
+
+#: A document that has lost its end, or holds nothing but zeros, may be one that is being
+#: written at this moment.  If nothing more has come for so long, that is all there is.
+_SETTLED_SEC = 0.3
 
 #: Longest text snippet handed to the ransom-note language rule.
 SAMPLE_TEXT_BYTES = 8 * 1024
@@ -117,11 +151,20 @@ _CLOCK_PUT_BACK_SEC = 1.0
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
+#: Many thousands of them arrive one after another, the last ones that much later.
+_NEWS_LAG = 60.0
+#: The time stamp of a file may be that much older than the moment it was written.
+_CLOCK_LAG = 0.02
 
 #: A file that never stops changing is examined after this long, then after twice
 #: as long, and so on - a big download would otherwise be re-read all the time.
 _MAX_WAIT_FIRST = 2.0
 _MAX_WAIT_LONGEST = 60.0
+
+
+#: What a change of a file can be told by: its size, when it was written to, when anything
+#: about it was changed, and what else there is to change - rights, owner, links.
+_Stamp = tuple[int, int, int, int]
 
 
 @dataclass(slots=True)
@@ -135,6 +178,12 @@ class _Pending:
     old_path: str | None = None
     hits: int = 1
     wrote: bool = False              # content was written, not just moved around
+    document: bool = False           # there was one before, under this name or the old one
+    quiet: bool = False              # it was closed; nobody has said that it was changed
+    vague: bool = False              # it was changed, or perhaps only its rights were
+    asked: _Stamp | None = None      # what it was like when we asked who had changed it
+    author: ProcessInfo | None = None                  # and the answer, if it was clear
+    seen: bool = False               # was that one seen with it?
 
 
 @dataclass(slots=True)
@@ -144,10 +193,12 @@ class _Finding:
     item: _Pending
     kind: BehaviorKind
     size: int = 0
-    mtime_ns: int = 0
+    stamp: _Stamp = (0, 0, 0, 0)
     touched: float = 0.0             # when it was last changed, by its own clock
     entropy: float | None = None
-    noise: bool = False              # meaningless content where there should be some
+    noise: bool = False              # no meaningful content, though there should be some
+    unsure: bool = False             # that is, unless somebody is still writing it
+    sound: bool | None = None        # is there a document now?  None: that remains to be seen
     data: bytes | None = None        # the content, unless it is a big file
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -165,7 +216,7 @@ class _Root:
 class _Snapshot:
     """Result of walking the protected trees."""
 
-    files: dict[str, tuple[int, int]] = field(default_factory=dict)
+    files: dict[str, _Stamp] = field(default_factory=dict)
     listed: set[str] = field(default_factory=set)
 
 
@@ -208,6 +259,11 @@ def _external_entropy() -> Callable[[bytes], float] | None:
     return _entropy_fn
 
 
+def _stamp(stat: os.stat_result) -> _Stamp:
+    others = hash((stat.st_mode, stat.st_uid, stat.st_gid, stat.st_nlink))
+    return int(stat.st_size), int(stat.st_mtime_ns), int(stat.st_ctime_ns), others
+
+
 def _touched(stat: os.stat_result) -> float:
     """When a file was last changed.  Programs can set mtime at will, but on POSIX
     that itself moves ctime."""
@@ -238,13 +294,23 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
 
         def on_modified(self, event: Any) -> None:
             if not event.is_directory:
-                self._monitor.submit(event.src_path, BehaviorKind.FILE_MODIFY)
+                self._monitor.submit(
+                    event.src_path, BehaviorKind.FILE_MODIFY, vague=_RIGHTS_COUNT_AS_CONTENT
+                )
+
+        def on_closed(self, event: Any) -> None:
+            # After writing.  Nothing else is heard of a file changed through memory
+            # (mmap): the kernel does not report that as a modification.
+            if not event.is_directory:
+                self._monitor.submit(event.src_path, BehaviorKind.FILE_MODIFY, quiet=True)
 
         def on_moved(self, event: Any) -> None:
             if not event.is_directory:
                 self._monitor.submit(
                     event.dest_path, BehaviorKind.FILE_RENAME, old_path=event.src_path
                 )
+            else:
+                self._monitor.directory_moved(event.src_path, event.dest_path)
 
         def on_deleted(self, event: Any) -> None:
             if not event.is_directory:
@@ -309,16 +375,19 @@ class RealtimeMonitor:
         self._handler: Any = None
         self._roots: list[_Root] = []
         self._roots_checked = 0.0
+        self._began = 0.0                             # when protection was switched on
         self._pending: dict[str, _Pending] = {}
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
-        self._snapshot: dict[str, tuple[int, int]] = {}
+        self._missed: list[str] = []                  # files in such directories, not yet queued
+        self._documents = Documents()
+        self._snapshot: dict[str, _Stamp] = {}
         self._polled_at = 0.0
         self._clock = (time.time(), time.monotonic())
         self._poll_cost = 0.0                         # seconds one round takes
         self._alarm_until = 0.0
         self._primed = False
         self._file_state: dict[str, tuple[int, float | None]] = {}
-        self._last_handled: dict[str, tuple[float, int, int]] = {}
+        self._last_handled: dict[str, tuple[float, _Stamp, bool | None]] = {}
         self._waits: dict[str, float] = {}            # path -> next forced look
         self._trial = (
             Trial(
@@ -394,7 +463,7 @@ class RealtimeMonitor:
                 "missing": self.missing_paths,
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
-                "catching_up": len(self._overflow),
+                "catching_up": len(self._overflow) + bool(self._missed),
                 "queue_limit": self._max_pending,
                 "debounce_ms": int(self._config.realtime_debounce_ms),
                 "min_severity": self._file_floor().value,
@@ -452,10 +521,13 @@ class RealtimeMonitor:
             self._roots = roots
             self._pending.clear()
             self._overflow.clear()
+            self._missed.clear()
             self._primed = False
             self._snapshot = {}
+            self._documents = Documents()
             self._stop = stop
         self._roots_checked = time.time()
+        self._began = time.time() - _CLOCK_LAG
         self._tracker.watch(root.path for root in roots)
         self._tracker.look()
 
@@ -471,6 +543,7 @@ class RealtimeMonitor:
             )
             self._thread = thread
             thread.start()
+        self._list_documents(stop, background)
 
         missing = sum(root.identity is None for root in roots)
         self._publish(
@@ -482,6 +555,32 @@ class RealtimeMonitor:
             backend=self._backend,
             paths=[root.path for root in roots],
         )
+
+    def _list_documents(self, stop: threading.Event, background: bool) -> None:
+        """Take down what was there before us, to tell a lost document from a new file.
+
+        Watching has begun already and does not wait for this, which takes most of a second
+        with 100,000 files, and far longer if the disk is slow.  What is changed meanwhile is
+        judged by the kind of change, see :class:`~aegis.realtime.documents.Documents`.
+        """
+        documents, roots = self._documents, [root.path for root in self._roots if root.identity]
+
+        def look() -> None:
+            try:
+                for folder, files in self._folders(_Snapshot(), roots):
+                    if stop.is_set():
+                        return
+                    documents.listed(folder, [entry.name for entry in files])
+                documents.all_listed()
+            except Exception as exc:  # noqa: BLE001 - what is missing is judged by its name
+                self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
+
+        if self._backend == "polling":
+            return                           # the first snapshot has said it all
+        if background:
+            threading.Thread(target=look, name="aegis-documents", daemon=True).start()
+        else:
+            look()
 
     def _start_watchdog(self) -> bool:
         try:
@@ -624,6 +723,7 @@ class RealtimeMonitor:
                     pass
                 root.watch = None
             root.identity = now
+            self._documents.folder_deleted(root.path)
             prefix = os.path.join(root.path, "")
             with self._lock:
                 self._snapshot = {
@@ -645,8 +745,10 @@ class RealtimeMonitor:
                     self._log(f"Nie udało się wznowić ochrony {root.path}: {exc}", level="error")
                     continue
                 # Whatever arrived before the new watch was set has not been seen.
-                for path in self._walk([root.path]).files:
-                    self.submit(path, BehaviorKind.FILE_CREATE)
+                found = self._walk([root.path]).files
+                for path in found:
+                    self.submit(path, BehaviorKind.FILE_CREATE, found=True)
+                self._take_down(found)
             self._tracker.watch(item.path for item in self._roots)
             self._log(f"Katalog jest na miejscu, więc go pilnuję: {root.path}", level="success")
 
@@ -658,9 +760,14 @@ class RealtimeMonitor:
             for emitter in self._observer.emitters
         )
 
+    def directory_moved(self, old_path: str, path: str) -> None:
+        """Called by the backend, before it reports every single file in there."""
+        self._documents.folder_moved(os.path.abspath(old_path), os.path.abspath(path))
+
     def directory_deleted(self, path: str) -> None:
-        """Called by the backend; matters only for a protected directory itself."""
+        """Called by the backend, also when it was moved to where nobody is watching."""
         path = os.path.abspath(path)
+        self._documents.folder_deleted(path)
         with self._lock:
             for root in self._roots:
                 if root.path == path:
@@ -672,17 +779,28 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     def submit(
         self, path: str, kind: BehaviorKind, *, old_path: str | None = None,
-        changed: float | None = None,
+        changed: float | None = None, quiet: bool = False, vague: bool = False,
+        found: bool = False,
     ) -> bool:
         """Queue one filesystem change.  Thread-safe; called by both backends.
 
-        *changed* says when it happened, if that was not just now.
+        *changed* says when it happened, if that was not just now.  A *quiet* or a *vague*
+        one may turn out to be none.  A file that was *found* need not have been changed
+        lately: it is on a drive that has just been plugged in, say.
         """
         if not path:
             return False
         path = os.path.abspath(path)
+        old_path = os.path.abspath(old_path) if old_path else None
         if self._should_skip(path):
+            if old_path:
+                self._documents.deleted(old_path)    # it went where we do not look
             return False
+        document = (
+            self._documents.had(path) if found else self._note_change(path, kind, old_path)
+        )
+        if document and kind is BehaviorKind.FILE_CREATE:
+            kind = BehaviorKind.FILE_MODIFY          # something was moved over it
         self._tracker.poke()
 
         now = time.time()
@@ -694,10 +812,10 @@ class RealtimeMonitor:
             earlier = None
             if kind is BehaviorKind.FILE_RENAME and old_path:
                 # What was waiting under the old name now lives under the new one.
-                old_path = os.path.abspath(old_path)
                 earlier = self._pending.pop(old_path, None)
             if earlier is not None:
                 wrote = wrote or earlier.wrote
+                document = document or earlier.document
                 old_path = earlier.old_path or old_path
 
             item = self._pending.get(path)
@@ -708,6 +826,8 @@ class RealtimeMonitor:
                     return True
                 item.last_ts = now
                 item.hits += 1
+                item.quiet, item.vague = item.quiet and quiet, item.vague and vague
+                item.document = item.document or document
                 item.wrote = item.wrote or wrote
                 item.kind = self._merge_kind(item.kind, kind)
                 if old_path and not item.old_path:
@@ -731,10 +851,27 @@ class RealtimeMonitor:
                 old_path=old_path,
                 hits=1 + (earlier.hits if earlier else 0),
                 wrote=wrote,
+                document=document,
+                quiet=quiet,
+                vague=vague,
             )
             if len(self._pending) >= self._rush_at:
                 self._rush.set()
             return True
+
+    def _note_change(self, path: str, kind: BehaviorKind, old_path: str | None) -> bool:
+        """Keep the register of documents up to date.  Was there one before this change?
+
+        Done as soon as the news comes in, and also if there is no room for it in the
+        queue: later on nobody could say any more what there was before.
+        """
+        if kind is BehaviorKind.FILE_DELETE:
+            return self._documents.deleted(path)
+        if kind is BehaviorKind.FILE_RENAME and old_path and not self._is_excluded(old_path):
+            return self._documents.moved(old_path, path)
+        if kind is BehaviorKind.FILE_MODIFY:
+            return self._documents.changed(path)
+        return self._documents.created(path)
 
     @staticmethod
     def _merge_kind(current: BehaviorKind, incoming: BehaviorKind) -> BehaviorKind:
@@ -803,10 +940,14 @@ class RealtimeMonitor:
         ready = self._take_ready(now, debounce, force)
         handled = 0
         for start in range(0, len(ready), _BATCH):
-            handled += self._handle(ready[start : start + _BATCH], debounce, now)
+            findings = self._handle(ready[start : start + _BATCH], debounce, now, force)
             # With hundreds of files waiting, whoever keeps changing them should
-            # not have to wait as well.
+            # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
+            for finding in findings:
+                if finding.kind is not BehaviorKind.FILE_DELETE:
+                    self._scan_and_respond(finding.item.path, finding.size, finding.data)
+            handled += len(findings)
         self._count("processed", handled)
         self._recover_overflow()
         if not ready:
@@ -826,19 +967,26 @@ class RealtimeMonitor:
         with self._lock:
             return min([latest, *(item.last_ts for item in self._pending.values())])
 
-    def _handle(self, batch: Sequence[_Pending], debounce: float, now: float) -> int:
-        """Examine a batch of changed files, find out who changed them, react."""
+    def _handle(
+        self, batch: Sequence[_Pending], debounce: float, now: float, force: bool
+    ) -> list[_Finding]:
+        """Examine a batch of changed files and find out who changed them."""
         # The counters have to include what these very changes wrote.
         self._tracker.look()
         findings: list[_Finding] = []
         for item in batch:
             try:
-                finding = self._examine(item, debounce)
+                finding = self._examine(item, debounce, force)
             except Exception as exc:  # noqa: BLE001 - one bad file is not fatal
                 self._failed(item, exc)
                 continue
             if finding is not None:
                 findings.append(finding)
+        # What is harmless comes first, as it may explain the rest: the file that something
+        # is a copy of has only just been made, or its copy is being deleted as well.
+        findings.sort(
+            key=lambda f: f.noise or (f.kind is BehaviorKind.FILE_DELETE and f.item.document)
+        )
 
         # Asked separately, because the two may be the work of different programs:
         # photos being copied while something encrypts the documents next to them.
@@ -851,15 +999,24 @@ class RealtimeMonitor:
                 self._caught_with = self._tracker.seen_with
         self._join_accounts()
 
-        handled = 0
+        concluded = []
         for finding in findings:
+            item = finding.item
+            if item.asked == finding.stamp:
+                author = item.author
+            else:
+                author, item.seen = authors.get(item.path), item.path in self._caught_with
+            if finding.unsure:
+                item.asked, item.author = finding.stamp, author
+                self._look_again(item)
+                continue
             try:
-                self._conclude(finding, authors.get(finding.item.path))
-                handled += 1
+                self._conclude(finding, author)
+                concluded.append(finding)
             except Exception as exc:  # noqa: BLE001
-                self._failed(finding.item, exc)
+                self._failed(item, exc)
         self._introduce(now)
-        return handled
+        return concluded
 
     def _join_accounts(self) -> None:
         """Processes that turned out to be one program are held to account together."""
@@ -901,28 +1058,38 @@ class RealtimeMonitor:
             return ready
 
     def _recover_overflow(self) -> None:
-        """Look again at directories whose events did not fit in the queue."""
+        """Look again at directories whose events did not fit in the queue.
+
+        That may be more than fits this time, too.  The rest waits for its turn instead of
+        being looked for again, which would lead to the same files, or to none at all: by
+        then it is no longer plain that they belong to what was missed.
+        """
         while True:
             with self._lock:
-                if not self._overflow or len(self._pending) * 2 > self._max_pending:
+                if len(self._pending) * 2 > self._max_pending:
                     return
-                directory = next(iter(self._overflow))
-                since = self._overflow.pop(directory)
-            deep = any(root.path == directory for root in self._roots)
-            for path, (size, mtime_ns) in self._walk([directory], recursive=deep).files.items():
-                try:
-                    changed = max(mtime_ns, os.stat(path).st_ctime_ns) / 1e9
-                except OSError:
-                    continue
-                known = self._last_handled.get(path)
-                if changed < since - 5.0 or (known and known[1:] == (size, mtime_ns)):
-                    continue
-                if not self.submit(path, BehaviorKind.FILE_CREATE):
-                    return                    # full again; the directory is back on the list
+                if not self._missed:
+                    if not self._overflow:
+                        return
+                    directory = next(iter(self._overflow))
+                    since = self._overflow.pop(directory) - _NEWS_LAG
+            if self._missed:
+                self.submit(self._missed.pop(), BehaviorKind.FILE_CREATE)
                 self._count("recovered")
+                continue
+            deep = any(root.path == directory for root in self._roots)
+            for path, stamp in self._walk([directory], recursive=deep).files.items():
+                known = self._last_handled.get(path)
+                if max(stamp[1:3]) / 1e9 >= since and not (known and known[1][:3] == stamp[:3]):
+                    self._missed.append(path)
 
     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
-        """Ask who made these changes."""
+        """Ask who made these changes.
+
+        That is a matter of what else was written at the same moment, so it cannot wait until
+        it is clear what has become of a file - and is not asked again once that is settled.
+        """
+        findings = [finding for finding in findings if finding.item.asked != finding.stamp]
         if self._behavior is None or not findings:
             return {}
         changes = []
@@ -954,7 +1121,7 @@ class RealtimeMonitor:
         self._authors_known.add((info.pid, info.created))
         self._behavior.adopt(info, since=now - _ADOPT_SEC)
 
-    def _examine(self, item: _Pending, debounce: float) -> _Finding | None:
+    def _examine(self, item: _Pending, debounce: float, force: bool) -> _Finding | None:
         """Look at one changed file.  ``None`` when there is nothing to say about it."""
         path = item.path
         # Second guard: the path may have become internal (or the config may
@@ -968,7 +1135,7 @@ class RealtimeMonitor:
         except (OSError, ValueError):
             stat = None
 
-        extra: dict[str, Any] = {"backend": self._backend}
+        extra: dict[str, Any] = {"backend": self._backend, "document": item.document}
         if stat is None:
             self._forget(path)
             # Only a reported deletion is one.  A file that is simply not there
@@ -980,17 +1147,19 @@ class RealtimeMonitor:
         if not os.path.isfile(path):
             return None
 
-        size = int(stat.st_size)
-        mtime_ns = int(stat.st_mtime_ns)
-        previous_handled = self._last_handled.get(path)
-        if (
-            previous_handled is not None
-            and time.time() - previous_handled[0] < debounce
-            and (size, mtime_ns) == previous_handled[1:]
-        ):
+        size, stamp = int(stat.st_size), _stamp(stat)
+        handled_at, handled, sound = self._last_handled.get(path, (0.0, None, None))
+        if stamp == handled and (item.quiet or time.time() - handled_at < debounce):
             # The editor wrote the same bytes again: nothing new to look at.
             self._count("debounced")
+            if sound is not None:
+                self._documents.seen(path, sound)
             return None
+        # (A beginning that lies in the future means that the clock has been put back.)
+        if item.quiet and _touched(stat) < self._began <= item.first_ts:
+            return None                      # had been open for writing, that was all
+        if item.vague and size and stat.st_mtime < item.first_ts - _MAX_WAIT_FIRST:
+            return None                      # only the rights, or it would be closed by now
 
         data, complete = self._read_prefix(path, size)
         entropy = _shannon_entropy(data) if data else None
@@ -1006,15 +1175,12 @@ class RealtimeMonitor:
             extra["prev_entropy"] = prev_entropy
         if complete and data:
             extra["content_hash"] = hashlib.sha256(data).hexdigest()
-        level = entropy or 0.0
-        if len(data) > HEAD_BYTES:
-            extra["head_entropy"] = _shannon_entropy(data[:HEAD_BYTES])
-            level = max(level, extra["head_entropy"])
-        fits = content_fits_name(path, data)
-        if fits is None and item.old_path:
-            fits = content_fits_name(item.old_path, data)
-        extra["fits_name"] = fits
-        extra["recognised"] = is_recognised(data) if data else True
+        still_written = not force and 0 <= time.time() - _touched(stat) < _SETTLED_SEC
+        noise, sound = self._judge(item, data, size, entropy or 0.0, still_written, extra)
+        if noise is None:
+            return _Finding(
+                item, item.kind, size, stamp, touched=_touched(stat), noise=True, unsure=True
+            )
         extra["is_program"] = is_program(data)
         sample = self._sample_text(data)
         if sample:
@@ -1027,27 +1193,121 @@ class RealtimeMonitor:
                 if item.kind is BehaviorKind.FILE_DELETE else item.kind
             ),
             size=size,
-            mtime_ns=mtime_ns,
+            stamp=stamp,
             touched=_touched(stat),
             entropy=entropy,
-            noise=fits is not True and level >= float(self._config.behavior_entropy_threshold),
+            # Nobody can lose what was noise before, like a password store.
+            noise=noise and (item.document or self._documents.is_new(path)),
+            sound=sound,
             data=data if complete else None,
             extra=extra,
         )
 
+    def _judge(
+        self, item: _Pending, data: bytes, size: int, entropy: float, still_written: bool,
+        extra: dict[str, Any],
+    ) -> tuple[bool | None, bool | None]:
+        """Has the file lost its meaning?  And is it a document now?
+
+        There is no answer to the first (``None``) as long as somebody is writing to it and
+        the rest may be on its way, and none to the second while a new file is incomplete.
+        What a document has become is looked at more closely than anything else, for the
+        same content in a new file does not mean that anything was lost.
+        """
+        path, enough = item.path, float(self._config.behavior_entropy_threshold)
+        fits = content_fits_name(path, data)
+        if fits is None and item.old_path:
+            fits = content_fits_name(item.old_path, data)
+        recognised = is_recognised(data) if data else True
+        end = expected_end(data)
+        unfinished = (
+            bool(end) and end not in self._read_from(path, -_END_BYTES)
+            and self._noisiest(data) >= enough
+        )
+        wiped, emptied = is_wiped(data), item.document and not size
+        spoiled = encoded_noise(data) >= enough
+        if item.document and not spoiled:
+            spoiled = (
+                falls_apart(data) or self._goes_wrong_later(path, data, size)
+                or (fits is False and self._noisiest(data) >= enough)   # a part, or a short one
+            )
+            if still_written and not spoiled and (unfinished or wiped or emptied):
+                return None, None
+            spoiled = spoiled or unfinished
+        if spoiled:
+            fits, recognised = None if fits is None else False, False
+
+        odd = fits is False or (fits is None and not recognised)
+        noise = (
+            spoiled or (item.document and wiped)
+            or (odd and max(entropy, _shannon_entropy(data[:HEAD_BYTES])) >= enough)
+        )
+        extra.update(
+            fits_name=fits, recognised=recognised, noise=noise, wiped=wiped, emptied=emptied
+        )
+        if noise:
+            return True, False
+        if not data or wiped or unfinished or (
+            # Pieces of a download: some have arrived, the place of others is still empty.
+            not recognised and bytes(HEAD_BYTES) in data and self._noisiest(data) >= enough
+        ):
+            return False, None
+        return False, True
+
+    @staticmethod
+    def _noisiest(data: bytes) -> float:
+        """Level of noise in the worst part of a file."""
+        parts = (data[at : at + HEAD_BYTES] for at in range(0, len(data), HEAD_BYTES))
+        return max((noise_level(part) for part in parts if len(part) >= 16), default=0.0)
+
+    def _goes_wrong_later(self, path: str, data: bytes, size: int) -> bool:
+        """Does a long text turn into noise beyond what has been read of it?"""
+        if size <= len(data) or not is_text(data) or data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return False                     # UTF-16 only makes sense from the beginning
+        enough = float(self._config.behavior_entropy_threshold)
+        step = max(HEAD_BYTES, (size - len(data)) // 4)
+        for at in (*range(len(data), size - HEAD_BYTES, step), -HEAD_BYTES):
+            part = self._read_from(path, at, HEAD_BYTES)
+            if not is_text(part) and self._noisiest(part) >= enough:
+                return True
+        return False
+
+    def _look_again(self, item: _Pending) -> None:
+        """Later, when whoever is writing to the file is likely to have finished."""
+        with self._lock:
+            news = self._pending.setdefault(item.path, item)
+            if news is not item:
+                news.kind = self._merge_kind(item.kind, news.kind)
+                news.first_ts = item.first_ts
+                news.old_path = item.old_path or news.old_path
+                news.wrote = news.wrote or item.wrote
+                news.quiet, news.vague = news.quiet and item.quiet, news.vague and item.vague
+                news.asked, news.author, news.seen = item.asked, item.author, item.seen
+                news.document = news.document or item.document
+
     def _conclude(self, finding: _Finding, author: ProcessInfo | None) -> None:
-        """Put one change on record, scan the file and react to what is found."""
-        item, path = finding.item, finding.item.path
+        """Put one change on record."""
+        item, path, extra = finding.item, finding.item.path, finding.extra
         if finding.kind is BehaviorKind.FILE_DELETE:
-            self._observe(item, author, finding.kind, extra=finding.extra)
+            copy = self._behavior.encrypted_copy(path) if self._behavior is not None else None
+            extra["copy_gone"] = copy is not None and not os.path.lexists(copy)
+            self._observe(item, author, finding.kind, extra=extra)
             self._count("deleted")
             return
 
+        extra["new"], extra["sound"] = self._documents.is_new(path), finding.sound
+        if finding.noise and extra["new"]:
+            # Next to a document, and named after it?
+            extra["copy"] = self._documents.had(os.path.splitext(path)[0])
+            extra["since"] = item.first_ts
+        extra["touched"] = finding.touched
         now = time.time()
         self._observe(
             item, author, finding.kind, timestamp=now, size=finding.size,
-            entropy=finding.entropy, extra=finding.extra,
+            entropy=finding.entropy, extra=extra,
         )
+        if finding.sound is not None:
+            self._documents.seen(path, finding.sound)
         if item.old_path:
             self._forget(item.old_path)
         if self._trial is not None:
@@ -1055,14 +1315,12 @@ class RealtimeMonitor:
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
                 self._alarm_until = time.monotonic() + _ALARM_SEC
-                self._trial.harm(path, finding.touched, pid, seen=path in self._caught_with)
+                self._trial.harm(path, finding.touched, pid, seen=item.seen)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:
-            self._last_handled[path] = (now, finding.size, finding.mtime_ns)
+            self._last_handled[path] = (now, finding.stamp, finding.sound)
             if len(self._last_handled) > _MAX_FILE_STATE:
                 self._last_handled.clear()
-
-        self._scan_and_respond(path, finding.size, finding.data)
 
     def _scan_and_respond(self, path: str, size: int, data: bytes | None) -> None:
         if self._scanner is None:
@@ -1253,13 +1511,29 @@ class RealtimeMonitor:
         with self._lock:
             self._snapshot = current
         if not primed:
+            self._take_down(current)
             return 0  # the files that already existed are not changes
 
-        changes = [
-            (path, BehaviorKind.FILE_MODIFY if path in previous else BehaviorKind.FILE_CREATE)
-            for path, seen in current.items()
-            if previous.get(path) != seen
-        ]
+        changes, touched = [], []
+        for path, seen in current.items():
+            before = previous.get(path)
+            if before is None:
+                changes.append((path, BehaviorKind.FILE_CREATE))
+            elif before[:2] != seen[:2]:
+                changes.append((path, BehaviorKind.FILE_MODIFY))
+            elif before != seen and before[3] == seen[3] and path in self._documents:
+                touched.append(path)
+        # Something was done to these, but their size and date are what they were.  That is how
+        # it looks if somebody has put the date back so as not to be noticed - or only after
+        # reading, and ``chmod -R`` does the same to files that had these rights already.  It
+        # takes a look at the content to tell, though not at all of them in one go.  If most
+        # are fine, nobody has ruined the others, either: they were like that before.
+        sample = touched[:: len(touched) // _BATCH + 1]
+        ruined = [path for path in sample if self._is_ruined(path, current[path][0])]
+        if len(ruined) * 2 > len(sample):
+            changes.extend((path, BehaviorKind.FILE_MODIFY) for path in ruined)
+            for path in set(touched).difference(sample):
+                current[path] = previous[path]       # next time
         changes.extend((path, BehaviorKind.FILE_DELETE) for path in gone)
         queued = 0
         for path, kind in changes:
@@ -1280,6 +1554,18 @@ class RealtimeMonitor:
             queued += int(self.submit(path, kind, changed=changed))
         return queued
 
+    def _take_down(self, files: Iterable[str]) -> None:
+        """Enter the documents among *files*, which come folder by folder."""
+        for folder, paths in itertools.groupby(files, key=os.path.dirname):
+            self._documents.listed(folder, map(os.path.basename, paths))
+        self._documents.all_listed()
+
+    def _is_ruined(self, path: str, size: int) -> bool:
+        """Is there only noise left of this document?"""
+        item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
+        data, _complete = self._read_prefix(path, size)
+        return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
+
     @staticmethod
     def _is_gone(directory: str, listed: set[str]) -> bool:
         """Was the absence of a file in *directory* actually seen?"""
@@ -1295,6 +1581,30 @@ class RealtimeMonitor:
     def _walk(self, roots: Sequence[str], *, recursive: bool = True) -> _Snapshot:
         found = _Snapshot()
         follow = bool(self._config.follow_symlinks)
+        for directory, files in self._folders(found, roots, recursive=recursive):
+            if len(found.files) >= _MAX_WALK_FILES:
+                self._log(
+                    f"Przerwano przeglądanie po {_MAX_WALK_FILES} plikach - "
+                    "zawęź listę obserwowanych katalogów.",
+                    level="warning",
+                )
+                found.listed.discard(directory)
+                break
+            for entry in files:
+                try:
+                    found.files[entry.path] = _stamp(entry.stat(follow_symlinks=follow))
+                except (OSError, ValueError):
+                    continue                 # vanished mid-walk: normal
+        return found
+
+    def _folders(
+        self, found: _Snapshot, roots: Sequence[str], *, recursive: bool = True
+    ) -> Iterator[tuple[str, list[os.DirEntry[str]]]]:
+        """Every folder below *roots* that could be read, with the files in it.
+
+        They are listed in *found* as well, and none is gone through twice.
+        """
+        follow = bool(self._config.follow_symlinks)
         config = self._config
         names, excluded = config.exclusions()
         places = set(excluded)
@@ -1302,19 +1612,13 @@ class RealtimeMonitor:
             root = os.path.abspath(root)
             stack = [root]
             while stack:
-                if len(found.files) >= _MAX_WALK_FILES:
-                    self._log(
-                        f"Przerwano przeglądanie po {_MAX_WALK_FILES} plikach - "
-                        "zawęź listę obserwowanych katalogów.",
-                        level="warning",
-                    )
-                    return found
                 directory = stack.pop()
                 try:
                     entries = list(os.scandir(directory))
                 except (OSError, ValueError):
                     continue
                 found.listed.add(directory)
+                files = []
                 for entry in entries:
                     try:
                         path = entry.path
@@ -1337,11 +1641,10 @@ class RealtimeMonitor:
                             follow and entry.is_symlink() and config.is_internal(path)
                         ):
                             continue
-                        stat = entry.stat(follow_symlinks=follow)
-                        found.files[path] = (int(stat.st_size), int(stat.st_mtime_ns))
+                        files.append(entry)
                     except (OSError, ValueError):
                         continue  # vanished mid-walk: normal
-        return found
+                yield directory, files
 
     # ------------------------------------------------------------------
     # Helpers
@@ -1383,6 +1686,18 @@ class RealtimeMonitor:
         except OSError:
             return b"", False
         return data, len(data) == size
+
+    @staticmethod
+    def _read_from(path: str, at: int, length: int = -1) -> bytes:
+        """A part of a file; a negative *at* counts from its end."""
+        try:
+            with open(path, "rb") as fh:
+                if at < 0:
+                    at = max(0, fh.seek(0, os.SEEK_END) + at)
+                fh.seek(at)
+                return fh.read(length)
+        except OSError:
+            return b""
 
     @staticmethod
     def _sample_text(data: bytes) -> str:

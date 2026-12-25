@@ -179,6 +179,13 @@ ATTACKS = {
         "f.rename(f.with_name(os.urandom(5).hex() + '.' + os.urandom(2).hex()))"
     ),
     "tylko-poczatek": "h = open(f, 'r+b'); h.write(scramble(data[:4096])); h.close()",
+    # As base64, as zeros, from outside the protected folder, and all but the beginning.
+    "kazdy-inaczej": (
+        "way = files.index(f) % 4; way = 0 if way == 3 and f.suffix in ('.txt', '.jpg') else way; "
+        "place = f.parents[2] / 'x' if way == 2 else f; "
+        "place.write_bytes([__import__('base64').b64encode(scramble(data)), bytes(len(data)), "
+        "scramble(data), data[:64] + scramble(data[64:])][way]); os.replace(place, f)"
+    ),
 }
 
 
@@ -488,6 +495,40 @@ def _texts(folder: Path, count: int = 200) -> None:
         (folder / f"t{number}.txt").write_text(f"linia {number} " * 300)
 
 
+#: A client of a cloud storage fetches encrypted backups, each under another name first.
+FETCHING = """
+import os, pathlib, sys, time
+folder = pathlib.Path(sys.argv[1])
+for n in range(14):
+    part = folder / f'.syncthing.baza{n}.sql.gpg.tmp'
+    part.write_bytes(bytes.fromhex('85020c03') + os.urandom(4000)); time.sleep(0.01)
+    os.replace(part, folder / f'baza{n}.sql.gpg'); time.sleep(0.01)
+"""
+
+#: A web site is built twice.  Next to each file lies one compressed with Brotli.
+BUILDING = """
+import os, pathlib, shutil, sys, time
+dist = pathlib.Path(sys.argv[1]) / 'dist'
+for build in range(2):
+    shutil.rmtree(dist, ignore_errors=True); dist.mkdir()
+    for n in range(14):
+        (dist / f'm{n}.js').write_text(f'function f{n}() {{ return {build}; }} ' * 200)
+        (dist / f'm{n}.js.br').write_bytes(os.urandom(900)); time.sleep(0.005)
+    build or time.sleep(0.6)
+"""
+
+
+def _home(folder: Path) -> None:
+    """The backup of somebody who writes programs."""
+    folder.mkdir()
+    (folder / ".bashrc").write_text("alias ll='ls -l'\n" * 9)
+    for project in ("czujnik", "bramka", "sklep", "biblioteka"):
+        (folder / project).mkdir()
+        (folder / project / "gradlew.bat").write_text("@rem Gradle startup script\r\n" * 20)
+        for number in range(12):
+            (folder / project / f"Klasa{number}.java").write_text(f"class Klasa{number} {{}}\n" * 9)
+
+
 def _photos(folder: Path, count: int = 150) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(count):
@@ -527,6 +568,18 @@ EVERYDAY = {
     "usuwanie-katalogu": (
         lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare")),
         lambda folder, outside: ["rm", "-rf", str(folder / "stare")],
+    ),
+    "pobieranie-kopii-z-serwera": (
+        lambda folder, outside: None,
+        lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "budowanie-strony-od-nowa": (
+        lambda folder, outside: None,
+        lambda folder, outside: [sys.executable, "-c", BUILDING, str(folder)],
+    ),
+    "odtwarzanie-katalogu-domowego": (
+        lambda folder, outside: _home(outside / "kopia"),
+        lambda folder, outside: ["cp", "-r", str(outside / "kopia"), str(folder / "odtworzone")],
     ),
 }
 

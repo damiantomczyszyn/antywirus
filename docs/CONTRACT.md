@@ -82,6 +82,12 @@ BehaviorEngine(config, bus=None, db=None)
     .verdicts(min_severity) / .verdict_for(pid)
     .is_circumstantial(verdict)            # czy wina sprawcy jest tylko wywnioskowana
     .lost_files(pid)                       # dokumenty zniszczone przez ten program
+    .encrypted_copy(path)                  # plik uznany za zaszyfrowaną kopię tego
+
+Documents()                                # co jest do stracenia? prowadzi go RealtimeMonitor
+    .created(path) / .changed(path) / .deleted(path) / .moved(old, new) -> bool
+                                           # True: przed tą zmianą był tu dokument
+    .seen(path, fine)                      # ktoś obejrzał treść
 
 WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]

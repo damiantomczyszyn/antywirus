@@ -1,0 +1,619 @@
+"""When is a document lost, and when does it only look like that?
+
+Real files on both ways of watching, with nobody to blame: who did it is a different
+question.  Every case is a short piece of work on the documents of an ordinary folder.
+Half of them destroy documents, each in a way that once went unnoticed, and the number
+has to be exact.  The other half are things that ordinary programs do all day.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import mmap
+import os
+import shutil
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from aegis.models import Severity
+from aegis.realtime import watcher as module
+from aegis.realtime.attribution import WriterTracker
+from aegis.realtime.behavior import BehaviorEngine
+from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
+
+BOTH = ["polling", pytest.param("watchdog", marks=pytest.mark.skipif(
+    not HAVE_WATCHDOG, reason="brak pakietu watchdog"))]
+
+
+def noise(length: int, seed: str = "") -> bytes:
+    """The same every time, so that a failure can be repeated."""
+    return hashlib.shake_256(f"{seed}{length}".encode()).digest(length)
+
+
+def document(name: str) -> bytes:
+    """What an ordinary program would put into a file of that name."""
+    kind = name.rpartition(".")[2]
+    if kind in ("docx", "zip"):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for part in range(3):
+                archive.writestr(f"word/{part}.xml", noise(4000, f"{name}{part}").hex())
+        return buffer.getvalue()
+    if kind == "pdf":
+        return b"%PDF-1.7\n1 0 obj\nstream\n" + noise(9000, name) + b"\nendstream\n%%EOF\n"
+    if kind == "jpg":
+        picture = noise(9000, name).replace(b"\xff", b"\xff\x00")
+        return (
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01" + bytes(7) + b"\xff\xda\x00\x0c" + bytes(10)
+            + picture + b"\xff\xd9"
+        )
+    signatures = {
+        "kdbx": b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5", "mkv": b"\x1aE\xdf\xa3",
+        "blend": b"BLENDER-v405", "xcf": b"gimp xcf v011\x00",
+    }
+    if kind in signatures:
+        return signatures[kind] + noise(9000, name)
+    return f"{name}: zakupy, plany i adresy na nowy rok. ".encode() * 200
+
+
+NAMES = (
+    "umowa.docx", "faktura.pdf", "zdjecie.jpg", "notatka.txt", "strona.html", "kod.py",
+    "archiwum.zip", "tabela.csv", "umowa2.docx", "faktura2.pdf",
+)
+
+
+class Folder:
+    """A protected folder and what the monitor thinks has been lost in it."""
+
+    def __init__(self, config, bus, backend: str) -> None:
+        self.path = Path(config.realtime_paths[0])
+        self.outside = self.path.parent / "poza"
+        self.outside.mkdir()
+        self.backend = backend
+        self.behavior = BehaviorEngine(config, bus)
+        self.looked_at: list[str] = []
+        self.monitor = RealtimeMonitor(
+            self, config, bus, behavior=self.behavior, backend=backend,
+            tracker=WriterTracker(backend="none"),
+        )
+
+    def scan_file(self, path, *, data=None):
+        self.looked_at.append(str(path))
+
+    def fill(self, names=NAMES, below: str = "rok") -> list[Path]:
+        (self.path / below).mkdir(exist_ok=True)
+        paths = [self.path / below / name for name in names]
+        for path in paths:
+            path.write_bytes(document(path.name))
+            os.utime(path, (1e9, 1e9))                # it has been there for years
+        return paths
+
+    def look(self) -> None:
+        """Let everything that has happened so far be examined."""
+        if self.backend == "polling":
+            self.monitor.drain_once()
+            return
+        last = self.path / f"znak{time.monotonic_ns()}.log"       # the news comes in order
+        last.write_text("koniec")
+        deadline = time.monotonic() + 8
+        while str(last) not in self.looked_at:
+            assert time.monotonic() < deadline, "zdarzenia nie dotarły"
+            time.sleep(0.005)
+            self.monitor.drain_once()
+
+    @property
+    def lost(self) -> list[str]:
+        return [os.path.basename(path) for path in self.behavior.lost_files(None)]
+
+    @property
+    def alarm(self) -> str:
+        """What the user would be told about lost documents."""
+        verdict = self.behavior.verdict_for(None)
+        found = verdict.detections if verdict is not None else []
+        return next((d.detail for d in found if d.rule == "encrypt_in_place"), "")
+
+
+@pytest.fixture(params=BOTH)
+def folder(request, config, bus):
+    built = Folder(config, bus, request.param)
+    yield built
+    built.monitor.stop()
+
+
+# --------------------------------------------------------------------------
+# Destroyed
+# --------------------------------------------------------------------------
+def in_letters(path: Path, folder: Folder) -> None:
+    path.write_bytes(b"gAAAA" + base64.urlsafe_b64encode(noise(path.stat().st_size)))
+
+
+def from_outside(path: Path, folder: Folder) -> None:
+    temporary = folder.outside / "x"
+    temporary.write_bytes(noise(path.stat().st_size))
+    os.replace(temporary, path)
+
+
+def from_outside_with_its_date(path: Path, folder: Folder) -> None:
+    temporary, stat = folder.outside / "x", path.stat()
+    temporary.write_bytes(noise(stat.st_size))
+    os.utime(temporary, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(temporary, path)
+
+
+def out_and_back(path: Path, folder: Folder) -> None:
+    temporary = folder.outside / "x"
+    os.replace(path, temporary)
+    temporary.write_bytes(noise(temporary.stat().st_size))
+    os.replace(temporary, path)
+
+
+def but_the_beginning(path: Path, folder: Folder) -> None:
+    data = path.read_bytes()
+    path.write_bytes(data[:4096] + noise(len(data) - 4096))
+
+
+def with_zeros(path: Path, folder: Folder) -> None:
+    path.write_bytes(bytes(path.stat().st_size))
+
+
+def time_put_back(path: Path, folder: Folder) -> None:
+    stat = path.stat()
+    path.write_bytes(noise(stat.st_size))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def through_memory(path: Path, folder: Folder) -> None:
+    with open(path, "r+b") as handle, mmap.mmap(handle.fileno(), 0) as memory:
+        memory[:] = noise(len(memory))
+
+
+def by_a_copy(path: Path, folder: Folder) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(noise(path.stat().st_size))
+    temporary.rename(path.with_name(path.name + ".LOCKED"))
+    path.unlink()
+
+
+def by_a_copy_and_emptied(path: Path, folder: Folder) -> None:
+    path.with_name(path.name + ".wncry").write_bytes(noise(path.stat().st_size))
+    path.write_bytes(b"")
+
+
+DESTROYED = {
+    "w-base64": in_letters, "podmiana-z-zewnatrz": from_outside,
+    "podmiana-ze-stara-data": from_outside_with_its_date, "tam-i-z-powrotem": out_and_back,
+    "bez-poczatku": but_the_beginning, "zerami": with_zeros, "z-cofnietym-czasem": time_put_back,
+    "przez-pamiec": through_memory, "kopia-i-kasowanie": by_a_copy,
+    "kopia-i-oproznienie": by_a_copy_and_emptied,
+}
+
+
+@pytest.mark.parametrize("how", DESTROYED.values(), ids=DESTROYED.keys())
+def test_a_document_is_missed_however_it_was_destroyed(folder, how):
+    paths = folder.fill()
+    folder.fill(["zostaje.docx"], below="inne")
+    folder.monitor.start(background=False)
+    for path in paths:
+        how(path, folder)
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES), "wszystkie, i każdy raz"
+    assert folder.alarm.startswith(
+        "10 dokumentów wymazanych" if how is with_zeros else "10 dokumentów zamienionych w szum"
+    )
+
+
+def test_types_that_are_not_so_common(folder):
+    names = ["hasla.kdbx", "scena.blend", "plakat.xcf", "wykres.ipynb"]
+    folder.fill(names)
+    folder.monitor.start(background=False)
+    for name in names:
+        (folder.path / "rok" / name).write_bytes(noise(5000, name))
+    folder.look()
+    assert sorted(folder.lost) == sorted(names) and folder.alarm
+
+
+def test_notes_of_one_line_count_as_well(folder):
+    """Noise that short has less entropy than an ordinary text of some length."""
+    names = [f"haslo{number}.txt" for number in range(12)]
+    for name in names:
+        (folder.path / name).write_text(f"{name}: jan, haslo Kot1Pies2!, https://bank.example/\n")
+    folder.monitor.start(background=False)
+    for name in names:
+        (folder.path / name).write_bytes(noise(70, name))
+    folder.look()
+    assert sorted(folder.lost) == sorted(names) and folder.alarm
+
+
+def test_the_rest_of_a_long_text(folder):
+    """Only its first 64 KB are read in full."""
+    path = folder.path / "dziennik.txt"
+    text = "Wpis w dzienniku, nic ciekawego.\n".encode() * 9000
+    path.write_bytes(text)
+    folder.monitor.start(background=False)
+    path.write_bytes(text + b"jeszcze jeden\n")
+    folder.look()
+    assert folder.lost == []
+    path.write_bytes(text[:100_000] + noise(len(text) - 100_000))
+    folder.look()
+    assert folder.lost == ["dziennik.txt"]
+
+
+def test_a_whole_folder_away_and_back(folder):
+    paths = folder.fill()
+    folder.monitor.start(background=False)
+    os.rename(folder.path / "rok", folder.outside / "rok")
+    folder.look()
+    for name in NAMES:
+        (folder.outside / "rok" / name).write_bytes(noise(5000, name))
+    os.rename(folder.outside / "rok", folder.path / "rok")
+    folder.look()
+    assert sorted(folder.lost) == sorted(path.name for path in paths) and folder.alarm
+
+
+def test_a_new_name_first_and_noise_later(folder):
+    paths = folder.fill()
+    folder.monitor.start(background=False)
+    for path in paths:
+        path.rename(path.with_name(path.name + ".locked"))
+    folder.look()
+    assert folder.lost == []
+    for path in paths:
+        path.with_name(path.name + ".locked").write_bytes(noise(5000, path.name))
+    folder.look()
+    assert len(folder.lost) == len(paths) and folder.alarm
+
+
+def test_a_name_that_promises_nothing(folder):
+    """Then somebody has to have seen what was in the file.  With one that has not been
+    touched since protection was switched on, nobody has."""
+    paths = [folder.path / f"Notatki {number}" for number in range(8)]
+    for path in paths:
+        path.write_bytes(document("a.txt"))
+    folder.monitor.start(background=False)
+    for path in paths[:4]:
+        path.write_bytes(document("b.txt"))
+    folder.look()
+    for path in paths:
+        path.write_bytes(noise(path.stat().st_size, path.name))
+    folder.look()
+    assert sorted(folder.lost) == [path.name for path in paths[:4]] and folder.alarm
+
+
+def test_documents_that_are_not_older_than_protection(folder):
+    folder.monitor.start(background=False)
+    paths = folder.fill()
+    folder.look()
+    for path in paths:
+        from_outside(path, folder)
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
+
+
+# --------------------------------------------------------------------------
+# Not destroyed
+# --------------------------------------------------------------------------
+def backups_from_a_server(folder: Folder) -> None:
+    """Syncthing, Nextcloud and rsync write under another name first."""
+    for number in range(12):
+        temporary = folder.path / f".syncthing.baza{number}.sql.gpg.tmp"
+        temporary.write_bytes(noise(5000, str(number)))
+        os.replace(temporary, folder.path / f"baza{number}.sql.gpg")
+
+
+def a_slow_download(folder: Folder) -> None:
+    for part in (3000, 6000, 9000):
+        for number in range(6):
+            name = f"odcinek{number}.sql.gpg" if number % 2 else f"odcinek{number}.zip"
+            content = noise(9000, name) if number % 2 else document(name)
+            (folder.path / name).write_bytes(content[:part] if part < 9000 else content)
+        folder.look()
+
+
+def pieces_in_any_order(folder: Folder) -> None:
+    """Torrents: space is reserved first, and the beginning may well come last."""
+    whole = {f"odcinek{number}.mkv": document(f"odcinek{number}.mkv") * 3 for number in range(6)}
+    for pieces in ((), (1,), (1, 2), (0, 1, 2)):
+        for name, data in whole.items():
+            part = len(data) // 3
+            (folder.path / name).write_bytes(b"".join(
+                data[n * part : (n + 1) * part] if n in pieces else bytes(part) for n in range(3)
+            ))
+        folder.look()
+
+
+def the_same_backup_every_night(folder: Folder) -> None:
+    for night in range(3):
+        for number in range(12):
+            path = folder.path / "kopie" / f"baza{number}.sql.gpg"
+            path.write_bytes(noise(5000 + night, str(number)))
+        folder.look()
+
+
+def last_weeks_backups_go(folder: Folder) -> None:
+    for number in range(12):
+        (folder.path / f"nowa{number}.sql.gpg").write_bytes(noise(5000, str(number)))
+        (folder.path / "kopie" / f"baza{number}.sql.gpg").unlink()
+
+
+def a_dump_encrypted_and_deleted(folder: Folder) -> None:
+    for number in range(12):
+        dump = folder.path / f"zrzut{number}.sql"
+        dump.write_text("INSERT INTO klienci VALUES (1, 'Jan');\n" * 200)
+        dump.with_name(dump.name + ".enc").write_bytes(noise(8000, str(number)))
+        folder.look() if number == 5 else None
+        dump.unlink()
+
+
+def a_web_site_built_again(folder: Folder) -> None:
+    """Brotli has no signature, and ``.br`` lies next to the file it was made from."""
+    dist = folder.path / "strona" / "dist"
+    for build in range(3):
+        shutil.rmtree(dist, ignore_errors=True)
+        dist.mkdir(parents=True)
+        for number in range(12):
+            source = f"function f{build}() {{ return {number}; }}\n" * 90
+            (dist / f"modul{number}.js").write_text(source)
+            (dist / f"modul{number}.js.br").write_bytes(noise(1500, f"{build}{number}"))
+        folder.look()
+
+
+def a_folder_emptied_and_filled(folder: Folder) -> None:
+    """What somebody has done elsewhere arrives: old documents go, encrypted backups come."""
+    shutil.rmtree(folder.path / "rok")
+    folder.look()
+    backups_from_a_server(folder)
+
+
+def exiftool(folder: Folder) -> None:
+    for path in sorted((folder.path / "rok").glob("*.jpg")):
+        changed = path.with_name(path.name + "_exiftool_tmp")
+        changed.write_bytes(path.read_bytes() + b"podpis")
+        path.rename(path.with_name(path.name + "_original"))
+        changed.rename(path)
+
+
+def saved_in_every_way(folder: Folder) -> None:
+    for round_ in range(3):
+        for number, path in enumerate(sorted((folder.path / "rok").iterdir())):
+            if path.name.endswith("~"):
+                continue
+            content = document(path.name) + b"\n" * round_
+            if number % 3 == round_ % 3:
+                path.write_bytes(content)                          # simply overwritten
+            elif number % 3 == 1:
+                temporary = path.with_name(f".~{path.name}.tmp")   # by way of another file
+                temporary.write_bytes(content)
+                os.replace(temporary, path)
+            else:
+                path.rename(path.with_name(path.name + "~"))       # with the old one put aside
+                path.write_bytes(content)
+        folder.look()
+
+
+def folders_moved_around(folder: Folder) -> None:
+    os.rename(folder.path / "rok", folder.path / "lata")
+    folder.look()
+    os.rename(folder.path / "lata", folder.outside / "lata")
+    folder.look()
+    os.rename(folder.outside / "lata", folder.path / "rok")
+
+
+def new_rights_for_everybody(folder: Folder) -> None:
+    for path in folder.path.rglob("*"):
+        path.chmod(0o700)
+    folder.look()
+    (folder.path / "zaszyfrowany.txt").chmod(0o600)
+
+
+def the_same_rights_again(folder: Folder) -> None:
+    """``chmod -R`` and ``chown -R`` also touch files that are the way they should be."""
+    for path in folder.path.rglob("*"):
+        path.chmod(path.stat().st_mode & 0o777)
+
+
+INTACT = {
+    "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
+    "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
+    "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
+    "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
+    "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
+    "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
+}
+
+
+@pytest.mark.parametrize("work", INTACT.values(), ids=INTACT.keys())
+def test_ordinary_work_loses_nothing(folder, work):
+    folder.fill([*NAMES, *(f"wakacje{number}.jpg" for number in range(8))])
+    folder.fill([f"baza{number}.sql.gpg" for number in range(12)], below="kopie")
+    for path in (folder.path / "kopie").iterdir():
+        path.write_bytes(noise(5000, path.name))
+    (folder.path / "zaszyfrowany.txt").write_bytes(noise(5000))
+    os.utime(folder.path / "zaszyfrowany.txt", (1e9, 1e9))          # nor is that anything new
+    folder.monitor.start(background=False)
+    work(folder)
+    folder.look()
+    assert folder.lost == [] and folder.alarm == ""
+    for verdict in folder.behavior.verdicts():
+        assert verdict.severity is Severity.LOW
+        assert {d.rule for d in verdict.detections} <= {"mass_file_modify", "mass_delete"}, (
+            "liczba zmian to jedyne, co można powiedzieć"
+        )
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_opening_a_file_does_not_change_it(config, bus):
+    """The kernel says that a file open for writing was closed, not whether that was used."""
+    folder = Folder(config, bus, "watchdog")
+    try:
+        paths = folder.fill([f"tabela{number}.csv" for number in range(30)])
+        time.sleep(0.05)                     # the times of files are not that exact
+        folder.monitor.start(background=False)
+        for path in paths:
+            open(path, "r+b").close()
+        folder.look()
+        written = {path for _when, path in folder.behavior._actors[None].writes}  # noqa: SLF001
+        assert not written & {str(path) for path in paths}
+    finally:
+        folder.monitor.stop()
+
+
+# --------------------------------------------------------------------------
+# What there was before
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeypatch):
+    """With a hundred thousand files, or a slow disk, making it takes a while."""
+    folder = Folder(config, bus, "watchdog")
+    paths = folder.fill()
+    may_go_on = threading.Event()
+    real = folder.monitor._folders                                        # noqa: SLF001
+
+    def slow(*args, **kwargs):
+        may_go_on.wait(10)
+        yield from real(*args, **kwargs)
+
+    monkeypatch.setattr(folder.monitor, "_folders", slow)
+    config.realtime_debounce_ms = 20
+    try:
+        started = time.monotonic()
+        folder.monitor.start()
+        assert time.monotonic() - started < 2
+        # What is changed was there before.  Of a new file nobody can tell yet, and to
+        # suspect every download that begins together with protection would be worse.
+        paths[0].write_bytes(noise(5000))
+        from_outside(paths[1], folder)
+        (folder.path / "pobierany.docx").write_bytes(noise(5000))
+        wait_for(lambda: str(folder.path / "pobierany.docx") in folder.looked_at)
+        assert folder.lost == [paths[0].name]
+        may_go_on.set()
+        wait_for(lambda: str(paths[2]) in folder.monitor._documents)      # noqa: SLF001
+        from_outside(paths[2], folder)
+        wait_for(lambda: len(folder.lost) == 2)
+        folder.looked_at.clear()
+        (folder.path / "pobierany.docx").write_bytes(noise(6000))
+        wait_for(lambda: str(folder.path / "pobierany.docx") in folder.looked_at)
+        assert folder.lost == [paths[0].name, paths[2].name]
+    finally:
+        may_go_on.set()
+        folder.monitor.stop()
+
+
+def wait_for(condition, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "nie doczekano się"
+        time.sleep(0.01)
+
+
+def test_more_at_once_than_the_queue_can_hold(config, bus, folder):
+    """What did not fit is caught up with later, and nobody has forgotten what it was."""
+    names = [f"umowa{number}.docx" for number in range(30)]
+    paths = folder.fill(names)
+    folder.monitor._max_pending = 5                                       # noqa: SLF001
+    folder.monitor.start(background=False)
+    for path in paths:
+        path.write_bytes(noise(5000, path.name))
+    deadline = time.monotonic() + 8
+    while len(folder.lost) < 30 and time.monotonic() < deadline:
+        folder.monitor.drain_once()
+        time.sleep(0.005)
+    assert sorted(folder.lost) == sorted(names)
+    assert folder.monitor.status()["dropped"] > 0
+
+
+def test_the_protected_folder_itself_away_and_back(folder):
+    folder.fill()
+    folder.monitor.start(background=False)
+    os.rename(folder.path, folder.outside / "x")
+    folder.monitor.drain_once()
+    assert folder.monitor.missing_paths == [str(folder.path)]
+    for name in NAMES:
+        (folder.outside / "x" / "rok" / name).write_bytes(noise(5000, name))
+    os.rename(folder.outside / "x", folder.path)
+    folder.monitor.drain_once()
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES)
+
+
+def test_a_drive_seen_for_the_first_time(folder):
+    """What is on it may have been noise for years."""
+    drive, another = folder.path, folder.outside / "inne"
+    drive.rmdir()
+    another.mkdir()
+    folder.monitor.start([str(another), str(drive)], background=False)
+    assert folder.monitor.missing_paths == [str(drive)]
+    drive.mkdir()
+    for number in range(12):
+        (drive / f"umowa{number}.docx").write_bytes(noise(5000, str(number)))
+    (drive / "dobra.docx").write_bytes(document("dobra.docx"))
+    folder.monitor.drain_once()
+    folder.monitor.drain_once()
+    assert folder.lost == [] and folder.monitor.missing_paths == []
+    (drive / "dobra.docx").write_bytes(noise(5000))
+    folder.look()
+    assert folder.lost == ["dobra.docx"]
+
+
+def test_many_files_with_the_time_put_back(config, bus):
+    """Only a few are looked at each time round, or going through the folders would last."""
+    folder = Folder(config, bus, "polling")
+    count = module._BATCH + 20                                            # noqa: SLF001
+    paths = folder.fill([f"notatka{number}.txt" for number in range(count)])
+    folder.monitor.start(background=False)
+    for path in paths:
+        time_put_back(path, folder)
+    folder.look()
+    assert 0 < len(folder.lost) <= module._BATCH                          # noqa: SLF001
+    folder.look()
+    assert len(folder.lost) == count
+    folder.monitor.stop()
+
+
+# --------------------------------------------------------------------------
+# Not yet clear
+# --------------------------------------------------------------------------
+def test_somebody_is_still_writing(folder, monkeypatch):
+    """A big archive copied over an older one has no end for a while."""
+    path, = folder.fill(["projekt.zip"])
+    folder.monitor.start(background=False)
+    folder.monitor._config.realtime_debounce_ms = 0
+    newer = document("nowszy.zip")
+
+    def notice() -> None:
+        path.write_bytes(newer[:-300])
+        deadline = time.monotonic() + 8
+        while not folder.monitor.status()["pending"]:
+            assert time.monotonic() < deadline
+            folder.monitor._poll_filesystem() if folder.backend == "polling" else time.sleep(0.005)
+
+    monkeypatch.setattr(module, "_SETTLED_SEC", 60.0)
+    notice()
+    assert folder.monitor.drain_once(force=False) == 0, "za wcześnie, żeby coś powiedzieć"
+    assert folder.monitor.status()["pending"] == 1, "trzeba spojrzeć jeszcze raz"
+    monkeypatch.setattr(module, "_SETTLED_SEC", 0.0)
+    folder.monitor.drain_once(force=False)
+    assert folder.lost == ["projekt.zip"], "nikt już nic nie dopisuje"
+    path.write_bytes(newer)
+    folder.look()
+    assert folder.lost == [], "a jednak: plik jest cały"
+
+
+def test_what_was_restored_is_not_lost(folder):
+    """And the alarm that was raised over it is taken back."""
+    paths = folder.fill()
+    folder.monitor.start(background=False)
+    before = {path: path.read_bytes() for path in paths}
+    for path in paths:
+        path.write_bytes(noise(5000, path.name))
+    folder.look()
+    assert folder.alarm
+    for path, content in before.items():
+        path.write_bytes(content)
+    folder.look()
+    assert folder.lost == [] and folder.alarm == ""

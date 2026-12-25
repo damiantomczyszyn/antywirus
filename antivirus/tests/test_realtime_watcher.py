@@ -14,6 +14,7 @@ import hashlib
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -51,6 +52,9 @@ EICAR = (
 ).encode()
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
+
+#: Linux never gives out a higher process number than four million and some.
+NOBODY = 2**22 + 1
 
 
 # --------------------------------------------------------------------------
@@ -272,8 +276,7 @@ def test_rename_is_passed_through_as_a_rename(config, bus, tmp_path):
         harness.monitor.submit(new, BehaviorKind.FILE_RENAME, old_path=old)
         assert harness.monitor.drain_once() == 1
         state = harness.behavior._actors[None]          # noqa: SLF001
-        assert len(state.renames) == 1
-        assert state.renames[0][1] == ".locked"
+        assert [extension for _when, extension in state.renames.values()] == [".locked"]
     finally:
         harness.stop()
 
@@ -593,7 +596,7 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
         harness.behavior.observe(
             BehaviorEvent(
                 kind=BehaviorKind.PROCESS_START,
-                pid=31337,
+                pid=NOBODY,
                 process="cmd.exe",
                 cmdline="vssadmin delete shadows /all /quiet",
             )
@@ -603,23 +606,23 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
                 BehaviorEvent(
                     kind=BehaviorKind.FILE_MODIFY,
                     path=f"/home/u/docs/f{i}.dat",
-                    pid=31337,
+                    pid=NOBODY,
                     process="cmd.exe",
                     size=4_096,
                     entropy=5.0,
                 )
             )
-        verdict = harness.behavior.verdict_for(31337)
+        verdict = harness.behavior.verdict_for(NOBODY)
         assert verdict.severity in (Severity.HIGH, Severity.CRITICAL), verdict.score
 
         assert monitor.drain_once() == 0          # still zero files
         actions = [
             e
             for e in bus.history(types={EventType.ACTION_TAKEN})
-            if e.payload.get("pid") == 31337
+            if e.payload.get("pid") == NOBODY
         ]
         assert actions, "werdykt procesowy nie dotarł do modułu reakcji"
-        # A made-up pid: nobody can confirm who that is now, so nothing is touched.
+        # There is no such process: nobody can confirm who that is now, so nothing is touched.
         assert actions[0].payload["ok"] is False
         assert "ten sam proces" in actions[0].payload["detail"]
         assert monitor.status()["actions"] >= 1
@@ -682,6 +685,79 @@ def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
         assert harness.monitor.drain_once() == 1
         assert len(actors[1].writes) == 13 and not actors[None].writes
         assert len(actors[os.getppid()].writes) == 1
+    finally:
+        harness.stop()
+
+
+def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monkeypatch):
+    """Catching up with thousands of changes takes far longer than making them."""
+    config.realtime_queue_size = 6
+    clock = SimpleNamespace(late=0.0, time=lambda: time.time() + clock.late,
+                            monotonic=time.monotonic)
+    monkeypatch.setattr("aegis.realtime.watcher.time", clock)
+    monkeypatch.setattr("aegis.realtime.watcher._MAX_FILE_STATE", 8)      # it forgets, too
+    harness = Harness(config, bus, "polling")
+    names = {f"p{number}.txt" for number in range(40)}
+    for name in sorted(names):
+        harness.monitor.submit(harness.write(name, b"tresc"), BehaviorKind.FILE_CREATE)
+    for _ in range(30):
+        harness.monitor.drain_once()
+        clock.late += 10
+    assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
+    assert harness.monitor.status()["catching_up"] == 0
+
+
+def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
+    """Scanning dozens of big files takes longer than encrypting them."""
+    harness = Harness(config, bus, "polling")
+    order: list[str] = []
+    try:
+        harness.monitor.start(background=False)
+        monkeypatch.setattr(harness.monitor, "_check_process_threats", lambda: order.append("sąd"))
+        scan = harness.scanner.scan_file
+        monkeypatch.setattr(
+            harness.scanner, "scan_file", lambda *a, **k: order.append("skan") or scan(*a, **k)
+        )
+        for number in range(3):
+            harness.write(f"plik{number}.txt", b"tresc")
+        harness.monitor.drain_once()
+        assert order == ["sąd", "skan", "skan", "skan"]
+    finally:
+        harness.stop()
+
+
+def test_who_changed_a_file_is_asked_before_it_is_clear_what_became_of_it(config, bus):
+    """A document of nothing but zeros may be one that somebody is about to write.  The
+    author is told by how much was written at that moment, together with the other files,
+    so by the time that is settled it would be too late to ask."""
+    asked: list[list[str]] = []
+
+    class Listener(FakeTracker):
+        def authors(self, changes, topic=""):
+            if topic:
+                asked.append(sorted(os.path.basename(change.path) for change in changes))
+            return super().authors(changes, topic)
+
+    config.realtime_debounce_ms = 1
+    tracker = Listener()
+    tracker.by_name["wyzerowany.pdf"] = ProcessInfo(1, "sprawca", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    try:
+        for name in ("wyzerowany.pdf", "zaszyfrowany.pdf"):
+            harness.write(name, b"%PDF-1.7 umowa najmu" * 200)
+        harness.monitor.start(background=False)
+        harness.write("wyzerowany.pdf", bytes(4000))
+        harness.write("zaszyfrowany.pdf", bytes(range(256)) * 16)
+        time.sleep(0.02)
+        harness.monitor.drain_once(force=False)
+        assert asked == [["wyzerowany.pdf", "zaszyfrowany.pdf"]]
+        assert not harness.behavior.lost_files(1), "może ktoś go właśnie zapisuje"
+        deadline = time.monotonic() + 5
+        while not harness.behavior.lost_files(1) and time.monotonic() < deadline:
+            time.sleep(0.02)
+            harness.monitor.drain_once(force=False)
+        assert list(map(os.path.basename, harness.behavior.lost_files(1))) == ["wyzerowany.pdf"]
+        assert len(asked) == 1, "pytanie o to samo później dałoby inną odpowiedź"
     finally:
         harness.stop()
 

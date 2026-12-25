@@ -50,6 +50,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from heapq import heappop, heappush
 
 try:  # pragma: no cover - presence depends on the environment
     import psutil
@@ -111,6 +112,7 @@ _ALL_THE_TIME = 3
 _LATELY_SEC = 2.0
 #: Changes too small to say anything are put together with earlier ones this recent.
 _TOGETHER_SEC = 10.0
+_MOST_TOGETHER = 512
 #: Of so many programs it is remembered where they have been run from.
 _MOST_PROGRAMS = 1024
 #: More threads than this are not worth adding up.
@@ -986,7 +988,7 @@ class WriterTracker:
 
         with self._lock:
             if topic and culprit is None:
-                self._too_small[topic] = judged[-64:]
+                self._too_small[topic] = judged[-_MOST_TOGETHER:]
             elif topic:
                 self._too_small.pop(topic, None)
             before = self._recent
@@ -1086,8 +1088,7 @@ class WriterTracker:
             ]
             for group in (changes, others)
         )
-        # Those with the least choice go first.
-        bills.sort(key=lambda bill: len(bill[1]))
+        bills.sort(key=lambda bill: bill[1].start)
         exact = True
         able: dict[int, float] = {}
         if sum(size for size, _ in bills) >= _MIN_VOLUME:
@@ -1155,7 +1156,7 @@ class WriterTracker:
             for pid, budget in budgets.items():
                 if sum(budget.values()) < needed * _ENOUGH:
                     continue
-                paid = [cls._pay(budget, *bill) for bill in bills]
+                paid = cls._pay_all(budget, bills)
                 if sum(paid) < needed * _ENOUGH:
                     continue
                 # Copying a few big photos explains most of the bytes, but not the
@@ -1168,6 +1169,30 @@ class WriterTracker:
                 surplus = sum(budget.values()) / needed
                 able[pid] = min(surplus, able.get(pid, surplus))
         return able
+
+    @staticmethod
+    def _pay_all(budget: dict[int, int], bills: Sequence[tuple[int, range]]) -> list[int]:
+        """Pay as much as possible of each bill out of what was written during its span.
+
+        Moment by moment, and whoever cannot wait any longer goes first.  No other order
+        gets more of them paid - and what is not paid speaks for somebody's innocence.
+        The *bills* are sorted by when their span begins.
+        """
+        paid = [0] * len(bills)
+        waiting: list[tuple[int, int]] = []           # until when, and which
+        coming = 0
+        for index in sorted(budget):
+            while coming < len(bills) and bills[coming][1].start <= index:
+                heappush(waiting, (bills[coming][1].stop, coming))
+                coming += 1
+            while waiting and budget[index]:
+                stop, number = waiting[0]
+                part = min(bills[number][0] - paid[number], budget[index]) if stop > index else 0
+                paid[number] += part
+                budget[index] -= part
+                if stop <= index or paid[number] == bills[number][0]:
+                    heappop(waiting)
+        return paid
 
     @staticmethod
     def _pay(budget: dict[int, int], size: int, span: range) -> int:

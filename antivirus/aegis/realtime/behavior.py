@@ -27,11 +27,15 @@ hundreds of files in a few seconds - exactly the pace of ransomware.  So pace on
 its own is deliberately worth little:
 
 1. **What happened to the content decides.**  A document that no longer looks
-   like a document counts; a new photo does not, however random its bytes are.
+   like a document counts; a new photo does not, however random its bytes are, and
+   neither does a new file of pure noise.  Whether there was a document before is
+   for the watcher to say (:mod:`aegis.realtime.documents`).
 2. **Bulk rules need company.**  ``mass_file_modify``, ``mass_delete`` and
    ``self_propagation`` start with a low confidence and only gain weight when a
-   specific rule agrees.  Each rule counts once, no matter how long it keeps
-   firing: an hour-long backup is not more suspicious than a short one.
+   specific rule agrees, and only one that is convincing by itself: several weak
+   hints do not vouch for each other.  Each rule counts once, no matter how long it
+   keeps firing or how many servers are asked: an hour-long backup is not more
+   suspicious than a short one.
 3. **Actor attribution.** Counters are per pid, so ten processes writing three
    files each never look like one process writing thirty.
 4. **Name allowlist** (:data:`BENIGN_PROCESS_NAMES`, overridable in the config)
@@ -131,8 +135,9 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "name": "Szyfrowanie plików w miejscu",
         "description": (
             "Dokumenty zamieniają się w szum: treść przestaje pasować do typu "
-            "pliku albo jej losowość gwałtownie rośnie. Najsilniejsza przesłanka "
-            "ransomware; wymaga kilku różnych plików."
+            "pliku albo jej losowość gwałtownie rośnie. Tak samo liczy się "
+            "nadpisanie ich zerami. Najsilniejsza przesłanka ransomware; wymaga "
+            "kilku różnych plików."
         ),
         "score": SCORE_BEHAVIOR_STRONG,
     },
@@ -160,7 +165,7 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "description": (
             "Modyfikacja lokalizacji autostartu (usługa systemd, cron, "
             "~/.config/autostart, rejestr Run, LaunchAgents). Sama w sobie "
-            "słaba, zabójcza w połączeniu z innymi regułami."
+            "słaba: robi to też instalator i odtwarzanie kopii zapasowej."
         ),
         "score": _SCORE_AUTOSTART,
     },
@@ -275,7 +280,9 @@ _CORROBORATION_SCALED = frozenset(
     {RULE_MASS_FILE_MODIFY, RULE_MASS_DELETE, RULE_SELF_PROPAGATION, RULE_AUTOSTART_WRITE}
 )
 
-#: Rules specific enough to corroborate a bulk rule.
+#: Rules specific enough to corroborate a bulk rule - if they are sure of themselves.
+#: Not among them: ``.bashrc`` and the same ``gradlew.bat`` in four projects are what any
+#: restored backup of a home folder contains.
 _CORROBORATORS = frozenset(
     {
         RULE_ENCRYPT_IN_PLACE,
@@ -283,10 +290,9 @@ _CORROBORATORS = frozenset(
         RULE_RANSOM_NOTE,
         RULE_SHADOW_COPY_TAMPER,
         RULE_BLOCKLISTED_CONNECTION,
-        RULE_SELF_PROPAGATION,
-        RULE_AUTOSTART_WRITE,
     }
 )
+CONVINCING = 0.75
 
 #: Rules the name allowlist is allowed to suppress.  Everything else stays
 #: armed even for a "trusted" name, because the name proves nothing.
@@ -309,6 +315,7 @@ ENCRYPT_MIN_HITS = 3            # different documents turned into noise before f
 ENCRYPT_IS_MASS = 10            # this many are "mass" whatever the pace
 RENAME_EXT_MIN = 5              # renames converging on one extension
 RENAME_EXT_SHARE = 0.75         # share of renames that must agree
+RENAMED_ONLY = 0.5              # new names on files that are otherwise fine are odd at most
 NOTE_MIN_DIRS_STRONG = 2        # unambiguous note names (HOW_TO_DECRYPT...)
 NOTE_MIN_DIRS_WEAK = 3          # ambiguous note names (READ_ME...)
 NOTE_MIN_LANGUAGE_HITS = 3      # extortion phrases in the body
@@ -319,6 +326,8 @@ BEACON_MIN_SAMPLES = 5
 BEACON_MIN_INTERVAL = 1.0       # seconds; faster than this is a burst, not a beacon
 BEACON_MAX_CV = 0.25            # coefficient of variation of inter-arrival times
 BLANK_ENTROPY = 1.0             # below this a file holds next to nothing
+JUST_MADE = 1.0                 # seconds; encrypted so soon, it was made for that
+CLEARING_AWAY = 1.0             # seconds between the files of a folder being deleted
 SIZE_STABLE_LOW = 0.75
 SIZE_STABLE_HIGH = 1.35
 SIZE_STABLE_SLACK = 512
@@ -429,7 +438,7 @@ _NOTE_PATTERNS_WEAK: tuple[re.Pattern[str], ...] = (
     re.compile(r"uwaga"),
 )
 
-#: Extortion language, English and Polish.  Two hits fire the rule.
+#: Extortion language, English and Polish.  Several of these have to come together.
 RANSOM_NOTE_LANGUAGE: tuple[str, ...] = (
     "your files have been encrypted",
     "all your files",
@@ -455,6 +464,19 @@ RANSOM_NOTE_LANGUAGE: tuple[str, ...] = (
     "zaplac",
     "zapłać",
     "okup",
+)
+
+#: Any page about cryptocurrencies is full of those words, and any cloud storage says that
+#: "your files are encrypted".  Only an extortionist says that they *have been* encrypted
+#: by somebody else, or on what terms they can be had back.
+_NOTE_CLAIM = re.compile(
+    r"\b(your|all|important|personal)\b[^.!?\n]{0,80}\bbeen\b[^.!?\n]{0,20}"
+    r"\b(encrypted|locked|stolen)"
+    r"|\bfiles\b[^.!?\n]{0,60}\b(no longer accessible|unavailable)"
+    r"|\bonly (we|way|method|possible)\b[^.!?\n]{0,60}\b(decrypt|recover|restor|private key)"
+    r"|\bdecrypt\b[^.!?\n]{0,60}\b(must|have to|need to) pay"
+    r"|\b(must|have to|need to) pay\b[^.!?\n]{0,60}\b(bitcoin|btc|monero)"
+    r"|\bransom\b|\bdecryptor\b|\bzosta[łl]\w*\W{1,3}zaszyfrowan|\bokup(u|em|ie|y|ów)?\b"
 )
 
 #: Shadow-copy / backup destruction.  Each entry is a set of substrings that
@@ -613,6 +635,15 @@ def _extension(path: str | None) -> str:
     return "." + name.rsplit(".", 1)[-1].lower()
 
 
+def _without_extension(path: str) -> str:
+    extension = _extension(path)
+    return path[: -len(extension)] if extension else path
+
+
+def _is_usual(extension: str) -> bool:
+    return extension in _COMMON_EXTENSIONS or bool(known_extension(f"x{extension}"))
+
+
 def _norm_name(name: str | None) -> str:
     """Normalise a process name: basename, lowercase, no ``.exe``."""
     if not name:
@@ -687,10 +718,12 @@ class _ActorState:
     propagation: deque[tuple[float, str, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
     connects: dict[str, deque[float]] = field(default_factory=dict)
 
-    # evidence: pruned to EVIDENCE_TTL
-    sealed: dict[str, float] = field(default_factory=dict)          # document -> when it became noise
-    renames: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
-    copies: dict[str, tuple[float, str]] = field(default_factory=dict)  # original -> added extension
+    # evidence: pruned to EVIDENCE_TTL.  Files, since when, and in some cases what else.
+    sealed: dict[str, float] = field(default_factory=dict)          # documents that became noise
+    wiped: dict[str, float] = field(default_factory=dict)           # documents that became zeros
+    copies: dict[str, tuple[float, str]] = field(default_factory=dict)    # with encrypted copies
+    replaced: dict[str, tuple[float, str]] = field(default_factory=dict)  # ... and nothing else
+    renames: dict[str, tuple[float, str]] = field(default_factory=dict)   # with unknown extensions
     noise: dict[str, float] = field(default_factory=dict)           # new files of unrecognisable noise
     removed: dict[str, float] = field(default_factory=dict)         # deleted documents
     notes: deque[tuple[float, str, float]] = field(default_factory=lambda: deque(maxlen=256))
@@ -705,13 +738,33 @@ class _ActorState:
 
     @property
     def lost_documents(self) -> int:
-        """Documents that are noise now, or gone with noise in their place.
+        """Documents that are noise now, or gone with noise in their place."""
+        return len(self.lost())
 
-        A new file full of noise harms nobody: that is what encrypting a copy
-        looks like, and people do it on purpose.  It counts for as many
-        documents as disappeared along with it.
+    def lost(self) -> list[str]:
+        everything = [*self.sealed, *self.wiped, *self.replaced, *self._swapped()]
+        return list(dict.fromkeys(everything))              # copied, wiped and deleted: still one
+
+    def _swapped(self) -> list[str]:
+        """Deleted documents that a new file of noise may be all that is left of.
+
+        A new file full of noise harms nobody: that is what encrypting a copy looks like,
+        and people do it on purpose.  It counts for one document that disappears later on.
+        Not for an earlier one: nobody deletes a file before it has been encrypted, but
+        clearing a folder and then filling it again is quite common.
         """
-        return len(self.sealed) + min(len(self.noise), len(self.removed))
+        out: list[str] = []
+        if not self.noise or not self.removed:
+            return out
+        made = iter(self.noise.values())
+        earliest = next(made, None)
+        for path, when in self.removed.items():
+            if earliest is None:
+                break
+            if earliest <= when:
+                out.append(path)
+                earliest = next(made, None)
+        return out
 
     def touch(self, path: str | None) -> None:
         if not path:
@@ -721,6 +774,22 @@ class _ActorState:
         if len(self.touched_paths) >= _MAX_TOUCHED_PATHS:
             return
         self.touched_paths[path] = None
+
+
+#: What an actor has done to files, by path.
+_TABLES = ("sealed", "wiped", "copies", "replaced", "renames", "noise", "removed")
+
+
+@dataclass(slots=True)
+class _Made:
+    """A file that did not exist before."""
+
+    by: int | None
+    changed: float                  # when it was last written to
+    used_up: bool = False           # an encrypted or compressed copy was made of it at once
+
+    def is_by(self, pid: int | None) -> bool:
+        return self.by is not None and self.by == pid
 
 
 # --------------------------------------------------------------------------
@@ -747,6 +816,9 @@ class BehaviorEngine:
         self._proc_names: dict[int, str] = {}
         self._path_info: dict[str, tuple[int, float | None]] = {}
         self._path_order: deque[str] = deque()
+        self._made: dict[str, _Made] = {}
+        self._copy_of: dict[str, str] = {}                      # encrypted copy -> original
+        self._cleared = 0.0           # when an encrypted copy was last seen being deleted
         self._observed = 0
         self._fired = 0
         self._since_gc = 0
@@ -770,6 +842,9 @@ class BehaviorEngine:
     def reset(self) -> None:
         with self._lock:
             self._actors.clear()
+            self._made.clear()
+            self._copy_of.clear()
+            self._cleared = 0.0
             self._proc_names.clear()
             self._path_info.clear()
             self._path_order.clear()
@@ -804,10 +879,8 @@ class BehaviorEngine:
             state.last_seen = max(state.last_seen, now)
             state.event_count += 1
             self._prune(state, now)
-            self._ingest(state, event, now)
-            concerned = [state]
-            if event.kind is BehaviorKind.FILE_DELETE and event.path:
-                concerned += self._replaced_by_others(state, event.path, now)
+            others = self._ingest(state, event, now)
+            concerned = [state, *(actor for actor in others if actor is not state)]
             results = []
             for actor in concerned:
                 news = self._evaluate(actor, event, now)
@@ -895,7 +968,7 @@ class BehaviorEngine:
 
     def _hand_over(self, source: _ActorState, target: _ActorState, since: float) -> None:
         """Move file observations, and what was concluded from them."""
-        for name in ("writes", "deletes", "propagation", "renames", "notes"):
+        for name in ("writes", "deletes", "propagation", "notes"):
             mine, theirs = getattr(source, name), getattr(target, name)
             moved = [item for item in mine if item[0] >= since]
             if moved:
@@ -905,7 +978,7 @@ class BehaviorEngine:
                 theirs.extend(merged)
                 mine.clear()
                 mine.extend(kept)
-        for name in ("sealed", "noise", "removed", "copies"):
+        for name in _TABLES:
             mine, theirs = getattr(source, name), getattr(target, name)
 
             def when(entry: tuple[str, Any]) -> float:
@@ -947,7 +1020,15 @@ class BehaviorEngine:
         """Documents turned into noise by *pid*, or gone with noise in their place."""
         with self._lock:
             state = self._actors.get(pid)
-            return [*state.sealed, *state.noise] if state is not None else []
+            return state.lost() if state is not None else []
+
+    def encrypted_copy(self, path: str) -> str | None:
+        """The file that is taken for an encrypted copy of *path*, if there is one."""
+        with self._lock:
+            return next(
+                (state.copies[path][1] for state in self._actors.values() if path in state.copies),
+                None,
+            )
 
     def spoiled(self, path: str, pid: int | None) -> bool:
         """Has *path* been recorded as a document turned into noise?"""
@@ -955,13 +1036,13 @@ class BehaviorEngine:
             state = self._actors.get(pid)
             return state is not None and self._lost_in(state, path)
 
-    @staticmethod
-    def _lost_in(state: _ActorState, path: str) -> bool:
-        if path in state.sealed or path in state.noise:
+    def _lost_in(self, state: _ActorState, path: str) -> bool:
+        if path in state.sealed or path in state.wiped or path in state.noise:
             return True
-        extension = _extension(path)
-        original = path[: -len(extension)] if extension else path
-        return original in state.copies or original in state.sealed
+        original = self._copy_of.get(path, "")
+        if original in state.copies or original in state.replaced:
+            return True
+        return _without_extension(path) in state.sealed     # renamed since then
 
     def is_circumstantial(self, verdict: ProcessVerdict) -> bool:
         """Does acting on *verdict* rest on an inference about who did it?
@@ -1054,10 +1135,9 @@ class BehaviorEngine:
                 recent.popleft()
 
         cutoff = now - EVIDENCE_TTL
-        for lasting in (state.renames, state.notes):
-            while lasting and lasting[0][0] < cutoff:
-                lasting.popleft()
-        for table in (state.sealed, state.noise, state.removed, state.copies):
+        while state.notes and state.notes[0][0] < cutoff:
+            state.notes.popleft()
+        for table in (getattr(state, name) for name in _TABLES):
             # Insertion order is time order, so only the front can be stale.
             while table:
                 oldest = next(iter(table))
@@ -1087,9 +1167,13 @@ class BehaviorEngine:
         self._path_info[path] = (int(size), entropy)
 
     # -- ingestion -------------------------------------------------------
-    def _ingest(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
+    def _ingest(
+        self, state: _ActorState, event: BehaviorEvent, now: float
+    ) -> list[_ActorState]:
+        """Take note of what happened; return everybody whom that sheds new light on."""
         kind = event.kind
         path = event.path
+        concerned: list[_ActorState] = []
 
         if event.pid is not None and event.process:
             self._proc_names[event.pid] = event.process
@@ -1099,11 +1183,18 @@ class BehaviorEngine:
 
         if kind in _FILE_WRITE_KINDS:
             state.writes.append((now, path or ""))
-            if kind is BehaviorKind.FILE_RENAME and event.old_path:
-                state.touch(event.old_path)
-                self._follow_rename(state, event, now)
-            self._check_sealed(state, event, now)
-            self._check_copy(state, event, now)
+            if path:
+                if kind is BehaviorKind.FILE_RENAME and event.old_path:
+                    state.touch(event.old_path)
+                    self._follow_rename(state, event, now)
+                self._note_making(state, event, now)
+                if self._is_sound(event):
+                    self._is_back(state, path)
+                elif event.extra.get("emptied"):
+                    concerned = self._check_deleted(state, event, now)     # as good as gone
+                elif self._is_noise(event):
+                    self._check_sealed(state, event, now)
+                    concerned = self._check_copy(state, event, now)
             self._check_propagation(state, event, now)
             self._check_note(state, event, now)
             if path:
@@ -1111,19 +1202,27 @@ class BehaviorEngine:
         elif kind is BehaviorKind.FILE_DELETE:
             state.deletes.append((now, path or ""))
             if path:
-                self._path_info.pop(path, None)
-                replaced = state.copies.pop(path, None)
-                if replaced is not None:
-                    self._replaced_by_copy(state, path, replaced[1], now)
-                elif known_extension(path):
-                    state.removed.pop(path, None)
-                    state.removed[path] = now
+                concerned = self._check_deleted(state, event, now)
         elif kind is BehaviorKind.NET_CONNECT:
             host = (event.remote_host or "").strip().lower()
             if host:
                 state.connects.setdefault(host, deque(maxlen=256)).append(now)
         elif kind is BehaviorKind.PROCESS_STOP:
             state.ended = True
+        return concerned
+
+    # What the watcher has found out about a file is in ``event.extra``.  Whoever reports
+    # less - a file has changed, and this is its entropy - gets the obvious assumptions.
+    def _is_noise(self, event: BehaviorEvent) -> bool:
+        noise = event.extra.get("noise")
+        if noise is None:
+            return (event.entropy or 0.0) >= float(self._config.behavior_entropy_threshold)
+        return bool(noise)
+
+    def _is_sound(self, event: BehaviorEvent) -> bool:
+        if "sound" in event.extra:
+            return event.extra["sound"] is True
+        return bool(event.entropy) and not self._is_noise(event)
 
     def _follow_rename(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
         """Note a document being given an extension nobody knows."""
@@ -1131,82 +1230,47 @@ class BehaviorEngine:
         known = self._path_info.pop(old_path, None)
         if known is not None and path not in self._path_info:
             self._remember_path(path, *known)
+        made = self._made.pop(old_path, None)
+        if made is not None and not event.extra.get("document"):
+            self._made[path] = made           # what takes the place of a document is one
+        # A copy or a new file of noise is still the work of whoever wrote it.
+        original = self._copy_of.pop(old_path, None)
+        if original not in (None, path):
+            self._copy_of[path] = original
+        for actor in self._actors.values():
+            if old_path in actor.noise:
+                actor.noise[path] = actor.noise.pop(old_path)
+            for table in (actor.copies, actor.replaced):
+                if original in table:
+                    since, _copy = table.pop(original)
+                    if original != path:      # it has not been put in its place
+                        table[original] = (since, path)
         old, new = _extension(old_path), _extension(path)
-        if (
-            new != old
-            and old in _COMMON_EXTENSIONS
-            and old not in _TRANSIENT_EXTENSIONS
-            and new not in _COMMON_EXTENSIONS
-        ):
-            state.renames.append((now, new))
+        was_usual = _is_usual(old) and old not in _TRANSIENT_EXTENSIONS
+        if new != old and was_usual and not _is_usual(new):
+            state.renames.pop(old_path, None)
+            state.renames[old_path] = (now, new)
 
-    def _check_copy(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
-        """Watch new files of noise, and pair them with what they replace.
-
-        Much ransomware writes an encrypted copy and deletes the original, which
-        amounts to a rename but is never reported as one.
-        """
-        if event.kind is not BehaviorKind.FILE_CREATE or not event.path:
+    def _note_making(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
+        """Remember who made a new file, and when it was last written to."""
+        path = event.path or ""
+        made = self._made.pop(path, None)
+        if made is None and not event.extra.get("new", event.kind is BehaviorKind.FILE_CREATE):
             return
-        if self._noise_level(event) < float(self._config.behavior_entropy_threshold):
-            return
-        if event.extra.get("recognised", True) and event.extra.get("fits_name") is not False:
-            return
-        ext = _extension(event.path)
-        original = event.path[: -len(ext)] if ext else ""
-        if ext and ext not in _COMMON_EXTENSIONS and _extension(original):
-            gone = [actor for actor in self._actors.values() if original in actor.removed]
-            if gone:
-                # Whoever deleted it: that writes nothing, so often nobody can tell.
-                for actor in gone:
-                    del actor.removed[original]
-                self._replaced_by_copy(state, original, ext, now)
-            else:
-                state.copies.pop(original, None)
-                state.copies[original] = (now, ext)
-            return
-        state.noise.pop(event.path, None)
-        state.noise[event.path] = now
-
-    def _replaced_by_others(
-        self, state: _ActorState, original: str, now: float
-    ) -> list[_ActorState]:
-        """Somebody else had left an encrypted copy of the document that is gone now.
-
-        What counts is who made the copy.  A deletion writes nothing, so whose work it
-        was is often unknown - and without a notification service every renaming
-        looks like a new file and a deletion.
-        """
-        makers = [
-            actor for actor in self._actors.values()
-            if actor is not state and original in actor.copies
-        ]
-        for maker in makers:
-            state.removed.pop(original, None)
-            self._replaced_by_copy(maker, original, maker.copies.pop(original)[1], now)
-        return makers
-
-    @staticmethod
-    def _replaced_by_copy(state: _ActorState, original: str, ext: str, now: float) -> None:
-        state.renames.append((now, ext))
-        state.sealed.pop(original, None)
-        state.sealed[original] = now
-
-    @staticmethod
-    def _noise_level(event: BehaviorEvent) -> float:
-        return max(event.entropy or 0.0, float(event.extra.get("head_entropy") or 0.0))
+        maker = made.by if made is not None and made.by is not None else state.pid
+        self._made[path] = _Made(maker, float(event.extra.get("touched") or now))
+        if len(self._made) > _MAX_PATH_CACHE:
+            del self._made[next(iter(self._made))]
 
     def _check_sealed(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
         """Record a document whose content has just turned into noise."""
-        if not event.path or event.kind is BehaviorKind.FILE_CREATE:
-            return                       # nothing was lost by adding a file
-        threshold = float(self._config.behavior_entropy_threshold)
-        if self._noise_level(event) < threshold:
-            return
-        if event.extra.get("fits_name") is not False:
+        if not event.extra.get("document", event.kind is not BehaviorKind.FILE_CREATE):
+            return                       # nothing was lost by adding a file, or finishing it
+        path, wiped = event.path or "", bool(event.extra.get("wiped"))
+        if event.extra.get("fits_name") is not False and not wiped:
             # Nothing wrong with the content as such, so it takes a comparison
             # with what was there before.
-            known = self._path_info.get(event.path, (None, None))
+            known = self._path_info.get(path, (None, None))
             size = event.extra.get("prev_size", known[0])
             before = event.extra.get("prev_entropy", known[1])
             if size is None or before is None or not _size_is_stable(int(size), int(event.size)):
@@ -1214,10 +1278,131 @@ class BehaviorEngine:
             # A file that was noise already has lost nothing by being rewritten
             # (password stores, disk images), and one that was all zeros was
             # only reserving space for a download.
+            threshold = float(self._config.behavior_entropy_threshold)
             if not BLANK_ENTROPY <= float(before) < threshold - 0.8:
                 return
-        state.sealed.pop(event.path, None)
-        state.sealed[event.path] = now
+        for actor in self._actors.values():
+            actor.removed.pop(path, None)     # it had been moved away in between
+        for table in (state.sealed, state.wiped):
+            table.pop(path, None)
+        (state.wiped if wiped else state.sealed)[path] = now
+
+    def _check_copy(
+        self, state: _ActorState, event: BehaviorEvent, now: float
+    ) -> list[_ActorState]:
+        """Watch new files of noise, and pair them with what they replace.
+
+        Much ransomware writes an encrypted copy and deletes the original, which
+        amounts to a rename but is never reported as one.
+        """
+        path = event.path or ""
+        if not event.extra.get("new", event.kind is BehaviorKind.FILE_CREATE):
+            return []
+        if event.extra.get("recognised", True) and event.extra.get("fits_name") is not False:
+            return []
+        if path in self._copy_of or any(path in actor.sealed for actor in self._actors.values()):
+            return []                        # it is on record already
+        # Whoever wrote it counts, not who gave it another name.
+        author = next((a for a in self._actors.values() if path in a.noise), state)
+        author.noise.pop(path, None)
+        original = _without_extension(path)
+        if not event.extra.get(
+            "copy", _extension(original) and _extension(path) not in _COMMON_EXTENSIONS
+        ):
+            author.noise[path] = now
+            return [author]
+        made, since = self._made.get(original), float(event.extra.get("since") or now)
+        if made is not None and (
+            made.is_by(author.pid) or abs(since - made.changed) < JUST_MADE
+        ):
+            # Compressing what has just been built looks like that, and so does encrypting
+            # the dump of a database, which nobody needs any more afterwards.
+            made.used_up = True
+            return []
+        gone = [actor for actor in self._actors.values() if original in actor.removed]
+        for actor in gone:
+            # Whoever deleted it: that writes nothing, so often nobody can tell.
+            del actor.removed[original]
+        table = author.replaced if gone else author.copies
+        table.pop(original, None)
+        table[original] = (now, path)
+        self._copy_of[path] = original
+        if len(self._copy_of) > _MAX_PATH_CACHE:
+            del self._copy_of[next(iter(self._copy_of))]
+        return [author]
+
+    def _check_deleted(
+        self, state: _ActorState, event: BehaviorEvent, now: float
+    ) -> list[_ActorState]:
+        """A document is gone.  Did somebody leave an encrypted copy of it?
+
+        What counts is who made the copy.  A deletion writes nothing, so whose work it
+        was is often unknown - and without a notification service every renaming looks
+        like a new file and a deletion.
+        """
+        path = event.path or ""
+        self._path_info.pop(path, None)
+        made = self._made.pop(path, None)
+        if self._was_a_copy(path, now):
+            return []
+        copied = [actor for actor in self._actors.values() if path in actor.copies]
+        # If the copies are being deleted as well, somebody is merely clearing a folder.
+        clearing = event.extra.get("copy_gone") or now - self._cleared < CLEARING_AWAY
+        for actor in copied:
+            _since, copy = actor.copies.pop(path)
+            if clearing:
+                self._copy_of.pop(copy, None)
+            else:
+                actor.replaced.pop(path, None)
+                actor.replaced[path] = (now, copy)
+        if copied and not clearing:
+            return copied
+        own = made is not None and (made.used_up or made.is_by(state.pid))
+        if event.extra.get("document", True) and known_extension(path) and not own:
+            state.removed.pop(path, None)
+            state.removed[path] = now
+        return []
+
+    def _was_a_copy(self, path: str, now: float) -> bool:
+        """The file that is gone: was it one of those taken for an encrypted copy?"""
+        original = self._copy_of.pop(path, None)
+        if original is not None:
+            self._cleared = now
+        found = original is not None
+        for actor in self._actors.values():
+            tables = (actor.copies, actor.replaced)
+            gone = [table.pop(original, None) for table in tables] if original is not None else []
+            if any([*gone, actor.noise.pop(path, None)]):
+                found = True
+                self._reconsider(actor)
+        return found
+
+    def _is_back(self, state: _ActorState, path: str) -> None:
+        """There is a proper document at this place, so nothing has been lost there.
+
+        It may only have been caught half-written.  That clears whoever made the change, and
+        nobody - but not somebody else, whose damage was repaired.  If a file from here was
+        given an odd name, it was the old version being put aside, and no damage at all.
+        """
+        for actor in self._actors.values():
+            tables = [actor.renames]
+            if actor is state or actor.pid is None:
+                tables += [actor.sealed, actor.wiped, actor.replaced, actor.noise, actor.removed]
+            if any([table.pop(path, None) is not None for table in tables]):
+                self._reconsider(actor)
+
+    def _reconsider(self, state: _ActorState) -> None:
+        """Some of it was not what it looked like.  Is there still enough to go by?"""
+        if state.lost_documents < self._min_encrypt_hits():
+            state.evidence.pop((RULE_ENCRYPT_IN_PLACE, ""), None)
+        if self._dominant_rename_extension(state)[0] is None:
+            state.evidence.pop((RULE_MASS_RENAME_EXTENSION, ""), None)
+        for detection in state.evidence.values():
+            if detection.rule in _CORROBORATION_SCALED:
+                detection.confidence = 0.0
+            elif detection.rule == RULE_MASS_RENAME_EXTENSION and not state.lost_documents:
+                detection.confidence = RENAMED_ONLY
+        self._rescore(state)
 
     def _check_propagation(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
         name = _basename(event.path).lower()
@@ -1252,7 +1437,8 @@ class BehaviorEngine:
         if not isinstance(sample, str) or not sample:
             return 0
         lowered = sample.lower()
-        return sum(1 for phrase in RANSOM_NOTE_LANGUAGE if phrase in lowered)
+        hits = sum(1 for phrase in RANSOM_NOTE_LANGUAGE if phrase in lowered)
+        return hits if hits >= NOTE_MIN_LANGUAGE_HITS and _NOTE_CLAIM.search(lowered) else 0
 
     # -- rule evaluation -------------------------------------------------
     def _evaluate(self, state: _ActorState, event: BehaviorEvent, now: float) -> list[Detection]:
@@ -1261,20 +1447,16 @@ class BehaviorEngine:
 
         # --- ransomware cluster, specific rules first so that the bulk rules
         # --- fire with corroboration already on the record.
-        hits = state.lost_documents
+        lost = state.lost()
+        hits = len(lost)
         if hits >= self._min_encrypt_hits():
             det = self._fire(
                 state,
                 RULE_ENCRYPT_IN_PLACE,
                 now,
                 confidence=min(1.0, 0.6 + 0.12 * hits),
-                detail=(
-                    count_pl(
-                        hits, "dokument zamieniony", "dokumenty zamienione", "dokumentów zamienionych"
-                    )
-                    + f" w szum (entropia powyżej {self._config.behavior_entropy_threshold:.1f}/8.0)"
-                ),
-                path=next(reversed(state.sealed or state.noise)),
+                detail=self._describe_loss(hits - len(state.wiped), len(state.wiped)),
+                path=lost[-1],
             )
             if det:
                 fired.append(det)
@@ -1285,8 +1467,7 @@ class BehaviorEngine:
                 state,
                 RULE_MASS_RENAME_EXTENSION,
                 now,
-                # New names on files that are otherwise fine are odd at most.
-                confidence=0.9 if hits else 0.5,
+                confidence=0.9 if hits else RENAMED_ONLY,
                 detail=(
                     count_pl(rename_count, "dokument dostał", "dokumenty dostały", "dokumentów dostało")
                     + f" nieznane rozszerzenie {rename_ext} ({rename_share * 100:.0f}% takich zmian)"
@@ -1362,7 +1543,7 @@ class BehaviorEngine:
                     + f" w ciągu {self._config.behavior_window_sec:.0f} s (próg {threshold})"
                     if len(state.writes) > threshold
                     else count_pl(
-                        hits, "zaszyfrowany plik", "zaszyfrowane pliki", "zaszyfrowanych plików"
+                        hits, "zniszczony plik", "zniszczone pliki", "zniszczonych plików"
                     )
                     + f" w ciągu ostatnich {EVIDENCE_TTL / 60:.0f} min"
                 ),
@@ -1431,6 +1612,17 @@ class BehaviorEngine:
 
         return fired
 
+    @staticmethod
+    def _describe_loss(noise: int, wiped: int) -> str:
+        parts = []
+        if noise:
+            forms = "dokument zamieniony", "dokumenty zamienione", "dokumentów zamienionych"
+            parts.append(count_pl(noise, *forms) + " w szum")
+        if wiped:
+            forms = "dokument wymazany", "dokumenty wymazane", "dokumentów wymazanych"
+            parts.append(count_pl(wiped, *forms))
+        return ", ".join(parts)
+
     def _min_encrypt_hits(self) -> int:
         return max(2, int(getattr(self._config, "behavior_encrypt_min_hits", ENCRYPT_MIN_HITS)))
 
@@ -1443,7 +1635,7 @@ class BehaviorEngine:
         named_dirs = {d for _, d, strength in state.notes if strength >= 0.7}
         all_dirs = {d for _, d, _ in state.notes}
         if sure >= 1.0:
-            detail = "plik zawiera żądanie okupu"
+            detail = "treść pliku wygląda na żądanie okupu"
             confidence = 1.0
         elif len(named_dirs) >= NOTE_MIN_DIRS_STRONG:
             detail = f"listy z żądaniem okupu w {len(named_dirs)} katalogach"
@@ -1452,7 +1644,7 @@ class BehaviorEngine:
             # README.txt in many places is what every source archive looks like;
             # it means something only next to documents that stopped being ones.
             detail = f"pliki typu README/UWAGA utworzone w {len(all_dirs)} katalogach"
-            confidence = 0.75 if state.lost_documents or state.renames else 0.25
+            confidence = 0.75 if state.lost_documents else 0.25
         else:
             return None
         return self._fire(
@@ -1466,13 +1658,16 @@ class BehaviorEngine:
 
     def _dominant_rename_extension(self, state: _ActorState) -> tuple[str | None, int, float]:
         """The unknown extension that renames are converging on, if any."""
-        if len(state.renames) < RENAME_EXT_MIN:
+        total = len(state.renames) + len(state.replaced)
+        if total < RENAME_EXT_MIN:
             return None, 0, 0.0
         counts: dict[str, int] = {}
-        for _, ext in state.renames:
+        given = [ext for _, ext in state.renames.values()]
+        given += [_extension(copy) for _, copy in state.replaced.values()]
+        for ext in given:
             counts[ext] = counts.get(ext, 0) + 1
         ext, count = max(counts.items(), key=lambda kv: kv[1])
-        share = count / len(state.renames)
+        share = count / total
         if count < RENAME_EXT_MIN or share < RENAME_EXT_SHARE:
             return None, 0, 0.0
         if ext in _COMMON_EXTENSIONS:
@@ -1665,7 +1860,6 @@ class BehaviorEngine:
                 f"(odchylenie {stdev:.2f} s, zmienność {cv * 100:.0f}%)"
             ),
             path=event.path,
-            cooldown_key=host,
         )
 
     # -- detection plumbing ----------------------------------------------
@@ -1677,9 +1871,8 @@ class BehaviorEngine:
 
     def _scaled_confidence(self, state: _ActorState, rule: str) -> float:
         """Confidence of a bulk rule, as a function of corroborating evidence."""
-        fired = {name for name, _key in state.evidence} & _CORROBORATORS
-        fired.discard(rule)
-        signals = len(fired)
+        convincing = {d.rule for d in state.evidence.values() if d.confidence >= CONVINCING}
+        signals = len(convincing & _CORROBORATORS - {rule})
         if signals >= 2:
             return 1.0
         if signals == 1:
