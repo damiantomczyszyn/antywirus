@@ -278,9 +278,9 @@ pomijane.
 
 * **Reaguje po fakcie.** Nie ma sterownika w jądrze, więc nie zablokuje pliku
   przed otwarciem. Zanim atak zostanie rozpoznany i zatrzymany, część plików
-  przepada: w naszych próbach zwykle 15–40, a w najgorszych około 70, gdy obok
-  pracowało sześć innych programów i trwało duże pobieranie. Kopii zapasowej nic
-  nie zastąpi.
+  przepada: w naszych próbach zwykle 15–45, a w najgorszych około 80, gdy obok
+  pracowało sześć innych programów, trwało duże pobieranie i brakowało paczki
+  `watchdog`. Kopii zapasowej nic nie zastąpi.
 * **Pilnuje, dopóki działa.** Wstrzymany program, którego nikt nie dogląda, może
   zostać obudzony, choćby przez zamknięcie terminala. Decyzję lepiej podjąć od
   razu.
