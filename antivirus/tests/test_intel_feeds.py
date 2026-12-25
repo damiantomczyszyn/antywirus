@@ -1,21 +1,26 @@
 """Tests for the threat-intel feed layer.
 
 No test here touches the network: :func:`aegis.intel.feeds.fetch` is exercised
-against a fake ``urlopen`` and :class:`~aegis.intel.feeds.IntelUpdater` against
-a fake ``fetch``.  The sample payloads below are trimmed copies of what the
-real endpoints actually returned when the parsers were written, so a format
-change upstream shows up as a failing test rather than as silently empty
-updates.
+against a fake ``urlopen``, or a server in this very process where it matters how
+the bytes arrive, and :class:`~aegis.intel.feeds.IntelUpdater` against a fake
+``fetch``.  The sample payloads below are trimmed copies of what the real
+endpoints actually returned when the parsers were written, so a format change
+upstream shows up as a failing test rather than as silently empty updates.
 """
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
 import json
+import socket
 import tarfile
+import threading
+import time
 import urllib.error
 import zipfile
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -486,6 +491,7 @@ def test_fetch_sends_neutral_user_agent_and_no_identity(monkeypatch: pytest.Monk
     import getpass
     import socket as socket_module
 
+    monkeypatch.setenv("LOGNAME", "jan.kowalski")        # not every account has a name
     captured: dict[str, Any] = {}
 
     def fake_urlopen(request: Any, timeout: float = 0) -> FakeResponse:
@@ -1100,19 +1106,168 @@ def test_compression_bombs_are_refused(monkeypatch: pytest.MonkeyPatch, packing:
         feeds.fetch("https://example.invalid/bomba")
 
 
-def test_a_trickling_download_ends_some_day(monkeypatch: pytest.MonkeyPatch, no_sleep) -> None:
+@pytest.fixture()
+def server(monkeypatch: pytest.MonkeyPatch, no_sleep) -> Iterator[Callable[..., str]]:
+    """``server(answer, ...)`` gives an address whose visitors get one answer each, in
+    this order: bytes to be sent as they are, or a function that talks to the socket."""
+    monkeypatch.setenv("no_proxy", "*")
+    listening = socket.create_server(("127.0.0.1", 0))
+    answers: list[Any] = []
+    open_sockets = [listening]
+
+    def work() -> None:
+        while True:
+            try:
+                visitor, _ = listening.accept()
+            except OSError:
+                return
+            open_sockets[1:] = [visitor]
+            with visitor, contextlib.suppress(OSError):
+                while b"\r\n\r\n" not in visitor.recv(65536):
+                    pass
+                answer = answers.pop(0)
+                if callable(answer):
+                    answer(visitor)
+                else:
+                    visitor.sendall(answer)
+                visitor.shutdown(socket.SHUT_WR)
+                visitor.recv(1)
+
+    def visit(*replies: Any) -> str:
+        answers.extend(replies)
+        return f"http://127.0.0.1:{listening.getsockname()[1]}/lista"
+
+    visit.left = answers  # type: ignore[attr-defined]
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    yield visit
+    for each in open_sockets:
+        with contextlib.suppress(OSError):
+            each.shutdown(socket.SHUT_RDWR)
+    listening.close()
+    worker.join(5)
+
+
+def reply(body: bytes, *headers: str, send: int | None = None) -> bytes:
+    """A complete answer, or only the first *send* bytes of its body."""
+    head = "".join(f"{line}\r\n" for line in ("HTTP/1.1 200 OK", *headers))
+    return head.encode() + b"\r\n" + body[:send]
+
+
+def chunked(body: bytes, size: int = 1000, *, end: bytes = b"0\r\n\r\n") -> bytes:
+    pieces = [body[at:at + size] for at in range(0, len(body), size)]
+    return b"".join(b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + end
+
+
+ADDRESSES = b"".join(b"45.10.%d.%d\n" % (number // 200, number % 200) for number in range(600))
+PACKED = gzip.compress(ADDRESSES)
+CUT_OFF = {
+    "plain": reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", send=2000),
+    "gzip": reply(
+        PACKED, f"Content-Length: {len(PACKED)}", "Content-Encoding: gzip", send=len(PACKED) // 3
+    ),
+    "gzip-of-unknown-length": reply(PACKED, "Content-Encoding: gzip", send=len(PACKED) // 3),
+    "between-chunks": reply(chunked(ADDRESSES, end=b""), "Transfer-Encoding: chunked"),
+    "inside-a-chunk": reply(chunked(ADDRESSES), "Transfer-Encoding: chunked", send=2500),
+    "in-the-headers": b"HTTP/1.1 200 OK\r\nServer: lab\r\n",
+}
+
+
+@pytest.mark.parametrize("where", CUT_OFF)
+def test_a_download_cut_off_is_tried_again(server, where: str) -> None:
+    """It looked like the whole list: whatever came after the cut was withdrawn, and the
+    next update was told that nothing had changed."""
+    whole = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v2")
+    body, meta = feeds.fetch(server(CUT_OFF[where], whole), timeout=5)
+    assert body == ADDRESSES and meta["etag"] == "v2" and "truncated" not in meta
+
+
+@pytest.mark.parametrize("where", CUT_OFF)
+def test_a_download_that_never_arrives_whole_is_an_error(server, where: str) -> None:
+    with pytest.raises(ConnectionError, match="przerwane"):
+        feeds.fetch(server(*[CUT_OFF[where]] * feeds.MAX_ATTEMPTS), timeout=5)
+    assert not server.left, "ucięte pobieranie trzeba powtórzyć"
+
+
+def test_a_list_cut_off_half_way_costs_no_protection(monkeypatch, real_db, config, server) -> None:
+    whole = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v1")
+    cut = reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}", "ETag: v2", send=2000)
+    address = server(whole, *[cut] * feeds.MAX_ATTEMPTS, whole)
+    monkeypatch.setattr(FeedSpec, "resolved_url", lambda self, key=None: address)
+    updater = IntelUpdater(real_db, config)
+    assert updater.update_feed("feodo_aggressive").added == 600
+
+    result = updater.update_feed("feodo_aggressive")
+    assert not result.ok and "przerwane" in result.error
+    assert real_db.stats()["by_source"] == {"feodo_aggressive": 600}
+    assert updater.update_feed("feodo_aggressive").ok, "serwer znów działa"
+    assert real_db.stats()["by_source"] == {"feodo_aggressive": 600}
+
+
+def test_complete_answers_of_every_kind_are_accepted(server) -> None:
+    """Some servers leave the connection open although everything has been sent, and some
+    pack a list in several pieces, one after another."""
+    left_open = threading.Event()
+
+    def leave_open(visitor: socket.socket) -> None:
+        visitor.sendall(reply(ADDRESSES, f"Content-Length: {len(ADDRESSES)}"))
+        left_open.wait(5)
+
+    pieces = gzip.compress(ADDRESSES[:3000]) + gzip.compress(ADDRESSES[3000:])
+    address = server(
+        leave_open,
+        reply(ADDRESSES),
+        reply(chunked(ADDRESSES), "Transfer-Encoding: chunked"),
+        reply(chunked(PACKED), "Transfer-Encoding: chunked", "Content-Encoding: gzip"),
+        reply(pieces, f"Content-Length: {len(pieces)}", "Content-Encoding: gzip"),
+    )
+    started = time.monotonic()
+    for _ in range(5):
+        assert feeds.fetch(address, timeout=5)[0] == ADDRESSES
+        left_open.set()
+    assert time.monotonic() - started < 4
+    for headers in (["Content-Length: 0"], ["Content-Length: 0", "Content-Encoding: gzip"]):
+        assert feeds.fetch(server(reply(b"", *headers)), timeout=5)[0] == b""
+
+
+def test_what_we_cut_off_ourselves_is_still_of_use(server) -> None:
+    """Our own limit on the size is no reason to throw away what has arrived."""
+    noise = b"".join(b"45.%d.%d.%d\n" % (n % 251, n % 241, n % 239) for n in range(20_000))
+    packed = gzip.compress(noise)
+    address = server(reply(packed, f"Content-Length: {len(packed)}", "Content-Encoding: gzip"))
+    body, meta = feeds.fetch(address, timeout=5, max_bytes=len(packed) // 2)
+    assert meta["truncated"] == "1" and len(body) > 1000 and noise.startswith(body)
+
+
+def drip(before: bytes, drop: bytes) -> Callable[[socket.socket], None]:
+    def answer(visitor: socket.socket) -> None:
+        visitor.sendall(before)
+        for _ in range(100):
+            visitor.sendall(drop)
+            time.sleep(0.02)
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    "before, drop",
+    [
+        (reply(b"", "Content-Length: 400000"), b"#"),
+        (reply(b"", "Transfer-Encoding: chunked"), b"1\r\n#\r\n"),
+        (reply(b"", "Transfer-Encoding: chunked") + b"1;", b"x"),
+        (b"HTTP/1.1 200 OK\r\nX-Powoli: ", b"x"),
+    ],
+    ids=["body", "chunks", "length-of-a-chunk", "headers"],
+)
+def test_a_trickling_download_ends_in_time(monkeypatch, server, before: bytes, drop: bytes) -> None:
     """The timeout of the connection only limits the wait for the next byte."""
-    clock = [0.0]
-
-    class Trickle(FakeResponse):
-        def read(self, size: int = -1) -> bytes:
-            clock[0] += 25.0
-            return b"x"
-
-    monkeypatch.setattr(feeds.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(feeds, "_open", lambda request, timeout=0: Trickle())
-    with pytest.raises(TimeoutError):
-        feeds.fetch("https://example.invalid/kapie")
+    monkeypatch.setattr(feeds, "MAX_DOWNLOAD_SEC", 0.3)
+    address = server(drip(before, drop), reply(ADDRESSES))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="zbyt długo"):
+        feeds.fetch(address, timeout=5)
+    assert time.monotonic() - started < 1.5
+    assert len(server.left) == 1, "czas się skończył, więc na drugą próbę go nie ma"
 
 
 # ==========================================================================

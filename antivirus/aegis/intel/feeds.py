@@ -28,14 +28,17 @@ from __future__ import annotations
 
 import csv
 import gzip
+import http.client
 import io
 import ipaddress
 import json
 import os
+import queue
 import re
 import socket
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -84,7 +87,8 @@ CLAMAV_MAX_BYTES = 96 * 1024 * 1024
 #: No feed is bigger than this once unpacked; a compression bomb is.
 MAX_UNPACKED = 256 * 1024 * 1024
 
-#: Longest a single download may take, however steadily it trickles in.
+#: Longest a single download may take, further attempts included, however steadily
+#: it trickles in.
 MAX_DOWNLOAD_SEC = 600.0
 
 #: One key opens every service of abuse.ch.  Name of it in the configuration, and
@@ -1030,36 +1034,125 @@ def _open(request: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.build_opener(_HttpsRedirects).open(request, timeout=timeout)
 
 
+_CUT_OFF = "połączenie zostało przerwane, zanim przyszła cała lista"
+
+
+class _OutOfTime(TimeoutError):
+    """Everything a download may take is used up, so there is no point in trying again."""
+
+    def __init__(self) -> None:
+        super().__init__("pobieranie trwa zbyt długo")
+
+
 def _read_capped(handle: Any, max_bytes: int, deadline: float | None = None) -> tuple[bytes, bool]:
     """Stream *handle* into memory, stopping at *max_bytes*.
 
     Returns ``(data, truncated)``.  Reading in chunks means a feed that is far
     bigger than advertised can never exhaust memory or disk.  *deadline* (on the
     monotonic clock) ends one that keeps trickling in: the socket timeout only
-    limits the wait for the next few bytes.
+    limits the wait for the next few bytes.  That takes ``read1``, which returns what
+    has arrived; ``read`` waits for the whole chunk without a look at the clock.
+
+    A connection that breaks off looks just like the end of a list, and whatever is
+    missing would then count as withdrawn.  Raises :class:`ConnectionError` if less
+    has arrived than the server promised.  Where it promises nothing - neither a
+    length nor chunks, which our sources do not do - there is no telling.
     """
-    chunks: list[bytes] = []
-    total = 0
+    promised = getattr(handle, "length", None)     # asked first, because it counts down
+    data = bytearray()
     chunk_size = 256 * 1024
-    while total <= max_bytes:
+    while len(data) <= max_bytes and len(data) != promised:
         if deadline is not None and time.monotonic() > deadline:
-            raise TimeoutError("pobieranie trwa zbyt długo")
-        chunk = handle.read(min(chunk_size, max_bytes - total + 1))
+            raise _OutOfTime
+        try:
+            chunk = handle.read1(min(chunk_size, max_bytes - len(data) + 1))
+        except http.client.IncompleteRead as exc:
+            raise ConnectionError(_CUT_OFF) from exc
         if not chunk:
             break
-        chunks.append(chunk)
-        total += len(chunk)
-    return b"".join(chunks)[:max_bytes], total > max_bytes
+        data += chunk
+    if len(data) > max_bytes:
+        return bytes(data[:max_bytes]), True
+    if len(data) < (promised or 0):
+        raise ConnectionError(_CUT_OFF)
+    if not data and promised is None and not getattr(handle, "chunked", False):
+        raise ConnectionError(_CUT_OFF)            # nothing, not even a word that it is empty
+    return bytes(data), False
+
+
+def _get(
+    request: urllib.request.Request, timeout: float, max_bytes: int, deadline: float
+) -> tuple[int, Any, bytes, bool]:
+    """One attempt: ``(status, headers, body, truncated)``."""
+    with _open(request, timeout=timeout) as response:
+        status = int(getattr(response, "status", 0) or response.getcode() or 0)
+        if status == 304:
+            return status, response.headers, b"", False
+        return status, response.headers, *_read_capped(response, max_bytes, deadline)
+
+
+def _in_time(deadline: float, task: Callable[..., Any], *args: Any) -> Any:
+    """``task(*args)``, but waited for no longer than until *deadline*.
+
+    The timeout of a connection starts again with every byte.  A server that sends
+    its headers one letter at a time could keep us waiting for weeks, somewhere deep in
+    the standard library - so the waiting is done by a thread that can be left behind.
+    """
+    outcome: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
+
+    def work() -> None:
+        try:
+            outcome.put((task(*args), None))
+        except BaseException as exc:  # noqa: BLE001 - raised again below
+            outcome.put((None, exc))
+
+    threading.Thread(target=work, name="aegis-download", daemon=True).start()
+    try:
+        result, error = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
+    except queue.Empty:
+        raise _OutOfTime from None
+    if error is not None:
+        raise error
+    return result
+
+
+def _gunzip(data: bytes, limit: int, whole: bool) -> bytes:
+    """Unpack at most *limit* bytes, from several streams in a row if need be.
+
+    Raises :class:`ConnectionError` if the end is missing although *data* is supposed
+    to be *whole*.
+    """
+    out = bytearray()
+    at = 0
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    while len(out) < limit:
+        if stream.eof:
+            if data[at:at + 2] != b"\x1f\x8b":
+                break
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        piece = data[at:at + 65536]               # zlib copies whatever it leaves over
+        if not piece:
+            if whole:
+                raise ConnectionError(_CUT_OFF)
+            break
+        try:
+            out += stream.decompress(piece, limit - len(out))
+        except zlib.error as exc:
+            raise ValueError(f"nieczytelny strumień gzip: {exc}") from exc
+        at += len(piece) - len(stream.unconsumed_tail) - len(stream.unused_data)
+    return bytes(out)
 
 
 def _decompress(
-    data: bytes, encoding: str = "", *, member: str | None = None, limit: int | None = None
+    data: bytes, encoding: str = "", *, member: str | None = None, limit: int | None = None,
+    whole: bool = False,
 ) -> bytes:
     """Transparently unwrap gzip / zip payloads, up to *limit* bytes.
 
     A truncated gzip stream is decompressed as far as it goes instead of
-    failing, so a size-capped download still yields usable lines.  For a zip we
-    take *member* when given, otherwise the largest member.
+    failing, so a size-capped download still yields usable lines - unless *data*
+    should be *whole*: then its end was lost on the way.  For a zip we take *member*
+    when given, otherwise the largest member.
     """
     limit = MAX_UNPACKED if limit is None else limit
     if data[:4] == b"PK\x03\x04":
@@ -1077,11 +1170,8 @@ def _decompress(
                     out = handle.read(limit + 1)
         except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error) as exc:
             raise ValueError(f"nieczytelne archiwum ZIP: {exc}") from exc
-    elif data[:2] == b"\x1f\x8b" or "gzip" in encoding.lower():
-        try:
-            out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, limit + 1)
-        except zlib.error as exc:
-            raise ValueError(f"nieczytelny strumień gzip: {exc}") from exc
+    elif data[:2] == b"\x1f\x8b" or (data and "gzip" in encoding.lower()):
+        out = _gunzip(data, limit + 1, whole)
     else:
         return data
     if len(out) > limit:
@@ -1112,9 +1202,10 @@ def fetch(
     * Conditional request: *etag* / *last_modified* become ``If-None-Match`` /
       ``If-Modified-Since``.
     * ``gzip``, ``zip`` and plain bodies are handled transparently.
-    * Transient failures (timeout, 5xx, 429) are retried with exponential
-      backoff, at most :data:`MAX_ATTEMPTS` attempts in total; ``Retry-After``
-      is honoured when present.
+    * Transient failures (timeout, 5xx, 429, an answer cut off half way) are
+      retried with exponential backoff, at most :data:`MAX_ATTEMPTS` attempts in
+      total; ``Retry-After`` is honoured when present.
+    * All of it together takes at most :data:`MAX_DOWNLOAD_SEC`.
     * *max_bytes* is enforced while streaming, so an unexpectedly huge feed
       cannot exhaust memory.  ``meta["truncated"] == "1"`` reports the cut.
 
@@ -1131,29 +1222,28 @@ def fetch(
 
     meta: dict[str, str] = {"url": url}
     last_error: BaseException | None = None
+    deadline = time.monotonic() + MAX_DOWNLOAD_SEC
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         request = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
-            with _open(request, timeout=timeout) as response:
-                status = int(getattr(response, "status", 0) or response.getcode() or 0)
-                info = response.headers
-                meta.update(
-                    {
-                        "status": str(status),
-                        "etag": (info.get("ETag") or "").strip(),
-                        "last_modified": (info.get("Last-Modified") or "").strip(),
-                        "content_type": (info.get("Content-Type") or "").strip(),
-                    }
-                )
-                if status == 304:
-                    meta["bytes"] = "0"
-                    return None, meta
-                payload, truncated = _read_capped(
-                    response, max_bytes, time.monotonic() + MAX_DOWNLOAD_SEC
-                )
-                encoding = info.get("Content-Encoding") or ""
-            body = _decompress(payload, encoding)
+            status, info, payload, truncated = _in_time(
+                deadline, _get, request, timeout, max_bytes, deadline
+            )
+            meta.update(
+                {
+                    "status": str(status),
+                    "etag": (info.get("ETag") or "").strip(),
+                    "last_modified": (info.get("Last-Modified") or "").strip(),
+                    "content_type": (info.get("Content-Type") or "").strip(),
+                }
+            )
+            if status == 304:
+                meta["bytes"] = "0"
+                return None, meta
+            body = _decompress(
+                payload, info.get("Content-Encoding") or "", whole=not truncated
+            )
             meta["bytes"] = str(len(body))
             meta["raw_bytes"] = str(len(payload))
             if truncated:
@@ -1172,6 +1262,9 @@ def fetch(
                 raise
             delay = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
             _sleep(delay if delay is not None else BACKOFF_BASE * (2 ** (attempt - 1)))
+
+        except _OutOfTime:
+            raise
 
         except _TRANSIENT_ERRORS as exc:
             last_error = exc
