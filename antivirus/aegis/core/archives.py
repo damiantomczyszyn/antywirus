@@ -39,11 +39,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
-try:  # pragma: no cover - part of Python since 3.14
-    from compression.zstd import ZstdDecompressor
-except ImportError:  # pragma: no cover
-    ZstdDecompressor = None
-
 __all__ = [
     "ArchiveBudget",
     "ZipEntry",
@@ -95,11 +90,10 @@ _PIECE = 1 << 12                     # ...and decompressed ones: all that an err
 
 _ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _BZ2_START = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")      # data, or none
-_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 #: Formats that are recognised, but not opened.
 _FOREIGN = (
-    (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "RAR"), (_ZSTD_MAGIC, "Zstandard"),
+    (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "RAR"), (b"\x28\xb5\x2f\xfd", "Zstandard"),
     (b"\x04\x22\x4d\x18", "LZ4"), (b"LZIP\x01", "lzip"), (b"MSCF\0\0\0\0", "CAB"),
     (b"!<arch>\ndebian-binary", "deb"), (b"\xed\xab\xee\xdb", "RPM"),
 )
@@ -141,7 +135,7 @@ def _noting(budget: ArchiveBudget) -> Iterator[None]:
     """Hostile input raises nothing.  Whatever it did is written down."""
     try:
         yield
-    except _BudgetExceeded:
+    except (_BudgetExceeded, MemoryError):
         budget.notes.add(NOTE_SIZE)
     except NotImplementedError:
         budget.notes.add(NOTE_UNSUPPORTED)
@@ -157,8 +151,8 @@ def _open(source: bytes | Path) -> BinaryIO:
 
 
 def archive_kind(source: bytes | Path, name: str = "") -> str | None:
-    """``"zip"``, ``"tar"``, ``"gzip"``, ``"bzip2"``, ``"xz"``, ``"lzma"``, ``"zstd"``, the
-    name of a format that is not opened here, or ``None``."""
+    """``"zip"``, ``"tar"``, ``"gzip"``, ``"bzip2"``, ``"xz"``, ``"lzma"``, the name of a
+    format that is not opened here, or ``None``."""
     try:
         with _open(source) as fh:
             head = fh.read(_BLOCK)
@@ -205,23 +199,15 @@ def _compressed_kind(head: bytes) -> str | None:
         return "bzip2"
     if head[:6] == b"\xfd7zXZ\x00":
         return "xz"
-    if ZstdDecompressor is not None and head[:4] == _ZSTD_MAGIC:  # pragma: no cover
-        return "zstd"
     return None
 
 
 def _is_lzma(head: bytes) -> bool:
     """The predecessor of xz has no magic number, so all of its header has to make sense."""
-    if head[:1] != b"\x5d" or len(head) < 14:
+    if head[:1] != b"\x5d" or head[13:14] != b"\0":              # so begins all data of this kind
         return False
     dictionary, size = struct.unpack_from("<LQ", head, 1)
-    if dictionary not in _DICTIONARIES or not (size == (1 << 64) - 1 or size < 1 << 38):
-        return False
-    try:
-        lzma.LZMADecompressor(lzma.FORMAT_ALONE).decompress(head, 1)
-    except lzma.LZMAError:
-        return False
-    return True
+    return dictionary in _DICTIONARIES and (size == (1 << 64) - 1 or size < 1 << 38)
 
 
 #: Sizes that programs writing .lzma files choose from.
@@ -259,8 +245,6 @@ _UNPACKERS: dict[str, Callable[[], Any]] = {
     "xz": partial(lzma.LZMADecompressor, lzma.FORMAT_XZ),
     "lzma": partial(lzma.LZMADecompressor, lzma.FORMAT_ALONE),
 }
-if ZstdDecompressor is not None:  # pragma: no cover
-    _UNPACKERS["zstd"] = ZstdDecompressor
 
 
 def _unpack(fh: BinaryIO, unpacker: Any) -> Iterator[bytes]:
@@ -569,8 +553,6 @@ def _zip_data(
                 left -= len(piece)
                 yield piece
         fh.seek(start + size)
-    elif method == 93 and ZstdDecompressor is not None:  # pragma: no cover
-        yield from _unpack(fh, ZstdDecompressor())
     else:
         raise NotImplementedError(method)
 
@@ -725,8 +707,8 @@ def _tar_content(
 # --------------------------------------------------------------------------
 #: What is left of a name once the file has been unpacked, as gunzip does it.
 _SUFFIXES = {
-    ".gz": "", ".bz2": "", ".xz": "", ".lzma": "", ".zst": "", ".tgz": ".tar", ".tbz": ".tar",
-    ".tbz2": ".tar", ".txz": ".tar", ".tlz": ".tar", ".tzst": ".tar",
+    ".gz": "", ".bz2": "", ".xz": "", ".lzma": "", ".tgz": ".tar", ".tbz": ".tar",
+    ".tbz2": ".tar", ".txz": ".tar", ".tlz": ".tar",
 }
 
 
@@ -760,8 +742,8 @@ def iter_members(
     kind = archive_kind(source, name)
     if kind is None:
         return
+    zipped = kind == "zip"
     with _noting(budget), _open(source) as fh:
-        zipped = kind == "zip"
         directory = _find_directory(fh)
         fh.seek(0)
         if kind == "tar":

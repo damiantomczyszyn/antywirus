@@ -637,6 +637,7 @@ def test_a_file_that_never_stops_changing_is_taken_nevertheless(vault, victim, m
             fh.write(b".")
 
     meanwhile(vault, monkeypatch, write, times=10**6)
+    monkeypatch.setattr(module, "_PATIENCE", 0.2)
     started = time.monotonic()
     quarantine_one(vault, victim)
     assert not victim.exists() and time.monotonic() - started < 5

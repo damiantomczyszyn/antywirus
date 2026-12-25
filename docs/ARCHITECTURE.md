@@ -74,8 +74,7 @@ nie zapchała pamięci.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
   sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. To samo
   dotyczy folderu, którego nie da się otworzyć, archiwum z hasłem i formatów, których
-  nie zna biblioteka standardowa Pythona: 7z, RAR, deb, RPM, CAB, LZ4, lzip, a przed
-  Pythonem 3.14 także Zstandard.
+  Aegis nie otwiera: 7z, RAR, Zstandard, LZ4, lzip, CAB, deb i RPM.
 * **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
   jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
   do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.

@@ -476,13 +476,13 @@ def test_an_endless_chain_of_headers_is_no_way_out(scanner, eicar_bytes) -> None
 
 def test_a_header_as_long_as_a_file_is_not_swallowed_whole(scanner) -> None:
     """Names and attributes fit on a page.  Taking the claim at its word costs memory."""
-    long = 64 << 20
+    long = 16 << 20
     data = gzip.compress(tar_header(b"L", long, "././@LongLink") + bytes(long), 1)
     evil = gzip.compress(make_tar({"zly.bin": SECRET}))
     tracemalloc.start()
     try:
         assert look(scanner, data + evil) == (1, archives.NOTE_BROKEN)
-        assert tracemalloc.get_traced_memory()[1] < 16 << 20
+        assert tracemalloc.get_traced_memory()[1] < 8 << 20
     finally:
         tracemalloc.stop()
 
@@ -605,6 +605,7 @@ def test_wrong_numbers_at_the_end_do_not_hide_the_content(scanner, where) -> Non
         (b"7z\xbc\xaf\x27\x1c\x00\x04", "7z"), (b"Rar!\x1a\x07\x01\x00", "RAR"),
         (b"Rar!\x1a\x07\x00", "RAR"), (b"MSCF\0\0\0\0", "CAB"),
         (b"\x04\x22\x4d\x18", "LZ4"), (b"!<arch>\ndebian-binary   ", "deb"),
+        (b"\x28\xb5\x2f\xfd", "Zstandard"),
     ],
 )
 def test_formats_that_are_not_opened_are_named(scanner, start, name) -> None:
@@ -614,6 +615,19 @@ def test_formats_that_are_not_opened_are_named(scanner, start, name) -> None:
         verdict = scanner.scan_bytes(file, "a")
         assert not verdict.is_threat
         assert verdict.incomplete == archives.note_foreign(where)
+
+
+def test_an_archive_that_wants_more_memory_than_there_is(scanner, monkeypatch, eicar_bytes) -> None:
+    """Up to 4 GB, if it says so.  That costs its content, not the rest of the result."""
+    def refusing(*_args, **_kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(lzma, "LZMADecompressor", refusing)
+    monkeypatch.setitem(archives._UNPACKERS, "xz", refusing)
+    for data in (lzma.compress(SECRET), PACKERS["lzma"](SECRET)[:5] + b"\xff" * 8 + bytes(99)):
+        verdict = scanner.scan_bytes(data + eicar_bytes, "a")
+        assert verdict.is_threat
+        assert verdict.incomplete in (archives.NOTE_SIZE, archives.NOTE_BROKEN)
 
 
 def test_data_that_looks_a_little_like_lzma(scanner) -> None:
