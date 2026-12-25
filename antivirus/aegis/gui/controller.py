@@ -60,6 +60,7 @@ __all__ = [
     "STATUS_WARNING",
     "STATUS_THREAT",
     "SETTINGS_FIELDS",
+    "one_line",
 ]
 
 # --------------------------------------------------------------------------
@@ -119,6 +120,13 @@ SUBSYSTEM_LABELS_PL: dict[str, str] = {
     "monitor": "monitor plików",
     "procmon": "monitor procesów",
     "updater": "aktualizacja bazy wirusów",
+}
+
+#: What a name must not do to the place where it is shown: break the line, move the
+#: cursor, erase what was said about it, turn the direction of writing around.
+_COMMANDS: dict[int, str] = {
+    **{code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0))},
+    **{code: f"\\u{code:04x}" for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))},
 }
 
 _MB = 1024 * 1024
@@ -238,6 +246,11 @@ def _import_module(relative: str) -> Any | None:
         return importlib.import_module(f"{_ROOT_PACKAGE}.{relative}")
     except Exception:  # noqa: BLE001 - a broken subsystem must not kill the UI
         return None
+
+
+def one_line(text: Any) -> str:
+    """*text* as harmless characters on a single line: a file can be called anything."""
+    return str(text).translate(_COMMANDS)
 
 
 def _safe_bool(value: Any) -> bool:
@@ -391,11 +404,15 @@ class AegisController:
         try:
             self.config.data_dir.mkdir(parents=True, exist_ok=True)
             handler = logging.handlers.RotatingFileHandler(
-                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8", delay=True
+                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8",
+                errors="backslashreplace", delay=True,       # names need not be valid UTF-8
             )
         except OSError:
             return None
         handler.setFormatter(logging.Formatter("%(message)s"))
+        # A full disk, say.  The user sees the event all the same; by default there
+        # would be a traceback on the terminal as well, for every single one.
+        handler.handleError = lambda record: None  # type: ignore[method-assign]
         logger = logging.Logger(f"aegis.{id(self)}")
         logger.addHandler(handler)
         return logger
@@ -2236,11 +2253,11 @@ class AegisController:
     @staticmethod
     def format_event(event: Event) -> str:
         kind = EVENT_LABELS_PL.get(event.type, event.type.value)
-        return f"[{_fmt_timestamp(event.timestamp)}] {kind}: {event.message}"
+        return f"[{_fmt_timestamp(event.timestamp)}] {kind}: {one_line(event.message)}"
 
     def export_log(self, path: str) -> bool:
         try:
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "w", encoding="utf-8", errors="backslashreplace") as handle:
                 for event in self.log_history(self.MAX_LOG):
                     handle.write(self.format_event(event) + "\n")
         except OSError as exc:

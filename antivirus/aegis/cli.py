@@ -15,6 +15,7 @@ JSON built from the models' own ``to_dict()`` methods.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import queue
@@ -29,7 +30,7 @@ from . import __version__
 from .config import Config
 from .engine.verdict import explain
 from .events import Event, EventType
-from .gui.controller import LAYER_LABELS_PL, SEVERITY_LABELS_PL, AegisController
+from .gui.controller import LAYER_LABELS_PL, SEVERITY_LABELS_PL, AegisController, one_line
 from .models import FileVerdict, Severity
 
 __all__ = ["main", "build_parser"]
@@ -63,16 +64,66 @@ REALTIME_EVENTS: frozenset[EventType] = frozenset(
 # --------------------------------------------------------------------------
 # Output helpers
 # --------------------------------------------------------------------------
+#: Whoever was reading has gone: ``head`` has seen enough, or the terminal was closed.
+_NOBODY_READS = {errno.EPIPE, errno.EIO} | ({errno.EINVAL} if os.name == "nt" else set())
+
+
+def _prepare_output() -> None:
+    """Let nothing that is to be printed stop the program.
+
+    A file name need not be valid in any encoding, and a terminal may know nothing but
+    ASCII.  Python would give up with an error, possibly after files have been moved.
+    So whatever does not fit is spelled out instead (``\\udcb3``, ``\\u0142``).
+
+    A line goes out as soon as it is complete, or a file that is to be watched while
+    protection runs would stay empty until the end.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace", line_buffering=True)
+        except (AttributeError, OSError, ValueError):     # replaced by something simpler
+            pass
+
+
 def _out(text: str = "") -> None:
-    print(text)
+    _write(sys.stdout, text)
 
 
 def _err(text: str) -> None:
-    print(text, file=sys.stderr)
+    _write(sys.stderr, text)
+
+
+def _write(stream: Any, text: str) -> None:
+    """Print, but finish the work in any case if there is nobody left to read about it."""
+    try:
+        print(text, file=stream)
+    except OSError as exc:
+        if exc.errno not in _NOBODY_READS:
+            raise
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
+
+
+def _shown(value: Any) -> str:
+    """*value* on a single line, exactly the way it is going to appear."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return one_line(value).encode(encoding, "backslashreplace").decode(encoding)
 
 
 def _dump_json(payload: Any) -> None:
-    _out(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    """Print JSON, readable where the stream allows it.
+
+    Otherwise JSON has to do the escaping itself: what a stream would make of a letter it
+    does not know (``\\xf3``) is not valid there.  A name that is no valid UTF-8 is given
+    as Python sees it, so ``os.fsencode()`` turns it back into the exact bytes.
+    """
+    text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    try:
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(payload, ensure_ascii=True, indent=2, default=str)
+    _out(text)
 
 
 def _interactive() -> bool:
@@ -86,13 +137,14 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]], indent: str = 
     """Render a fixed width table; empty input renders as a dash."""
     if not rows:
         return f"{indent}(brak)"
-    cells = [[str(value) for value in row] for row in rows]
-    widths = [len(str(head)) for head in headers]
+    heads = [_shown(head) for head in headers]
+    cells = [[_shown(value) for value in row] for row in rows]
+    widths = [len(head) for head in heads]
     for row in cells:
         for index, value in enumerate(row):
             if index < len(widths):
                 widths[index] = max(widths[index], len(value))
-    lines = [indent + "  ".join(str(h).ljust(widths[i]) for i, h in enumerate(headers)).rstrip()]
+    lines = [indent + "  ".join(head.ljust(widths[i]) for i, head in enumerate(heads)).rstrip()]
     lines.append(indent + "  ".join("-" * width for width in widths))
     for row in cells:
         lines.append(
@@ -126,7 +178,7 @@ def _fmt_time(value: float | None) -> str:
 def _format_event(event: Event) -> str:
     mark = LEVEL_MARK.get(event.level, "i")
     stamp = time.strftime("%H:%M:%S", time.localtime(event.timestamp))
-    return f"[{stamp}] [{mark}] {event.message or event.type.value}"
+    return f"[{stamp}] [{mark}] {_shown(event.message or event.type.value)}"
 
 
 def _severity_label(value: Any) -> str:
@@ -313,7 +365,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
     missing = [p for p in paths if not os.path.exists(p)]
     if missing and not args.json:
         for path in missing:
-            _err(f"Ostrzeżenie: ścieżka nie istnieje: {path}")
+            _err(f"Ostrzeżenie: ścieżka nie istnieje: {_shown(path)}")
 
     if not args.json:
         _out("Aegis AV — skanowanie")
@@ -333,7 +385,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                 total = progress.get("total")
                 done = progress.get("done", 0)
                 counter = f"{done}/{total}" if total else str(done)
-                current = os.path.basename(str(progress.get("current", "")))[:48]
+                current = _shown(os.path.basename(str(progress.get("current", ""))))[:48]
                 sys.stdout.write(f"\r  skanowanie {counter} — {current:<48}")
                 sys.stdout.flush()
     except KeyboardInterrupt:
@@ -445,9 +497,9 @@ def _print_scan_summary(
 
     _out("Dlaczego — rozbicie analizy hybrydowej")
     for verdict in threats:
-        _out(f"  === {verdict.path} ===")
+        _out(f"  === {_shown(verdict.path)} ===")
         for line in explain(verdict.detections).splitlines():
-            _out(f"    {line}")
+            _out(f"    {_shown(line)}")
         _out()
 
     if actions:
@@ -574,7 +626,7 @@ def _print_suspended(rows: Sequence[dict[str, Any]]) -> None:
     for row in rows:
         _out()
         for line in row["reasons"]:
-            _out(f"  [{row['pid']}] {line}")
+            _out(f"  [{row['pid']}] {_shown(line)}")
     if rows:
         _out()
         _out(f"  Zakończ:  {PROG} suspended end PID")
@@ -601,7 +653,7 @@ def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int
         _dump_json([result.to_dict() for result in results])
     else:
         for result in results:
-            (_out if result.ok else _err)(result.describe())
+            (_out if result.ok else _err)(_shown(result.describe()))
     return EXIT_CLEAN if results and all(result.ok for result in results) else EXIT_ERROR
 
 
@@ -766,7 +818,7 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
         else:
             verb = "Przywrócono" if command == "restore" else "Usunięto"
             if result.ok:
-                _out(f"{verb}: {result.target} ({result.detail})")
+                _out(f"{verb}: {_shown(result.target)} ({result.detail})")
             else:
                 _err(f"Nie udało się: {result.detail}")
         return EXIT_CLEAN if result.ok else EXIT_ERROR
@@ -852,6 +904,7 @@ def _cmd_gui(args: argparse.Namespace) -> int:
 # Entry point
 # --------------------------------------------------------------------------
 def main(argv: Sequence[str] | None = None) -> int:
+    _prepare_output()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
