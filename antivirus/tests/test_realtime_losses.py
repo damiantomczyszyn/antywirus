@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import mmap
 import os
 import shutil
 import threading
@@ -167,6 +168,11 @@ def time_put_back(path: Path, folder: Folder) -> None:
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 
+def through_memory(path: Path, folder: Folder) -> None:
+    with open(path, "r+b") as handle, mmap.mmap(handle.fileno(), 0) as memory:
+        memory[:] = noise(len(memory))
+
+
 def by_a_copy(path: Path, folder: Folder) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_bytes(noise(path.stat().st_size))
@@ -183,7 +189,7 @@ DESTROYED = {
     "w-base64": in_letters, "podmiana-z-zewnatrz": from_outside,
     "podmiana-ze-stara-data": from_outside_with_its_date, "tam-i-z-powrotem": out_and_back,
     "bez-poczatku": but_the_beginning, "zerami": with_zeros, "z-cofnietym-czasem": time_put_back,
-    "kopia-i-kasowanie": by_a_copy,
+    "przez-pamiec": through_memory, "kopia-i-kasowanie": by_a_copy,
     "kopia-i-oproznienie": by_a_copy_and_emptied,
 }
 
@@ -438,6 +444,23 @@ def test_ordinary_work_loses_nothing(folder, work):
         assert {d.rule for d in verdict.detections} <= {"mass_file_modify", "mass_delete"}, (
             "liczba zmian to jedyne, co można powiedzieć"
         )
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_opening_a_file_does_not_change_it(config, bus):
+    """The kernel says that a file open for writing was closed, not whether that was used."""
+    folder = Folder(config, bus, "watchdog")
+    try:
+        paths = folder.fill([f"tabela{number}.csv" for number in range(30)])
+        time.sleep(0.05)                     # the times of files are not that exact
+        folder.monitor.start(background=False)
+        for path in paths:
+            open(path, "r+b").close()
+        folder.look()
+        written = {path for _when, path in folder.behavior._actors[None].writes}  # noqa: SLF001
+        assert not written & {str(path) for path in paths}
+    finally:
+        folder.monitor.stop()
 
 
 # --------------------------------------------------------------------------

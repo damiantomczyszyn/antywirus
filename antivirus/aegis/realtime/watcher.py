@@ -50,6 +50,7 @@ import hashlib
 import itertools
 import math
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -102,6 +103,15 @@ except Exception:  # noqa: BLE001 - watchdog raises more than ImportError
 
 __all__ = ["RealtimeMonitor", "HAVE_WATCHDOG", "ENTROPY_PREFIX_BYTES"]
 
+#: Older versions of watchdog do not tell new rights (chmod) from new content.  On Linux
+#: the difference shows all the same: a file that was written to is closed in the end, and
+#: that is reported as well.
+_RIGHTS_COUNT_AS_CONTENT = (
+    HAVE_WATCHDOG and sys.platform.startswith("linux")
+    and hasattr(FileSystemEventHandler, "on_closed")
+    and not hasattr(FileSystemEventHandler, "on_attrib")
+)
+
 #: How much of a changed file is read to estimate entropy and hash content.
 ENTROPY_PREFIX_BYTES = 64 * 1024
 
@@ -134,6 +144,8 @@ _GUARD_SEC = 0.1
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
+#: The time stamp of a file may be that much older than the moment it was written.
+_CLOCK_LAG = 0.02
 
 #: A file that never stops changing is examined after this long, then after twice
 #: as long, and so on - a big download would otherwise be re-read all the time.
@@ -158,6 +170,8 @@ class _Pending:
     hits: int = 1
     wrote: bool = False              # content was written, not just moved around
     document: bool = False           # there was one before, under this name or the old one
+    quiet: bool = False              # it was closed; nobody has said that it was changed
+    vague: bool = False              # it was changed, or perhaps only its rights were
     asked: _Stamp | None = None      # what it was like when we asked who had changed it
     author: ProcessInfo | None = None                  # and the answer, if it was clear
 
@@ -270,7 +284,15 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
 
         def on_modified(self, event: Any) -> None:
             if not event.is_directory:
-                self._monitor.submit(event.src_path, BehaviorKind.FILE_MODIFY)
+                self._monitor.submit(
+                    event.src_path, BehaviorKind.FILE_MODIFY, vague=_RIGHTS_COUNT_AS_CONTENT
+                )
+
+        def on_closed(self, event: Any) -> None:
+            # After writing.  Nothing else is heard of a file changed through memory
+            # (mmap): the kernel does not report that as a modification.
+            if not event.is_directory:
+                self._monitor.submit(event.src_path, BehaviorKind.FILE_MODIFY, quiet=True)
 
         def on_moved(self, event: Any) -> None:
             if not event.is_directory:
@@ -339,6 +361,7 @@ class RealtimeMonitor:
         self._handler: Any = None
         self._roots: list[_Root] = []
         self._roots_checked = 0.0
+        self._began = 0.0                             # when protection was switched on
         self._pending: dict[str, _Pending] = {}
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
         self._documents = Documents()
@@ -478,6 +501,7 @@ class RealtimeMonitor:
             self._documents = Documents()
             self._stop = stop
         self._roots_checked = time.time()
+        self._began = time.time() - _CLOCK_LAG
         self._tracker.watch(root.path for root in roots)
         self._tracker.look()
 
@@ -676,13 +700,14 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     def submit(
         self, path: str, kind: BehaviorKind, *, old_path: str | None = None,
-        changed: float | None = None, found: bool = False,
+        changed: float | None = None, quiet: bool = False, vague: bool = False,
+        found: bool = False,
     ) -> bool:
         """Queue one filesystem change.  Thread-safe; called by both backends.
 
-        *changed* says when it happened, if that was not just now.  A file that was *found*
-        need not have been changed lately: it is on a drive that has just been plugged in,
-        say.
+        *changed* says when it happened, if that was not just now.  A *quiet* or a *vague*
+        one may turn out to be none.  A file that was *found* need not have been changed
+        lately: it is on a drive that has just been plugged in, say.
         """
         if not path:
             return False
@@ -722,6 +747,7 @@ class RealtimeMonitor:
                     return True
                 item.last_ts = now
                 item.hits += 1
+                item.quiet, item.vague = item.quiet and quiet, item.vague and vague
                 item.document = item.document or document
                 item.wrote = item.wrote or wrote
                 item.kind = self._merge_kind(item.kind, kind)
@@ -747,6 +773,8 @@ class RealtimeMonitor:
                 hits=1 + (earlier.hits if earlier else 0),
                 wrote=wrote,
                 document=document,
+                quiet=quiet,
+                vague=vague,
             )
             if len(self._pending) >= self._rush_at:
                 self._rush.set()
@@ -1011,12 +1039,17 @@ class RealtimeMonitor:
 
         size, stamp = int(stat.st_size), _stamp(stat)
         handled_at, handled, sound = self._last_handled.get(path, (0.0, None, None))
-        if stamp == handled and time.time() - handled_at < debounce:
+        if stamp == handled and (item.quiet or time.time() - handled_at < debounce):
             # The editor wrote the same bytes again: nothing new to look at.
             self._count("debounced")
             if sound is not None:
                 self._documents.seen(path, sound)
             return None
+        # (A beginning that lies in the future means that the clock has been put back.)
+        if item.quiet and _touched(stat) < self._began <= item.first_ts:
+            return None                      # had been open for writing, that was all
+        if item.vague and size and stat.st_mtime < item.first_ts - _MAX_WAIT_FIRST:
+            return None                      # only the rights, or it would be closed by now
 
         data, complete = self._read_prefix(path, size)
         entropy = _shannon_entropy(data) if data else None
@@ -1138,6 +1171,7 @@ class RealtimeMonitor:
                 news.first_ts = item.first_ts
                 news.old_path = item.old_path or news.old_path
                 news.wrote = news.wrote or item.wrote
+                news.quiet, news.vague = news.quiet and item.quiet, news.vague and item.vague
                 news.asked, news.author = item.asked, item.author
                 news.document = news.document or item.document
 
