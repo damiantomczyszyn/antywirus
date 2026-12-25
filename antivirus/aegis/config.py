@@ -244,6 +244,30 @@ class Config:
                 return True
         return False
 
+    def is_excluded(self, path: str | os.PathLike[str], below: str = "") -> bool:
+        """Has the user asked not to look at *path*?
+
+        Names such as ``node_modules`` are compared with every part of the path under
+        *below* - and with nothing above it, or a folder somebody explicitly chose
+        would be skipped for where it happens to be.  Without *below* only places
+        count, not names.
+        """
+        text = os.path.abspath(path).replace("\\", "/")
+        names, places = self.exclusions()
+        if any(text == place or text.startswith(place + "/") for place in places):
+            return True
+        if not below:
+            return False
+        start = os.path.abspath(below).replace("\\", "/").rstrip("/") + "/"
+        return text.startswith(start) and not names.isdisjoint(text[len(start):].split("/"))
+
+    def exclusions(self) -> tuple[set[str], list[str]]:
+        """``(names, absolute places)``; the lists in the settings mix both."""
+        names = {name for name in self.excluded_names if name and not name.startswith("/")}
+        places = [name for name in self.excluded_names if name.startswith("/")]
+        places += [os.path.abspath(os.path.expanduser(str(p))) for p in self.excluded_paths if p]
+        return names, [place.replace("\\", "/").rstrip("/") for place in places]
+
     # ------------------------------------------------------------------
     # Serialisation
     # ------------------------------------------------------------------

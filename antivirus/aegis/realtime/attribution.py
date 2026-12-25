@@ -285,7 +285,8 @@ class WriterTracker:
         # Both per topic: whoever is copying photos has no bearing on the question of
         # who is ruining documents.
         self._matches: dict[str, deque[tuple[float, int, dict[int, float]]]] = {}
-        self._rankings: dict[str, tuple[float, list[int]]] = {}   # likeliest authors of late
+        # topic -> when, and pid -> how badly its numbers fit, likeliest author first
+        self._rankings: dict[str, tuple[float, dict[int, float]]] = {}
         self._wake = threading.Event()
         self._busy_until = 0.0
         self._thread: threading.Thread | None = None
@@ -573,17 +574,28 @@ class WriterTracker:
                     self._recent = (now, culprit)
             return {path: self._people[pid] for path, pid in out.items() if pid in self._people}
 
-    def guess(self, exclude: Iterable[int] = (), topic: str = "") -> ProcessInfo | None:
-        """The likeliest author of the last changes, whether or not that was clear."""
+    def suspects(self, exclude: Iterable[int] = (), topic: str = "") -> list[ProcessInfo]:
+        """Whose work the last changes could be, likeliest first, clear or not.
+
+        Only as many as the numbers cannot tell apart from the likeliest one.
+        """
         ruled_out = set(exclude)
         with self._lock:
-            when, ranking = self._rankings.get(topic, (0.0, []))
+            when, ranking = self._rankings.get(topic, (0.0, {}))
             if self._last_look is None or self._last_look - when > _RECENT_TTL:
-                return None                  # about something long gone
-            for pid in ranking:
-                if pid not in ruled_out and pid in self._totals and pid in self._people:
-                    return self._people[pid]
-        return None
+                return []                    # about something long gone
+            left = [
+                pid for pid in ranking
+                if pid not in ruled_out and pid in self._totals and pid in self._people
+            ]
+            return [
+                self._people[pid] for pid in left if ranking[pid] < ranking[left[0]] + _LEAD
+            ]
+
+    def likelihood(self, topic: str = "") -> list[int]:
+        """Everybody the last changes were compared with, likeliest author first."""
+        with self._lock:
+            return list(self._rankings.get(topic, (0.0, {}))[1])
 
     def busy_author(self, since: float) -> ProcessInfo | None:
         """Who was last found changing many files at once, if after *since*.
@@ -712,7 +724,9 @@ class WriterTracker:
                 ) / total
                 for pid in {pid for _, _, match in matches for pid in match}
             }
-            self._rankings[topic] = (now, sorted(average, key=lambda pid: average[pid]))
+            self._rankings[topic] = (
+                now, dict(sorted(average.items(), key=lambda entry: entry[1]))
+            )
         return {pid: average[pid] for pid in suspects}
 
     def _settle(

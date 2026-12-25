@@ -190,6 +190,22 @@ def test_close_looks_are_rationed(tracker, monkeypatch):
     assert first > 0 and len(looks) == first
 
 
+def likeliest(tracker, topic: str = "") -> int | None:
+    return next((info.pid for info in tracker.suspects(topic=topic)), None)
+
+
+def test_those_the_numbers_cannot_tell_apart_are_all_suspects(tracker):
+    written(
+        tracker, p100=(21_000, 21_000), p101=(22_000, 22_000), p102=(90_000, 90_000),
+        p103=(24_000, 24_000),
+    )
+    tracker.authors(CHANGES, "ruined")
+    assert [info.pid for info in tracker.suspects(topic="ruined")] == [100, 101, 103]
+    assert [info.pid for info in tracker.suspects({100}, "ruined")] == [101, 103]
+    assert [info.pid for info in tracker.suspects({100, 101, 103}, "ruined")] == [102]
+    assert tracker.likelihood("ruined") == [100, 101, 103, 102]
+
+
 def test_each_question_has_its_own_history(tracker):
     """Copying photos for minutes says nothing about who ruins the documents."""
     photos = [Change(f"/d/IMG_{n}.jpg", 11.0, 11.5, 40_000) for n in range(20)]
@@ -198,16 +214,16 @@ def test_each_question_has_its_own_history(tracker):
         assert named(tracker, photos) == {101}
     found = tracker.authors(CHANGES, "ruined")
     assert {info.pid for info in found.values()} == {100}
-    assert tracker.guess(topic="ruined").pid == 100 and tracker.guess().pid == 101
+    assert likeliest(tracker, "ruined") == 100 and likeliest(tracker) == 101
 
 
 def test_an_old_ranking_accuses_nobody(tracker):
     written(tracker, p100=(21_000, 21_000))
     tracker.authors(CHANGES, "ruined")
     tracker._last_look = 13.0
-    assert tracker.guess(topic="ruined").pid == 100
+    assert likeliest(tracker, "ruined") == 100
     tracker._last_look = 60.0
-    assert tracker.guess(topic="ruined") is None
+    assert likeliest(tracker, "ruined") is None
 
 
 def test_nobody_can_be_seen_moving_next_to_a_suspended_suspect(tracker, monkeypatch):

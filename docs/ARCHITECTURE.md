@@ -123,15 +123,27 @@ powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
 ### Czy to na pewno on? (`trial.py`)
 
 Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
-poszlak. Podejrzany zostaje **wstrzymany na próbę**:
+poszlak. Uznawany jest tylko jeden dowód: **dokumenty są bezpieczne, gdy ten jeden
+program stoi, a wszystkie inne działają.**
 
 ```
-podejrzany stoi ─┬─ pliki dalej się niszczą ─► to nie on: następny podejrzany
-                 └─ cisza przez 1,5 s ───────► to on: pytanie do użytkownika,
-                                               pozostali wracają do pracy
+1. wstrzymaj naraz wszystkich, których liczby nie odróżniają (najwyżej 4)
+        │
+        ├─ pliki dalej się niszczą ──► to nikt z nich: dołączają następni
+        ▼
+2. zostaw najbardziej podejrzanego, resztę wznów
+        │
+        ├─ niszczenie wróciło ──► wracają zwolnieni, a on ma alibi
+        ▼
+3. cisza przez 1,5 s ──► to on: pytanie do użytkownika
 ```
 
-Niewinny program stoi najwyżej kilka sekund, i to tylko wtedy, gdy właśnie giną
+Wstrzymywanie po jednym byłoby prostsze, ale każdy zły strzał kosztował pół sekundy
+i kilkadziesiąt dokumentów. Cisza liczy się tylko wtedy, gdy nastała *razem* ze
+wstrzymaniem: atak, który skończył się sam, bo nie było już czego niszczyć, o
+niczyjej winie nie świadczy.
+
+Niewinny program stoi zwykle ułamek sekundy, i to tylko wtedy, gdy właśnie giną
 dokumenty.
 
 ### Reakcja (`responder.py`)

@@ -68,7 +68,7 @@ from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .filetypes import content_fits_name, is_program, is_recognised
 from .programs import program_of
 from .responder import Responder
-from .trial import RUINED, Trial
+from .trial import GRACE, RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -105,6 +105,8 @@ _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
 _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
+#: How often to look after programs that are suspended.
+_GUARD_SEC = 0.1
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
@@ -299,12 +301,17 @@ class RealtimeMonitor:
         self._pending: dict[str, _Pending] = {}
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
         self._snapshot: dict[str, tuple[int, int]] = {}
+        self._polled_at = 0.0
+        self._poll_cost = 0.0                         # seconds one round takes
         self._primed = False
         self._file_state: dict[str, tuple[int, float | None]] = {}
         self._last_handled: dict[str, tuple[float, int, int]] = {}
         self._waits: dict[str, float] = {}            # path -> next forced look
         self._trial = (
-            Trial(self._tracker, behavior, responder, complete=self._add_program_evidence)
+            Trial(
+                self._tracker, behavior, responder,
+                complete=self._add_program_evidence, examined=self._examined,
+            )
             if behavior is not None and responder is not None else None
         )
         self._own_actions: dict[str, float] = {}
@@ -505,11 +512,21 @@ class RealtimeMonitor:
             except Exception as exc:  # noqa: BLE001 - the thread must survive anything
                 self._count("errors")
                 self._log(f"Błąd pętli ochrony: {exc}", level="error")
-            held = self._responder is not None and self._responder.holding
-            # Somebody may wake up whoever is suspended, and every moment counts then.
-            if self._rush.wait(min(interval, 0.1) if held else interval):
-                self._rush.clear()
-                stop.wait(0.05)                      # let a few more arrive, not hundreds
+            # Going through the folders again and again must not take more than a
+            # tenth of one core, however many files there are.
+            due = time.monotonic() + max(interval, self._poll_cost * 9)
+            while not stop.is_set() and (left := due - time.monotonic()) > 0:
+                held = self._responder is not None and self._responder.holding
+                if self._rush.wait(min(left, _GUARD_SEC) if held else left):
+                    self._rush.clear()
+                    stop.wait(0.05)                  # let a few more arrive, not hundreds
+                    break
+                if held:
+                    # Somebody may wake up whoever is suspended, and somebody on
+                    # trial may be innocent.  Neither can wait.
+                    self._note_results(self._responder.enforce())
+                    if self._on_trial and self._backend != "polling":
+                        break
 
     # ------------------------------------------------------------------
     # Protected directories that come and go
@@ -674,22 +691,11 @@ class RealtimeMonitor:
         return False
 
     def _is_excluded(self, path: str) -> bool:
-        normalised = path.replace("\\", "/")
-        parts = set(normalised.split("/"))
-        for name in self._config.excluded_names:
-            if name.startswith("/"):
-                if normalised == name or normalised.startswith(name.rstrip("/") + "/"):
-                    return True
-            elif name in parts:
-                return True
-        for excluded in self._config.excluded_paths:
-            try:
-                prefix = os.path.abspath(os.path.expanduser(str(excluded)))
-            except Exception:  # noqa: BLE001
-                continue
-            if normalised == prefix or normalised.startswith(prefix.rstrip("/") + "/"):
-                return True
-        return False
+        # The innermost protected directory counts if one lies within another.
+        above = [
+            root.path for root in self._roots if path.startswith(os.path.join(root.path, ""))
+        ]
+        return self._config.is_excluded(path, below=max(above, key=len, default=""))
 
     # ------------------------------------------------------------------
     # Draining
@@ -712,6 +718,8 @@ class RealtimeMonitor:
             self._poll_filesystem()
 
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
+        if self._on_trial:
+            debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
         ready = self._take_ready(now, debounce, force)
         handled = 0
         for start in range(0, len(ready), _BATCH):
@@ -727,6 +735,17 @@ class RealtimeMonitor:
             # of its own by contract, and an experiment may have come to its end.
             self._check_process_threats()
         return handled
+
+    @property
+    def _on_trial(self) -> bool:
+        return self._trial is not None and self._trial.in_progress
+
+    def _examined(self, moment: float) -> bool:
+        """Has every file that changed before *moment*, and not since, been looked at?"""
+        if self._backend == "polling" and self._polled_at <= moment + GRACE:
+            return False
+        with self._lock:
+            return not any(item.last_ts <= moment + GRACE for item in self._pending.values())
 
     def _handle(self, batch: Sequence[_Pending], debounce: float, now: float) -> int:
         """Examine a batch of changed files, find out who changed them, react."""
@@ -940,7 +959,7 @@ class RealtimeMonitor:
         if self._trial is not None:
             pid = author.pid if author is not None else None
             if self._behavior.spoiled(path, pid):
-                self._trial.harm(path, finding.touched)
+                self._trial.harm(path, finding.touched, pid)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:
             self._last_handled[path] = (now, finding.size, finding.mtime_ns)
@@ -1011,7 +1030,9 @@ class RealtimeMonitor:
             if not severity_at_least(verdict.severity, floor):
                 continue
             if self._trial is not None and (verdict.pid is None or verdict.circumstantial):
-                if self._trial.in_progress or self._trial.explained(now):
+                if verdict.pid is not None and self._trial.in_progress and self._trial.guessing:
+                    pass                     # named by the evidence, which beats a guess
+                elif self._trial.in_progress or self._trial.explained(now):
                     continue                 # somebody else is already standing still for it
                 if verdict.pid is None:
                     results = self._trial.accuse_next(now)
@@ -1112,7 +1133,10 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     def _poll_filesystem(self) -> int:
         """Diff a fresh snapshot of the watched trees against the previous one."""
+        self._polled_at = time.time()
+        started = time.monotonic()
         found = self._walk([root.path for root in self._roots if root.identity is not None])
+        self._poll_cost = time.monotonic() - started
         with self._lock:
             previous, primed = self._snapshot, self._primed
             self._primed = True
@@ -1167,7 +1191,11 @@ class RealtimeMonitor:
     def _walk(self, roots: Sequence[str], *, recursive: bool = True) -> _Snapshot:
         found = _Snapshot()
         follow = bool(self._config.follow_symlinks)
+        config = self._config
+        names, excluded = config.exclusions()
+        places = set(excluded)
         for root in roots:
+            root = os.path.abspath(root)
             stack = [root]
             while stack:
                 if len(found.files) >= _MAX_WALK_FILES:
@@ -1186,18 +1214,25 @@ class RealtimeMonitor:
                 for entry in entries:
                     try:
                         path = entry.path
-                        if self._config.is_internal(path) or self._is_excluded(path):
-                            continue
                         if entry.is_dir(follow_symlinks=follow):
-                            if recursive and path not in found.listed:
+                            if recursive and path not in found.listed and not (
+                                config.is_internal(path) or config.is_excluded(path, below=root)
+                            ):
                                 stack.append(path)
                             continue
                         if not entry.is_file(follow_symlinks=follow):
                             continue
+                        # Where the directory is fine, so is the file, unless it is
+                        # excluded by itself or leads somewhere else.  This is done
+                        # for every file, over and over, so it has to be cheap.
+                        if entry.name in names or (
+                            places and path.replace("\\", "/") in places
+                        ) or (
+                            follow and entry.is_symlink() and config.is_internal(path)
+                        ):
+                            continue
                         stat = entry.stat(follow_symlinks=follow)
-                        found.files[os.path.abspath(path)] = (
-                            int(stat.st_size), int(stat.st_mtime_ns)
-                        )
+                        found.files[path] = (int(stat.st_size), int(stat.st_mtime_ns))
                     except (OSError, ValueError):
                         continue  # vanished mid-walk: normal
         return found

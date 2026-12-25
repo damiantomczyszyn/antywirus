@@ -798,3 +798,34 @@ def test_events_tell_a_scan_from_a_file_checked_in_passing(scanner: Scanner, sam
     scanner.scan_paths([samples])
     asked_for = bus.history(types={EventType.SCAN_FILE_DONE, EventType.THREAT_FOUND})[len(passing):]
     assert asked_for and all(event.payload["job"] is True for event in asked_for)
+
+
+# --------------------------------------------------------------------------
+# What not to look at
+# --------------------------------------------------------------------------
+def test_exclusions_in_the_settings(config, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    config.excluded_names = ["node_modules", "/proc"]
+    config.excluded_paths = ["~/archiwum", str(tmp_path / "jeden.iso")]
+    root = str(tmp_path / "projekty")
+    for path, expected in {
+        f"{root}/node_modules": True, f"{root}/a/node_modules/b/c.js": True,
+        f"{root}/moje_node_modules/x": False, f"{root}/a.txt": False,
+        str(tmp_path / "archiwum" / "stare" / "x.zip"): True, str(tmp_path / "archiwum2"): False,
+        str(tmp_path / "jeden.iso"): True, "/proc/1/maps": True, "/processed/x": False,
+    }.items():
+        assert config.is_excluded(path, below=root) is expected, path
+    # What lies above the folder somebody chose is none of our business.
+    inside = f"{root}/node_modules/pakiet"
+    assert not config.is_excluded(f"{inside}/index.js", below=inside)
+
+
+def test_a_folder_asked_for_by_name_is_scanned(scanner: Scanner, tmp_path, eicar_bytes) -> None:
+    """``aegis scan ./venv`` said "no files" and called it a day."""
+    folder = tmp_path / "venv" / "lib"
+    folder.mkdir(parents=True)
+    (folder / "e.com").write_bytes(eicar_bytes)
+    assert len(scanner.scan_paths([tmp_path / "venv"]).threats) == 1
+    assert len(scanner.scan_paths([folder]).threats) == 1
+    assert scanner.scan_paths([tmp_path]).verdicts == [], "a przy okazji nadal pomijany"

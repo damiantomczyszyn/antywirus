@@ -26,13 +26,17 @@ from aegis.realtime.trial import Trial
 
 
 class GuessingTracker:
-    """Suspects in a fixed order of likelihood."""
+    """Suspects in a fixed order of likelihood; by default only one stands out."""
 
     def __init__(self, *suspects) -> None:
-        self.suspects = list(suspects)
+        self.order = list(suspects)
+        self.alike = 1                       # how many the numbers cannot tell apart
 
-    def guess(self, exclude=(), topic=""):
-        return next((s for s in self.suspects if s.pid not in set(exclude)), None)
+    def suspects(self, exclude=(), topic=""):
+        return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
+
+    def likelihood(self, topic=""):
+        return [who.pid for who in self.order]
 
 
 @pytest.fixture()
@@ -49,15 +53,16 @@ def programs():
 def court(config, bus, programs):
     engine = BehaviorEngine(config, bus)
     responder = Responder(config, bus, None)
-    trial = Trial(GuessingTracker(*programs), engine, responder)
+    tracker = GuessingTracker(*programs)
+    trial = Trial(tracker, engine, responder)
 
     class Court:
         def __init__(self) -> None:
-            self.engine, self.responder, self.trial = engine, responder, trial
+            self.engine, self.responder, self.trial, self.tracker = engine, responder, trial, tracker
             self.lost = 0
 
-        def documents_lost(self, count: int, when: float | None = None) -> None:
-            """Files turned into noise by nobody knows whom."""
+        def documents_lost(self, count: int, when: float | None = None, by=None) -> None:
+            """Files turned into noise by nobody knows whom, unless *by* says."""
             if when is None:
                 time.sleep(module.GRACE + 0.03)        # clearly after the last suspension
                 when = time.time()
@@ -67,11 +72,20 @@ def court(config, bus, programs):
                 engine.observe(
                     BehaviorEvent(
                         kind=BehaviorKind.FILE_MODIFY, path=path, size=5000, entropy=7.95,
-                        timestamp=when, extra={"fits_name": False},
+                        timestamp=when, pid=by.pid if by else None,
+                        process=by.name if by else "",
+                        extra={"fits_name": False, "create_time": by.created if by else 0.0},
                     )
                 )
-                assert engine.spoiled(path, None)
-                trial.harm(path, when)
+                assert engine.spoiled(path, by.pid if by else None)
+                trial.harm(path, when, by.pid if by else None)
+
+        def attack(self) -> float:
+            """Twelve documents, the last one just now."""
+            now = time.time()
+            for number in range(12):
+                self.documents_lost(1, now - 0.6 + number * 0.05)
+            return now
 
         def stopped(self) -> list[bool]:
             return [psutil.Process(p.pid).status() == psutil.STATUS_STOPPED for p in programs]
@@ -82,12 +96,14 @@ def court(config, bus, programs):
     return Court()
 
 
+# --------------------------------------------------------------------------
+# One suspect
+# --------------------------------------------------------------------------
 def test_harm_stops_with_the_right_one(court, programs):
-    now = time.time()
-    court.documents_lost(12, now - 1)
+    court.attack()
     assert court.engine.verdict_for(None).severity is Severity.HIGH
 
-    assert court.trial.accuse_next(now)
+    assert court.trial.accuse_next(time.time())
     assert court.stopped() == [True, False, False]
     assert court.waiting() == {programs[0].pid: True}, "na razie tylko na próbę"
     assert court.engine.verdict_for(None).detections == [], "obserwacje przechodzą na podejrzanego"
@@ -100,27 +116,178 @@ def test_harm_stops_with_the_right_one(court, programs):
     assert court.stopped() == [True, False, False]
 
 
-def test_bystander_is_let_go_once_the_culprit_is_found(court, programs):
-    court.documents_lost(12, time.time() - 1)
+def test_a_wrong_guess_is_corrected(court, programs):
+    court.attack()
     court.trial.accuse_next(time.time())
 
     # It stands still, and yet documents keep being destroyed.
     court.documents_lost(3)
     assert court.trial.review(time.time())
     assert court.stopped() == [True, True, False]
-    # Everything known so far now speaks against the second one.
     assert court.engine.verdict_for(programs[0].pid).detections == []
+
+    # As soon as the news from before is in, the one with an alibi may go on.
+    results = court.trial.review(time.time() + 0.3)
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    assert court.stopped() == [False, True, False]
+    # Everything known so far now speaks against the second one.
     assert court.engine.verdict_for(programs[1].pid).severity is Severity.HIGH
 
-    results = court.trial.review(time.time() + 2.5)
-    assert {r.kind for r in results} == {ActionKind.SUSPEND_PROCESS, ActionKind.RESUME_PROCESS}
-    assert court.stopped() == [False, True, False]
+    assert court.trial.review(time.time() + 1.0) == []
+    assert court.trial.review(time.time() + 2.5)
     assert court.waiting() == {programs[1].pid: False}
+
+
+def test_an_attack_that_ended_by_itself_proves_nothing(court, programs):
+    """There was nothing left to destroy.  The quiet afterwards used to be put down to
+    whoever had been suspended last - an innocent program, while the culprit went free."""
+    now = time.time()
+    for number in range(12):
+        court.documents_lost(1, now - 1.6 + number * 0.05)        # over for a second
+    court.trial.accuse_next(time.time())
+    assert court.stopped() == [True, False, False]
+    results = court.trial.review(time.time() + 2.5)
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    assert "ustało, zanim" in results[0].detail
+    assert court.waiting() == {} and court.stopped() == [False, False, False]
+    assert court.engine.verdict_for(None).severity is Severity.HIGH, "alarm pozostaje, bez sprawcy"
+
+
+def test_working_in_bursts_does_not_help(court, programs):
+    """Always suspended in a pause, when it is quiet anyway.  But once it may go on, so
+    does the destruction."""
+    now = time.time()
+    for number in range(12):
+        court.documents_lost(1, now - 1.0 + number * 0.02)
+    court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {}, "na razie nic mu nie udowodniono"
+
+    time.sleep(0.15)
+    now = time.time()
+    for number in range(12):                                         # the next burst
+        court.documents_lost(1, now + number * 0.001)
+    time.sleep(0.4)
+    assert court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[0].pid: False}
+
+
+def test_the_evidence_holds_even_if_the_attack_is_over(court, programs):
+    """Seen doing it is seen doing it."""
+    now = time.time()
+    for number in range(12):
+        court.documents_lost(1, now - 1.6 + number * 0.05, by=programs[2])
+    verdict = court.engine.verdict_for(programs[2].pid)
+    verdict.circumstantial = True
+    court.responder.handle_process_threat(verdict)
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[2].pid: False}
+
+
+# --------------------------------------------------------------------------
+# Several who cannot be told apart
+# --------------------------------------------------------------------------
+def test_all_likely_suspects_stand_still_at_once(court, programs):
+    """One after another, every wrong guess would cost dozens of documents."""
+    court.tracker.alike = 2
+    court.attack()
+    results = court.trial.accuse_next(time.time())
+    assert [r.kind for r in results] == [ActionKind.SUSPEND_PROCESS] * 2
+    assert court.stopped() == [True, True, False]
+    assert all("poszlaki" in result.detail for result in results)
+
+    # Only the likelier one stays for longer than it takes to hear the news.
+    assert court.trial.review(time.time() + 0.1) == []
+    court.trial.review(time.time() + 0.3)
+    assert court.stopped() == [True, False, False]
+    assert len(court.engine.lost_files(programs[0].pid)) == 12
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[0].pid: False}
+
+
+def test_news_that_is_still_coming_in_is_waited_for(court, programs):
+    court.tracker.alike = 2
+    court.trial._examined = lambda moment: False                     # noqa: SLF001
+    court.attack()
+    court.trial.accuse_next(time.time())
+    assert court.trial.review(time.time() + 0.6) == []
+    assert court.stopped() == [True, True, False]
+    # It names somebody after all, and not the one who looked likelier.
+    court.documents_lost(4, time.time() - 0.3, by=programs[1])
+    court.trial._examined = lambda moment: True                      # noqa: SLF001
+    court.trial.review(time.time() + 0.6)
+    assert court.stopped() == [False, True, False]
+
+
+def test_letting_the_wrong_one_go_is_noticed(court, programs):
+    """The destruction comes back with it.  That is the best proof there is."""
+    court.tracker.alike = 2
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 0.3)
+    assert court.stopped() == [True, False, False]
+
+    court.tracker.alike = 1
+    time.sleep(0.31)
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.stopped() == [True, True, False], "wypuszczony wraca, reszta działa"
+    court.trial.review(time.time() + 0.3)
+    assert court.stopped() == [False, True, False], "kto stał w tym czasie, ma alibi"
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[1].pid: False}
+
+
+def test_two_culprits_are_both_found(court, programs):
+    """Whichever of them is let go, it starts again."""
+    court.tracker.alike = 2
+    court.attack()
+    court.trial.accuse_next(time.time())
+    court.trial.review(time.time() + 0.3)
+    court.tracker.alike = 1
+    time.sleep(0.31)
+    court.documents_lost(3)                                          # by the second one
+    court.trial.review(time.time())
+    court.trial.review(time.time() + 0.3)
+    assert court.stopped() == [False, True, False]
+    time.sleep(0.31)
+    court.documents_lost(3)                                          # by the first one
+    court.trial.review(time.time())
+    assert court.stopped() == [True, True, False]
+    assert court.trial.review(time.time() + 1.0) == [], "nikogo więcej nie ma sensu wypuszczać"
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[0].pid: False, programs[1].pid: False}
+
+
+def test_the_evidence_beats_a_guess(court, programs):
+    """Named while somebody else is on trial for want of a better idea."""
+    court.attack()
+    court.trial.accuse_next(time.time())
+    assert court.trial.guessing, "wskazany przez dowody ma do nich dołączyć od razu"
+    court.documents_lost(12, time.time() - 0.2, by=programs[2])
+    assert court.trial.guessing
+    verdict = court.engine.verdict_for(programs[2].pid)
+    verdict.circumstantial = True
+    court.responder.handle_process_threat(verdict)
+    assert court.stopped() == [True, False, True] and not court.trial.guessing
+    court.trial.review(time.time() + 0.3)
+    assert court.stopped() == [False, False, True]
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[2].pid: False}
+
+
+def test_not_everybody_is_stopped_at_once(court, programs, monkeypatch):
+    monkeypatch.setattr(module, "MAX_GUESSED", 2)
+    court.tracker.alike = 3
+    court.attack()
+    court.trial.accuse_next(time.time())
+    assert court.stopped() == [True, True, False]
 
 
 def test_everybody_is_let_go_when_it_was_none_of_them(court, programs):
     """The culprit may belong to another user, where we cannot see it."""
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     court.trial.accuse_next(time.time())
     for _ in range(2):
         court.documents_lost(3)
@@ -134,22 +301,6 @@ def test_everybody_is_let_go_when_it_was_none_of_them(court, programs):
     assert court.engine.verdict_for(None).severity is Severity.HIGH, "alarm pozostaje, bez sprawcy"
     # And nobody is stopped for the same thing over and over.
     assert court.trial.accuse_next(time.time()) == []
-
-
-def test_two_culprits_end_up_suspended_both(court, programs):
-    """Let go because somebody else was found - but it was both of them."""
-    court.documents_lost(12, time.time() - 1)
-    court.trial.accuse_next(time.time())
-    court.documents_lost(3)
-    court.trial.review(time.time())
-    court.trial.review(time.time() + 2.5)
-    assert court.stopped() == [False, True, False]
-
-    court.documents_lost(12)
-    court.trial.accuse_next(time.time())
-    court.trial.review(time.time() + 2.5)
-    assert court.stopped() == [True, True, False]
-    assert court.waiting() == {programs[0].pid: False, programs[1].pid: False}
 
 
 def test_late_news_does_not_turn_on_the_neighbour(court, programs):
@@ -168,7 +319,7 @@ def test_late_news_does_not_turn_on_the_neighbour(court, programs):
 
 
 def test_the_culprit_takes_over_what_others_were_blamed_for(court, programs):
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     for number in range(12):
         spoil(court.engine, programs[2], 100 + number)
     assert court.engine.verdict_for(programs[2].pid).severity is Severity.HIGH
@@ -205,7 +356,7 @@ def test_ending_the_culprit_settles_the_matter(court, programs):
 
 def test_what_the_user_vouched_for_explains_the_damage(court, programs):
     """Encrypting one's own files is allowed, and nobody else is to blame for it."""
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     court.trial.accuse_next(time.time())
     court.responder.resume_process(programs[0].pid)
     court.documents_lost(12)
@@ -216,7 +367,7 @@ def test_what_the_user_vouched_for_explains_the_damage(court, programs):
 @pytest.mark.parametrize("goes_on", [False, True], ids=["ustało", "trwa"])
 def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on):
     """Whoever stands still on mere suspicion would do so for good."""
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     court.trial.accuse_next(time.time())
     court.documents_lost(3)
     court.trial.review(time.time())
@@ -231,7 +382,7 @@ def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on
 def test_nobody_is_killed_on_suspicion(court, config, programs):
     """Even if the user wants dangerous programs ended at once."""
     config.behavior_action = ActionKind.KILL_PROCESS.value
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     court.trial.accuse_next(time.time())
     assert court.stopped()[0] and court.waiting() == {programs[0].pid: True}
 
@@ -243,15 +394,15 @@ def test_nobody_is_killed_on_suspicion(court, config, programs):
 
 def test_reporting_only_means_reporting_only(court, config):
     config.behavior_action = ActionKind.REPORT.value
-    court.documents_lost(12, time.time() - 1)
+    court.attack()
     assert court.trial.accuse_next(time.time()) == []
     assert court.stopped() == [False, False, False]
 
 
 def test_untouchable_suspects_are_skipped(court, programs):
     """Aegis itself, its parents and the desktop are never part of the experiment."""
-    court.trial._tracker.suspects.insert(0, describe_process(os.getppid()))   # noqa: SLF001
-    court.documents_lost(12, time.time() - 1)
+    court.tracker.order.insert(0, describe_process(os.getppid()))
+    court.attack()
     assert court.trial.accuse_next(time.time())
     assert court.waiting() == {programs[0].pid: True}
 

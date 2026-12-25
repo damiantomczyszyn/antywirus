@@ -352,29 +352,11 @@ class Scanner:
             return _Walked(path, skipped=_SKIP_NOT_FILE, stat_result=lstat)
         if self.config.is_internal(path):
             return _Walked(path, skipped=_SKIP_INTERNAL, stat_result=lstat)
-        if self._is_excluded(path):
+        if self.config.is_excluded(path, below=str(path.parent)):
             return _Walked(path, skipped=_SKIP_EXCLUDED, stat_result=lstat)
         if lstat.st_size > self.config.max_file_size:
             return _Walked(path, skipped=_SKIP_TOO_BIG, stat_result=lstat)
         return _Walked(path, stat_result=lstat)
-
-    def _is_excluded(self, path: Path) -> bool:
-        text = str(path)
-        name = path.name
-        for item in self.config.excluded_names:
-            if not item:
-                continue
-            if os.sep in item or item.startswith("/"):
-                if text == item or text.startswith(item.rstrip(os.sep) + os.sep):
-                    return True
-            elif name == item:
-                return True
-        for item in self.config.excluded_paths:
-            if not item:
-                continue
-            if text == item or text.startswith(item.rstrip(os.sep) + os.sep):
-                return True
-        return False
 
     # ------------------------------------------------------------------
     # reading
@@ -572,7 +554,7 @@ class Scanner:
             if not is_dir:
                 yield root
                 continue
-            if self.config.is_internal(root) or self._is_excluded(root):
+            if self.config.is_internal(root) or self.config.is_excluded(root):
                 continue
             yield from self._walk_dir(root, recursive, token)
 
@@ -617,9 +599,9 @@ class Scanner:
                 if entry_is_dir:
                     if not recursive:
                         continue
-                    if entry.name in self.config.excluded_names:
+                    if self.config.is_excluded(child, below=str(current)):
                         continue
-                    if self._is_excluded(child) or self.config.is_internal(child):
+                    if self.config.is_internal(child):
                         continue
                     stack.append(child)
                 else:
