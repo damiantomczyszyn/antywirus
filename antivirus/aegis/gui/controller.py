@@ -1485,36 +1485,44 @@ class AegisController:
             self._persist()
         return ok
 
-    @property
-    def _running_file(self) -> Path:
-        return Path(self.config.data_dir) / "realtime.json"
-
     def _mark_running(self, running: bool) -> None:
-        """Let other Aegis processes know that somebody is keeping watch."""
+        """Let other Aegis processes know that somebody is keeping watch.
+
+        Each process has a mark of its own.  With a common one, whoever ended first took
+        away that of all the others.
+        """
         me = describe_process(os.getpid())
+        mark = Path(self.config.data_dir) / f"realtime-{os.getpid()}.json"
         try:
             if running and me is not None:
-                self._running_file.write_text(
+                mark.write_text(
                     json.dumps({"pid": me.pid, "created": me.created}), encoding="utf-8"
                 )
                 self._marked_running = True
             elif self._marked_running:
                 self._marked_running = False
-                self._running_file.unlink(missing_ok=True)
+                mark.unlink(missing_ok=True)
         except OSError:
             pass                              # only a courtesy to `aegis status`
 
     def guarded_by(self) -> int | None:
         """PID of another Aegis that has realtime protection running, if any."""
-        try:
-            mark = json.loads(self._running_file.read_text(encoding="utf-8"))
-            pid, created = int(mark["pid"]), float(mark["created"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        if pid == os.getpid():
-            return None
-        info = describe_process(pid)
-        return pid if info is not None and abs(info.created - created) < 1.5 else None
+        for mark in Path(self.config.data_dir).glob("realtime-*.json"):
+            try:
+                said = json.loads(mark.read_text(encoding="utf-8"))
+                pid, created = int(said["pid"]), float(said["created"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if pid == os.getpid():
+                continue
+            info = describe_process(pid)
+            if info is not None and abs(info.created - created) < 1.5:
+                return pid
+            try:
+                mark.unlink(missing_ok=True)  # killed, it could not do so itself
+            except OSError:
+                pass
+        return None
 
     @property
     def realtime_running(self) -> bool:
@@ -1533,13 +1541,18 @@ class AegisController:
             except Exception:  # noqa: BLE001
                 status = {}
         running = self.realtime_running
+        elsewhere = None if running else self.guarded_by()
         status.setdefault("backend", getattr(monitor, "backend", "brak") if monitor else "brak")
         status.setdefault("paths", list(self.config.realtime_paths or []))
         status.update(
             {
                 "available": monitor is not None,
                 "running": running,
-                "guarded_by": None if running else self.guarded_by(),
+                "guarded_by": elsewhere,
+                "state": (
+                    "włączona" if running
+                    else f"włączona (w procesie {elsewhere})" if elsewhere else "wyłączona"
+                ),
                 "enabled": bool(self.config.realtime_enabled),
                 "min_severity": self.config.realtime_min_severity,
                 "action": self.config.realtime_action.value,

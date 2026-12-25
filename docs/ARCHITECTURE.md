@@ -188,8 +188,9 @@ domowej, a nie sygnał do serwera C2.
 
 Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny stan leży
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
-decyzje o wstrzymanych programach w `suspended.json`, znacznik działającej ochrony
-w `realtime.json`. Program wstrzymany przez terminal można więc wznowić w oknie.
+decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
+w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
+więc wznowić w oknie.
 
 ## Okno — `aegis/gui/`
 

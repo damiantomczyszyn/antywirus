@@ -439,7 +439,7 @@ def test_protection_that_cannot_run_does_not_pretend_to(ctrl, config, folders):
     config.realtime_paths = [str(config.data_dir) for _ in folders]
     assert ctrl.set_realtime(True, remember=True) is False
     assert ctrl.realtime_running is False and ctrl.procmon_status()["running"] is False
-    assert not (config.data_dir / "realtime.json").exists()
+    assert list(config.data_dir.glob("realtime*.json")) == []
     said = [event for event in ctrl.bus.history(limit=None) if "uruchomiony" in event.message
             or event.type is EventType.REALTIME_STARTED]
     assert said == []
@@ -804,38 +804,63 @@ def test_a_failed_restore_leaves_no_trust_behind(ctrl, config, samples, monkeypa
 # More than one Aegis at a time
 # --------------------------------------------------------------------------
 @pytest.fixture()
-def keeper(config, tmp_path):
-    """Realtime protection running in a process of its own, as from a terminal."""
-    process = subprocess.Popen(
-        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
-         "--paths", *config.realtime_paths, "--duration", "60"],
-        cwd=Path(__file__).resolve().parents[1], stdout=subprocess.DEVNULL,
-    )
-    yield process
-    process.kill()
-    process.wait(5)
+def keep_watch(config):
+    """Start realtime protection in a process of its own, as from a terminal."""
+    started = []
+
+    def start() -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
+             "--paths", *config.realtime_paths, "--duration", "60"],
+            cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
+        )
+        started.append(process)
+        assert any("Ctrl+C" in line for line in process.stdout), "ochrona nie wystartowała"
+        return process
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
 
 
-@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
-def test_protection_running_elsewhere_counts(ctrl, config, keeper):
+needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+
+
+@needs_proc
+def test_protection_running_elsewhere_counts(ctrl, config, keep_watch):
     """The window called the computer unprotected while the terminal guarded it."""
-    config.auto_update_on_start = False
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and ctrl.guarded_by() is None:
-        time.sleep(0.05)
+    keeper = keep_watch()
     assert ctrl.guarded_by() == keeper.pid
     assert ctrl.realtime_status()["guarded_by"] == keeper.pid
     assert "wyłączona" not in str(ctrl.dashboard())
 
     # Killed, it cannot tidy up after itself.  Its number proves nothing any more.
+    [mark] = config.data_dir.glob("realtime*.json")
+    said = json.loads(mark.read_text())
     keeper.kill()
     keeper.wait(5)
     assert ctrl.guarded_by() is None
-    mark = json.loads((config.data_dir / "realtime.json").read_text())
-    (config.data_dir / "realtime.json").write_text(json.dumps({**mark, "pid": os.getppid()}))
+    mark.write_text(json.dumps({"pid": os.getppid(), "created": said["created"] + 3600}))
     assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
-    (config.data_dir / "realtime.json").write_text("nie json")
+    mark.write_text("nie json")
     assert ctrl.guarded_by() is None
+
+
+@needs_proc
+def test_ending_one_protection_does_not_hide_the_other(ctrl, config, keep_watch):
+    """They shared one mark.  ``aegis realtime``, started and ended beside the window, took
+    it away, and "aegis status" called the computer unprotected although the window went on."""
+    first, second = keep_watch(), keep_watch()
+    assert ctrl.guarded_by() in (first.pid, second.pid)
+    second.terminate()
+    assert second.wait(10) == 0
+    assert ctrl.guarded_by() == first.pid
+    first.terminate()
+    assert first.wait(10) == 0
+    assert ctrl.guarded_by() is None
+    assert list(config.data_dir.glob("realtime*.json")) == [], "znaczniki mają po sobie znikać"
 
 
 # --------------------------------------------------------------------------

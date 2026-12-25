@@ -215,6 +215,13 @@ def test_closing_does_not_forget_about_suspended_programs(window, suspended):
     assert suspended.wait(5) is not None, "odpowiedź brzmiała: zakończ"
 
 
+def test_protection_in_a_terminal_is_not_called_switched_off(window, monkeypatch):
+    monkeypatch.setattr(window.controller, "guarded_by", lambda: 4321)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    for said in (window.var_realtime_detail.get(), window.var_status.get()):
+        assert "włączona (w procesie 4321)" in said and "wyłączona" not in said
+
+
 def test_events_reach_the_window(window, bus):
     bus.publish(EventType.LOG, "zażółć gęślą jaźń", level="warning")
     settle(window, lambda: "zażółć gęślą jaźń" in window.log_text.get("1.0", "end"))

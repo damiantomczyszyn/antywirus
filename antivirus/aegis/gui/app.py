@@ -879,6 +879,8 @@ class AegisApp:
             detail = "moduł niedostępny (tryb ograniczony)"
         elif realtime["running"]:
             detail = f"działa, mechanizm: {realtime.get('backend', '?')}"
+        elif realtime["guarded_by"]:
+            detail = realtime["state"]
         else:
             detail = "wyłączona — pliki nie są sprawdzane w tle"
         self.var_realtime_detail.set(detail)
@@ -912,7 +914,7 @@ class AegisApp:
         self._status(
             f"Stan: {data['status_label']} · baza {data['db_version']} "
             f"({data['db_indicators']} wskaźników) · ochrona w czasie rzeczywistym: "
-            f"{'włączona' if realtime['running'] else 'wyłączona'} · "
+            f"{realtime['state']} · "
             f"przeskanowano {counts.get('scanned', 0)}"
         )
 

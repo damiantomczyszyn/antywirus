@@ -880,14 +880,6 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
 # --------------------------------------------------------------------------
 # status
 # --------------------------------------------------------------------------
-def _realtime_state(status: dict[str, Any]) -> str:
-    if status["running"]:
-        return "włączona"
-    if status["guarded_by"]:
-        return f"włączona (w procesie {status['guarded_by']})"
-    return "wyłączona"
-
-
 def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     data = controller.dashboard()
     if args.json:
@@ -906,7 +898,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
                 ["wersja bazy", data["db_version"]],
                 ["wskaźniki w bazie", data["db_indicators"]],
                 ["ostatnia aktualizacja", data["db_last_update_text"]],
-                ["ochrona w czasie rzeczywistym", _realtime_state(data["realtime"])],
+                ["ochrona w czasie rzeczywistym", data["realtime"]["state"]],
                 ["programy czekające na decyzję", len(data["suspended"])],
                 ["mechanizm", data["realtime"].get("backend", "?")],
                 ["przeskanowane pliki (sesja)", counts.get("scanned", 0)],
