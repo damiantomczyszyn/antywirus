@@ -376,9 +376,12 @@ def test_a_double_click_is_no_failure(window, scanned, suspended):
     for _ in range(2):
         scanned("Kwarantanna", "0.com")
     settle(window, lambda: results(window)["0.com"] == "w kwarantannie")
-    scanned("Kwarantanna", "0.com")
-    scanned("Usuń", "0.com")
-    assert "w kwarantannie" in window.var_status.get()
+    for button in ("Kwarantanna", "Usuń", "Ignoruj"):
+        scanned(button, "0.com")
+        assert "w kwarantannie" in window.var_status.get()
+    assert window.controller.config.excluded_paths == []
+    details = window.show_details("Analiza", str(scanned.folder / "0.com"), "")
+    assert set(buttons(details)) == {"Zamknij"}
     window._refresh_dashboard()                                      # noqa: SLF001
     end = buttons(window.tab_dashboard)["Zakończ program"]
     for _ in range(2):

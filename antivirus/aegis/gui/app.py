@@ -252,7 +252,7 @@ class AegisApp:
     def _status(self, text: str) -> None:
         self.var_status.set(one_line(text))
 
-    def _carry_out(self, label: str, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    def _carry_out(self, label: str, func: Callable[..., Any], *args: Any) -> None:
         """Do what the user has asked for off the UI thread, and tell them if it fails.
 
         What has worked shows in the window by itself.  The worker must not touch a widget,
@@ -265,7 +265,7 @@ class AegisApp:
 
         def work() -> None:
             try:
-                outcome = func(*args, **kwargs)
+                outcome = func(*args)
             except Exception as exc:
                 self._failures.put((label, f"{type(exc).__name__}: {exc}"))
                 raise                                # the controller writes it down
@@ -1533,6 +1533,8 @@ class AegisApp:
         if path is None:
             messagebox.showinfo("Ignorowanie", "Zaznacz wiersz z listy wyników.")
             return
+        if self._already_gone(path):
+            return
         self.controller.ignore_path(path)
         self._status(f"Dodano do wykluczeń: {path}")
 
@@ -1564,7 +1566,7 @@ class AegisApp:
         box.insert("1.0", text)
         box.configure(state="disabled")
 
-        if path is not None:
+        if path is not None and not self.controller.whereabouts(path):
             ttk.Button(
                 buttons,
                 text="Kwarantanna",
