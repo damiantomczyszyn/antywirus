@@ -1746,6 +1746,12 @@ class AegisController:
         except Exception:  # noqa: BLE001
             return "nieznana"
 
+    def db_notice(self) -> str:
+        """What the user has to know about the file with the database, if anything."""
+        if self.db is None:
+            return f"Nie udało się otworzyć bazy wirusów ({self.subsystem_errors().get('db', '?')})."
+        return str(getattr(self.db, "notice", "") or "")
+
     def db_stats(self) -> dict[str, Any]:
         """Numbers about the signature database.
 
@@ -2100,7 +2106,12 @@ class AegisController:
             warnings.append(f"Tryb ograniczony — brak modułów: {names}.")
         if not realtime["running"] and not realtime["guarded_by"]:
             warnings.append("Ochrona w czasie rzeczywistym jest wyłączona.")
-        if not stats.get("total"):
+        notice = self.db_notice()
+        if notice:
+            warnings.append(notice)
+        if self.db is None:
+            pass                                 # nothing else to be said about it
+        elif not stats.get("total"):
             warnings.append("Baza wirusów jest pusta — zaktualizuj ją.")
         elif last_update is None:
             warnings.append("Baza wirusów nie była jeszcze aktualizowana.")

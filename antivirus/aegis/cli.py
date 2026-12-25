@@ -293,12 +293,16 @@ def _build_config(args: argparse.Namespace) -> Config:
 
 
 def _report_degraded(controller: AegisController, json_mode: bool) -> None:
-    if json_mode or not controller.degraded:
+    if json_mode:
         return
-    _err(
-        "Uwaga: tryb ograniczony — niedostępne moduły: "
-        + ", ".join(controller.missing_subsystems())
-    )
+    notice = controller.db_notice()
+    if notice:
+        _err(f"Uwaga: {notice}")
+    if controller.degraded:
+        _err(
+            "Uwaga: tryb ograniczony — niedostępne moduły: "
+            + ", ".join(controller.missing_subsystems())
+        )
 
 
 # --------------------------------------------------------------------------
@@ -835,9 +839,13 @@ def _realtime_state(status: dict[str, Any]) -> str:
 
 def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     data = controller.dashboard()
+    code = (
+        EXIT_THREATS if data["status"] == "threat"
+        else EXIT_ERROR if data["degraded"] else EXIT_CLEAN
+    )
     if args.json:
         _dump_json(data)
-        return EXIT_THREATS if data["status"] == "threat" else EXIT_CLEAN
+        return code
 
     _out(f"Stan ochrony: {data['status_label'].upper()}")
     for reason in data["status_reasons"]:
@@ -867,7 +875,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
         _out("Tryb ograniczony — niedostępne moduły:")
         errors = controller.subsystem_errors()
         _out(_table(["moduł", "powód"], [[key, errors.get(key, "?")] for key in data["missing"]]))
-    return EXIT_THREATS if data["status"] == "threat" else EXIT_CLEAN
+    return code
 
 
 # --------------------------------------------------------------------------

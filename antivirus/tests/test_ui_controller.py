@@ -637,6 +637,42 @@ def test_the_built_in_rows_cannot_be_removed(ctrl, published):
     assert ctrl.db.count_of("builtin") == shipped > 0
 
 
+def test_a_damaged_database_does_not_switch_off_protection(
+    config, bus, published, eicar_bytes, monkeypatch
+):
+    """Nothing worked any more, except for the advice to look into the log."""
+    from aegis.intel import feeds
+
+    with AegisController(config, bus) as before:
+        updated(before)
+        assert before.db_last_update()
+    config.db_path.write_bytes(b"to nie jest baza" * 500)
+
+    asked, serve = [], feeds.fetch
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: asked.append(kw) or serve(url, **kw))
+    with AegisController(config, bus) as after:
+        assert not after.missing_subsystems()
+        assert after.scanner.scan_bytes(eicar_bytes).is_threat
+        aside = str(config.data_dir / "signatures.uszkodzona.db")
+        assert any(aside in reason for reason in after.dashboard()["status_reasons"])
+        # With 18 rows in it, it must not pass for up to date for another day.
+        assert after.db_last_update() is None and after.update_if_due() is True
+        assert after.wait_for_update(30)
+        assert after.db.lookup_network(ip="45.10.0.1") and len(asked) == 2
+        assert not any(request["etag"] or request["last_modified"] for request in asked)
+    with AegisController(config) as later:
+        assert not any(aside in reason for reason in later.dashboard()["status_reasons"])
+        assert later.db_last_update()
+
+
+def test_a_database_out_of_reach_is_named(config, bus):
+    config.db_path.mkdir()                                  # no file, so nothing to put aside
+    with AegisController(config, bus) as controller:
+        assert "db" in controller.missing_subsystems()
+        assert any(str(config.db_path) in reason for reason in controller.dashboard()["status_reasons"])
+    assert config.db_path.is_dir()
+
+
 def test_update_database_runs_on_a_thread_without_network(ctrl, monkeypatch):
     if ctrl.updater is None:
         pytest.skip("aegis.intel.feeds jest niedostępny")

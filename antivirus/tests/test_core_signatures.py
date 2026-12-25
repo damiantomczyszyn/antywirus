@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -403,6 +405,284 @@ def test_while_somebody_else_writes_the_conversion_waits(tmp_path, monkeypatch) 
         with SignatureDB(path) as second:
             assert len(second) == len(db) == len(FORMER_ROWS) - 1
     other.close()
+
+
+# --------------------------------------------------------------------------
+# damaged databases, and those that only look like it
+# --------------------------------------------------------------------------
+KNOWN = f"{450:032x}"
+
+
+def database(path: Path) -> Path:
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(path) as db:
+        ensure_baseline(db)
+        db.add_many(
+            [ind(IndicatorKind.MD5, f"{n:032x}", source="feed", description="opis " * 10) for n in range(900)]
+        )
+    return path
+
+
+def garbage(path: Path) -> None:
+    path.write_bytes(b"to nie jest baza danych" * 300)
+
+
+def cut_in_half(path: Path) -> None:
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+
+
+def no_beginning(path: Path) -> None:
+    path.write_bytes(bytes(4096) + path.read_bytes()[4096:])
+
+
+def spoil_pages(path: Path, concerned: Callable[[bytes], bool]) -> None:
+    raw = path.read_bytes()
+    pages = [raw[at : at + 4096] for at in range(0, len(raw), 4096)]
+    spoiled = [b"\xa5" * 4096 if n and concerned(page) else page for n, page in enumerate(pages)]
+    assert spoiled != pages
+    path.write_bytes(b"".join(spoiled))
+
+
+def spoiled_index(path: Path) -> None:
+    spoil_pages(path, lambda page: page[0] in (0x02, 0x0A))
+
+
+def spoiled_row(path: Path) -> None:
+    """One page in the middle.  That goes unnoticed when the program starts."""
+    spoil_pages(path, lambda page: page[0] == 0x0D and KNOWN.encode() in page)
+
+
+@pytest.mark.parametrize("damage", [garbage, cut_in_half, no_beginning, spoiled_index])
+def test_a_damaged_database_is_put_aside(tmp_path, bus, damage) -> None:
+    """It used to switch off scanning, protection and updates until somebody had the idea
+    to delete the file, whose name nobody told them."""
+    path = database(tmp_path / "signatures.db")
+    damage(path)
+    wreck = path.read_bytes()
+    with SignatureDB(path, bus) as db:
+        assert db.set_aside == tmp_path / "signatures.uszkodzona.db"
+        assert db.set_aside.read_bytes() == wreck
+        assert len(db) == 0 and db.lookup_hash(md5=KNOWN) is None
+        assert db.add(ind(IndicatorKind.MD5, MD5))
+        assert str(db.set_aside) in db.notice
+        warnings = [event.message for event in bus.history() if event.level == "warning"]
+        assert warnings == [db.notice]
+    with SignatureDB(path) as db:
+        assert db.lookup_hash(md5=MD5) and not db.notice, "drugi raz nie ma o czym mówić"
+
+
+@pytest.mark.parametrize("first", ["file", "walk", "list", "row"])
+def test_damage_that_shows_later_is_dealt_with_on_the_spot(tmp_path, bus, first: str) -> None:
+    from aegis.intel.baseline import SIM_MARKERS, ensure_baseline
+
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path, bus) as db:
+        ensure_baseline(db)
+        shipped, identity = db.count_of("builtin"), db.identity
+        assert not db.set_aside and db.lookup_hash(md5="f" * 32) is None
+        if first == "file":
+            assert db.lookup_hash(md5=KNOWN) is None
+        elif first == "walk":
+            # Half of the rows must not pass for all of them.
+            with pytest.raises(sqlite3.DatabaseError):
+                list(db.iter_indicators())
+            assert len(list(db.iter_indicators())) == shipped
+        elif first == "list":
+            assert db.sync_source("feed", [ind(IndicatorKind.MD5, KNOWN)]) == (1, 0, 0)
+            assert db.lookup_hash(md5=KNOWN).source == "feed"
+        else:
+            assert db.add(ind(IndicatorKind.MD5, KNOWN, source="feed")) is True
+        assert db.match_bytes(next(iter(SIM_MARKERS)).encode()), "ochrona działa dalej"
+        assert db.set_aside and db.identity != identity
+        assert db.count_of("builtin") == shipped == 18
+    assert sum("uszkodzona" in event.message for event in bus.history()) == 1
+
+
+def test_a_replaced_database_is_not_put_aside_by_the_next_one(tmp_path) -> None:
+    """The window and the terminal both have the damaged file open."""
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path) as window, SignatureDB(path) as terminal:
+        assert window.lookup_hash(md5=KNOWN) is None
+        window.add(ind(IndicatorKind.SHA256, SHA, source="moje"))
+        wreck = window.set_aside.read_bytes()
+        assert terminal.lookup_hash(md5=KNOWN) is None
+        assert terminal.lookup_hash(sha256=SHA), "to baza, którą właśnie założyło okno"
+        assert terminal.identity == window.identity and terminal.set_aside
+        assert window.set_aside.read_bytes() == wreck
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["ALTER TABLE indicators RENAME COLUMN description TO descriptiin", "DROP TABLE meta",
+     "ALTER TABLE indicators RENAME TO indicatorr", "ALTER TABLE meta RENAME COLUMN value TO vblue"],
+)
+def test_tables_that_are_not_ours_count_as_damage(tmp_path, damage: str) -> None:
+    """A single flipped bit is enough.  Every query failed from then on."""
+    path = database(tmp_path / "s.db")
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(damage)
+    with SignatureDB(path) as db:
+        assert db.set_aside and db.add(ind(IndicatorKind.MD5, MD5))
+
+
+def test_one_unreadable_row_does_not_stop_the_others(tmp_path) -> None:
+    """Neither the scan of files that have nothing to do with it, nor an export."""
+    path = tmp_path / "s.db"
+    text = Indicator.pattern_from_text("ZLY-NAPIS")
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.PATTERN, text), ind(IndicatorKind.MD5, MD5, name="Zla.Nazwa"),
+                     ind(IndicatorKind.URL, "http://zly.example/a"), ind(IndicatorKind.SHA256, SHA)])
+        db.add(listed("a"))
+        db.add(listed("b", severity=Severity.HIGH))
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE indicators SET value=CAST(x'68ff74' AS TEXT) WHERE kind='url'")
+        conn.execute("UPDATE indicators SET name=CAST(x'5a6cff' AS TEXT), severity='hig(' WHERE kind='md5'")
+        conn.execute("UPDATE indicators SET severity='x' WHERE source='a'")
+    with SignatureDB(path) as db:
+        assert db.match_bytes(b"ZLY-NAPIS") and db.lookup_hash(sha256=SHA)
+        assert db.lookup_hash(md5=MD5).severity is Severity.HIGH
+        assert db.lookup_network(ip=ADDRESS).severity is Severity.HIGH
+        assert db.export_json(tmp_path / "kopia.json") == 5 == len(list(db.iter_indicators()))
+        assert db.set_aside is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie przeniesie otwartego pliku")
+def test_the_journal_of_a_damaged_database_goes_with_it(tmp_path) -> None:
+    """SQLite would apply it to whatever it finds under that name."""
+    path = database(tmp_path / "s.db")
+    crashed = tmp_path / "crashed"
+    crashed.mkdir()
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}") for n in range(300)])
+        for part in tmp_path.glob("s.db*"):
+            (crashed / part.name).write_bytes(part.read_bytes())
+    raw = (crashed / "s.db").read_bytes()
+    (crashed / "s.db").write_bytes(raw[:4096] + b"\xa5" * (len(raw) - 4096))
+    other = sqlite3.connect(crashed / "s.db")          # so that it is not merged on closing
+    assert other.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+    with SignatureDB(crashed / "s.db") as db:
+        assert len(db) == 0 and db.add(ind(IndicatorKind.MD5, MD5))
+        assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"     # noqa: SLF001
+        assert (crashed / "s.uszkodzona.db-wal").stat().st_size > 0
+    other.close()
+
+
+TROUBLES = {
+    "database is locked": "somebody else is writing",
+    "unable to open database file": "no right to",
+    "attempt to write a readonly database": "nor to write",
+    "database or disk is full": "no room",
+    "disk I/O error": "a network drive that is gone",
+}
+
+
+@pytest.mark.parametrize("trouble", TROUBLES)
+def test_a_database_out_of_reach_is_not_a_damaged_one(tmp_path, monkeypatch, trouble: str) -> None:
+    path = database(tmp_path / "s.db")
+    before = path.read_bytes()
+
+    def refuse(self, *args):
+        raise sqlite3.OperationalError(trouble)
+
+    monkeypatch.setattr(SignatureDB, "_key", refuse)
+    with pytest.raises(sqlite3.OperationalError, match=trouble) as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value), "użytkownik ma wiedzieć, o który plik chodzi"
+    monkeypatch.undo()
+    assert path.read_bytes() == before and not list(tmp_path.glob("*uszkodzona*"))
+    with SignatureDB(path) as db:
+        monkeypatch.setattr(db, "_lookup_one", refuse)
+        with pytest.raises(sqlite3.OperationalError):
+            db.lookup_hash(md5=KNOWN)
+        monkeypatch.undo()
+        assert db.lookup_hash(md5=KNOWN) and db.set_aside is None
+
+
+def test_a_locked_database_is_left_alone(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    path = database(tmp_path / "s.db")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("PRAGMA journal_mode=DELETE")
+    other.execute("BEGIN EXCLUSIVE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        SignatureDB(path)
+    other.close()
+    with SignatureDB(path) as db:
+        assert db.lookup_hash(md5=KNOWN)
+
+
+def test_an_export_from_a_damaged_database_does_not_replace_the_former_copy(tmp_path) -> None:
+    """With what is left in the new one, the user would lose the last good copy as well."""
+    path = database(tmp_path / "s.db")
+    copy = tmp_path / "kopia.json"
+    copy.write_text("dobra kopia sprzed tygodnia")
+    spoiled_row(path)
+    with SignatureDB(path) as db:
+        with pytest.raises(sqlite3.DatabaseError):
+            db.export_json(copy)
+        assert copy.read_text() == "dobra kopia sprzed tygodnia"
+        assert db.set_aside, "a baza już jest nowa"
+        (tmp_path / "moje.json").write_text(json.dumps([GOOD]))
+        assert db.import_json(tmp_path / "moje.json") == (1, 0, 0)
+
+
+def refuse_to_move(*args: object) -> None:
+    raise PermissionError(13, "Permission denied")
+
+
+def test_a_damaged_file_that_cannot_be_moved_is_named(tmp_path, monkeypatch) -> None:
+    """Windows does not rename what another program has open."""
+    path = database(tmp_path / "s.db")
+    garbage(path)
+    monkeypatch.setattr(signatures.os, "replace", refuse_to_move)
+    with pytest.raises(sqlite3.DatabaseError, match="not a database") as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value)
+
+
+def test_until_it_can_be_moved_the_sound_part_is_of_use(tmp_path, monkeypatch) -> None:
+    path = database(tmp_path / "s.db")
+    spoiled_row(path)
+    with SignatureDB(path) as db:
+        monkeypatch.setattr(signatures.os, "replace", refuse_to_move)
+        with pytest.raises(sqlite3.DatabaseError, match="Permission denied"):
+            db.lookup_hash(md5=KNOWN)
+        assert db.lookup_hash(md5=f"{1:032x}") and not db.set_aside
+        monkeypatch.undo()
+        assert db.lookup_hash(md5=KNOWN) is None and db.set_aside
+
+
+def test_without_room_for_a_new_database_the_file_is_named(tmp_path, monkeypatch) -> None:
+    path = database(tmp_path / "s.db")
+    garbage(path)
+    genuine = SignatureDB._prepare                                     # noqa: SLF001
+
+    def full(self):
+        genuine(self)                                  # finds the damage, the first time
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(SignatureDB, "_prepare", full)
+    monkeypatch.setattr(SignatureDB, "_key", lambda self: [])
+    with pytest.raises(sqlite3.DatabaseError, match="full") as failure:
+        SignatureDB(path)
+    assert str(path) in str(failure.value)
+
+
+def test_a_disk_that_spoils_everything_is_not_tried_for_ever(tmp_path, monkeypatch) -> None:
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(database(tmp_path / "s.db")) as db:
+        ensure_baseline(db)
+
+        def spoiled(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(SignatureDB, "_write", spoiled)
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            db.add_many([ind(IndicatorKind.MD5, MD5)])
 
 
 # --------------------------------------------------------------------------

@@ -94,6 +94,11 @@ Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. S
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
 
+Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baza
+zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
+Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
+miejscu.
+
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
 pobieranie jest powtarzane, a gdy to nie pomoże, baza zostaje taka, jaka była.

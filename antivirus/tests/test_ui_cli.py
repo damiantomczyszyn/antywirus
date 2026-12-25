@@ -151,6 +151,30 @@ def test_status_json_output(run_cli):
     assert "counts" in data and "realtime" in data and "db_version" in data
 
 
+def test_status_tells_about_a_damaged_database_once(run_cli):
+    run_cli("status")
+    (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)
+    code, out, err = run_cli("status")
+    aside = run_cli.data_dir / "signatures.uszkodzona.db"
+    assert code == cli.EXIT_CLEAN and aside.is_file()
+    assert str(aside) in err and str(aside) in out
+    code, out, err = run_cli("status")
+    assert (code, err) == (cli.EXIT_CLEAN, "") and str(aside) not in out
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_status_without_a_database_is_an_error(run_cli, extra):
+    """No scanner, no protection, no updates - and exit code 0."""
+    (run_cli.data_dir / "signatures.db").mkdir(parents=True)
+    code, out, err = run_cli("status", *extra)
+    assert code == cli.EXIT_ERROR
+    assert str(run_cli.data_dir / "signatures.db") in out
+    if extra:
+        assert json.loads(out)["degraded"] is True
+    else:
+        assert str(run_cli.data_dir / "signatures.db") in err
+
+
 # --------------------------------------------------------------------------
 # scan
 # --------------------------------------------------------------------------
