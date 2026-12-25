@@ -410,7 +410,10 @@ def _print_scan_summary(
     )
     _out()
 
-    partly = [v for v in getattr(result, "verdicts", None) or [] if v.incomplete]
+    partly = [
+        v for v in getattr(result, "verdicts", None) or []
+        if isinstance(v, FileVerdict) and v.incomplete
+    ]
     for heading, reasons in (
         ("Nie sprawdzono, bo nie dało się odczytać", [[v.path, v.error] for v in unread]),
         ("Sprawdzono tylko częściowo", [[v.path, v.incomplete] for v in partly]),
