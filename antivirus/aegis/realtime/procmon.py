@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..config import Config
+from ..core.helpers import is_helper
 from ..events import EventBus, EventType
 from ..models import BehaviorEvent, BehaviorKind
 
@@ -444,6 +445,8 @@ class ProcessMonitor:
         for proc in iterator:
             try:
                 info = proc.info
+                if is_helper(int(info["pid"])):
+                    continue
                 cmdline = info.get("cmdline") or []
                 created = float(info.get("create_time") or 0.0)
                 out[int(info["pid"])] = _ProcInfo(
@@ -476,7 +479,7 @@ class ProcessMonitor:
         except OSError:
             return out
         for entry in entries:
-            if not entry.isdigit():
+            if not entry.isdigit() or is_helper(int(entry)):
                 continue
             pid = int(entry)
             info = self._read_procfs_one(pid)

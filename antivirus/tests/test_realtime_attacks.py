@@ -12,17 +12,20 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
 
 import pytest
 
+from aegis.core.helpers import Helpers, is_helper
 from aegis.core.quarantine import Quarantine
-from aegis.core.scanner import Scanner
+from aegis.core.scanner import CancellationToken, Scanner
 from aegis.core.signatures import SignatureDB
 from aegis.events import EventType
 from aegis.intel.baseline import ensure_baseline
@@ -50,13 +53,13 @@ class Stack:
         self.bus = bus
         self.folder = folder
         self.started: list[subprocess.Popen] = []
-        self.db = SignatureDB(None)
+        self.db = SignatureDB(config.db_path)
         ensure_baseline(self.db)
         self.quarantine = Quarantine(config, bus)
         self.behavior = BehaviorEngine(config, bus, self.db)
         self.responder = Responder(config, bus, self.quarantine)
         self.monitor = RealtimeMonitor(
-            Scanner(self.db, config, bus), config, bus,
+            Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3)), config, bus,
             self.quarantine, self.behavior, self.responder,
         )
 
@@ -116,10 +119,10 @@ def stack(request, config, bus, tmp_path, monkeypatch):
 
 
 def running_in(folder: Path) -> list[int]:
-    """Processes that have been given something in *folder* to work on."""
+    """Processes that have been given something in *folder* to work on, apart from ours."""
     found = []
     for entry in os.listdir("/proc"):
-        if entry.isdigit() and int(entry) != os.getpid():
+        if entry.isdigit() and int(entry) != os.getpid() and not is_helper(int(entry)):
             try:
                 command = Path("/proc", entry, "cmdline").read_bytes()
             except OSError:
@@ -262,6 +265,69 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     stack.responder.end_suspended(caught.pid)
     assert running_in(tmp_path) == []
     assert list(tmp_path.glob("pobrane.py*")) == [], "każdą kopię można by uruchomić od nowa"
+
+
+def photos(folder: Path) -> None:
+    content = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + os.urandom(3 << 20)
+    for number in range(40):
+        (folder / f"IMG_{number:04}.jpg").write_bytes(content + b"%d" % number)
+
+
+def slow_archive(folder: Path) -> None:
+    """Two hundred kilobytes, and it takes seconds to look through them."""
+    text = b"zwykly tekst, nic takiego. " * 1800
+    with zipfile.ZipFile(folder / "paczka.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for number in range(1200):
+            archive.writestr(f"{number}.txt", b"%d" % number + text)
+
+
+@pytest.mark.parametrize("what", [photos, slow_archive], ids=["zdjecia", "archiwum"])
+def test_what_has_to_be_checked_does_not_make_it_blind(stack, tmp_path, what):
+    """While it was looking into the files that had just arrived, nobody was watching any
+    more.  All documents were lost, and to arrange it took one archive."""
+    before = documents(stack.folder)
+    script = tmp_path / "pobrane.py"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    stack.monitor.start([str(stack.folder)])
+    new = tmp_path / "nowe"
+    new.mkdir()
+    what(new)
+    shutil.copytree(new, stack.folder / "nowe")
+    time.sleep(0.6)                                  # they are being looked into by now
+    caught = stack.watch([sys.executable, str(script), str(stack.folder)])
+    assert stack.monitor.status()["unchecked"] or what is slow_archive
+    assert caught is not None and Path(caught.program) == script
+    survived = len(contents(stack.folder).keys() & before.keys())
+    assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+
+
+def test_a_scan_does_not_make_it_blind(stack, tmp_path):
+    """In the window both go on in one process.  People scan when something seems wrong."""
+    before = documents(stack.folder)
+    script, much = tmp_path / "pobrane.py", tmp_path / "duzo"
+    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    much.mkdir()
+    for number in range(400):
+        (much / f"{number}.py").write_text(f"x{number} = 'zwykly program'\n" * 9000)
+    scanner = Scanner(
+        stack.db, stack.config, stack.bus,
+        helpers=Helpers(stack.config, stack.config.db_path, 4, after=0.3),
+    )
+    token = CancellationToken()
+    scan = threading.Thread(target=scanner.scan_paths, args=([much],), kwargs={"token": token})
+    stack.monitor.start([str(stack.folder)])
+    scan.start()
+    try:
+        time.sleep(0.8)
+        caught = stack.watch([sys.executable, str(script), str(stack.folder)])
+        assert scan.is_alive(), "skan miał jeszcze trwać"
+        assert caught is not None and Path(caught.program) == script
+        survived = len(contents(stack.folder).keys() & before.keys())
+        assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+    finally:
+        token.cancel()
+        scan.join(5)
+        scanner.helpers.close()
 
 
 def test_nobody_hides_in_a_crowd(stack, tmp_path):

@@ -440,6 +440,10 @@ def test_threat_below_min_severity_is_not_quarantined(config, bus):
         harness.stop()
 
 
+def warnings(bus) -> list[str]:
+    return [event.message for event in bus.history() if event.level == "warning"]
+
+
 def test_oversized_files_are_not_scanned_but_still_observed(config, bus):
     config.max_file_size = 16
     harness = Harness(config, bus, "polling")
@@ -452,8 +456,94 @@ def test_oversized_files_are_not_scanned_but_still_observed(config, bus):
         assert monitor.status()["skipped_large"] == 1
         state = harness.behavior._actors[None]         # noqa: SLF001
         assert any(p == path for _, p in state.writes)
+        # A film that is being downloaded changes all the time.  Once is enough.
+        harness.write("huge.bin", b"y" * 2048)
+        assert monitor.drain_once() == 1
+        assert [text for text in warnings(bus) if path in text] == [
+            f"Nie sprawdzono pliku {path}: jest większy niż limit w ustawieniach (0 MB)."
+        ]
     finally:
         harness.stop()
+
+
+def test_what_was_only_looked_at_in_part_is_said(config, bus):
+    """An archive with a password, say."""
+
+    class Partly(FakeScanner):
+        def scan_file(self, path, *, data=None):
+            verdict = super().scan_file(path, data=data)
+            verdict.incomplete = "archiwum z hasłem"
+            return verdict
+
+    harness = Harness(config, bus, "polling", scanner=Partly())
+    try:
+        harness.monitor.start(background=False)
+        path = harness.write("tajne.zip", b"PK")
+        harness.monitor.drain_once()
+        assert warnings(bus) == [f"Plik {path} sprawdzono tylko częściowo: archiwum z hasłem."]
+    finally:
+        harness.stop()
+
+
+class Patient(FakeScanner):
+    """Takes its time with everything called wielki."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.begun, self.enough = threading.Event(), threading.Event()
+
+    def scan_file(self, path, *, data=None):
+        if "wielki" in str(path):
+            self.begun.set()
+            self.enough.wait(10)
+        return super().scan_file(path, data=data)
+
+
+def test_everything_else_goes_on_while_a_file_is_checked(config, bus):
+    harness = Harness(config, bus, "polling", scanner=Patient())
+    monitor, scanner = harness.monitor, harness.scanner
+    try:
+        monitor.start()
+        harness.write("wielki.zip", b"PK\x03\x04" + b"x" * 5000)
+        assert scanner.begun.wait(5)
+        virus = harness.write("wirus.txt", EICAR)
+        end = time.monotonic() + 5
+        while virus not in harness.quarantine.calls:
+            assert time.monotonic() < end, scanner.scanned
+            time.sleep(0.01)
+        assert not any("wielki" in path for path in scanner.scanned)
+        # We have taken it away ourselves, on the side.  Nobody has deleted anything.
+        seen = monitor.status()["processed"]
+        harness.write("inny.txt", b"x")
+        while monitor.status()["processed"] == seen:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        assert monitor.status()["deleted"] == 0
+        for name in ("wielki2.zip", "wielki3.zip"):
+            harness.write(name, b"PK\x03\x04" + b"x" * 5000)
+        while monitor.status()["unchecked"] < 2:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+    finally:
+        threading.Timer(0.2, scanner.enough.set).start()
+        harness.stop()
+    assert "Nie zdążono sprawdzić 2 plików, bo ochrona została wyłączona." in warnings(bus)
+
+
+def test_a_verdict_that_comes_too_late_changes_nothing(config, bus):
+    """Protection has been switched off, so nothing is taken away any more."""
+    harness = Harness(config, bus, "polling", scanner=Patient())
+    harness.monitor.start()
+    path = harness.write("wielki.txt", EICAR)
+    assert harness.scanner.begun.wait(5)
+    threading.Timer(0.2, harness.scanner.enough.set).start()
+    harness.stop()
+    end = time.monotonic() + 5
+    while path not in harness.scanner.scanned:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert harness.quarantine.calls == [] and os.path.exists(path)
 
 
 def test_a_crashing_scanner_does_not_stop_the_monitor(config, bus):

@@ -508,7 +508,11 @@ class AegisController:
             self._token_factory = getattr(scanner_mod, "CancellationToken", None)
         if self.db is not None:
             self.scanner = self._make(
-                "scanner", scanner_mod, "Scanner", lambda cls: cls(self.db, self.config, bus=self.bus)
+                "scanner", scanner_mod, "Scanner",
+                lambda cls: cls(
+                    self.db, self.config, bus=self.bus,
+                    helpers=self._helpers(int(self.config.scan_threads or 1), after=0.3),
+                ),
             )
         else:
             self._errors.setdefault("scanner", "brak bazy sygnatur")
@@ -538,7 +542,13 @@ class AegisController:
                 watcher_mod,
                 "RealtimeMonitor",
                 lambda cls: cls(
-                    self.scanner,
+                    self._make(
+                        "scanner", scanner_mod, "Scanner",
+                        # Two for what comes in, and one for what cannot wait for them.
+                        lambda cls: cls(
+                            self.db, self.config, bus=self.bus, helpers=self._helpers(3)
+                        ),
+                    ),
                     self.config,
                     self.bus,
                     quarantine=self.quarantine,
@@ -575,6 +585,16 @@ class AegisController:
                 level="warning",
                 missing=missing,
             )
+
+    def _helpers(self, most: int, *, after: float = 0.0) -> Any:
+        """Processes to look into files, so that protection goes on meanwhile.
+
+        A scan somebody asked for may be over before they have even started, so that they
+        are only sent for *after* some work of a scan has been done.
+        """
+        from ..core.helpers import Helpers
+
+        return Helpers(self.config, self.config.db_path, min(most, os.cpu_count() or 1), after=after)
 
     def _make(self, key: str, module: Any | None, attr: str, factory: Any) -> Any | None:
         """Build one subsystem, recording why it could not be built."""
@@ -2574,6 +2594,8 @@ class AegisController:
         for thread in [scan_thread, update_thread, *tasks]:
             if thread is not None and thread.is_alive():
                 thread.join(5.0)
+        if getattr(self.scanner, "helpers", None) is not None:
+            self.scanner.helpers.close()
 
         try:
             self.bus.unsubscribe(self._bus_token)

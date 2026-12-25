@@ -54,10 +54,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from ..config import Config
-from ..engine.verdict import apply_to_process_verdict
+from ..core.archives import archive_kind
+from ..engine.verdict import apply_to_process_verdict, count_pl
 from ..events import EventBus, EventType
 from ..models import (
     ActionKind,
@@ -71,6 +73,7 @@ from ..models import (
 )
 from .attribution import Change, ProcessInfo, WriterTracker, wall_clock
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
+from .checks import QUICK_SIZE, Check, Checks
 from .documents import Documents
 from .filetypes import (
     content_fits_name,
@@ -139,6 +142,11 @@ _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
 _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
+#: Started by a double click, whatever they contain.
+_RUNS = (
+    ".exe", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".msi", ".dll",
+    ".lnk", ".jar", ".apk", ".appimage", ".run", ".bin", ".sh", ".desktop", ".py", ".elf",
+)
 #: How often to look after programs that are suspended.
 _GUARD_SEC = 0.1
 #: Break between two rounds through the folders, where the kernel sends no news: usually,
@@ -200,6 +208,7 @@ class _Finding:
     unsure: bool = False             # that is, unless somebody is still writing it
     sound: bool | None = None        # is there a document now?  None: that remains to be seen
     data: bytes | None = None        # the content, unless it is a big file
+    archive: bool = False            # there is no telling how long it takes to look into it
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -257,6 +266,14 @@ def _external_entropy() -> Callable[[bytes], float] | None:
         except Exception:  # noqa: BLE001
             _entropy_fn = None
     return _entropy_fn
+
+
+def _takes_long(path: str) -> bool:
+    """To be looked into, that is."""
+    try:
+        return os.path.getsize(path) > QUICK_SIZE or archive_kind(Path(path), path) is not None
+    except OSError:
+        return False
 
 
 def _stamp(stat: os.stat_result) -> _Stamp:
@@ -402,6 +419,9 @@ class RealtimeMonitor:
         self._handled_actors: dict[tuple[int | None, float], tuple[float, float]] = {}
         self._programs: dict[tuple[int, float], tuple[str | None, list[Detection]]] = {}
 
+        #: Whatever takes longer than a glance is done on the side.
+        self._checks = Checks(lambda check, over: self._survive(self._check, check, over))
+        self._mentioned: dict[str, None] = {}         # said already, oldest first
         self._counters: dict[str, int] = {
             "events": 0,
             "coalesced": 0,
@@ -463,6 +483,7 @@ class RealtimeMonitor:
                 "missing": self.missing_paths,
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
+                "unchecked": self._checks.waiting + self._checks.given_up,
                 "catching_up": len(self._overflow) + bool(self._missed),
                 "queue_limit": self._max_pending,
                 "debounce_ms": int(self._config.realtime_debounce_ms),
@@ -538,6 +559,8 @@ class RealtimeMonitor:
 
         if background:
             self._tracker.start()
+            self._scan_apart(True)
+            self._checks.start()
             thread = threading.Thread(
                 target=self._loop, args=(stop,), name="aegis-realtime", daemon=True
             )
@@ -616,6 +639,14 @@ class RealtimeMonitor:
         thread, self._thread = self._thread, None
         if thread and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+        left = self._checks.stop()
+        self._scan_apart(False)
+        self._checks.join()
+        if left:
+            self._log(
+                f"Nie zdążono sprawdzić {count_pl(left, 'pliku', 'plików', 'plików')}, "
+                "bo ochrona została wyłączona.", level="warning",
+            )
         if self._trial is not None:
             self._note_results(self._trial.close(time.time()))
         self._publish(
@@ -946,7 +977,15 @@ class RealtimeMonitor:
             self._check_process_threats()
             for finding in findings:
                 if finding.kind is not BehaviorKind.FILE_DELETE:
-                    self._scan_and_respond(finding.item.path, finding.size, finding.data)
+                    check = Check(
+                        finding.item.path, finding.size, finding.data,
+                        program=finding.extra.get("is_program", False)
+                        or finding.item.path.lower().endswith(_RUNS),
+                    )
+                    if self._checks.running:
+                        self._checks.put(check, slow=finding.archive)
+                    else:
+                        self._check(check)
             handled += len(findings)
         self._count("processed", handled)
         self._recover_overflow()
@@ -1200,6 +1239,7 @@ class RealtimeMonitor:
             noise=noise and (item.document or self._documents.is_new(path)),
             sound=sound,
             data=data if complete else None,
+            archive=archive_kind(data, path) is not None,
             extra=extra,
         )
 
@@ -1322,21 +1362,42 @@ class RealtimeMonitor:
             if len(self._last_handled) > _MAX_FILE_STATE:
                 self._last_handled.clear()
 
-    def _scan_and_respond(self, path: str, size: int, data: bytes | None) -> None:
+    def _scan_apart(self, running: bool) -> None:
+        """The scanner may have processes of its own to do the work, see Helpers."""
+        helpers = getattr(self._scanner, "helpers", None)
+        if helpers is not None:
+            helpers.open() if running else helpers.close()
+
+    def _check(self, check: Check, over: Callable[[], bool] = lambda: False) -> None:
+        """Look into one file.  As a rule this happens on the side, see Checks."""
+        path = check.path
         if self._scanner is None:
             return
-        if size > int(self._config.max_file_size):
+        if check.then is None and check.size > (most := int(self._config.max_file_size)):
             self._count("skipped_large")
+            self._mention(
+                f"Nie sprawdzono pliku {path}: jest większy niż limit w ustawieniach "
+                f"({most / 1024 / 1024:.0f} MB)."
+            )
             return
         try:
-            verdict = self._scanner.scan_file(path, data=data)
+            verdict = self._scanner.scan_file(path, data=check.data)
         except Exception as exc:  # noqa: BLE001 - a scanner bug must not stop realtime
             self._log(f"Skanowanie {path} nie powiodło się: {exc}", level="error")
             self._count("errors")
             return
+        if check.then is not None:
+            check.then(verdict)
+            return
+        if over():
+            return                            # protection has been switched off
 
         self._count("scanned")
-        if verdict is None or not isinstance(verdict, FileVerdict) or not verdict.is_threat:
+        if not isinstance(verdict, FileVerdict):
+            return
+        if verdict.incomplete:
+            self._mention(f"Plik {path} sprawdzono tylko częściowo: {verdict.incomplete}.")
+        if not verdict.is_threat:
             return
         self._count("threats")
 
@@ -1349,6 +1410,7 @@ class RealtimeMonitor:
             return
         if not severity_at_least(verdict.severity, self._file_floor()):
             return
+        self._expect_it_to_go(path)
         try:
             results = self._responder.handle_file_threat(verdict)
         except Exception as exc:  # noqa: BLE001
@@ -1356,7 +1418,19 @@ class RealtimeMonitor:
             self._count("errors")
             return
         self._note_own(results)
+        if not any(r.ok and r.kind in (ActionKind.QUARANTINE, ActionKind.DELETE) for r in results):
+            self._was_us(os.path.abspath(path))       # it is still there
         self._count("actions", len(results))
+
+    def _mention(self, what: str) -> None:
+        """Say once which file nobody has looked at, or not at all of it."""
+        with self._lock:
+            if what in self._mentioned:
+                return
+            self._mentioned[what] = None
+            if len(self._mentioned) > 1024:
+                del self._mentioned[next(iter(self._mentioned))]
+        self._log(what, level="warning")
 
     # ------------------------------------------------------------------
     # Judging processes
@@ -1460,13 +1534,18 @@ class RealtimeMonitor:
             if len(self._programs) > 256:
                 self._programs.clear()
             program = program_of(info)
-            found: list[Detection] = []
+            self._programs[key] = (program, [])
             if program is not None and self._scanner is not None:
-                try:
-                    found = list(self._scanner.scan_file(program).detections)
-                except Exception as exc:  # noqa: BLE001 - behaviour alone still counts
-                    self._log(f"Nie udało się sprawdzić programu {program}: {exc}", level="error")
-            self._programs[key] = (program, found)
+
+                def then(result: Any) -> None:
+                    self._programs[key] = (program, list(result.detections))
+
+                check = Check(program, then=then)
+                if self._checks.running:
+                    # What it does counts at once.  What it looks like may take a moment.
+                    self._checks.put(check, slow=_takes_long(program))
+                else:
+                    self._check(check)
         verdict.program, found = self._programs[key]
         if found:
             verdict.detections = [*verdict.detections, *found]
@@ -1482,6 +1561,11 @@ class RealtimeMonitor:
                     self._own_actions[os.path.abspath(result.target)] = now
             for path in [p for p, t in self._own_actions.items() if now - t > _OWN_ACTION_SEC]:
                 del self._own_actions[path]
+
+    def _expect_it_to_go(self, path: str) -> None:
+        """News of it may come in before whoever is removing it has finished."""
+        with self._lock:
+            self._own_actions[os.path.abspath(path)] = time.time()
 
     def _was_us(self, path: str) -> bool:
         with self._lock:

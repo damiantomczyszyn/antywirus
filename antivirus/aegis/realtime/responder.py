@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from ..config import Config
+from ..core.helpers import is_helper
 from ..engine.verdict import SEVERITY_LABELS_PL
 from ..events import EventBus, EventType
 from ..locking import SharedLock
@@ -1277,7 +1278,7 @@ class Responder:
         if pid == 1:
             return "odmowa: PID 1 to proces init/systemd"
         own = os.getpid()
-        if pid == own or self._thread_group(pid) == own:
+        if pid == own or self._thread_group(pid) == own or is_helper(pid):
             return "odmowa: to własny proces Aegis"
         ancestors = self._own_ancestors()
         if pid in ancestors or self._thread_group(pid) in ancestors:

@@ -15,9 +15,10 @@ in ``FileVerdict.incomplete`` instead of passing for a clean bill of health.
 :meth:`Scanner.iter_scan` is a generator so the GUI can stream verdicts into a
 table while the walk is still running; :meth:`Scanner.scan_paths` is the
 collecting wrapper.  Directory walks are spread over a
-:class:`~concurrent.futures.ThreadPoolExecutor` (``config.scan_threads``) -
-the work is dominated by file I/O plus C-level hashing and regex, both of which
-release the GIL, so threads genuinely help.
+:class:`~concurrent.futures.ThreadPoolExecutor` (``config.scan_threads``).  Most of
+the work holds the interpreter's lock, so that threads alone gain nothing and leave
+everybody else in the process waiting.  What they hand on to :mod:`aegis.core.helpers`
+really is done at the same time.
 
 Results arrive in completion order, *not* in walk order: never rely on the
 sequence of :meth:`iter_scan`.
@@ -33,7 +34,7 @@ import stat as stat_module
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent import futures
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ from ..models import (
 )
 from . import archives, heuristics
 from .hashing import FileHashes, hash_bytes, hash_file
+from .helpers import Helpers
 from .signatures import SignatureDB
 
 __all__ = ["CancellationToken", "ScanResult", "Scanner"]
@@ -94,13 +96,25 @@ _NOTHING_IN_DEVICE = (
 class CancellationToken:
     """Cooperative cancellation shared between the GUI and a scan thread."""
 
-    __slots__ = ("_event",)
+    __slots__ = ("_event", "_acts")
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self._acts: list[Callable[[], None]] = []
 
     def cancel(self) -> None:
         self._event.set()
+        for act in list(self._acts):
+            act()
+
+    def on_cancel(self, act: Callable[[], None]) -> None:
+        """For whoever cannot keep asking, because it waits for somebody else."""
+        self._acts.append(act)
+        if self.cancelled:
+            act()
+
+    def forget(self, act: Callable[[], None]) -> None:
+        self._acts.remove(act)
 
     def reset(self) -> None:
         self._event.clear()
@@ -175,9 +189,14 @@ def _kernel_devices() -> frozenset[int]:
 class Scanner:
     """Static scanning engine."""
 
-    def __init__(self, db: SignatureDB, config: Config, bus: EventBus | None = None) -> None:
+    def __init__(
+        self, db: SignatureDB, config: Config, bus: EventBus | None = None, *,
+        helpers: Helpers | None = None,
+    ) -> None:
         self.db = db
         self.config = config
+        #: Who does the hard part, if whoever scans has something more urgent to do.
+        self.helpers = helpers
         self._bus = bus
         self._cache_lock = threading.RLock()
         self._cache: dict[str, dict[str, Any]] | None = None
@@ -233,9 +252,7 @@ class Scanner:
         """
         started = time.perf_counter()
         path_obj = Path(path)
-        verdict = FileVerdict(path=str(path_obj))
         stat_result: os.stat_result | None = None
-        source: Path | None = None
         # Taken before reading: a verdict reached with yesterday's database must
         # not be filed under the version that arrived while it was being made.
         stamp = self._current_stamp()
@@ -244,6 +261,7 @@ class Scanner:
             decision = self._pre_check(path_obj)
             stat_result = decision.stat_result
             if decision.skipped:
+                verdict = FileVerdict(path=str(path_obj))
                 verdict.skipped = decision.skipped
                 verdict.error = decision.error
                 verdict.size = stat_result.st_size if stat_result else 0
@@ -259,21 +277,50 @@ class Scanner:
                 self._announce(cached, cached_hit=True, job=token is not None)
                 return cached
 
-            try:
-                data, hashes = self._read_and_hash(path_obj, stat_result)
-                if hashes.size > len(data):
-                    source = path_obj         # `data` is only the beginning
-            except OSError as exc:
-                verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
-                verdict.skipped = _SKIP_ERROR
-                verdict.duration_ms = (time.perf_counter() - started) * 1000
+        verdict = (
+            self.helpers.look_into(str(path_obj), data, token) if self.helpers is not None
+            else None
+        ) or self._look_into(path_obj, stat_result, data, token)
+        verdict.duration_ms = (time.perf_counter() - started) * 1000
+        if verdict.skipped:
+            if verdict.error:
                 self._publish(
                     EventType.LOG,
                     f"Pomijam {path_obj}: {verdict.error}",
                     level="warning",
                     path=str(path_obj),
                 )
+            return verdict
+
+        # A cancelled scan leaves archive members unread.  Remembering that as
+        # the file's verdict would hide whatever they contain from every later
+        # scan, so only a finished analysis is stored.
+        # Nor is trust: it can be withdrawn.
+        interrupted = (
+            token is not None and token.cancelled or verdict.incomplete == archives.NOTE_INTERRUPTED
+        )
+        if stat_result is not None and not interrupted and not verdict.trusted:
+            self._cache_put(str(path_obj), stat_result, verdict, stamp)
+        self._announce(verdict, job=token is not None)
+        return verdict
+
+    def _look_into(
+        self, path: Path, stat_result: os.stat_result | None, data: bytes | None,
+        token: CancellationToken | None,
+    ) -> FileVerdict:
+        """The hard part: everything that takes time and says nothing to anybody."""
+        verdict = FileVerdict(path=str(path))
+        source: Path | None = None
+        if data is None:
+            assert stat_result is not None
+            try:
+                data, hashes = self._read_and_hash(path, stat_result)
+            except OSError as exc:
+                verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
+                verdict.skipped = _SKIP_ERROR
                 return verdict
+            if hashes.size > len(data):
+                source = path                 # `data` is only the beginning
         else:
             data = bytes(data)
             hashes = hash_bytes(data)
@@ -284,16 +331,6 @@ class Scanner:
         verdict.trusted = self.config.is_trusted(hashes.sha256)
         if not verdict.trusted:
             self._analyse(verdict, data=data, hashes=hashes, source=source, token=token)
-        verdict.duration_ms = (time.perf_counter() - started) * 1000
-
-        # A cancelled scan leaves archive members unread.  Remembering that as
-        # the file's verdict would hide whatever they contain from every later
-        # scan, so only a finished analysis is stored.
-        # Nor is trust: it can be withdrawn.
-        interrupted = token is not None and token.cancelled
-        if stat_result is not None and not interrupted and not verdict.trusted:
-            self._cache_put(str(path_obj), stat_result, verdict, stamp)
-        self._announce(verdict, job=token is not None)
         return verdict
 
     def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:

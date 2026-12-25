@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from itertools import islice
 
+from ..core.helpers import LAUNCHER
 from .attribution import ProcessInfo
 
 __all__ = [
@@ -90,6 +91,8 @@ def could_ruin_files(info: ProcessInfo) -> bool:
     one of those by mistake would do more damage than most malware.
     """
     program = program_of(info)
+    if program == str(LAUNCHER):
+        return False                          # looks into files for us, or for another Aegis
     return (
         program is None
         or not is_system_file(program)
