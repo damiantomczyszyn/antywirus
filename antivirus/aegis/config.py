@@ -28,7 +28,9 @@ from typing import Any
 from .locking import SharedLock
 from .models import ActionKind
 
-__all__ = ["Config", "DECISIONS", "default_data_dir", "default_scan_roots"]
+__all__ = [
+    "Config", "DECISIONS", "default_data_dir", "default_scan_roots", "is_own_program",
+]
 
 #: Settings that are decisions about files: "Przywróć" and "Ignoruj".
 DECISIONS = ("trusted_files", "excluded_paths")
@@ -49,6 +51,9 @@ DEFAULT_EXCLUDED_NAMES: tuple[str, ...] = (
     "__pycache__", ".git", ".hg", ".svn", "node_modules", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages", *SYSTEM_PLACES,
 )
+
+#: The program that is running lies here, wherever it was unpacked or installed.
+PROGRAM_DIR = Path(__file__).resolve().parent
 
 # Extensions worth a deep look even when "fast mode" is on.
 DEFAULT_PRIORITY_EXTENSIONS: tuple[str, ...] = (
@@ -130,6 +135,18 @@ def _plain(path: str | os.PathLike[str]) -> str:
 
 def _inside(path: str, place: str) -> bool:
     return path == place or path.startswith(place + "/")
+
+
+def is_own_program(path: str | os.PathLike[str]) -> bool:
+    """Is this one of the files that the running Aegis consists of?
+
+    They are full of what it looks for, and without any one of them there is no scanner, no
+    protection and no quarantine to bring the file back from.
+    """
+    try:
+        return PROGRAM_DIR in Path(path).resolve().parents
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _home() -> Path | None:

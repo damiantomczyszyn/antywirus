@@ -24,6 +24,7 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
 
@@ -499,6 +500,28 @@ def test_quarantine_list_is_empty_at_first(run_cli):
     assert "wpisów: 0" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@pytest.mark.parametrize("trouble", ["brak modułu", "nie da się otworzyć"])
+@pytest.mark.parametrize("command", ["list", "purge --yes", "restore abc", "delete abc"])
+def test_a_quarantine_that_cannot_be_opened_is_not_an_empty_one(
+    run_cli, monkeypatch, trouble, command
+):
+    """"Wpisów: 0", and the only copy of the user's file was in there."""
+    if trouble == "brak modułu":
+        genuine = controller_mod._import_module
+        monkeypatch.setattr(
+            controller_mod, "_import_module",
+            lambda name: None if name == "core.quarantine" else genuine(name),
+        )
+    else:
+        run_cli.data_dir.mkdir(parents=True, exist_ok=True)
+        (run_cli.data_dir / "quarantine").write_bytes(b"to nie jest folder")
+    code, out, err = run_cli("quarantine", *command.split())
+    assert code == cli.EXIT_ERROR and out == ""
+    assert "kwarantann" in err
+    code, out, err = run_cli("quarantine", *command.split(), "--json")
+    assert code == cli.EXIT_ERROR and "kwarantann" in out
 
 
 def test_quarantine_restore_of_unknown_id_fails(run_cli):

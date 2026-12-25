@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from ..config import Config
+from ..config import Config, is_own_program
 from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
 from ..models import ActionKind, ActionResult, FileVerdict, QuarantineEntry, Severity
@@ -73,6 +73,12 @@ _CHUNK = 1 << 20               # obfuscate 1 MiB at a time
 #: How long to wait for somebody who is writing to the file, and between two looks.
 _PATIENCE = 1.0
 _PAUSE = 0.05
+
+#: Why a file of our own is neither put away nor deleted.
+_OURS = (
+    "to plik samego Aegis, bez którego program przestałby działać. Jeśli ktoś go zmienił, "
+    "zainstaluj Aegis od nowa"
+)
 
 
 def _keystream(key: bytes, length: int, start_block: int = 0) -> bytes:
@@ -273,6 +279,8 @@ def delete_file(path: str | os.PathLike[str], sha256: str = "") -> str | None:
     try:
         with _saying("{}"):
             real, makers = _resolve(path)
+            if is_own_program(real):
+                raise _Refused(_OURS)
             with _held(os.path.dirname(real)) as at:
                 info = os.stat(_name(real, at), dir_fd=at, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
@@ -347,6 +355,17 @@ class Quarantine:
     @property
     def vault_dir(self) -> Path:
         return self.config.quarantine_dir
+
+    @property
+    def notice(self) -> str:
+        """Why nobody can say what is in here, if that is so.  It is not the same as nothing."""
+        try:
+            os.scandir(self.vault_dir).close()
+        except FileNotFoundError:
+            pass                                 # nothing has ever been put away
+        except OSError as exc:
+            return f"Nie można otworzyć kwarantanny ({self.vault_dir}): {_reason(exc)}."
+        return ""
 
     def _publish(self, kind: EventType, message: str, level: str = "info", **payload: Any) -> None:
         if self._bus is not None:
@@ -504,6 +523,8 @@ class Quarantine:
                     raise _Refused("Nie udało się ustalić, gdzie naprawdę leży ten plik.")
                 if self.config.is_internal(real):
                     raise _Refused("Plik należy do danych roboczych Aegis - nie poddaję kwarantannie.")
+                if is_own_program(real):
+                    raise _Refused(f"Plik zostaje na miejscu: {_OURS}.")
                 entry_id, others = self._take_when_settled(
                     _Suspect(source, Path(real), makers, verdict, name)
                 )
@@ -651,7 +672,7 @@ class Quarantine:
                 )
 
             if record is None:
-                return failed("Nie ma takiego wpisu w kwarantannie.")
+                return failed(self.notice or "Nie ma takiego wpisu w kwarantannie.")
             entry = record.entry
             destination = Path(entry.original_path)
             if not destination.is_absolute() or self.config.is_internal(destination):
@@ -733,7 +754,7 @@ class Quarantine:
                     kind=ActionKind.DELETE,
                     target=entry_id,
                     ok=False,
-                    detail="Nie ma takiego wpisu w kwarantannie.",
+                    detail=self.notice or "Nie ma takiego wpisu w kwarantannie.",
                 )
             path = record.entry.original_path
             try:

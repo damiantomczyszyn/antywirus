@@ -874,6 +874,13 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
         _err("Podaj podpolecenie: list, restore, delete albo purge.")
         return EXIT_ERROR
 
+    if notice := controller.quarantine_notice():
+        if args.json:
+            _dump_json({"error": notice})
+        else:
+            _err("Nie wiadomo, co jest w kwarantannie.")        # why has already been said
+        return EXIT_ERROR
+
     if command == "list":
         entries = controller.quarantine_items()
         if args.json:

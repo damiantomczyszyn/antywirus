@@ -93,6 +93,9 @@ nie zapchała pamięci.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie.
+* **Własny program zostaje w całości.** Pliki działającego Aegis są pełne tego, czego
+  szuka, więc poszlaki w ich budowie się nie liczą; sygnatury tak. Do kwarantanny ani do
+  usunięcia i tak nie trafią, bo bez nich nie byłoby czym ich przywrócić.
 * **Kwarantanna** trzyma każdy plik osobno, z własnym opisem i kluczem, więc
   uszkodzenie jednego wpisu nie szkodzi innym, a okno i terminal mogą odkładać
   pliki jednocześnie. Zawartość jest zaciemniona XOR-em: nie dla tajności (klucz

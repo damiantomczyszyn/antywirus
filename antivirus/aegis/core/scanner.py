@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config import Config
+from ..config import Config, is_own_program
 from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
 from ..events import EventBus, EventType
 from ..models import (
@@ -431,7 +431,9 @@ class Scanner:
         label = verdict.path
         detections = self._signature_detections(data, hashes, label, source, name=label)
         detections.extend(self._address_detections(data, label, source, name=label))
-        detections.extend(heuristics.analyze(label, data, config=self.config, source=source))
+        hints = heuristics.analyze(label, data, config=self.config, source=source)
+        if hints and not is_own_program(label):
+            detections.extend(hints)
         if self.config.scan_archives:
             budget = archives.ArchiveBudget(
                 members_left=max(0, self.config.archive_max_members),
