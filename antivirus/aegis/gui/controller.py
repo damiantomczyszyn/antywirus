@@ -60,6 +60,7 @@ __all__ = [
     "STATUS_WARNING",
     "STATUS_THREAT",
     "SETTINGS_FIELDS",
+    "one_line",
 ]
 
 # --------------------------------------------------------------------------
@@ -85,6 +86,14 @@ ACTION_LABELS_PL: dict[ActionKind, str] = {
     ActionKind.RESUME_PROCESS: "wznów program",
     ActionKind.KILL_PROCESS: "zakończ program",
     ActionKind.RESTORE: "przywróć",
+}
+
+#: What the results say about a file once something has been done about it.
+SETTLED_PL: dict[str, str] = {
+    ActionKind.QUARANTINE.value: "w kwarantannie",
+    ActionKind.DELETE.value: "usunięty",
+    ActionKind.RESTORE.value: "przywrócony",
+    ActionKind.NONE.value: "ignorowany",
 }
 
 #: Meant for the window rather than for the log: one per file, or something that is
@@ -121,6 +130,14 @@ SUBSYSTEM_LABELS_PL: dict[str, str] = {
     "updater": "aktualizacja bazy wirusów",
 }
 
+#: What a name must not do to the place where it is shown: break the line, move the
+#: cursor, erase what was said about it, turn the direction of writing around.
+_COMMANDS: dict[int, str] = {
+    **{code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0))},
+    **{code: f"\\u{code:04x}" for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))},
+}
+
+_HINTS_ONLY = LAYER_LABELS_PL[DetectionLayer.HEURISTIC]
 _MB = 1024 * 1024
 
 #: Declarative description of the settings the UI exposes.  ``app.py`` renders
@@ -240,6 +257,33 @@ def _import_module(relative: str) -> Any | None:
         return None
 
 
+def one_line(text: Any) -> str:
+    """*text* as harmless characters on a single line: a file can be called anything.
+
+    What is not even a character is spelled out, like the rest.  Tk would draw nothing at
+    all then, neither the name nor what stands next to it.
+    """
+    return str(text).translate(_COMMANDS).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _readable(text: str) -> str:
+    """The same for a text of several lines."""
+    return "\n".join(one_line(line) for line in text.split("\n"))
+
+
+def _lines(raw: Any) -> list[str]:
+    """The entries of a list field, which is edited as text with one on each line."""
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).splitlines()
+    return [item for item in (str(item).strip() for item in items) if item]
+
+
+def _with_edits(current: Iterable[str], shown: list[str], edited: list[str]) -> list[str]:
+    """*current* after the edits that lead from *shown* to *edited*."""
+    removed = set(shown) - set(edited)
+    kept = [item for item in current if removed.isdisjoint(_lines(item))]
+    return list(dict.fromkeys([*kept, *(item for item in edited if item not in shown)]))
+
+
 def _safe_bool(value: Any) -> bool:
     """Read a possibly-property-backed flag without ever raising."""
     try:
@@ -336,6 +380,9 @@ class AegisController:
         self.bus: EventBus = bus or EventBus()
 
         self._lock = threading.RLock()
+        #: Protection is switched by the window and by its background tasks, and two of
+        #: them at once would start it twice.
+        self._switching = threading.RLock()
         self._scan_thread: threading.Thread | None = None
         self._update_thread: threading.Thread | None = None
         self._tasks: list[threading.Thread] = []
@@ -346,6 +393,7 @@ class AegisController:
         self._rows: list[dict[str, Any]] = []
         self._row_index: dict[str, int] = {}
         self._row_cursor = 0
+        self._rows_changed: set[int] = set()         # among those already taken
         self._verdicts: dict[str, FileVerdict] = {}
         self._alerts: deque[dict[str, Any]] = deque(maxlen=self.MAX_ALERTS)
         self._log: deque[Event] = deque(maxlen=self.MAX_LOG)
@@ -396,11 +444,15 @@ class AegisController:
         try:
             self.config.data_dir.mkdir(parents=True, exist_ok=True)
             handler = logging.handlers.RotatingFileHandler(
-                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8", delay=True
+                self.config.log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8",
+                errors="backslashreplace", delay=True,       # names need not be valid UTF-8
             )
         except OSError:
             return None
         handler.setFormatter(logging.Formatter("%(message)s"))
+        # A full disk, say.  The user sees the event all the same; by default there
+        # would be a traceback on the terminal as well, for every single one.
+        handler.handleError = lambda record: None  # type: ignore[method-assign]
         logger = logging.Logger(f"aegis.{id(self)}")
         logger.addHandler(handler)
         return logger
@@ -633,26 +685,16 @@ class AegisController:
                 if row:
                     if job:
                         self._remember_row(row)
-                    if serious:
+                    # Protection leaves files alone against which there are only hints in
+                    # the way they are built.  Nor are they worth an alarm.
+                    if serious and (job or row["layers"] != _HINTS_ONLY):
                         self._outstanding[row["path"]] = row.get("threat", "")
             return
 
         if etype is EventType.BEHAVIOR_ALERT:
             with self._lock:
                 self._counts["behavior_alerts"] += 1
-                self._alerts.append(
-                    {
-                        "timestamp": event.timestamp,
-                        "time": _fmt_timestamp(event.timestamp),
-                        "message": event.message,
-                        "level": event.level,
-                        "pid": payload.get("pid"),
-                        "process": payload.get("process") or payload.get("name") or "",
-                        "rule": payload.get("rule", ""),
-                        "threat": payload.get("threat_name", "") or event.message,
-                        "severity": str(payload.get("severity", "")),
-                    }
-                )
+                self._alerts.append(self.alert_from_event(event))
             return
 
         if etype is EventType.ACTION_TAKEN:
@@ -673,7 +715,7 @@ class AegisController:
                 if ok and kind == ActionKind.DELETE.value:
                     self._counts["deleted"] += 1
                 if ok and target:
-                    self._outstanding.pop(target, None)
+                    self._settle(target, kind)
             return
 
         if etype is EventType.QUARANTINE_CHANGED:
@@ -684,6 +726,41 @@ class AegisController:
         if etype in (EventType.DB_UPDATE_FINISHED, EventType.DB_LOADED):
             self._expire_db_stats()
             return
+
+    @staticmethod
+    def alert_from_event(event: Event) -> dict[str, Any]:
+        """What the table of alerts shows of one ``BEHAVIOR_ALERT``."""
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        return {
+            "timestamp": event.timestamp,
+            "time": _fmt_timestamp(event.timestamp),
+            "message": event.message,
+            "level": event.level,
+            "pid": payload.get("pid"),
+            "process": payload.get("process") or payload.get("name") or "",
+            "rule": payload.get("rule", ""),
+            "threat": payload.get("threat_name", "") or event.message,
+            "severity": str(payload.get("severity", "")),
+        }
+
+    def _settle(self, path: str, kind: str) -> None:
+        """Something has been done about *path*: no open threat any more, and the results
+        say what it was (caller holds the lock).  Reporting it is not doing something."""
+        if kind == ActionKind.REPORT.value:
+            return
+        self._outstanding.pop(path, None)
+        index = self._row_index.get(path)
+        if index is None or kind not in SETTLED_PL:
+            return
+        self._rows[index] = {
+            **self._rows[index], "result": SETTLED_PL[kind], "tag": "unchecked",
+            "is_threat": False, "settled": True,
+        }
+        self._row_changed(index)
+
+    def _row_changed(self, index: int) -> None:
+        if index < self._row_cursor:
+            self._rows_changed.add(index)
 
     def _expire_db_stats(self) -> None:
         """Have the numbers read again, while the old ones can still be shown."""
@@ -699,13 +776,17 @@ class AegisController:
         existing = self._row_index.get(path)
         if existing is not None:
             old = self._rows[existing]
+            row["seq"] = old.get("seq", existing)
+            # At the end of a scan all its findings come once more.  That is no news, and
+            # what the user has done about one of them meanwhile still holds.
+            if row == old or old["settled"]:
+                return
             if (
                 float(row.get("score", 0.0)) >= float(old.get("score", 0.0))
                 or (row["result"] != old["result"] and row["tag"] != "clean")
             ):
-                row["seq"] = old.get("seq", existing)
                 self._rows[existing] = row
-                self._row_cursor = min(self._row_cursor, existing)
+                self._row_changed(existing)
             return
         # Files with nothing to report may fill the table up, but a threat found
         # after them must still be shown.
@@ -743,6 +824,7 @@ class AegisController:
             "sha256": verdict.sha256,
             "detail": verdict.error or verdict.skipped or verdict.incomplete or "",
             "is_threat": verdict.is_threat,
+            "settled": False,                 # nothing has been done about it yet
         }
 
     @staticmethod
@@ -825,11 +907,21 @@ class AegisController:
             return [dict(row) for row in self._rows]
 
     def take_new_rows(self) -> list[dict[str, Any]]:
-        """Rows added since the previous call - the GUI appends these live."""
+        """Rows added or changed since the previous call - the GUI shows these live."""
         with self._lock:
+            changed = [dict(self._rows[index]) for index in sorted(self._rows_changed)]
+            self._rows_changed.clear()
             fresh = [dict(row) for row in self._rows[self._row_cursor :]]
             self._row_cursor = len(self._rows)
-            return fresh
+            return changed + fresh
+
+    def whereabouts(self, path: str) -> str:
+        """``"w kwarantannie"`` or ``"usunięty"`` if a result is not in its place any more."""
+        gone = (SETTLED_PL[ActionKind.QUARANTINE.value], SETTLED_PL[ActionKind.DELETE.value])
+        with self._lock:
+            index = self._row_index.get(path)
+            result = self._rows[index]["result"] if index is not None else ""
+        return result if result in gone else ""
 
     def clear_rows(self) -> None:
         with self._lock:
@@ -837,6 +929,7 @@ class AegisController:
             self._row_index.clear()
             self._verdicts.clear()
             self._row_cursor = 0
+            self._rows_changed.clear()
 
     def verdict_for_path(self, path: str) -> FileVerdict | None:
         with self._lock:
@@ -850,15 +943,15 @@ class AegisController:
                 known = path in self._row_index
             if known:
                 return (
-                    f"Plik: {path}\n\nNic podejrzanego nie znaleziono: ani w bazie sygnatur, "
-                    "ani w budowie pliku."
+                    f"Plik: {one_line(path)}\n\n"
+                    "Nic podejrzanego nie znaleziono: ani w bazie sygnatur, ani w budowie pliku."
                 )
             return (
                 "Brak szczegółów dla tego obiektu — nie zachowano wykryć.\n"
                 "Uruchom skanowanie ponownie, aby odświeżyć analizę."
             )
         header = [
-            f"Plik: {verdict.path}",
+            f"Plik: {one_line(verdict.path)}",
             f"Rozmiar: {_fmt_size(verdict.size)}",
         ]
         if not verdict.was_checked:
@@ -885,17 +978,17 @@ class AegisController:
         if verdict.incomplete:
             header += [f"Uwaga: sprawdzono tylko część pliku ({verdict.incomplete}).", ""]
         header += ["Analiza hybrydowa — wkład poszczególnych warstw:", ""]
-        return "\n".join(header) + explain(verdict.detections)
+        return "\n".join(header) + _readable(explain(verdict.detections))
 
     def explain_detections(self, detections: Iterable[Any]) -> str:
-        return explain(detections_from_dicts(detections))
+        return _readable(explain(detections_from_dicts(detections)))
 
     def explain_quarantine_entry(self, entry_id: str) -> str:
         entry = self.quarantine_entry(entry_id)
         if entry is None:
             return "Nie znaleziono wpisu kwarantanny."
         header = [
-            f"Plik: {entry.original_path}",
+            f"Plik: {one_line(entry.original_path)}",
             f"Zagrożenie: {entry.threat_name or '-'}",
             f"Poziom: {SEVERITY_LABELS_PL.get(entry.severity, entry.severity.value)}",
             f"Rozmiar: {_fmt_size(entry.size)}",
@@ -975,6 +1068,7 @@ class AegisController:
             self._row_index.clear()
             self._verdicts.clear()
             self._row_cursor = 0
+            self._rows_changed.clear()
             self._progress = self._blank_progress()
             self._progress.update(running=True, started_at=time.time(), paths=list(targets))
             thread = threading.Thread(
@@ -1069,7 +1163,9 @@ class AegisController:
                 self._progress["threats"] = len(threats)
                 self._counts["threats"] += len(threats)
             for verdict in threats:
-                self._outstanding.setdefault(verdict.path, verdict.threat_name)
+                index = self._row_index.get(verdict.path)
+                if index is None or not self._rows[index]["settled"]:
+                    self._outstanding.setdefault(verdict.path, verdict.threat_name)
             self._last_scan = result
             self._progress["running"] = False
             self._progress["finished_at"] = time.time()
@@ -1220,7 +1316,7 @@ class AegisController:
         with self._lock:
             self._quarantine_cache = None
             if result.ok:
-                self._outstanding.pop(target, None)
+                self._settle(target, result.kind.value)
         try:
             payload = result.to_dict()
         except Exception:  # noqa: BLE001
@@ -1232,8 +1328,10 @@ class AegisController:
             **payload,
         )
 
-    def handle_threats(self, verdicts: Sequence[FileVerdict] | None = None) -> list[ActionResult]:
-        """Apply the configured response to every threat of the last scan."""
+    def handle_threats(
+        self, verdicts: Sequence[FileVerdict] | None = None, *, action: ActionKind | None = None
+    ) -> list[ActionResult]:
+        """React to every threat of the last scan: with *action*, or else as configured."""
         if verdicts is None:
             result = self.last_scan()
             verdicts = [
@@ -1245,11 +1343,19 @@ class AegisController:
         for verdict in verdicts:
             if self.responder is not None:
                 try:
-                    actions.extend(self.responder.handle_file_threat(verdict) or [])
+                    actions.extend(self.responder.handle_file_threat(verdict, action=action) or [])
                     continue
                 except Exception as exc:  # noqa: BLE001
                     self._warn(f"Moduł reakcji zawiódł dla {verdict.path}: {exc}")
-            actions.append(self.quarantine_path(verdict.path))
+            if any(d.layer is not DetectionLayer.HEURISTIC for d in verdict.detections):
+                actions.append(self.quarantine_path(verdict.path))
+            else:
+                actions.append(
+                    ActionResult(
+                        kind=ActionKind.REPORT, target=verdict.path, ok=True,
+                        detail="same poszlaki w budowie pliku - plik pozostaje na miejscu",
+                    )
+                )
         return actions
 
     # ------------------------------------------------------------------
@@ -1363,6 +1469,12 @@ class AegisController:
             return 0
         with self._lock:
             self._quarantine_cache = None
+        left = {entry.original_path for entry in self.quarantine_items()}
+        with self._lock:
+            for path, index in self._row_index.items():
+                put_away = self._rows[index]["result"] == SETTLED_PL[ActionKind.QUARANTINE.value]
+                if put_away and path not in left:
+                    self._settle(path, ActionKind.DELETE.value)
         self.bus.publish(
             EventType.QUARANTINE_CHANGED,
             f"Kwarantanna wyczyszczona — usunięto {removed} wpisów.",
@@ -1404,30 +1516,39 @@ class AegisController:
     def set_realtime(self, enabled: bool, *, remember: bool = False) -> bool:
         """Turn realtime protection on/off.  Idempotent, never raises.
 
-        *remember* makes it the user's choice for the next start as well.
+        ``True`` means that this is how things are now.  *remember* makes it the user's
+        choice for the next start as well, even if there is nothing to guard yet.
         """
+        with self._switching:
+            if enabled and self._shutdown:
+                return False
+            return self._switch_realtime(enabled, remember)
+
+    def _switch_realtime(self, enabled: bool, remember: bool) -> bool:
         monitor = self.monitor
         procmon = self.procmon
         if enabled:
             if monitor is None:
                 self._warn(self._unavailable("monitor", "włączyć ochrony w czasie rzeczywistym"))
                 return False
+            if remember and not self.config.realtime_enabled:
+                self.config.realtime_enabled = True
+                self._persist()
             try:
                 if not _safe_bool(getattr(monitor, "is_running", False)):
                     monitor.start(list(self.config.realtime_paths or []))
             except Exception as exc:  # noqa: BLE001
                 self._warn(f"Nie można włączyć ochrony w czasie rzeczywistym: {exc}")
                 return False
+            if not self.realtime_running:
+                return False                  # the monitor has said why
             if procmon is not None and self.config.procmon_enabled:
                 try:
                     if not _safe_bool(getattr(procmon, "is_running", False)):
                         procmon.start()
                 except Exception as exc:  # noqa: BLE001
                     self._warn(f"Nie można uruchomić monitora procesów: {exc}")
-            self._mark_running(self.realtime_running)
-            if remember and not self.config.realtime_enabled:
-                self.config.realtime_enabled = True
-                self._persist()
+            self._mark_running(True)
             return True
 
         ok = True
@@ -1451,36 +1572,44 @@ class AegisController:
             self._persist()
         return ok
 
-    @property
-    def _running_file(self) -> Path:
-        return Path(self.config.data_dir) / "realtime.json"
-
     def _mark_running(self, running: bool) -> None:
-        """Let other Aegis processes know that somebody is keeping watch."""
+        """Let other Aegis processes know that somebody is keeping watch.
+
+        Each process has a mark of its own.  With a common one, whoever ended first took
+        away that of all the others.
+        """
         me = describe_process(os.getpid())
+        mark = Path(self.config.data_dir) / f"realtime-{os.getpid()}.json"
         try:
             if running and me is not None:
-                self._running_file.write_text(
+                mark.write_text(
                     json.dumps({"pid": me.pid, "created": me.created}), encoding="utf-8"
                 )
                 self._marked_running = True
             elif self._marked_running:
                 self._marked_running = False
-                self._running_file.unlink(missing_ok=True)
+                mark.unlink(missing_ok=True)
         except OSError:
             pass                              # only a courtesy to `aegis status`
 
     def guarded_by(self) -> int | None:
         """PID of another Aegis that has realtime protection running, if any."""
-        try:
-            mark = json.loads(self._running_file.read_text(encoding="utf-8"))
-            pid, created = int(mark["pid"]), float(mark["created"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        if pid == os.getpid():
-            return None
-        info = describe_process(pid)
-        return pid if info is not None and abs(info.created - created) < 1.5 else None
+        for mark in Path(self.config.data_dir).glob("realtime-*.json"):
+            try:
+                said = json.loads(mark.read_text(encoding="utf-8"))
+                pid, created = int(said["pid"]), float(said["created"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if pid == os.getpid():
+                continue
+            info = describe_process(pid)
+            if info is not None and abs(info.created - created) < 1.5:
+                return pid
+            try:
+                mark.unlink(missing_ok=True)  # killed, it could not do so itself
+            except OSError:
+                pass
+        return None
 
     @property
     def realtime_running(self) -> bool:
@@ -1499,13 +1628,18 @@ class AegisController:
             except Exception:  # noqa: BLE001
                 status = {}
         running = self.realtime_running
+        elsewhere = None if running else self.guarded_by()
         status.setdefault("backend", getattr(monitor, "backend", "brak") if monitor else "brak")
         status.setdefault("paths", list(self.config.realtime_paths or []))
         status.update(
             {
                 "available": monitor is not None,
                 "running": running,
-                "guarded_by": None if running else self.guarded_by(),
+                "guarded_by": elsewhere,
+                "state": (
+                    "włączona" if running
+                    else f"włączona (w procesie {elsewhere})" if elsewhere else "wyłączona"
+                ),
                 "enabled": bool(self.config.realtime_enabled),
                 "min_severity": self.config.realtime_min_severity,
                 "action": self.config.realtime_action.value,
@@ -1597,19 +1731,19 @@ class AegisController:
     def explain_suspended(self, row: dict[str, Any], *, advice: bool = True) -> str:
         """Why a program was stopped, in words meant for the person deciding."""
         lines = [
-            f"Program: {row['program'] or row['process'] or '?'}",
-            f"Polecenie: {row['cmdline'] or '-'}",
+            f"Program: {one_line(row['program'] or row['process'] or '?')}",
+            f"Polecenie: {one_line(row['cmdline'] or '-')}",
             f"PID: {row['pid']}, wstrzymany o {row['since']}",
             f"Rozpoznanie: {row['threat']} (poziom: {row['severity_label']}, {row['score']:.0f}/100)",
             "",
             "Po czym go rozpoznano:",
-            *(f"  • {reason}" for reason in row["reasons"]),
+            *(f"  • {one_line(reason)}" for reason in row["reasons"]),
             "",
         ]
         lost = self.lost_files(row["pid"])
         if lost:
             lines.append(f"Zniszczone pliki ({len(lost)}), do odtworzenia z kopii zapasowej:")
-            lines += [f"  • {path}" for path in lost[:8]]
+            lines += [f"  • {one_line(path)}" for path in lost[:8]]
             if len(lost) > 8:
                 lines.append(f"  • ...i jeszcze {len(lost) - 8} (pełna lista trafi do Dziennika)")
             lines.append("")
@@ -1650,6 +1784,18 @@ class AegisController:
                 kind=ActionKind.RESUME_PROCESS, target=f"pid:{pid}", ok=False, detail=detail
             )
         return self.responder.resume_process(int(pid))
+
+    def release_suspects(self) -> None:
+        """Let everybody go who stands still on mere suspicion, with nobody to clear them.
+
+        Protection does that itself when it ends.  This is for whoever it leaves behind if
+        it is killed.  Where another Aegis is keeping watch, they are its own affair.
+        """
+        if self.responder is None or self.realtime_running or self.guarded_by() is not None:
+            return
+        for row in self.suspended_rows():
+            if row["on_trial"]:
+                self.responder.release(row["pid"], "nikt już nie sprawdza, czy to jego sprawka")
 
     def behavior_status(self) -> dict[str, Any]:
         engine = self.behavior
@@ -1716,7 +1862,9 @@ class AegisController:
         self.bus.publish(
             EventType.LOG, f"Dodano katalog do ochrony: {target}", level="info", path=target
         )
-        if self.realtime_running:
+        # Also when it is not running although the user wants it to: it stopped when the
+        # last folder was taken off the list.
+        if self.realtime_running or self.config.realtime_enabled:
             self.set_realtime(False)
             self.set_realtime(True)
         return True
@@ -2192,10 +2340,21 @@ class AegisController:
 
     def form_values(self) -> dict[str, Any]:
         """Current config rendered as form-ready values (strings / bools)."""
+        return self._form_values_of(self.config)
+
+    def default_form_values(self) -> dict[str, Any]:
+        """The form with everything back to normal.  Nothing applies before it is saved."""
+        values = self._form_values_of(Config(data_dir=self.config.data_dir))
+        now = self.form_values()
+        # Not mere preferences: files the user vouches for, and a key they applied for.
+        return {**values, **{key: now[key] for key in ("trusted_files", "abuse_ch_key")}}
+
+    @staticmethod
+    def _form_values_of(config: Config) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
             key = field["key"]
-            raw = getattr(self.config, key, None)
+            raw = getattr(config, key, None)
             kind = field["kind"]
             if kind == "bool":
                 values[key] = bool(raw)
@@ -2210,13 +2369,20 @@ class AegisController:
                 values[key] = str(getattr(raw, "value", raw) or "")
         return values
 
-    def apply_settings(self, values: dict[str, Any]) -> tuple[bool, list[str]]:
-        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``."""
+    def apply_settings(
+        self, values: dict[str, Any], *, shown: dict[str, Any] | None = None
+    ) -> tuple[bool, list[str]]:
+        """Validate and apply a settings form.  Returns ``(ok, errors_pl)``.
+
+        *shown* is what the form said before anybody touched it.  Then only the edits
+        count: the rest may have changed meanwhile, for instance by restoring a file from
+        quarantine, and must not be undone by a form that does not know.
+        """
         errors: list[str] = []
         staged: dict[str, Any] = {}
         for field in SETTINGS_FIELDS:
             key = field["key"]
-            if key not in values:
+            if key not in values or (shown is not None and values[key] == shown.get(key)):
                 continue
             raw = values[key]
             label = field["label"]
@@ -2227,11 +2393,7 @@ class AegisController:
                 elif kind == "secret":
                     staged[key] = str(raw).strip()
                 elif kind == "list":
-                    if isinstance(raw, (list, tuple)):
-                        items = [str(item).strip() for item in raw]
-                    else:
-                        items = [line.strip() for line in str(raw).splitlines()]
-                    staged[key] = [item for item in items if item]
+                    staged[key] = _lines(raw)
                 elif kind == "int":
                     scale = int(field.get("scale", 1) or 1)
                     number = int(float(str(raw).strip().replace(",", ".")))
@@ -2244,7 +2406,8 @@ class AegisController:
                     staged[key] = number * scale
                 elif kind == "float":
                     number = float(str(raw).strip().replace(",", "."))
-                    if number < float(field.get("min", 0.0)) or number > float(field.get("max", 1e9)):
+                    # The other way round, "nan" would pass: it is not outside either.
+                    if not float(field.get("min", 0.0)) <= number <= float(field.get("max", 1e9)):
                         errors.append(
                             f"{label}: wartość musi być w zakresie "
                             f"{field.get('min', 0)}-{field.get('max', '?')}."
@@ -2261,12 +2424,14 @@ class AegisController:
                         staged[key] = ActionKind(text)
                     else:
                         staged[key] = text
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 errors.append(f"{label}: '{raw}' nie jest poprawną wartością.")
         if errors:
             self._warn("Nie zapisano ustawień: " + " ".join(errors))
             return False, errors
         for key, value in staged.items():
+            if shown is not None and isinstance(value, list):
+                value = _with_edits(getattr(self.config, key), _lines(shown[key]), value)
             setattr(self.config, key, value)
         # The process monitor is the one part that has to be switched on and off.
         if self.realtime_running and self.procmon is not None:
@@ -2287,16 +2452,6 @@ class AegisController:
         self.bus.publish(EventType.LOG, "Ustawienia zapisane.", level="success")
         return True
 
-    def reset_settings(self) -> dict[str, Any]:
-        """Restore defaults (keeping the data directory) and return the form."""
-        defaults = Config(data_dir=self.config.data_dir)
-        for field in SETTINGS_FIELDS:
-            key = field["key"]
-            if key not in ("trusted_files", "abuse_ch_key"):   # not mere preferences
-                setattr(self.config, key, getattr(defaults, key))
-        self.bus.publish(EventType.LOG, "Przywrócono ustawienia domyślne.", level="info")
-        return self.form_values()
-
     # ------------------------------------------------------------------
     # Log helpers
     # ------------------------------------------------------------------
@@ -2312,11 +2467,11 @@ class AegisController:
     @staticmethod
     def format_event(event: Event) -> str:
         kind = EVENT_LABELS_PL.get(event.type, event.type.value)
-        return f"[{_fmt_timestamp(event.timestamp)}] {kind}: {event.message}"
+        return f"[{_fmt_timestamp(event.timestamp)}] {kind}: {one_line(event.message)}"
 
     def export_log(self, path: str) -> bool:
         try:
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "w", encoding="utf-8", errors="backslashreplace") as handle:
                 for event in self.log_history(self.MAX_LOG):
                     handle.write(self.format_event(event) + "\n")
         except OSError as exc:

@@ -333,10 +333,14 @@ def test_start_skips_a_watched_path_inside_our_own_data_dir(config, bus):
 
 
 def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
+    """Nothing to wait for, either: the user has named a file."""
+    (tmp_path / "plik.txt").write_text("to nie katalog")
     monitor = RealtimeMonitor(FakeScanner(), config, bus, backend="polling")
-    monitor.start([str(tmp_path / "nie-ma-takiego-katalogu")])
-    assert not monitor.is_running
+    monitor.start([str(tmp_path / "plik.txt"), str(config.quarantine_dir)])
+    assert not monitor.is_running and monitor.paths == []
     assert not bus.history(types={EventType.REALTIME_STARTED})
+    logs = [e.message for e in bus.history(types={EventType.LOG})]
+    assert any("plik.txt" in message and "nie jest katalog" in message for message in logs)
 
 
 def test_excluded_directory_names_are_skipped(harness):

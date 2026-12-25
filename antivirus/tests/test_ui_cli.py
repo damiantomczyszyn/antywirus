@@ -9,10 +9,14 @@ network either (the intel updater is monkeypatched).
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
+import random
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -291,6 +295,105 @@ def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     assert "krytyczny" in out
 
 
+@pytest.fixture()
+def interrupt(run_cli, monkeypatch):
+    """``interrupt(3)``: Ctrl+C arrives when three files have been examined, not earlier
+    and not later."""
+    from aegis.core.scanner import Scanner
+    from aegis.gui.controller import AegisController
+
+    Config(data_dir=run_cli.data_dir, scan_threads=1).save()         # one file after another
+    reached, cancelled = threading.Event(), threading.Event()
+    cancel, wait = AegisController.cancel_scan, AegisController.wait_for_scan
+
+    def cancelling(self):
+        cancel(self)
+        cancelled.set()
+
+    def waiting(self, timeout=None):
+        if cancelled.is_set():
+            return wait(self, timeout)
+        assert reached.wait(10)
+        raise KeyboardInterrupt
+
+    def after(files: int) -> None:
+        name, owner = ("_read_and_hash", Scanner) if files else ("_estimate_total", AegisController)
+        real, seen = getattr(owner, name), []
+
+        def halting(*args, **kwargs):
+            if len(seen) == files:
+                reached.set()
+                cancelled.wait(10)
+            seen.append(args)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, halting)
+        monkeypatch.setattr(AegisController, "cancel_scan", cancelling)
+        monkeypatch.setattr(AegisController, "wait_for_scan", waiting)
+
+    return after
+
+
+@requires_scanner
+@pytest.mark.parametrize(
+    "files, code, verdict",
+    [
+        (0, cli.EXIT_ERROR, "Nie sprawdzono żadnego pliku."),
+        (2, cli.EXIT_ERROR, "W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono."),
+        (5, cli.EXIT_THREATS, "Wykryte zagrożenia: 1"),
+    ],
+)
+def test_what_was_not_reached_is_not_called_clean(
+    run_cli, interrupt, tmp_path, eicar_bytes, files, code, verdict
+):
+    """After Ctrl+C it said "Obiekty czyste" and exited with 0, a virus or not."""
+    for number in range(8):
+        (tmp_path / f"{number}.txt").write_bytes(eicar_bytes if number == 4 else b"notatka")
+    targets = [str(tmp_path / f"{number}.txt") for number in range(8)]
+    interrupt(files)
+    got, out, _err = run_cli("scan", *targets)
+    assert got == code
+    assert verdict in out and "Obiekty czyste" not in out
+    assert "Przerwano skanowanie" in out
+
+
+@requires_scanner
+def test_an_interrupted_scan_says_so_in_json(run_cli, interrupt, clean_dir):
+    interrupt(0)
+    code, out, _err = run_cli("scan", str(clean_dir), "--json")
+    said = json.loads(out)
+    assert (code, said["exit_code"], said["cancelled"]) == (cli.EXIT_ERROR, cli.EXIT_ERROR, True)
+
+
+@requires_scanner
+@pytest.mark.parametrize("reaction", ["delete", "report", "quarantine"])
+def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, reaction):
+    """What realtime protection should do, and from which level on, is another matter.
+
+    With "delete" in the settings the files were gone for good.
+    """
+    config = Config(data_dir=run_cli.data_dir, realtime_action=reaction)
+    config.realtime_min_severity = "critical"
+    config.save()
+    folder = tmp_path / "zarazone"
+    folder.mkdir()
+    harmful = {"eicar.com": eicar_bytes, "okup.txt": b"AEGIS-SIM-" + b"RANSOM-NOTE"}
+    for name, content in harmful.items():
+        (folder / name).write_bytes(content)
+    # Suspicious for the way it is built, and nothing else speaks against it.
+    (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
+
+    code, out, _err = run_cli("scan", str(folder), "--quarantine")
+    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 3" in out
+    assert os.listdir(folder) == ["instalator.exe"]
+    stored = json.loads(run_cli("quarantine", "list", "--json")[1])
+    assert {os.path.basename(entry["original_path"]) for entry in stored} == set(harmful)
+    table = out.split("Wykonane akcje")[1].splitlines()
+    done = {line.split()[1]: line for line in table if "/" in line}
+    assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
+    assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
+
+
 # --------------------------------------------------------------------------
 # quarantine
 # --------------------------------------------------------------------------
@@ -342,6 +445,42 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+class Keyboard(io.StringIO):
+    """Somebody sits at the terminal and has typed this."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+@requires_scanner
+@pytest.mark.parametrize("answer, left", [("n\n", 1), ("", 1), ("\n", 1), ("tak\n", 0)])
+@pytest.mark.parametrize("output", [[], ["--json"]], ids=["tekst", "json"])
+def test_the_quarantine_is_not_emptied_without_asking(
+    run_cli, eicar_dir, monkeypatch, answer, left, output
+):
+    """It asked only if the *output* was a terminal, so ``purge | tee log`` destroyed the
+    only copy of every file.  Ctrl+D is no "yes" either."""
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    monkeypatch.setattr(sys, "stdin", Keyboard(answer))
+    code, out, err = run_cli("quarantine", "purge", *output)
+    assert code == cli.EXIT_CLEAN
+    assert "Usunąć trwale całą zawartość kwarantanny?" in err, "stdout może iść do pliku"
+    if output:
+        assert json.loads(out) == {"removed": 1 - left}
+    assert len(json.loads(run_cli("quarantine", "list", "--json")[1])) == left
+
+
+@requires_scanner
+def test_the_quarantine_is_not_emptied_when_nobody_can_be_asked(run_cli, eicar_dir, monkeypatch):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("tak\n"))
+    code, out, err = run_cli("quarantine", "purge")
+    assert (code, out) == (cli.EXIT_ERROR, "") and "--yes" in err
+    monkeypatch.setattr(sys, "stdin", None)              # how a service may be started
+    assert run_cli("quarantine", "purge")[0] == cli.EXIT_ERROR
+    assert len(json.loads(run_cli("quarantine", "list", "--json")[1])) == 1
 
 
 @requires_scanner
@@ -547,28 +686,85 @@ def test_realtime_runs_for_a_bounded_time(run_cli, tmp_path):
     assert "wykryte zagrożenia" in out
 
 
+def test_realtime_waits_for_a_folder_and_says_so(run_cli, tmp_path):
+    later = tmp_path / "dysk"
+    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.1")
+    assert code == cli.EXIT_CLEAN
+    assert f"{later} (jeszcze nie istnieje)" in out and "nie wystartowała" not in out
+
+
+def test_realtime_that_cannot_run_is_an_error(run_cli):
+    """It said "włączona", ran on doing nothing, and returned 0."""
+    code, out, err = run_cli("realtime", "--paths", str(run_cli.data_dir), "--duration", "0.3")
+    assert (code, out) == (cli.EXIT_ERROR, "")
+    assert "Nie udało się włączyć ochrony" in err and "brak katalogów" in err
+
+
 def test_realtime_json_summary(run_cli, tmp_path):
     watched = tmp_path / "pilnowane"
     watched.mkdir()
-    code, out, _err = run_cli("realtime", "--paths", str(watched), "--duration", "0.3", "--json")
+    later = str(tmp_path / "dysk")
+    code, out, _err = run_cli(
+        "realtime", "--paths", str(watched), later, "--duration", "0.3", "--json"
+    )
     if code == cli.EXIT_ERROR:
         pytest.skip("monitor czasu rzeczywistego jest niedostępny")
     data = json.loads(out)
     assert data["threats"] == 0
-    assert data["paths"] == [str(watched)]
+    assert data["paths"] == [str(watched), later]
+    assert data["missing"] == [later]
 
 
 # --------------------------------------------------------------------------
 # Interrupts and failures must never show a traceback
 # --------------------------------------------------------------------------
-def test_ctrl_c_exits_cleanly(run_cli, monkeypatch):
+@pytest.mark.parametrize("command", ["scan", "status", "realtime"])
+def test_ctrl_c_shows_no_traceback(run_cli, monkeypatch, command):
+    """At any moment, also before there is anything to say.  Whatever was interrupted is
+    not finished, so 0 would be a lie - unless it is protection, which ends that way."""
     def interrupt(controller, args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "_cmd_status", interrupt)
-    code, out, _err = run_cli("status")
-    assert code == cli.EXIT_CLEAN
+    monkeypatch.setattr(cli, f"_cmd_{command}", interrupt)
+    code, out, _err = run_cli(command)
+    assert code == (cli.EXIT_CLEAN if command == "realtime" else cli.EXIT_ERROR)
     assert "Przerwano przez użytkownika." in out
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="wymaga sygnałów POSIX")
+@pytest.mark.parametrize(
+    "ignored, sent, ends",
+    [
+        (signal.SIGINT, "SIGTERM", True),        # "&" in a script, then kill
+        (None, "SIGHUP", True),                  # the terminal is closed
+        (signal.SIGHUP if hasattr(signal, "SIGHUP") else None, "SIGHUP", False),      # nohup
+    ],
+    ids=["skrypt", "zamknięty-terminal", "nohup"],
+)
+def test_protection_ends_tidily_when_told_to(run_cli, tmp_path, ignored, sent, ends):
+    """Started from a script it could only be ended with SIGKILL, which leaves programs
+    that are merely on trial standing still, and nobody to let them go."""
+    watched = tmp_path / "pilnowane"
+    watched.mkdir()
+    process = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(run_cli.data_dir), "realtime",
+         "--paths", str(watched), "--duration", "60"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+        preexec_fn=lambda: ignored and signal.signal(ignored, signal.SIG_IGN),
+    )
+    try:
+        assert any("Ctrl+C" in line for line in process.stdout)
+        process.send_signal(getattr(signal, sent))
+        if ends:
+            rest = process.communicate(timeout=10)[0]
+            assert process.returncode == cli.EXIT_CLEAN and "alerty behawioralne" in rest
+        else:
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(0.3)
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
 
 
 def test_unexpected_error_becomes_exit_code_two(run_cli, monkeypatch):

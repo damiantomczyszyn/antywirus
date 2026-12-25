@@ -152,6 +152,52 @@ def test_dashboard_turns_red_on_an_unhandled_threat(ctrl, samples):
     assert data["counts"]["outstanding"] == 1
 
 
+def test_a_threat_that_was_only_reported_is_still_there(ctrl, config, samples):
+    """With "tylko zgłoś" the window was green again at once, the virus still in place."""
+    _needs_scanner(ctrl)
+    config.realtime_action = ActionKind.REPORT
+    verdict = ctrl.scanner.scan_file(str(samples / "eicar.com"))
+    ctrl.responder.handle_file_threat(verdict)
+    assert ctrl.dashboard()["counts"]["outstanding"] == 1
+    assert ctrl.dashboard()["status"] == "threat"
+    # Not so what is merely built in a suspicious way: that is no reason for an alarm.
+    ctrl.quarantine_path(str(samples / "eicar.com"))
+    hinted = _verdict("/dom/instalator.exe")
+    del hinted.detections[0]
+    hinted.severity = Severity.MEDIUM
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=hinted.to_dict(), job=False)
+    assert ctrl.dashboard()["counts"]["outstanding"] == 0
+
+
+def test_what_is_dealt_with_during_a_scan_stays_so(ctrl, samples):
+    """At the end of the scan all its findings are gone through once more."""
+    from aegis.core.scanner import ScanResult
+    from aegis.models import ScanStats
+
+    taken, ignored = str(samples / "eicar.com"), str(samples / "czysty.txt")
+    verdicts = [_verdict(taken), _verdict(ignored)]
+    for verdict in verdicts:
+        ctrl.bus.publish(EventType.THREAT_FOUND, "zagrożenie", verdict=verdict)
+    ctrl.quarantine_path(taken)
+    ctrl.ignore_path(ignored)
+    ctrl._finish_scan(ScanResult(verdicts, ScanStats(files_scanned=2)), _FallbackToken())
+    assert {row["path"]: row["result"] for row in ctrl.scan_rows()} == {
+        taken: "w kwarantannie", ignored: "ignorowany"
+    }
+    assert ctrl.dashboard()["counts"]["outstanding"] == 0
+
+
+def test_a_change_to_one_row_does_not_draw_all_the_others_again(ctrl):
+    for number in range(20):
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(f"/dom/{number}"))
+    assert len(ctrl.take_new_rows()) == 20
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target="/dom/3", ok=True)
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict("/dom/nowy"))
+    assert [row["path"] for row in ctrl.take_new_rows()] == ["/dom/3", "/dom/nowy"]
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict("/dom/7"))
+    assert ctrl.take_new_rows() == [], "nic się nie zmieniło"
+
+
 def test_polish_status_labels_have_diacritics(ctrl):
     assert controller_mod.STATUS_LABELS_PL["threat"] == "Zagrożenie"
     assert controller_mod.SEVERITY_LABELS_PL[Severity.MEDIUM] == "średni"
@@ -381,6 +427,26 @@ def test_delete_and_ignore_paths(ctrl, samples):
     assert "Nie można usunąć" in failed.detail
 
 
+@pytest.mark.parametrize("responder", ["brak", "zepsuty"])
+def test_hints_alone_move_no_file_even_without_the_responder(ctrl, samples, monkeypatch, responder):
+    """That promise is part of its job, but the vault works without it."""
+    _needs_quarantine(ctrl)
+    if responder == "brak":
+        ctrl.responder = None
+    else:
+        monkeypatch.setattr(
+            ctrl.responder, "handle_file_threat", lambda *a, **k: (_ for _ in ()).throw(OSError("x"))
+        )
+    known, hinted = _verdict(str(samples / "eicar.com")), _verdict(str(samples / "czysty.txt"))
+    del hinted.detections[0]                 # leaves the heuristic
+    done = ctrl.handle_threats([known, hinted])
+    assert [(result.kind, result.ok) for result in done] == [
+        (ActionKind.QUARANTINE, True), (ActionKind.REPORT, True)
+    ]
+    assert "pozostaje na miejscu" in done[1].detail
+    assert [path.name for path in samples.iterdir()] == ["czysty.txt"]
+
+
 def test_actions_publish_action_taken(ctrl, samples):
     ctrl.ignore_path(str(samples / "czysty.txt"))
     kinds = [
@@ -412,6 +478,45 @@ def test_switching_protection_off_for_good(ctrl, config):
     assert config.realtime_enabled is True
     ctrl.set_realtime(False, remember=True)
     assert Config.load(config.config_path).realtime_enabled is False
+
+
+@pytest.mark.parametrize("folders", [[], ["dane"]], ids=["zadnego", "wlasne-dane"])
+def test_protection_that_cannot_run_does_not_pretend_to(ctrl, config, folders):
+    """It returned True, and the process monitor announced that it had been started."""
+    config.realtime_paths = [str(config.data_dir) for _ in folders]
+    assert ctrl.set_realtime(True, remember=True) is False
+    assert ctrl.realtime_running is False and ctrl.procmon_status()["running"] is False
+    assert list(config.data_dir.glob("realtime*.json")) == []
+    said = [event for event in ctrl.bus.history(limit=None) if "uruchomiony" in event.message
+            or event.type is EventType.REALTIME_STARTED]
+    assert said == []
+    assert ctrl.dashboard()["status"] == "warning"
+
+
+def test_replacing_the_only_folder_leaves_protection_on(ctrl, config, tmp_path, eicar_bytes):
+    """Removing it ends protection, for want of anything to guard.  Nobody asked for that,
+    so with the next folder it has to be back."""
+    config.realtime_debounce_ms = 50
+    other = tmp_path / "inny"
+    other.mkdir()
+    ctrl.set_realtime(True, remember=True)
+    ctrl.remove_realtime_path(config.realtime_paths[0])
+    assert ctrl.realtime_running is False
+    ctrl.add_realtime_path(str(other))
+    assert ctrl.realtime_running is True
+    (other / "zly.com").write_bytes(eicar_bytes)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and (other / "zly.com").exists():
+        time.sleep(0.05)
+    assert not (other / "zly.com").exists()
+
+
+def test_a_new_folder_does_not_switch_on_what_the_user_has_switched_off(ctrl, tmp_path):
+    ctrl.set_realtime(True, remember=True)
+    ctrl.set_realtime(False, remember=True)
+    (tmp_path / "inny").mkdir()
+    assert ctrl.add_realtime_path(str(tmp_path / "inny"))
+    assert ctrl.realtime_running is False
 
 
 def test_realtime_status_is_renderable_either_way(ctrl):
@@ -793,17 +898,59 @@ def test_apply_settings_rejects_bad_values_without_changing_config(ctrl):
     assert ok is False and "nieznana wartość" in errors[0]
 
 
-def test_save_and_reset_settings(ctrl, config):
+@pytest.mark.parametrize(
+    "key, typed",
+    [
+        ("behavior_entropy_threshold", "nan"), ("behavior_entropy_threshold", "inf"),
+        ("max_file_size", "1e999"), ("max_file_size", "nan"), ("max_file_size", "-inf"),
+        ("update_interval_hours", "1e999"),
+    ],
+)
+def test_what_only_looks_like_a_number_is_refused(ctrl, key, typed):
+    """With "nan" as the threshold nothing counts as noise any more, so encryption would
+    go unnoticed.  "1e999" raised an exception, and the button did nothing."""
+    before = getattr(ctrl.config, key)
+    ok, errors = ctrl.apply_settings({key: typed})
+    assert ok is False and len(errors) == 1
+    assert getattr(ctrl.config, key) == before
+
+
+def test_only_what_was_edited_in_the_form_is_applied(ctrl, config):
+    """The rest may have changed since the form was filled in: restoring a file adds to the
+    trusted ones, "Ignoruj" to the exclusions.  Saving a new colour undid both."""
+    config.max_file_size = 1_500_000                                 # "1" in the form
+    shown = ctrl.form_values()
+    config.trusted_files.append("a" * 64)
+    config.excluded_paths.append("/x/projekt")
+    ok, errors = ctrl.apply_settings({**shown, "theme": "light"}, shown=shown)
+    assert (ok, errors, config.theme) == (True, [], "light")
+    assert config.trusted_files == ["a" * 64] and config.excluded_paths == ["/x/projekt"]
+    assert config.max_file_size == 1_500_000, "zaokrąglenie w formularzu to nie zmiana"
+
+
+def test_editing_a_list_keeps_what_has_been_added_meanwhile(ctrl, config):
+    config.excluded_paths = ["/stare", "/zostaje", "/ze spacja ", "/z\nwierszem"]
+    shown = ctrl.form_values()
+    config.excluded_paths.append("/dodane-przez-ignoruj")
+    typed = "/zostaje\n/nowe\n\n/nowe\n"
+    ctrl.apply_settings({**shown, "excluded_paths": typed}, shown=shown)
+    assert config.excluded_paths == ["/zostaje", "/dodane-przez-ignoruj", "/nowe"]
+
+
+def test_saved_settings_are_there_the_next_time(ctrl, config):
     ctrl.apply_settings({"scan_threads": "11"})
     assert ctrl.save_config() is True
-    assert config.config_path.is_file()
-    saved = json.loads(config.config_path.read_text(encoding="utf-8"))
-    assert saved["scan_threads"] == 11
+    assert Config.load(config.config_path).scan_threads == 11
 
-    values = ctrl.reset_settings()
-    assert ctrl.config.scan_threads == Config().scan_threads
-    assert values["scan_threads"] == str(Config().scan_threads)
-    assert ctrl.config.data_dir == config.data_dir  # the data dir must survive
+
+def test_defaults_are_only_a_proposal(ctrl, config):
+    """Nothing applies before it is saved - and what the user vouches for, or has got from
+    abuse.ch, is no mere preference."""
+    ctrl.apply_settings({"scan_threads": "11", "trusted_files": "b" * 64, "abuse_ch_key": "k"})
+    proposed = ctrl.default_form_values()
+    assert proposed["scan_threads"] == str(Config().scan_threads)
+    assert (proposed["trusted_files"], proposed["abuse_ch_key"]) == ("b" * 64, "k")
+    assert config.scan_threads == 11
 
 
 # --------------------------------------------------------------------------
@@ -914,6 +1061,13 @@ def test_shutdown_is_idempotent_and_stops_everything(ctrl, tmp_path):
     assert ctrl.run_background(lambda: None) is False
 
 
+def test_protection_does_not_start_after_the_end(ctrl):
+    """The window starts it in the background, and may be closed at that very moment."""
+    ctrl.shutdown()
+    assert ctrl.set_realtime(True) is False
+    assert ctrl.realtime_running is False
+
+
 def test_controller_works_as_a_context_manager(config, bus):
     with AegisController(config, bus) as controller:
         assert controller.dashboard()["status"] in ("protected", "warning", "threat")
@@ -956,38 +1110,67 @@ def test_a_failed_restore_leaves_no_trust_behind(ctrl, config, samples, monkeypa
 # More than one Aegis at a time
 # --------------------------------------------------------------------------
 @pytest.fixture()
-def keeper(config, tmp_path):
-    """Realtime protection running in a process of its own, as from a terminal."""
-    process = subprocess.Popen(
-        [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
-         "--paths", *config.realtime_paths, "--duration", "60"],
-        cwd=Path(__file__).resolve().parents[1], stdout=subprocess.DEVNULL,
-    )
-    yield process
-    process.kill()
-    process.wait(5)
+def keep_watch(config):
+    """Start realtime protection in a process of its own, as from a terminal."""
+    started = []
+
+    def start() -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
+             "--paths", *config.realtime_paths, "--duration", "60"],
+            cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
+        )
+        started.append(process)
+        assert any("Ctrl+C" in line for line in process.stdout), "ochrona nie wystartowała"
+        return process
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
 
 
-@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+@pytest.fixture()
+def keeper(keep_watch):
+    return keep_watch()
+
+
+needs_proc = pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+
+
+@needs_proc
 def test_protection_running_elsewhere_counts(ctrl, config, keeper):
     """The window called the computer unprotected while the terminal guarded it."""
-    config.auto_update_on_start = False
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and ctrl.guarded_by() is None:
-        time.sleep(0.05)
     assert ctrl.guarded_by() == keeper.pid
     assert ctrl.realtime_status()["guarded_by"] == keeper.pid
     assert "wyłączona" not in str(ctrl.dashboard())
 
     # Killed, it cannot tidy up after itself.  Its number proves nothing any more.
+    [mark] = config.data_dir.glob("realtime*.json")
+    said = json.loads(mark.read_text())
     keeper.kill()
     keeper.wait(5)
     assert ctrl.guarded_by() is None
-    mark = json.loads((config.data_dir / "realtime.json").read_text())
-    (config.data_dir / "realtime.json").write_text(json.dumps({**mark, "pid": os.getppid()}))
+    mark.write_text(json.dumps({"pid": os.getppid(), "created": said["created"] + 3600}))
     assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
-    (config.data_dir / "realtime.json").write_text("nie json")
+    mark.write_text("nie json")
     assert ctrl.guarded_by() is None
+
+
+@needs_proc
+def test_ending_one_protection_does_not_hide_the_other(ctrl, config, keep_watch):
+    """They shared one mark.  ``aegis realtime``, started and ended beside the window, took
+    it away, and "aegis status" called the computer unprotected although the window went on."""
+    first, second = keep_watch(), keep_watch()
+    assert ctrl.guarded_by() in (first.pid, second.pid)
+    second.terminate()
+    assert second.wait(10) == 0
+    assert ctrl.guarded_by() == first.pid
+    first.terminate()
+    assert first.wait(10) == 0
+    assert ctrl.guarded_by() is None
+    assert list(config.data_dir.glob("realtime*.json")) == [], "znaczniki mają po sobie znikać"
 
 
 # --------------------------------------------------------------------------

@@ -90,7 +90,9 @@ Trial(tracker, behavior, responder)        # czy wstrzymano właściwego?
     .harm(path, when, by=None) / .review(now) / .close(now)
 
 Responder(config, bus, quarantine)
-    .handle_file_threat(verdict) / .handle_process_threat(verdict) -> list[ActionResult]
+    .handle_file_threat(verdict, *, action=None) -> list[ActionResult]
+                                           # action: czego użytkownik chce teraz, mimo ustawień
+    .handle_process_threat(verdict) -> list[ActionResult]
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
     .end_suspended(pid) / .resume_process(pid)
 ```
@@ -113,6 +115,9 @@ Trzy rzeczy, których nie wolno zepsuć:
 Tkintera**, więc testuje się go bez ekranu. Metody nie rzucają wyjątków; błąd
 trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 `update_database`, `run_background`) idą na osobnych wątkach.
+
+`apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
+od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
 
 ## Zasady
 

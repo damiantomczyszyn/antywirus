@@ -426,6 +426,9 @@ class RealtimeMonitor:
             if any(root.path == path for root in roots):
                 continue
             identity = _identity(path)
+            if identity is None and os.path.exists(path):
+                self._log(f"Pomijam, bo to nie jest katalog: {path}", level="warning")
+                continue
             if identity is None:
                 self._log(
                     f"Katalog {path} nie istnieje - zacznę go pilnować, gdy się pojawi.",
@@ -433,7 +436,11 @@ class RealtimeMonitor:
                 )
             roots.append(_Root(path, identity))
 
-        if not any(root.identity for root in roots):
+        # Folders that are all missing are no reason to give up: a disk may be plugged in
+        # later, and _check_roots() is there to notice.
+        if not roots:
+            with self._lock:
+                self._roots = []
             self._log(
                 "Ochrona w czasie rzeczywistym nie wystartowała: brak katalogów do obserwacji.",
                 level="error",
@@ -465,10 +472,12 @@ class RealtimeMonitor:
             self._thread = thread
             thread.start()
 
+        missing = sum(root.identity is None for root in roots)
         self._publish(
             EventType.REALTIME_STARTED,
             f"Ochrona w czasie rzeczywistym włączona (backend: {self._backend}, "
-            f"katalogi: {len(roots)}).",
+            f"katalogi: {len(roots)}"
+            + (f", w tym jeszcze nieistniejące: {missing}" if missing else "") + ").",
             level="success",
             backend=self._backend,
             paths=[root.path for root in roots],

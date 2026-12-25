@@ -244,10 +244,11 @@ pomijane, a te, które skończą się między dwoma porównaniami listy, mogą u
 
 Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny stan leży
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
-decyzje o wstrzymanych programach w `suspended.json`, znacznik działającej ochrony
-w `realtime.json`. Program wstrzymany przez terminal można więc wznowić w oknie.
-Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian
-(`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
+decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
+w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
+więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
+zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
+chwili gdzie indziej.
 
 ## Okno — `aegis/gui/`
 
