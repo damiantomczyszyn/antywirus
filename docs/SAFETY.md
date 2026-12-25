@@ -52,7 +52,9 @@ nie wczyta też modułu, który ktoś położyłby obok skryptu.
 5. **Można go zabić w dowolnej chwili.** Antywirus właśnie to robi. Rejestr
    plików jest zapisywany *przed* utworzeniem każdego z nich, a klucz i lista
    dokumentów przed pierwszym „zaszyfrowaniem”, więc `restore` i `clean` działają
-   po przerwaniu w każdym momencie.
+   po przerwaniu w każdym momencie. Nowa wersja klucza, rejestru i raportu
+   zastępuje starą w jednym kroku: ani przerwany zapis, ani pełny dysk ich nie
+   zniszczy.
 6. Obowiązuje limit liczby plików i bajtów na przebieg.
 7. Uruchomienie wymaga zgody (`--confirm` albo odpowiedzi w terminalu),
    a `--dry-run` nie ma nawet możliwości zapisu.
