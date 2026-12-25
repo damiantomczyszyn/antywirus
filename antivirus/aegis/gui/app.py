@@ -35,6 +35,7 @@ from typing import Any, Callable, Sequence
 
 from ..config import Config
 from ..events import Event, EventType
+from ..models import ActionResult
 from .controller import SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
@@ -174,6 +175,8 @@ class AegisApp:
         self._update_progress_running = False
         self._log_lines = 0
         self._stale: dict[Callable[[], None], None] = {}         # to be drawn again, in order
+        self._under_way: set[tuple[Any, ...]] = set()            # what the user has asked for
+        self._failures: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
@@ -232,6 +235,40 @@ class AegisApp:
 
     def _status(self, text: str) -> None:
         self.var_status.set(one_line(text))
+
+    def _carry_out(self, label: str, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        """Do what the user has asked for off the UI thread, and tell them if it fails.
+
+        What has worked shows in the window by itself.  The worker must not touch a widget,
+        so a failure is left for :meth:`_pump` to announce.
+        """
+        request = (label, *args)
+        if request in self._under_way:
+            return                                   # a double click
+        self._under_way.add(request)
+
+        def work() -> None:
+            try:
+                outcome = func(*args, **kwargs)
+            except Exception as exc:
+                self._failures.put((label, f"{type(exc).__name__}: {exc}"))
+                raise                                # the controller writes it down
+            finally:
+                self._under_way.discard(request)
+            for result in outcome if isinstance(outcome, list) else [outcome]:
+                if isinstance(result, ActionResult) and not result.ok:
+                    self._failures.put((label, result.describe()))
+
+        self.controller.run_background(work, label=label)
+
+    def _announce_failures(self) -> None:
+        while not self._failures.empty():
+            label, text = self._failures.get()
+            # Not from within the pump: it would stand still for as long as the box is open.
+            self.root.after_idle(
+                self._guard, "messagebox", messagebox.showerror, f"Nie udało się: {label}",
+                one_line(text),
+            )
 
     # ==================================================================
     # Window skeleton
@@ -1003,7 +1040,7 @@ class AegisApp:
 
         def decide(action: Callable[[int], Any], label: str) -> None:
             window.destroy()
-            self.controller.run_background(action, row["pid"], label=label)
+            self._carry_out(label, action, row["pid"])
 
         ttk.Button(
             buttons, text="Zakończ program", style="Accent.TButton",
@@ -1245,11 +1282,13 @@ class AegisApp:
         stale, self._stale = self._stale, {}
         for refresh in stale:
             self._guard(refresh.__name__, refresh)
+        self._guard("failures", self._announce_failures)
         self._schedule(POLL_MS, self._pump)
 
     def _drain_rows(self) -> None:
         for row in self.controller.take_new_rows():
             path = row["path"]
+            known = self.scan_tree.exists(path)
             values = _cells(
                 row["name"],
                 f"{row['result']} ({row['score']:.0f})" if row["is_threat"] else row["result"],
@@ -1258,7 +1297,10 @@ class AegisApp:
                 row["severity_label"],
                 row["folder"],
             )
-            known = self.scan_tree.exists(path)
+            if known and row["settled"]:
+                # Not moved: this is where the user has just been looking.
+                self.scan_tree.item(path, values=values, tags=(row["tag"],))
+                continue
             # Whatever needs attention goes to the top, the worst first, however
             # long the list of clean files is.
             place: int | str = "end"
@@ -1333,8 +1375,18 @@ class AegisApp:
             else "Wyłączanie ochrony w czasie rzeczywistym..."
         )
         # Runs off the UI thread: starting watchdog can touch the filesystem.
-        self.controller.run_background(
-            self.controller.set_realtime, enabled, label="przełączenie ochrony", remember=True
+        self._carry_out("przełączenie ochrony", self._switch_realtime, enabled)
+
+    def _switch_realtime(self, enabled: bool) -> None:
+        if self.controller.set_realtime(enabled, remember=True):
+            return
+        self._failures.put(
+            (
+                "przełączenie ochrony",
+                "Powód jest w zakładce Dziennik." if self.controller.config.realtime_paths
+                else "Nie ma czego pilnować: dodaj katalog w zakładce „Ochrona w czasie "
+                "rzeczywistym”.",
+            )
         )
 
     def on_quick_scan(self) -> None:
@@ -1387,10 +1439,12 @@ class AegisApp:
     # ==================================================================
     def _chosen_suspended(self) -> dict[str, Any] | None:
         pid = self._selected(self.suspended_tree)
-        for row in self.controller.suspended_rows():
+        rows = self.controller.suspended_rows()
+        for row in rows:
             if str(row["pid"]) == pid:
                 return row
-        messagebox.showinfo("Wstrzymane programy", "Zaznacz program na liście.")
+        if rows:                                     # else it has been decided a moment ago
+            messagebox.showinfo("Wstrzymane programy", "Zaznacz program na liście.")
         return None
 
     def on_suspended_end(self) -> None:
@@ -1398,18 +1452,14 @@ class AegisApp:
         if row is None:
             return
         self._status(f"Kończenie programu {row['name']}...")
-        self.controller.run_background(
-            self.controller.end_suspended, row["pid"], label="zakończenie programu"
-        )
+        self._carry_out("zakończenie programu", self.controller.end_suspended, row["pid"])
 
     def on_suspended_resume(self) -> None:
         row = self._chosen_suspended()
         if row is None:
             return
         self._status(f"Wznawianie programu {row['name']}...")
-        self.controller.run_background(
-            self.controller.resume_suspended, row["pid"], label="wznowienie programu"
-        )
+        self._carry_out("wznowienie programu", self.controller.resume_suspended, row["pid"])
 
     def on_suspended_details(self, event: Any = None) -> None:
         row = self._chosen_suspended()
@@ -1430,23 +1480,34 @@ class AegisApp:
             f"Analiza: {os.path.basename(path)}", path, self.controller.explain_path(path)
         )
 
+    def _already_gone(self, path: str) -> bool:
+        """Has this result been put away or deleted before?  Then say so, and that is all."""
+        where = self.controller.whereabouts(path)
+        if where:
+            self._status(f"{path}: {where}")
+        return bool(where)
+
     def on_row_quarantine(self) -> None:
         path = self._selected(self.scan_tree)
         if path is None:
             messagebox.showinfo("Kwarantanna", "Zaznacz wiersz z listy wyników.")
             return
+        if self._already_gone(path):
+            return
         self._status(f"Przenoszenie do kwarantanny: {path}")
-        self.controller.run_background(self.controller.quarantine_path, path, label="kwarantanna")
+        self._carry_out("kwarantanna", self.controller.quarantine_path, path)
 
     def on_row_delete(self) -> None:
         path = self._selected(self.scan_tree)
         if path is None:
             messagebox.showinfo("Usuwanie", "Zaznacz wiersz z listy wyników.")
             return
+        if self._already_gone(path):
+            return
         if not messagebox.askyesno("Usuwanie", f"Usunąć trwale plik?\n\n{one_line(path)}"):
             return
         self._status(f"Usuwanie pliku: {path}")
-        self.controller.run_background(self.controller.delete_path, path, label="usunięcie pliku")
+        self._carry_out("usunięcie pliku", self.controller.delete_path, path)
 
     def on_row_ignore(self) -> None:
         path = self._selected(self.scan_tree)
@@ -1488,8 +1549,8 @@ class AegisApp:
             ttk.Button(
                 buttons,
                 text="Kwarantanna",
-                command=lambda: self.controller.run_background(
-                    self.controller.quarantine_path, path, label="kwarantanna"
+                command=lambda: self._carry_out(
+                    "kwarantanna", self.controller.quarantine_path, path
                 ),
             ).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Zamknij", command=window.destroy).pack(side="right")
@@ -1511,7 +1572,7 @@ class AegisApp:
         ):
             return
         self._status("Przywracanie pliku z kwarantanny...")
-        self.controller.run_background(self.controller.restore, entry_id, label="przywrócenie")
+        self._carry_out("przywrócenie pliku", self.controller.restore, entry_id)
 
     def on_quarantine_delete(self) -> None:
         entry_id = self._selected(self.quarantine_tree)
@@ -1521,7 +1582,7 @@ class AegisApp:
         if not messagebox.askyesno("Usuwanie", "Usunąć ten wpis trwale?"):
             return
         self._status("Usuwanie wpisu kwarantanny...")
-        self.controller.run_background(self.controller.delete, entry_id, label="usunięcie wpisu")
+        self._carry_out("usunięcie wpisu", self.controller.delete, entry_id)
 
     def on_quarantine_rescan(self) -> None:
         entry_id = self._selected(self.quarantine_tree)
@@ -1529,8 +1590,8 @@ class AegisApp:
             messagebox.showinfo("Kwarantanna", "Zaznacz wpis w tabeli.")
             return
         self._status("Ponowna analiza próbki z kwarantanny...")
-        self.controller.run_background(
-            self.controller.rescan_quarantine_entry, entry_id, label="ponowna analiza"
+        self._carry_out(
+            "ponowna analiza", self.controller.rescan_quarantine_entry, entry_id
         )
 
     def on_quarantine_details(self, event: Any = None) -> None:
@@ -1549,7 +1610,7 @@ class AegisApp:
         ):
             return
         self._status("Czyszczenie kwarantanny...")
-        self.controller.run_background(self.controller.purge_quarantine, label="czyszczenie")
+        self._carry_out("czyszczenie kwarantanny", self.controller.purge_quarantine)
 
     # ==================================================================
     # Commands - realtime paths

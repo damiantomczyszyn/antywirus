@@ -88,6 +88,14 @@ ACTION_LABELS_PL: dict[ActionKind, str] = {
     ActionKind.RESTORE: "przywróć",
 }
 
+#: What the results say about a file once something has been done about it.
+SETTLED_PL: dict[str, str] = {
+    ActionKind.QUARANTINE.value: "w kwarantannie",
+    ActionKind.DELETE.value: "usunięty",
+    ActionKind.RESTORE.value: "przywrócony",
+    ActionKind.NONE.value: "ignorowany",
+}
+
 #: Meant for the window rather than for the log: one per file, or something that is
 #: also announced in more detail.
 SIGNALS = frozenset(
@@ -129,6 +137,7 @@ _COMMANDS: dict[int, str] = {
     **{code: f"\\u{code:04x}" for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))},
 }
 
+_HINTS_ONLY = LAYER_LABELS_PL[DetectionLayer.HEURISTIC]
 _MB = 1024 * 1024
 
 #: Declarative description of the settings the UI exposes.  ``app.py`` renders
@@ -379,6 +388,7 @@ class AegisController:
         self._rows: list[dict[str, Any]] = []
         self._row_index: dict[str, int] = {}
         self._row_cursor = 0
+        self._rows_changed: set[int] = set()         # among those already taken
         self._verdicts: dict[str, FileVerdict] = {}
         self._alerts: deque[dict[str, Any]] = deque(maxlen=self.MAX_ALERTS)
         self._log: deque[Event] = deque(maxlen=self.MAX_LOG)
@@ -670,7 +680,9 @@ class AegisController:
                 if row:
                     if job:
                         self._remember_row(row)
-                    if serious:
+                    # Protection leaves files alone against which there are only hints in
+                    # the way they are built.  Nor are they worth an alarm.
+                    if serious and (job or row["layers"] != _HINTS_ONLY):
                         self._outstanding[row["path"]] = row.get("threat", "")
             return
 
@@ -698,7 +710,7 @@ class AegisController:
                 if ok and kind == ActionKind.DELETE.value:
                     self._counts["deleted"] += 1
                 if ok and target:
-                    self._outstanding.pop(target, None)
+                    self._settle(target, kind)
             return
 
         if etype is EventType.QUARANTINE_CHANGED:
@@ -726,6 +738,25 @@ class AegisController:
             "severity": str(payload.get("severity", "")),
         }
 
+    def _settle(self, path: str, kind: str) -> None:
+        """Something has been done about *path*: no open threat any more, and the results
+        say what it was (caller holds the lock).  Reporting it is not doing something."""
+        if kind == ActionKind.REPORT.value:
+            return
+        self._outstanding.pop(path, None)
+        index = self._row_index.get(path)
+        if index is None or kind not in SETTLED_PL:
+            return
+        self._rows[index] = {
+            **self._rows[index], "result": SETTLED_PL[kind], "tag": "unchecked",
+            "is_threat": False, "settled": True,
+        }
+        self._row_changed(index)
+
+    def _row_changed(self, index: int) -> None:
+        if index < self._row_cursor:
+            self._rows_changed.add(index)
+
     def _expire_db_stats(self) -> None:
         """Have the numbers read again, while the old ones can still be shown."""
         with self._lock:
@@ -740,13 +771,17 @@ class AegisController:
         existing = self._row_index.get(path)
         if existing is not None:
             old = self._rows[existing]
+            row["seq"] = old.get("seq", existing)
+            # At the end of a scan all its findings come once more.  That is no news, and
+            # what the user has done about one of them meanwhile still holds.
+            if row == old or old["settled"]:
+                return
             if (
                 float(row.get("score", 0.0)) >= float(old.get("score", 0.0))
                 or (row["result"] != old["result"] and row["tag"] != "clean")
             ):
-                row["seq"] = old.get("seq", existing)
                 self._rows[existing] = row
-                self._row_cursor = min(self._row_cursor, existing)
+                self._row_changed(existing)
             return
         # Files with nothing to report may fill the table up, but a threat found
         # after them must still be shown.
@@ -784,6 +819,7 @@ class AegisController:
             "sha256": verdict.sha256,
             "detail": verdict.error or verdict.skipped or verdict.incomplete or "",
             "is_threat": verdict.is_threat,
+            "settled": False,                 # nothing has been done about it yet
         }
 
     @staticmethod
@@ -866,11 +902,21 @@ class AegisController:
             return [dict(row) for row in self._rows]
 
     def take_new_rows(self) -> list[dict[str, Any]]:
-        """Rows added since the previous call - the GUI appends these live."""
+        """Rows added or changed since the previous call - the GUI shows these live."""
         with self._lock:
+            changed = [dict(self._rows[index]) for index in sorted(self._rows_changed)]
+            self._rows_changed.clear()
             fresh = [dict(row) for row in self._rows[self._row_cursor :]]
             self._row_cursor = len(self._rows)
-            return fresh
+            return changed + fresh
+
+    def whereabouts(self, path: str) -> str:
+        """``"w kwarantannie"`` or ``"usunięty"`` if a result is not in its place any more."""
+        gone = (SETTLED_PL[ActionKind.QUARANTINE.value], SETTLED_PL[ActionKind.DELETE.value])
+        with self._lock:
+            index = self._row_index.get(path)
+            result = self._rows[index]["result"] if index is not None else ""
+        return result if result in gone else ""
 
     def clear_rows(self) -> None:
         with self._lock:
@@ -878,6 +924,7 @@ class AegisController:
             self._row_index.clear()
             self._verdicts.clear()
             self._row_cursor = 0
+            self._rows_changed.clear()
 
     def verdict_for_path(self, path: str) -> FileVerdict | None:
         with self._lock:
@@ -1016,6 +1063,7 @@ class AegisController:
             self._row_index.clear()
             self._verdicts.clear()
             self._row_cursor = 0
+            self._rows_changed.clear()
             self._progress = self._blank_progress()
             self._progress.update(running=True, started_at=time.time(), paths=list(targets))
             thread = threading.Thread(
@@ -1110,7 +1158,9 @@ class AegisController:
                 self._progress["threats"] = len(threats)
                 self._counts["threats"] += len(threats)
             for verdict in threats:
-                self._outstanding.setdefault(verdict.path, verdict.threat_name)
+                index = self._row_index.get(verdict.path)
+                if index is None or not self._rows[index]["settled"]:
+                    self._outstanding.setdefault(verdict.path, verdict.threat_name)
             self._last_scan = result
             self._progress["running"] = False
             self._progress["finished_at"] = time.time()
@@ -1261,7 +1311,7 @@ class AegisController:
         with self._lock:
             self._quarantine_cache = None
             if result.ok:
-                self._outstanding.pop(target, None)
+                self._settle(target, result.kind.value)
         try:
             payload = result.to_dict()
         except Exception:  # noqa: BLE001
@@ -1414,6 +1464,12 @@ class AegisController:
             return 0
         with self._lock:
             self._quarantine_cache = None
+        left = {entry.original_path for entry in self.quarantine_items()}
+        with self._lock:
+            for path, index in self._row_index.items():
+                put_away = self._rows[index]["result"] == SETTLED_PL[ActionKind.QUARANTINE.value]
+                if put_away and path not in left:
+                    self._settle(path, ActionKind.DELETE.value)
         self.bus.publish(
             EventType.QUARANTINE_CHANGED,
             f"Kwarantanna wyczyszczona — usunięto {removed} wpisów.",

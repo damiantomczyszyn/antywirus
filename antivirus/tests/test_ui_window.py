@@ -292,6 +292,96 @@ def test_a_threat_is_shown_however_many_files_came_before(window):
     assert rows(window.scan_tree)[0][0] == "zly.exe"
 
 
+@pytest.fixture()
+def scanned(window, tmp_path, eicar_bytes):
+    """A finished scan with four threats, and a way to press a button for one of them."""
+    folder = tmp_path / "zarazone"
+    folder.mkdir()
+    for number in range(4):
+        (folder / f"{number}.com").write_bytes(eicar_bytes)
+    window._start_scan([str(folder)])                                # noqa: SLF001
+    settle(window, lambda: len(rows(window.scan_tree)) == 4 and not window.controller.scan_running)
+
+    def press(button: str, name: str) -> None:
+        window.scan_tree.selection_set(str(folder / name))
+        buttons(window.tab_scan)[button].invoke()
+
+    press.folder = folder                                            # type: ignore[attr-defined]
+    return press
+
+
+def results(window) -> dict[str, str]:
+    return {str(row[0]): str(row[1]) for row in rows(window.scan_tree)}
+
+
+def test_a_result_says_what_has_been_done_about_it(window, scanned):
+    """It went on saying "zagrożenie (100)" about a file that was no longer there."""
+    before = list(results(window))
+    scanned("Kwarantanna", "0.com")
+    scanned("Usuń", "1.com")
+    scanned("Ignoruj", "2.com")
+    expected = {
+        "0.com": "w kwarantannie", "1.com": "usunięty", "2.com": "ignorowany",
+        "3.com": "zagrożenie (100)",
+    }
+    settle(window, lambda: results(window) == expected)
+    assert list(results(window)) == before, "wiersz ma zostać tam, gdzie użytkownik na niego patrzy"
+    window._refresh_quarantine()                                     # noqa: SLF001
+    window.quarantine_tree.selection_set(window.quarantine_tree.get_children()[0])
+    window.on_quarantine_restore()
+    settle(window, lambda: results(window)["0.com"] == "przywrócony")
+
+
+def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
+    """Only the log knew: "Przywróć" for a file that exists again simply did nothing."""
+    controller = window.controller
+    told = window.answers
+    scanned("Kwarantanna", "0.com")
+    settle(window, lambda: controller.quarantine_items())
+    (scanned.folder / "0.com").write_text("nowy plik o tej samej nazwie")
+    window._refresh_quarantine()                                     # noqa: SLF001
+    window.quarantine_tree.selection_set(window.quarantine_tree.get_children()[0])
+    window.on_quarantine_restore()
+    settle(window, lambda: any("już istnieje plik" in text for text in told))
+
+    (scanned.folder / "1.com").unlink()
+    for button in ("Kwarantanna", "Usuń"):
+        del told[:]
+        scanned(button, "1.com")
+        settle(window, lambda: any("1.com" in t and "No such file" in t for t in told))
+
+    del told[:]
+    controller.config.realtime_paths = []
+    window.var_realtime.set(True)
+    window.on_toggle_realtime()
+    settle(window, lambda: any("katalog" in text for text in told))
+
+    del told[:]
+    monkeypatch.setattr(controller, "resume_suspended", lambda pid: 1 / 0)
+    monkeypatch.setattr(window, "_chosen_suspended", lambda: {"pid": 1, "name": "x"})
+    window.on_suspended_resume()
+    settle(window, lambda: any("ZeroDivisionError" in text for text in told))
+
+
+def test_a_double_click_is_no_failure(window, scanned, suspended):
+    """The second one finds the work done, or under way.  That is nothing to complain about."""
+    for _ in range(2):
+        scanned("Kwarantanna", "0.com")
+    settle(window, lambda: results(window)["0.com"] == "w kwarantannie")
+    scanned("Kwarantanna", "0.com")
+    scanned("Usuń", "0.com")
+    assert "w kwarantannie" in window.var_status.get()
+    window._refresh_dashboard()                                      # noqa: SLF001
+    end = buttons(window.tab_dashboard)["Zakończ program"]
+    for _ in range(2):
+        end.invoke()
+    settle(window, lambda: not window.controller.suspended_rows())
+    end.invoke()
+    settled_at = time.monotonic() + 0.3
+    settle(window, lambda: time.monotonic() > settled_at)
+    assert window.answers == [], "żadnego okienka"
+
+
 def test_a_flood_of_threats_does_not_freeze_the_window(window, monkeypatch):
     """Every single quarantined file had the whole vault read and the table drawn again.
     With a thousand of them the window stood still for seconds at a time."""

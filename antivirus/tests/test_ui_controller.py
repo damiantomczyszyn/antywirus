@@ -151,6 +151,52 @@ def test_dashboard_turns_red_on_an_unhandled_threat(ctrl, samples):
     assert data["counts"]["outstanding"] == 1
 
 
+def test_a_threat_that_was_only_reported_is_still_there(ctrl, config, samples):
+    """With "tylko zgłoś" the window was green again at once, the virus still in place."""
+    _needs_scanner(ctrl)
+    config.realtime_action = ActionKind.REPORT
+    verdict = ctrl.scanner.scan_file(str(samples / "eicar.com"))
+    ctrl.responder.handle_file_threat(verdict)
+    assert ctrl.dashboard()["counts"]["outstanding"] == 1
+    assert ctrl.dashboard()["status"] == "threat"
+    # Not so what is merely built in a suspicious way: that is no reason for an alarm.
+    ctrl.quarantine_path(str(samples / "eicar.com"))
+    hinted = _verdict("/dom/instalator.exe")
+    del hinted.detections[0]
+    hinted.severity = Severity.MEDIUM
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=hinted.to_dict(), job=False)
+    assert ctrl.dashboard()["counts"]["outstanding"] == 0
+
+
+def test_what_is_dealt_with_during_a_scan_stays_so(ctrl, samples):
+    """At the end of the scan all its findings are gone through once more."""
+    from aegis.core.scanner import ScanResult
+    from aegis.models import ScanStats
+
+    taken, ignored = str(samples / "eicar.com"), str(samples / "czysty.txt")
+    verdicts = [_verdict(taken), _verdict(ignored)]
+    for verdict in verdicts:
+        ctrl.bus.publish(EventType.THREAT_FOUND, "zagrożenie", verdict=verdict)
+    ctrl.quarantine_path(taken)
+    ctrl.ignore_path(ignored)
+    ctrl._finish_scan(ScanResult(verdicts, ScanStats(files_scanned=2)), _FallbackToken())
+    assert {row["path"]: row["result"] for row in ctrl.scan_rows()} == {
+        taken: "w kwarantannie", ignored: "ignorowany"
+    }
+    assert ctrl.dashboard()["counts"]["outstanding"] == 0
+
+
+def test_a_change_to_one_row_does_not_draw_all_the_others_again(ctrl):
+    for number in range(20):
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(f"/dom/{number}"))
+    assert len(ctrl.take_new_rows()) == 20
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target="/dom/3", ok=True)
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict("/dom/nowy"))
+    assert [row["path"] for row in ctrl.take_new_rows()] == ["/dom/3", "/dom/nowy"]
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict("/dom/7"))
+    assert ctrl.take_new_rows() == [], "nic się nie zmieniło"
+
+
 def test_polish_status_labels_have_diacritics(ctrl):
     assert controller_mod.STATUS_LABELS_PL["threat"] == "Zagrożenie"
     assert controller_mod.SEVERITY_LABELS_PL[Severity.MEDIUM] == "średni"
