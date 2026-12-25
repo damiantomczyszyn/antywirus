@@ -1,0 +1,920 @@
+diff --git a/antivirus/aegis/cli.py b/antivirus/aegis/cli.py
+index b13c82a..f914a2b 100644
+--- a/antivirus/aegis/cli.py
++++ b/antivirus/aegis/cli.py
+@@ -697,6 +697,8 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
+         _out(f"  Wznów:    {PROG} suspended resume PID")
+         if not all(row["running"] for row in rows):
+             _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
++        if any(row["ends"] for row in rows):
++            _out("  Przy kim stoi godzina, tego Aegis wtedy zakończy, chyba że go wznowisz.")
+         if not all(row["certain"] for row in rows):
+             _out("  Kto skończył się, zanim dało się go sprawdzić, jest tylko podejrzany.")
+ 
+diff --git a/antivirus/aegis/gui/app.py b/antivirus/aegis/gui/app.py
+index 0286e80..380b8aa 100644
+--- a/antivirus/aegis/gui/app.py
++++ b/antivirus/aegis/gui/app.py
+@@ -33,6 +33,7 @@ import signal
+ import sys
+ import threading
+ import traceback
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Callable, Sequence
+ 
+@@ -98,6 +99,7 @@ STATUS_COLORS: dict[str, str] = {
+     "protected": "#1e8e3e",
+     "warning": "#c77700",
+     "threat": "#c5221f",
++    "settled": "#4a5561",
+ }
+ #: Rows of the results that need attention, in this order; clean files follow.
+ ROW_ORDER = ("critical", "high", "medium", "low", "unchecked")
+@@ -154,11 +156,29 @@ def tkinter_available() -> bool:
+     return tk is not None
+ 
+ 
++def _identity(row: dict[str, Any]) -> tuple[int, float]:
++    """Which program a row is about: numbers alone are given out again."""
++    return row["pid"], row.get("created", 0.0)
++
++
+ def _cells(*values: Any) -> tuple[str, ...]:
+     """One row of a table, whatever a file or a program in it is called."""
+     return tuple(one_line(value) for value in values)
+ 
+ 
++@dataclass
++class _Question:
++    """A window that asks about a program.  It has to be true for as long as it is open."""
++
++    window: Any
++    title: Any
++    details: Any
++    advice: Any                      # a variable with the text
++    buttons: Any                     # the frame they are in
++    row: dict[str, Any]              # the program, as last heard of
++    said: tuple[Any, ...] = ()       # what it says at the moment
++
++
+ class AegisApp:
+     """The main window: a notebook with seven tabs, in Polish."""
+ 
+@@ -191,6 +211,8 @@ class AegisApp:
+         self._trees: list[Any] = []                  # repainted when the theme changes
+         self._texts: list[Any] = []
+         self._asked_about: set[tuple[int, float]] = set()
++        self._questions: dict[tuple[int, float], _Question] = {}   # those on the screen
++        self._decided_here: set[tuple[int, float]] = set()
+         self._ranks: list[int] = []                  # of the rows on top of the results, in order
+         self._row_ranks: dict[str, int] = {}
+         self._suspended_shown: list[tuple[Any, ...]] | None = None
+@@ -1053,53 +1075,135 @@ class AegisApp:
+                 known = list(self._suspended_rows)
+                 self.suspended_tree.selection_set(chosen if chosen in known else known[0])
+             self._arrange_dashboard(deciding=bool(rows))
++        self._follow_questions(rows)
+         for row in rows:
+-            who = (row["pid"], row["created"])
+-            if not row["on_trial"] and who not in self._asked_about:
++            who = _identity(row)
++            if who in self._questions:
++                self._asked_about.add(who)
++            elif not row["on_trial"] and who not in self._asked_about:
+                 self._asked_about.add(who)
+                 self.ask_about_suspended(row)
+ 
++    def _follow_questions(self, rows: Sequence[dict[str, Any]]) -> None:
++        """Anybody may decide: the user in a terminal, or Aegis itself, once it is certain.
++
++        So what is on the screen has to be looked at again and again.  Otherwise it says that
++        a program stands still while that one is destroying the rest.
++        """
++        known_as = {tuple(who): row for row in rows for who in row["formerly"]}
++        known_as.update({_identity(row): row for row in rows})
++        questions, self._questions = self._questions, {}
++        for who, question in questions.items():
++            if not self._guard_exists(question.window):
++                continue
++            row = known_as.get(who)
++            if row is not None and _identity(row) in self._questions:
++                question.window.destroy()            # there is one about this program already
++            elif row is not None:
++                self._questions[_identity(row)] = question
++                self._ask(question, row)
++            elif who in self._decided_here:
++                question.window.destroy()
++            else:
++                self._questions[who] = question
++                self._conclude(question)
++
+     def ask_about_suspended(self, row: dict[str, Any]) -> Any:
+         """The question everything leads up to: end this program or let it go on?"""
++        question = self._questions.get(_identity(row))
++        if question is not None and self._guard_exists(question.window):
++            question.window.lift()
++            return question.window
+         window = tk.Toplevel(self.root)
+-        window.title("Aegis zatrzymał program")
+         window.configure(bg=THEMES.get(self.controller.config.theme, THEMES["dark"])["window"])
+         self._guard("question_geometry", self._place, window, 780, 520)
+         self._guard("question_top", window.attributes, "-topmost", True)
+ 
+-        choices = self.controller.choices(row)
+-        tk.Label(
+-            window, font=FONT_H1, text=choices["title"], bg=STATUS_COLORS["threat"], fg="#ffffff",
+-            padx=16, pady=12, anchor="w",
+-        ).pack(fill="x")
++        title = tk.Label(window, font=FONT_H1, fg="#ffffff", padx=16, pady=12, anchor="w")
++        title.pack(fill="x")
+         frame = ttk.Frame(window, padding=12)
+         frame.pack(fill="both", expand=True)
+         buttons = ttk.Frame(frame)
+         buttons.pack(side="bottom", fill="x", pady=(10, 0))
+         # Not among the details, where it could be scrolled out of sight.
+-        self._wrapped(frame, text=self.controller.advise_suspended(row)).pack(
+-            side="bottom", fill="x", pady=(10, 0)
+-        )
++        advice = tk.StringVar()
++        self._wrapped(frame, textvariable=advice).pack(side="bottom", fill="x", pady=(10, 0))
+         box = self._text_box(frame, wrap="word", height=12)
+         box.pack(fill="both", expand=True)
+-        box.insert("1.0", self.controller.explain_suspended(row, advice=False))
++        question = _Question(window, title, box, advice, buttons, row)
++        self._questions[_identity(row)] = question
++        self._ask(question, row)
++        return window
++
++    def _ask(self, question: _Question, row: dict[str, Any]) -> None:
++        """Ask what there is to be decided about the program now."""
++        controller, question.row = self.controller, row
++        choices, advice = controller.choices(row), controller.advise_suspended(row)
++        details = controller.explain_suspended(row, advice=False)
++        before, question.said = question.said, (choices, advice, details)
++        if question.said == before:
++            return
++        question.window.title(f"Aegis AV — {choices['title']}")
++        question.title.configure(text=choices["title"], bg=STATUS_COLORS["threat"])
++        question.advice.set(advice)
++        box, place = question.details, question.details.yview()[0]
++        box.configure(state="normal")
++        box.delete("1.0", "end")
++        box.insert("1.0", details)
+         box.configure(state="disabled")
++        box.yview_moveto(place)                      # where the user has been reading
++        if before and before[0] == choices:
++            return                                   # or a click might meet nothing
++
++        def decide(action: Callable[..., Any], label: str) -> None:
++            question.window.destroy()
++            self._decided_here.add(_identity(question.row))
++            self._carry_out(label, action, *self._which(question.row))
++
++        def later() -> None:
++            question.window.destroy()
++            if question.row["ends"]:
++                self._carry_out(
++                    "odroczenie decyzji", controller.postpone, *self._which(question.row)
++                )
+ 
+-        def decide(action: Callable[[int], Any], label: str) -> None:
+-            window.destroy()
+-            self._carry_out(label, action, row["pid"])
++        self._put_buttons(question, *(
++            (choices[answer], command) for answer, command in (
++                ("end", lambda: decide(controller.end_suspended, "zakończenie programu")),
++                ("keep", lambda: decide(controller.resume_suspended, "wznowienie programu")),
++                ("later", later),
++            )
++        ))
+ 
+-        if choices["end"]:
+-            ttk.Button(
+-                buttons, text=choices["end"], style="Accent.TButton",
+-                command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
+-            ).pack(side="left", padx=(0, 8))
+-            ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
+-        ttk.Button(
+-            buttons, text=choices["keep"],
+-            command=lambda: decide(self.controller.resume_suspended, "wznowienie programu"),
+-        ).pack(side="left")
+-        return window
++    def _conclude(self, question: _Question) -> None:
++        """It has been decided elsewhere.  Whoever comes back to this window finds out what."""
++        answered = self.controller.answered(question.row)
++        before, question.said = question.said, (answered,)
++        if question.said == before:
++            return
++        question.window.title(f"Aegis AV — {answered['title']}")
++        question.title.configure(text=answered["title"], bg=STATUS_COLORS["settled"])
++        question.advice.set(answered["text"])
++        self._put_buttons(question, ("", None), ("", None), ("Zamknij", question.window.destroy))
++        self._guard("question_top", question.window.attributes, "-topmost", False)
++
++    @staticmethod
++    def _put_buttons(question: _Question, *answers: tuple[str, Callable[[], None] | None]) -> None:
++        """The first one is the drastic one, and the last one stands apart."""
++        for old in question.buttons.winfo_children():
++            old.destroy()
++        for place, (text, command) in enumerate(answers):
++            if text:
++                button = ttk.Button(question.buttons, text=text, command=command)
++                if not place:
++                    button.configure(style="Accent.TButton")
++                last = place == len(answers) - 1
++                button.pack(side="right" if last else "left", padx=(0, 0 if last else 8))
++
++    def _which(self, row: dict[str, Any]) -> tuple[Any, ...]:
++        """The number is enough, unless two programs have gone by the same one."""
++        same = [other for other in self._suspended_rows.values() if other["pid"] == row["pid"]]
++        return (row["pid"], row["created"]) if len(same) > 1 else (row["pid"],)
+ 
+     def _refresh_progress(self) -> None:
+         progress = self.controller.scan_progress()
+@@ -1522,21 +1626,21 @@ class AegisApp:
+         if row is None:
+             return
+         self._status(f"Kończenie programu {row['name']}...")
+-        self._carry_out("zakończenie programu", self.controller.end_suspended, row["pid"])
++        self._decided_here.add(_identity(row))
++        self._carry_out("zakończenie programu", self.controller.end_suspended, *self._which(row))
+ 
+     def on_suspended_resume(self) -> None:
+         row = self._chosen_suspended()
+         if row is None:
+             return
+         self._status(f"Wznawianie programu {row['name']}...")
+-        self._carry_out("wznowienie programu", self.controller.resume_suspended, row["pid"])
++        self._decided_here.add(_identity(row))
++        self._carry_out("wznowienie programu", self.controller.resume_suspended, *self._which(row))
+ 
+     def on_suspended_details(self, event: Any = None) -> None:
+         row = self._chosen_suspended()
+         if row is not None:
+-            self.show_details(
+-                f"Wstrzymany program: {row['name']}", None, self.controller.explain_suspended(row)
+-            )
++            self.ask_about_suspended(row)            # which says it all, and stays true
+ 
+     # ==================================================================
+     # Commands - scan result rows
+diff --git a/antivirus/aegis/gui/controller.py b/antivirus/aegis/gui/controller.py
+index d9959d4..293286b 100644
+--- a/antivirus/aegis/gui/controller.py
++++ b/antivirus/aegis/gui/controller.py
+@@ -298,6 +298,11 @@ def _fmt_timestamp(value: float | None) -> str:
+         return "nieznana"
+ 
+ 
++def _fmt_clock(value: float) -> str:
++    """The time of day, for what is going to happen within minutes; "" if nothing is."""
++    return time.strftime("%H:%M:%S", time.localtime(value)) if value else ""
++
++
+ def _fmt_size(size: int | float | None) -> str:
+     try:
+         value = float(size or 0)
+@@ -1763,12 +1768,15 @@ class AegisController:
+                 "again": again,
+                 "got_away": record.got_away,
+                 "certain": record.is_certain,
++                "formerly": list(record.formerly),
++                "ends": (ends := _fmt_clock(self.responder.will_end_at(record))),
+                 "file_left": bool(left := self.responder.files_left(record)),
+                 "state": (
+                     "znowu działa" if again
+                     else "już nie działa, został plik" if not running and left
+                     else "już nie działa" if not running
+-                    else "sprawdzany" if record.presumed else "czeka na decyzję"
++                    else "sprawdzany" if record.presumed
++                    else f"zakończę o {ends}" if ends else "czeka na decyzję"
+                 ),
+             }
+             for record, running, again in records
+@@ -1778,21 +1786,50 @@ class AegisController:
+     def choices(row: dict[str, Any]) -> dict[str, str]:
+         """What the question about a program is called, and its possible answers.
+ 
+-        Without *end* there is nothing left to be ended or put away.
++        Without *end* there is nothing left to be ended or put away.  *later* leaves it
++        undecided - but not for long, if it is to be ended by itself.
+         """
+         name, over = one_line(row["name"]), not row["running"]
+         if over and not row["again"] and not row["file_left"]:
+-            return {"title": f"Program „{name}” już nie działa", "end": "", "keep": "Rozumiem"}
++            return {
++                "title": f"Program „{name}” już nie działa", "end": "", "keep": "Rozumiem",
++                "later": "",
++            }
+         if over and not row["again"]:
+             title, end = f"Został plik programu „{name}”", "Zabierz do kwarantanny"
+         else:
+             title, end = f"Zatrzymałem program „{name}”", "Zakończ program"
+             if over:
+                 title = f"Program „{name}” znowu działa"
++            elif row["on_trial"]:
++                title = f"Sprawdzam program „{name}”"
+         return {
+             "title": title, "end": end, "keep": f"{'Zostaw' if over else 'Wznów'} — znam ten program",
++            "later": "Nie kończ — zdecyduję później" if row["ends"] else "Zdecyduję później",
+         }
+ 
++    def answered(self, row: dict[str, Any]) -> dict[str, str]:
++        """What to put in the place of a question that needs no answer any more."""
++        name = one_line(row["name"])
++        outcome = None
++        if self.responder is not None:
++            outcome = self.responder.what_became_of(row["pid"], row["created"])
++        how = outcome.how if outcome is not None else ""
++        title = {
++            "ended": f"Program „{name}” został zakończony",
++            "resumed": f"Program „{name}” został wznowiony",
++            "released": f"Program „{name}” działa dalej: to nie on",
++            "cleared": f"To nie program „{name}” zniszczył pliki",
++            "taken": f"Plik programu „{name}” jest w kwarantannie",
++            "kept": f"Plik programu „{name}” zostaje na miejscu",
++        }.get(how, f"Program „{name}” nie czeka już na decyzję")
++        text = f"Nie ma już o czym decydować: {outcome.describe()}." if outcome is not None else (
++            "Nie ma już o czym decydować."
++        )
++        if outcome is not None and outcome.put_away:
++            text += " Jeśli to był Twój program, przywróć jego plik w zakładce Kwarantanna."
++        return {"title": title, "text": text}
++
+     @staticmethod
+     def advise_suspended(row: dict[str, Any]) -> str:
+         """What there is to decide about a stopped program."""
+@@ -1821,6 +1858,12 @@ class AegisController:
+                 "Program już nie działa, a jego pliku nie ma na dysku, więc nie ma czego zabrać. "
+                 "Zniszczone pliki trzeba odtworzyć z kopii zapasowej."
+             )
++        if row["ends"]:
++            return (
++                f"Program stoi i nic już nie zrobi. Zgodnie z ustawieniami o {row['ends']} zakończę "
++                "go sam, a jego plik zabiorę do kwarantanny. Jeśli go znasz i to Ty zleciłeś tę "
++                "pracę, wznów go przed tą godziną."
++            )
+         return (
+             "Program stoi i nic już nie zrobi. Jeśli go znasz i to Ty zleciłeś tę pracę, "
+             "wznów go. W przeciwnym razie zakończ go."
+@@ -1873,19 +1916,27 @@ class AegisController:
+         except Exception:  # noqa: BLE001 - extra information only
+             return []
+ 
+-    def end_suspended(self, pid: int) -> list[ActionResult]:
+-        """The user confirms: end the program and put its file away."""
++    def end_suspended(self, pid: int, created: float | None = None) -> list[ActionResult]:
++        """The user confirms: end the program and put its file away.
++
++        *created* is only needed where two programs have gone by the same number.
++        """
+         if self.responder is None:
+             self._warn(self._unavailable("responder", "zakończyć programu"))
+             return []
+-        results = list(self.responder.end_suspended(int(pid)))
++        results = list(self.responder.end_suspended(int(pid), created))
+         if results and results[0].ok and self.behavior is not None:
+             self.behavior.forget(int(pid))
+         with self._lock:
+             self._quarantine_cache = None
+         return results
+ 
+-    def resume_suspended(self, pid: int) -> ActionResult:
++    def postpone(self, pid: int, created: float | None = None) -> None:
++        """The user does not want it to be ended before he has decided."""
++        if self.responder is not None:
++            self.responder.postpone(int(pid), created)
++
++    def resume_suspended(self, pid: int, created: float | None = None) -> ActionResult:
+         """The user vouches for the program."""
+         if self.responder is None:
+             detail = self._unavailable("responder", "wznowić programu")
+@@ -1893,7 +1944,7 @@ class AegisController:
+             return ActionResult(
+                 kind=ActionKind.RESUME_PROCESS, target=f"pid:{pid}", ok=False, detail=detail
+             )
+-        return self.responder.resume_process(int(pid))
++        return self.responder.resume_process(int(pid), created)
+ 
+     def release_suspects(self) -> None:
+         """Let everybody go who stands still on mere suspicion, with nobody to clear them.
+@@ -2342,10 +2393,16 @@ class AegisController:
+             (True, "Wstrzymano podejrzany program"),
+         ):
+             names = ", ".join(
+-                row["name"] for row in waiting if row["running"] is running and row not in away
++                row["name"] for row in waiting
++                if row["running"] is running and row not in away and not row["ends"]
+             )
+             if names:
+                 reasons.insert(0, f"{what}: {names}. Zdecyduj, co z nim zrobić.")
++        reasons[:0] = (
++            f"Wstrzymano podejrzany program: {row['name']}. O {row['ends']} zakończę go sam, "
++            "chyba że zdecydujesz inaczej."
++            for row in waiting if row["ends"]
++        )
+         reasons[:0] = map(self._describe_away, away)
+         for verdict in self._serious_verdicts():
+             threat = describe_threat(verdict.threat_name)
+diff --git a/antivirus/aegis/realtime/responder.py b/antivirus/aegis/realtime/responder.py
+index 0ae7247..c1ee078 100644
+--- a/antivirus/aegis/realtime/responder.py
++++ b/antivirus/aegis/realtime/responder.py
+@@ -170,6 +170,10 @@ class SuspendedProcess:
+     # Over before it could be stopped.  So it was never put to the test, and unless there is
+     # proof, only numbers speak against it.
+     got_away: bool = False
++    # When it was found guilty, and is going to be ended without asking - 0 for never.
++    found_at: float = 0.0
++    ends_at: float = 0.0
++    postponed: bool = False          # not to be ended before the user says so
+ 
+     @property
+     def label(self) -> str:
+@@ -181,7 +185,11 @@ class SuspendedProcess:
+         """Is somebody waking it up?  Then there is no telling what it gets done meanwhile."""
+         return 0.0 <= time.time() - self.woken_at < _HOLD_DOWN_SEC
+ 
+-    def is_known_as(self, pid: int) -> bool:
++    def is_known_as(self, pid: int, created: float | None = None) -> bool:
++        """By that number alone, unless it is said when it was started: the user has seen one
++        that a restart of the computer may have given to somebody else."""
++        if created is not None:
++            return self.is_or_was(pid, created)
+         return pid == self.pid or any(pid == former for former, _created in self.formerly)
+ 
+     def is_or_was(self, pid: int, created: float) -> bool:
+@@ -218,6 +226,7 @@ class SuspendedProcess:
+         if record.examiner is not None:
+             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
+         record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
++        record.found_at, record.ends_at = float(record.found_at), float(record.ends_at)
+         return record
+ 
+ 
+@@ -227,14 +236,28 @@ class Outcome:
+ 
+     pid: int
+     created: float
+-    # ended or resumed by the user; released, because it was not this one; kept: its file
+-    # was; cleared: somebody else was behind it; over: nothing was left to decide.
++    # ended; resumed by the user; released, because it was not this one.  Of those that had
++    # ended by themselves: taken or kept, which is about the file; cleared, because somebody
++    # else was behind it; over: nothing was left to decide.
+     how: str
+     when: float = field(default_factory=time.time)
+     label: str = ""
+     put_away: bool = False           # its file is in quarantine
+     lost_in_all: int = 0             # documents that have been written down
+ 
++    def describe(self) -> str:
++        """In the user's language, as the rest of a sentence about the program."""
++        at = time.strftime("%H:%M:%S", time.localtime(self.when))
++        file = ", a jego plik jest w kwarantannie" if self.put_away else ""
++        return {
++            "ended": f"zakończono go o {at}{file}",
++            "resumed": f"wznowiono go o {at}, bo użytkownik go zna",
++            "released": f"wznowiono go o {at}, bo to nie on niszczył pliki",
++            "taken": f"przestał działać już wcześniej{file}",
++            "kept": "jego plik zostaje na miejscu, bo użytkownik go zna",
++            "cleared": "to nie on zniszczył dokumenty, tylko inny program",
++        }.get(self.how, "już nie działa, a jego pliku nie ma na dysku")
++
+     @classmethod
+     def from_dict(cls, row: dict[str, Any]) -> "Outcome":
+         """Raises ValueError, TypeError or KeyError if that is not what it is."""
+@@ -959,6 +982,8 @@ class Responder:
+             for record in self._suspended.values():
+                 record.since -= seconds
+                 record.woken_at -= seconds
++                record.found_at -= seconds if record.found_at else 0.0
++                record.ends_at -= seconds if record.ends_at else 0.0
+ 
+     def _is_there(self, pid: int, created: float) -> bool:
+         return self._process_exists(pid) and self._is_same(pid, created)
+@@ -1171,6 +1196,9 @@ class Responder:
+             if record is None or record.proven or not (record.presumed or beyond_doubt):
+                 return []
+             news, record.presumed, record.proven = record.presumed, False, beyond_doubt
++            record.examiner, record.postponed = self._me, record.postponed or ask
++            record.found_at = record.found_at or time.time()
++            record.ends_at = self._when_to_end(record)
+             self._note_copies(record)
+             if evidence is not None and evidence.detections:
+                 record.reasons = [*_in_words(evidence), *record.remarks]
+@@ -1185,7 +1213,7 @@ class Responder:
+                 "trwało dalej, gdy tamten program już nie działał.", level="info",
+             )
+         self._write_down(lost, record.label)
+-        end = self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask
++        end = self._config.behavior_action == ActionKind.KILL_PROCESS and not record.postponed
+         if end and beyond_doubt:
+             return self.end_suspended(pid)
+         if not news:
+@@ -1202,6 +1230,37 @@ class Responder:
+         self._publish(result, record.threat_name, pid=pid)
+         return [result]
+ 
++    def _when_to_end(self, record: SuspendedProcess) -> float:
++        """The settings may want a culprit ended at once.  But for a while the verdict can
++        still be taken back, and the user has a right to know how long that is."""
++        from .trial import REOPEN_SEC        # which needs this module itself
++
++        if (
++            self._config.behavior_action != ActionKind.KILL_PROCESS or record.postponed
++            or record.presumed or record.proven or not record.found_at
++        ):
++            return 0.0
++        return record.found_at + REOPEN_SEC
++
++    def will_end_at(self, record: SuspendedProcess) -> float:
++        """0 if nobody is going to end it by himself: whoever wanted to may be over."""
++        examiner = record.examiner
++        there = examiner is not None and (examiner == self._me or self._is_there(*examiner))
++        return record.ends_at if there else 0.0
++
++    def postpone(self, pid: int, created: float | None = None) -> bool:
++        """The user wants to decide himself, and take his time over it."""
++        with self._lock:
++            record = next((r for r in self.suspended() if r.is_known_as(pid, created)), None)
++            if record is None:
++                return False
++            record.postponed, record.ends_at = True, 0.0
++            self._save_suspended()
++        self._say(
++            f"Program {record.label} stoi i poczeka, aż użytkownik zdecyduje.", level="info"
++        )
++        return True
++
+     def _clear_names(self, culprit: SuspendedProcess) -> list[str]:
+         """Whoever has been named although it was the work of *culprit* all the time.
+ 
+@@ -1226,7 +1285,7 @@ class Responder:
+             record = self._suspended.get(pid)
+             if record is None or record.presumed:
+                 return
+-            record.presumed, record.proven = True, False
++            record.presumed, record.proven, record.ends_at = True, False, 0.0
+             self._save_suspended()
+         self._say(f"Sprawdzam jeszcze raz program {record.label}: {why}.", level="warning")
+ 
+@@ -1234,19 +1293,21 @@ class Responder:
+         """It was not this one.  Unlike :meth:`resume_process` this is no blank cheque."""
+         return self._resume(pid, why, trusted=False)
+ 
+-    def resume_process(self, pid: int) -> ActionResult:
++    def resume_process(self, pid: int, created: float | None = None) -> ActionResult:
+         """The user says it is harmless: let it run, and leave it alone from now on."""
+-        return self._resume(pid, "na życzenie użytkownika", trusted=True)
++        return self._resume(pid, "na życzenie użytkownika", trusted=True, created=created)
+ 
+-    def _resume(self, pid: int, why: str, *, trusted: bool) -> ActionResult:
++    def _resume(
++        self, pid: int, why: str, *, trusted: bool, created: float | None = None
++    ) -> ActionResult:
+         target = f"pid:{pid}"
+         with self._lock:
+-            record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
++            record = next((r for r in self.suspended() if r.is_known_as(pid, created)), None)
+             if record is None:
+-                over = next((r for r in self._undecided() if r.is_known_as(pid)), None)
++                over = next((r for r in self._undecided() if r.is_known_as(pid, created)), None)
+                 if over is None:
+                     return self._refuse(
+-                        target, f"program {pid} nie czeka na decyzję", kind=ActionKind.RESUME_PROCESS
++                        target, self._nothing_to_decide(pid), kind=ActionKind.RESUME_PROCESS
+                     )
+                 return self._bump(ActionResult(
+                     kind=ActionKind.RESUME_PROCESS, target=target, ok=True, detail=self._keep(over),
+@@ -1305,11 +1366,19 @@ class Responder:
+     def _drop(self, over: SuspendedProcess) -> None:
+         self._left_behind = [other for other in self._left_behind if other is not over]
+ 
+-    def end_suspended(self, pid: int) -> list[ActionResult]:
++    def _nothing_to_decide(self, pid: int) -> str:
++        """Perhaps because it has been decided already, by whomever."""
++        settled = [outcome for outcome in self._settled.values() if outcome.pid == pid]
++        if not settled:
++            return f"program {pid} nie czeka na decyzję"
++        last = max(settled, key=lambda outcome: outcome.when)
++        return f"{last.label or 'ten program'} nie czeka już na decyzję: {last.describe()}"
++
++    def end_suspended(self, pid: int, created: float | None = None) -> list[ActionResult]:
+         """The user confirms the threat: kill the process and put its program away."""
+-        record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
++        record = next((r for r in self.suspended() if r.is_known_as(pid, created)), None)
+         if record is None:
+-            return self._end_what_is_over(pid)
++            return self._end_what_is_over(pid, created)
+         pid = record.pid
+         self._note_copies(record)
+         with self._lock:                     # or the others would wonder where it has gone
+@@ -1328,7 +1397,7 @@ class Responder:
+             if kill.ok and not self.dry_run:
+                 self._suspended.pop(pid, None)
+                 self._settle(record, "ended")
+-                self._no_more_about(record, "ended")
++                self._no_more_about(record, "taken")
+                 self._hold_down()
+             elif pid in self._suspended:
+                 self._suspended[pid].decided = False
+@@ -1340,12 +1409,12 @@ class Responder:
+             self._publish(result, record.threat_name, pid=pid)
+         return results
+ 
+-    def _end_what_is_over(self, pid: int) -> list[ActionResult]:
++    def _end_what_is_over(self, pid: int, created: float | None) -> list[ActionResult]:
+         """It has ended by itself, but its file is still there - or it is running again."""
+         with self._lock:
+-            record = next((r for r in self._undecided() if r.is_known_as(pid)), None)
++            record = next((r for r in self._undecided() if r.is_known_as(pid, created)), None)
+             if record is None:
+-                return [self._refuse(f"pid:{pid}", f"program {pid} nie czeka na decyzję")]
++                return [self._refuse(f"pid:{pid}", self._nothing_to_decide(pid))]
+             again = {
+                 other: self._start_time(other)
+                 for other in self._running_again([record]).get(0, [])
+@@ -1353,7 +1422,7 @@ class Responder:
+             if not self.dry_run:
+                 self._drop(record)
+                 record.tree = again
+-                self._settle(record, "ended")
++                self._settle(record, "ended" if again else "taken")
+                 self._save_suspended()
+         results = [
+             self._kill_tree(other, dry=self.dry_run, force=True, created=created)
+@@ -1364,12 +1433,12 @@ class Responder:
+                 detail=f"{record.label} przestał działać już wcześniej",
+             )),
+         ]
+-        results += self._put_away(record)
++        results += self._put_away(record, "ended" if again else "taken")
+         for result in results:
+             self._publish(result, record.threat_name, pid=pid)
+         return results
+ 
+-    def _put_away(self, record: SuspendedProcess) -> list[ActionResult]:
++    def _put_away(self, record: SuspendedProcess, how: str = "ended") -> list[ActionResult]:
+         """Its file, and every copy of it, now that the user has decided so."""
+         results = self._quarantine_program(
+             record.program or next(iter(record.copies), None), record.threat_name,
+@@ -1379,7 +1448,7 @@ class Responder:
+         if any(result.ok for result in results) and not self.dry_run:
+             with self._lock:
+                 self._read_decisions()
+-                self._settle(record, "ended", put_away=True)
++                self._settle(record, how, put_away=True)
+                 self._save_suspended()
+         return results
+ 
+@@ -1388,12 +1457,14 @@ class Responder:
+     # ------------------------------------------------------------------
+     def take_stock(
+         self, serious: Iterable[ProcessVerdict], others: Iterable[ProcessVerdict] = (),
++        *, last: bool = False,
+     ) -> tuple[list[int], list[int]]:
+         """Put on record which documents are lost and who has got away, now that it is quiet.
+ 
+         A file encrypted in place keeps its name.  Unless they are written down, nobody can
+         tell afterwards which ones to restore from a backup.  That goes for the *others* as
+-        well, who have done too little for anything to be done about them.
++        well, who have done too little for anything to be done about them.  With *last* there
++        is nobody from now on who would end a culprit when the time has come.
+ 
+         Returns the processes about which there is nothing more to say, and those that have
+         ended as well, but cannot have done what is put down to them.
+@@ -1401,11 +1472,16 @@ class Responder:
+         lost: list[tuple[str, list[str]]] = []
+         got_away: list[ActionResult] = []
+         done, wronged = [], []
++        changed = False
+         with self._lock:
+             self._read_decisions()
+             for record in self._suspended.values():
+                 if not record.presumed:
+                     lost.append((record.label, self._note_losses(record)))
++                if record.examiner == self._me and record.ends_at != (
++                    ends_at := 0.0 if last else self._when_to_end(record)
++                ):
++                    record.ends_at, changed = ends_at, True      # the settings are different now
+             held = {member for record in self._suspended.values() for member in record.tree}
+             for verdict in others:
+                 who = verdict.pid and (verdict.pid, verdict.created)
+@@ -1449,7 +1525,7 @@ class Responder:
+                     detail=self._describe(record),
+                 )))
+                 self._keep_in_mind(record)
+-            if got_away or done or any(files for _label, files in lost):
++            if changed or got_away or done or any(files for _label, files in lost):
+                 self._save_suspended()
+         for result in got_away:
+             self._publish(result, "", pid=int(result.target[4:]), culprit=True)
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index e22d187..f0a1dfa 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -622,7 +622,7 @@ class RealtimeMonitor:
+             thread.join(timeout=timeout)
+         if self._trial is not None:
+             self._note_results(self._trial.close(time.time()))
+-        self._survive(self._take_stock)
++        self._survive(self._take_stock, True)
+         self._publish(
+             EventType.REALTIME_STOPPED,
+             "Ochrona w czasie rzeczywistym wyłączona.",
+@@ -1430,7 +1430,7 @@ class RealtimeMonitor:
+         ):
+             self._take_stock()
+ 
+-    def _take_stock(self) -> None:
++    def _take_stock(self, last: bool = False) -> None:
+         """Have it written down which documents are lost, to whom, and who has got away."""
+         if self._behavior is None or self._responder is None:
+             return
+@@ -1439,7 +1439,7 @@ class RealtimeMonitor:
+         for verdict in self._behavior.verdicts(min_severity=Severity.MEDIUM, now=time.time()):
+             self._add_program_evidence(verdict)
+             (serious if severity_at_least(verdict.severity, floor) else others).append(verdict)
+-        done, wronged = self._responder.take_stock(serious, others)
++        done, wronged = self._responder.take_stock(serious, others, last=last)
+         for pid in done:
+             self._behavior.forget(pid)
+         for pid in wronged:
+diff --git a/antivirus/tests/test_ui_window.py b/antivirus/tests/test_ui_window.py
+index dd32eaa..2ccdfa1 100644
+--- a/antivirus/tests/test_ui_window.py
++++ b/antivirus/tests/test_ui_window.py
+@@ -22,6 +22,7 @@ from aegis.events import EventType
+ from aegis.gui import app as app_mod
+ from aegis.gui.controller import AegisController
+ from aegis.models import (
++    ActionKind,
+     Detection,
+     DetectionLayer,
+     FileVerdict,
+@@ -634,6 +635,128 @@ def test_the_user_is_asked_what_to_do(window, suspended):
+     assert rows(window.suspended_tree)[0][0] == "sleep"
+ 
+ 
++def refresh(window) -> None:
++    window._refresh_dashboard()                                      # noqa: SLF001
++    settle(window)
++
++
++@pytest.mark.parametrize("decision", ["koniec", "wznowienie", "to-nie-on"])
++def test_a_question_that_was_answered_elsewhere_says_so(window, config, suspended, decision):
++    """In the terminal, or by Aegis itself.  "Program stoi i nic już nie zrobi", it said, while
++    the program was destroying the rest or had been in quarantine for an hour."""
++    refresh(window)
++    asked = question(window)
++    assert "Program stoi" in texts(asked)
++    terminal = Responder(config, window.controller.bus, None)
++    if decision == "koniec":
++        assert terminal.end_suspended(suspended.pid)[0].ok
++        expected = "został zakończony"
++    elif decision == "wznowienie":
++        assert terminal.resume_process(suspended.pid).ok
++        expected = "został wznowiony"
++    else:
++        assert terminal.release(suspended.pid, "to nie on").ok
++        expected = "to nie on"
++    refresh(window)
++    said = texts(asked)
++    assert expected in said and "sleep" in said and "Program stoi" not in said
++    assert "17 dokumentów" in said, "co się stało, warto wiedzieć i potem"
++    assert set(buttons(asked)) == {"Zamknij"}, "nie ma już o czym decydować"
++    buttons(asked)["Zamknij"].invoke()
++    refresh(window)
++    assert not asked.winfo_exists() and window.answers == []
++
++
++def test_a_question_goes_away_with_the_decision_made_next_to_it(window, suspended):
++    """With the buttons below the table, that is.  The user knows what he has just done."""
++    refresh(window)
++    buttons(window.tab_dashboard)["Wznów — znam ten program"].invoke()
++    settle(window, lambda: not window.controller.suspended_rows())
++    refresh(window)
++    assert [w for w in window.root.winfo_children() if w.winfo_class() == "Toplevel"] == []
++
++
++def test_a_question_follows_what_becomes_of_the_program(window, suspended, tmp_path):
++    """A verdict can be taken back for a while, and a program may end before anybody has
++    decided.  Then something else is to be decided about."""
++    program = tmp_path / "zly.py"
++    program.write_text("pass")
++    responder = window.controller.responder
++    record = responder._suspended[suspended.pid]                     # noqa: SLF001
++    record.program = str(program)
++    refresh(window)
++    asked = question(window)
++    responder.reconsider(suspended.pid, "pliki niszczą się dalej")
++    refresh(window)
++    assert "zostanie wznowiony sam" in texts(asked) and "Program stoi" not in texts(asked)
++    responder.confirm(suspended.pid, beyond_doubt=False)
++    refresh(window)
++    assert "Program stoi" in texts(asked)
++    suspended.kill()
++    suspended.wait(5)
++    refresh(window)
++    assert question(window) is asked, "jedno okno, a nie nowe za każdym razem"
++    assert "Został plik programu" in texts(asked) and "Zabierz do kwarantanny" in buttons(asked)
++
++
++@pytest.fixture()
++def about_to_end(window, suspended):
++    """With "zakończ od razu", found guilty for the time being: a minute is left."""
++    window.controller.config.behavior_action = ActionKind.KILL_PROCESS
++    responder = window.controller.responder
++    responder._suspended[suspended.pid].presumed = True              # noqa: SLF001
++    responder.confirm(suspended.pid, beyond_doubt=False)
++    return suspended
++
++
++def test_the_user_is_told_when_the_program_will_be_ended(window, about_to_end):
++    """The question said "Zdecyduję później", and a minute later there was nothing left to
++    decide: the program had been ended and its file taken away.  Only the log had said so."""
++    refresh(window)
++    asked, now = question(window), time.time()
++    at = {time.strftime("%H:%M:%S", time.localtime(now + after)) for after in range(55, 62)}
++    for said in (
++        texts(asked), window.var_banner_detail.get(), str(rows(window.suspended_tree)[0]),
++    ):
++        assert any(moment in said for moment in at), said
++    assert "Zdecyduję później" not in buttons(asked), "bo nie będzie już o czym"
++    window.controller.responder.confirm(about_to_end.pid)            # when the minute is over
++    assert about_to_end.wait(5) is not None
++    refresh(window)
++    assert "został zakończony" in texts(asked) and set(buttons(asked)) == {"Zamknij"}
++    # Somebody may still ask for it, in the terminal or from an old list.
++    late = window.controller.resume_suspended(about_to_end.pid)
++    assert not late.ok and "sleep" in late.detail and "zakończono" in late.detail
++
++
++def test_the_user_may_take_his_time_after_all(window, about_to_end):
++    refresh(window)
++    buttons(question(window))["Nie kończ — zdecyduję później"].invoke()
++    settle(window, lambda: window.controller.suspended_rows()[0]["state"] == "czeka na decyzję")
++    window.controller.responder.confirm(about_to_end.pid)            # when the minute is over
++    assert about_to_end.poll() is None and state(about_to_end) == "T"
++    refresh(window)
++    assert "Zdecyduj, co z nim zrobić" in window.var_banner_detail.get()
++    buttons(window.tab_dashboard)["Co zrobił?"].invoke()
++    settle(window)
++    assert "Program stoi" in texts(question(window)), "do pytania można wrócić"
++
++
++def test_nobody_is_said_to_be_ended_when_nobody_is_there_to_do_it(window, about_to_end, config):
++    """Whoever found it guilty wants to end it.  If that Aegis is over, nobody will."""
++    record = window.controller.responder._suspended[about_to_end.pid]    # noqa: SLF001
++    assert record.ends_at
++    window.controller.monitor._take_stock(True)                      # noqa: SLF001
++    assert window.controller.suspended_rows()[0]["state"] == "czeka na decyzję"
++    record.ends_at, record.examiner = time.time() + 60, (2**22 + 7, 1.0)      # killed
++    assert window.controller.suspended_rows()[0]["state"] == "czeka na decyzję"
++    # The settings may be changed while the minute is running.
++    record.examiner = window.controller.responder._me                # noqa: SLF001
++    window.controller.config.behavior_action = ActionKind.SUSPEND_PROCESS
++    window.controller.monitor._take_stock()                          # noqa: SLF001
++    assert window.controller.suspended_rows()[0]["state"] == "czeka na decyzję"
++
++
+ def test_a_question_does_not_push_the_rest_out_of_the_window(window, suspended):
+     window.root.geometry("{}x{}".format(*window.root.minsize()))
+     window._refresh_dashboard()                                      # noqa: SLF001
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 397ded6..842e6b5 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -251,7 +251,8 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
+   obudził, a na koniec dzieli los winnego.
+ 
+ Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
+-i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
++i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach. Okno
++i `aegis suspended list` mówią, o której to nastąpi, a w oknie można to jeszcze odłożyć.
+ 
+ Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
+ wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
+@@ -320,7 +321,8 @@ Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny st
+ w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
+ decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
+ w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
+-więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
++więc wznowić w oknie. Kto zdecydował i jak, też jest zapisane, dlatego pytanie, które
++wisi na ekranie, przestaje pytać i mówi, co się stało. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
+ zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
+ chwili gdzie indziej.
+ 
+diff --git a/docs/CONTRACT.md b/docs/CONTRACT.md
+index 8200294..3432a55 100644
+--- a/docs/CONTRACT.md
++++ b/docs/CONTRACT.md
+@@ -107,6 +107,7 @@ Responder(config, bus, quarantine)
+                                            # plik albo nikt nie zdążył ich zatrzymać (got_away),
+                                            # i procesy, jeśli ktoś uruchomił ich od nowa
+     .end_suspended(pid) / .resume_process(pid)
++    .postpone(pid)                         # nie kończ sam, choć tak mówią ustawienia
+     .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
+                                            # RealtimeMonitor, gdy już ucichnie
+     .what_became_of(pid, created) -> Outcome | None          # jak się skończyło

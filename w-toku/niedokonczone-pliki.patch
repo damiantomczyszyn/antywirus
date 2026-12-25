@@ -1,0 +1,613 @@
+diff --git a/antivirus/aegis/core/quarantine.py b/antivirus/aegis/core/quarantine.py
+index 190e744..be9719c 100644
+--- a/antivirus/aegis/core/quarantine.py
++++ b/antivirus/aegis/core/quarantine.py
+@@ -42,14 +42,14 @@ import json
+ import os
+ import re
+ import secrets
+-import shutil
+ import stat
++import struct
+ import tempfile
+ import threading
+ import time
+-from collections.abc import Iterator
++from collections.abc import Callable, Iterator, Sequence
+ from contextlib import contextmanager, suppress
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import IO, TYPE_CHECKING, Any
+ 
+@@ -80,6 +80,17 @@ _META_NAME = re.compile(r"([0-9a-f]{16})\.json")
+ _KEYSTREAM_BLOCK = 64          # BLAKE2b digest size used per keystream block
+ _CHUNK = 1 << 20               # obfuscate 1 MiB at a time
+ 
++#: What is still unfinished after this many seconds belongs to a run that was interrupted.
++_ABANDONED = 3600.0
++
++#: Linux keeps lists of who may do what among the attributes of a file.  The second one is
++#: that of a folder, for new files in it.
++_ACCESS_LIST = "system.posix_acl_access"
++_DEFAULT_LIST = "system.posix_acl_default"
++
++#: More than this many bytes of attributes are not kept.  They are a name or an address.
++_MOST_ATTRIBUTES = 1 << 20
++
+ #: How long to wait for somebody who is writing to the file, and between two looks.
+ _PATIENCE = 1.0
+ _PAUSE = 0.05
+@@ -199,8 +210,135 @@ def _resolve(path: str | os.PathLike[str]) -> tuple[str, set[int]]:
+     return at, set(makers) - {0, os.geteuid()}
+ 
+ 
++# --------------------------------------------------------------------------
++# Whose they are, and who may do what with them
++# --------------------------------------------------------------------------
++@dataclass(slots=True)
++class _Rights:
++    """Everything about a file or folder that is neither its content nor a date."""
++
++    mode: int
++    owner: tuple[int, int] | None = None
++    #: None for one that could not be kept.
++    attributes: dict[str, bytes | None] = field(default_factory=dict)
++
++    @classmethod
++    def of(cls, file: int | str) -> _Rights:
++        info = os.stat(file)
++        found: dict[str, bytes | None] = {}
++        room = _MOST_ATTRIBUTES
++        for name in _attribute_names(file):
++            try:
++                value: bytes | None = os.getxattr(file, name)
++            except OSError:
++                value = None
++            if value is not None and (room := room - len(value)) < 0:
++                value = None
++            found[name] = value
++        owner = (info.st_uid, info.st_gid) if hasattr(os, "chown") else None
++        return cls(stat.S_IMODE(info.st_mode), owner, found)
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "mode": self.mode, "owner": self.owner,
++            "attributes": {
++                name: None if value is None else value.hex()
++                for name, value in self.attributes.items()
++            },
++        }
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> _Rights:
++        owner = data.get("owner")
++        return cls(
++            int(data["mode"]), (int(owner[0]), int(owner[1])) if owner else None,
++            {
++                name: None if value is None else bytes.fromhex(value)
++                for name, value in (data.get("attributes") or {}).items()
++            },
++        )
++
++    def common(self) -> int:
++        """The mode, with no more for everybody else than what each of them had before.
++
++        For when the group or the access list is lost: then nobody knows any more who was
++        meant, and the bits of the group even say what the whole list allows.
++        """
++        rights = self.mode >> 3 & self.mode & 0o7
++        with suppress(struct.error):
++            for tag, allowed, _who in struct.iter_unpack(
++                "<HHL", (self.attributes.get(_ACCESS_LIST) or b"")[4:]
++            ):
++                rights &= allowed if tag in (2, 4, 8) else 0o7        # somebody, or a group
++        return self.mode & 0o700 | rights << 3 | rights
++
++    def give_to(self, file: int | str) -> list[str]:
++        """Make a new file or folder what the former was, and say what did not work.
++
++        *file* is open wherever possible.  Under its name there may be another one by now,
++        and root would give that away.  The mode comes last: until then nobody else can do
++        anything, and what is read-only takes no attributes.
++        """
++        complete, lost = True, []
++        if self.owner is not None:
++            try:
++                os.chown(file, *self.owner)
++            except OSError:                                # only root may give files away
++                with suppress(OSError):
++                    os.chown(file, -1, self.owner[1])
++                now = os.stat(file)
++                if (now.st_uid, now.st_gid) != self.owner:
++                    complete = False
++                    lost.append("Nie udało się przywrócić właściciela i grupy.")
++        missing = []
++        for name, value in self.attributes.items():
++            try:
++                if value is None:
++                    raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))
++                os.setxattr(file, name, value)
++            except (AttributeError, OSError):
++                if name == _ACCESS_LIST:
++                    complete = False
++                    lost.append("Nie udało się odtworzyć listy dostępu (ACL).")
++                elif name != "security.selinux":           # the system has put another one there
++                    missing.append(name)
++        for name in _attribute_names(file):
++            if name in (_ACCESS_LIST, _DEFAULT_LIST) and name not in self.attributes:
++                try:
++                    os.removexattr(file, name)             # inherited from the folder
++                except OSError:
++                    complete = False
++        mode = self.mode if complete else self.common()
++        os.chmod(file, mode)
++        if mode != self.mode:
++            lost.append("Inni mają teraz mniej praw niż przedtem.")
++        if missing:
++            lost.append(f"Nie wróciły atrybuty: {', '.join(missing)}.")
++        return lost
++
++
++def _attribute_names(file: int | str) -> list[str]:
++    try:
++        return os.listxattr(file)
++    except (AttributeError, OSError):                      # not Linux, or not here
++        return []
++
++
++def _rights_of_folders(folder: str) -> list[_Rights]:
++    """Those of *folder* and of all above it, from the top on."""
++    found = []
++    for place in (*reversed(Path(folder).parents), Path(folder)):
++        rights = _Rights.of(str(place))
++        for name in rights.attributes.keys() - {_ACCESS_LIST, _DEFAULT_LIST}:
++            del rights.attributes[name]
++        found.append(rights)
++    return found[1:]                                       # the root will be there
++
++
+ @contextmanager
+-def _held(folder: str, *, create: bool = False) -> Iterator[int | None]:
++def _held(
++    folder: str, *, create: Sequence[_Rights] | None = None, lost: list[str] | None = None
++) -> Iterator[int | None]:
+     """Hold on to a folder itself rather than to its name.
+ 
+     Whoever may write to one of the folders above can put a link in its place at any
+@@ -208,29 +346,45 @@ def _held(folder: str, *, create: bool = False) -> Iterator[int | None]:
+     create or delete a file wherever that somebody wants.  So the way there is taken
+     step by step, and a link on it is an error; *folder* comes from :func:`_resolve`.
+     None where the system has nothing of the kind.
++
++    With *create* folders that are missing are made.  They get the rights that it says, see
++    :func:`_rights_of_folders`, as soon as everything is in its place; what does not work
++    is added to *lost*.
+     """
+     if not _CAN_HOLD:  # pragma: no cover - Windows
+-        if create:
++        if create is not None:
+             os.makedirs(folder, exist_ok=True)
+         yield None
+         return
+     flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+     at = os.open("/", flags)
++    made: list[tuple[int, _Rights]] = []
+     try:
+-        for part in Path(folder).parts[1:]:
++        for depth, part in enumerate(Path(folder).parts[1:]):
+             try:
+                 inner = os.open(part, flags, dir_fd=at)
+             except FileNotFoundError:
+-                if not create:
++                if create is None:
+                     raise
+-                with suppress(FileExistsError):              # somebody was faster
+-                    os.mkdir(part, dir_fd=at)
++                known = depth < len(create)
++                try:
++                    os.mkdir(part, 0o700 if known else 0o777, dir_fd=at)
++                except FileExistsError:                      # somebody was faster
++                    known = False
+                 inner = os.open(part, flags, dir_fd=at)
++                if known:
++                    ours = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
++                    made.append((ours, create[depth]))
+             os.close(at)
+             at = inner
+         yield at
+     finally:
+         os.close(at)
++        for new, rights in reversed(made):
++            with suppress(OSError):
++                if rights.give_to(new) and lost is not None:
++                    lost.append("Folder, który trzeba było założyć na nowo, ma węższe prawa.")
++            os.close(new)
+ 
+ 
+ def _name(path: str | os.PathLike[str], at: int | None) -> str:
+@@ -248,11 +402,14 @@ def _open(path: str | os.PathLike[str], mode: str, at: int | None) -> IO[bytes]:
+     return open(path, mode, opener=opener)
+ 
+ 
+-def _place_new(src: str, dst: str, at: int | None) -> None:
++def _place_new(
++    src: str, dst: str, at: int | None, content: bytes, finish: Callable[[int], None]
++) -> None:
+     """Move *src* to *dst* without ever replacing an existing file.
+ 
+     Raises :class:`FileExistsError` if *dst* exists - including when it appeared
+-    a moment ago, which a separate ``exists()`` check could never rule out.
++    a moment ago, which a separate ``exists()`` check could never rule out.  Where that
++    takes a new file with the same *content*, *finish* gives it all the rest.
+     """
+     if os.name == "nt":  # pragma: no cover - rename refuses to overwrite there
+         os.rename(src, dst)
+@@ -268,15 +425,11 @@ def _place_new(src: str, dst: str, at: int | None) -> None:
+         raise
+     except OSError:
+         # No hard links here (FAT, some network shares): create exclusively.
+-        with _open(src, "rb", at) as data, _open(dst, "xb", at) as out:
++        with _open(dst, "xb", at) as out:
+             try:
+-                shutil.copyfileobj(data, out, _CHUNK)
++                out.write(content)
+                 out.flush()
+-                like = os.fstat(data.fileno())
+-                with suppress(OSError):                      # only root may give files away
+-                    os.chown(out.fileno(), like.st_uid, like.st_gid)
+-                os.chmod(out.fileno(), stat.S_IMODE(like.st_mode))
+-                os.utime(out.fileno(), ns=(like.st_atime_ns, like.st_mtime_ns))
++                finish(out.fileno())
+             except OSError:
+                 _remove(dst, at)
+                 raise
+@@ -332,11 +485,12 @@ class _Record:
+ 
+     entry: QuarantineEntry
+     key: bytes
++    rights: _Rights
+     mtime_ns: int | None = None
+-    owner: tuple[int, int] | None = None
+     #: The folder it came from, with all links followed.  ``entry.original_path`` is the
+     #: name the user knows; entries of older versions have nothing but that.
+     folder: str | None = None
++    folders: list[_Rights] = field(default_factory=list)     # see _rights_of_folders()
+ 
+ 
+ def _is_certain(verdict: FileVerdict) -> bool:
+@@ -426,6 +580,9 @@ class Quarantine:
+         except OSError:
+             names = []
+         present = {m.group(1) for m in map(_META_NAME.fullmatch, names) if m}
++        for name in names:
++            if name.startswith((".q-", ".meta-")) and name.endswith(".tmp"):
++                self._clear_away(self.vault_dir / name)
+         for entry_id in self._records.keys() - present:
+             del self._records[entry_id]
+         self._unreadable &= present
+@@ -444,18 +601,27 @@ class Quarantine:
+                 )
+         return self._records
+ 
++    @staticmethod
++    def _clear_away(unfinished: Path) -> None:
++        """Whoever was writing this has been killed.  The original is where it was."""
++        with suppress(OSError):
++            if time.time() - unfinished.stat().st_mtime > _ABANDONED:
++                unfinished.unlink()
++
+     def _read_meta(self, entry_id: str) -> _Record:
+         raw = json.loads(self._meta_path(entry_id).read_text(encoding="utf-8"))
+         entry = QuarantineEntry.from_dict(raw["entry"])
+         if entry.entry_id != entry_id:
+             raise ValueError("opis należy do innego wpisu")
+-        owner, folder = raw.get("owner"), raw.get("folder")
++        folder = raw.get("folder")
++        mode = 0o600 if entry.original_mode is None else entry.original_mode
+         return _Record(
+             entry=entry,
+             key=bytes.fromhex(raw["key"]),
++            rights=_Rights.from_dict({**raw, "mode": mode}),
+             mtime_ns=raw.get("mtime_ns"),
+-            owner=(int(owner[0]), int(owner[1])) if owner else None,
+             folder=folder if isinstance(folder, str) else None,
++            folders=[_Rights.from_dict(rights) for rights in raw.get("folders") or ()],
+         )
+ 
+     def _write_meta(self, record: _Record) -> None:
+@@ -470,8 +636,9 @@ class Quarantine:
+                 "entry": record.entry.to_dict(),
+                 "key": record.key.hex(),
+                 "mtime_ns": record.mtime_ns,
+-                "owner": list(record.owner) if record.owner else None,
++                **record.rights.to_dict(),
+                 "folder": record.folder,
++                "folders": [rights.to_dict() for rights in record.folders],
+             },
+             indent=1,
+         )
+@@ -509,7 +676,7 @@ class Quarantine:
+                     entry.entry_id.encode("utf-8"), key=shared, digest_size=32
+                 ).digest()
+                 if not self._meta_path(entry.entry_id).exists():
+-                    self._write_meta(_Record(entry=entry, key=key))
++                    self._write_meta(_Record(entry, key, _Rights(entry.original_mode or 0o600)))
+             os.replace(index, index.with_name("index.v1.json"))
+         except FileNotFoundError:
+             pass
+@@ -646,9 +813,10 @@ class Quarantine:
+                         original_mode=stat.S_IMODE(info.st_mode),
+                     ),
+                     key=key,
++                    rights=_Rights.of(src.fileno() if os.listxattr in os.supports_fd else str(real)),
+                     mtime_ns=info.st_mtime_ns,
+-                    owner=(info.st_uid, info.st_gid) if hasattr(os, "chown") else None,
+                     folder=str(real.parent),
++                    folders=_rights_of_folders(str(real.parent)),
+                 )
+             with self._lock:                      # nobody empties the vault in between
+                 with _saying(
+@@ -758,7 +926,7 @@ class Quarantine:
+                         f"Folder, z którego pochodzi ten plik, zastąpiono dowiązaniem do {folder}. "
+                         "Plik pozostaje w kwarantannie - usuń dowiązanie i spróbuj ponownie."
+                     )
+-                self._put_back(folder, destination.name, payload, record)
++                lost = self._put_back(folder, destination.name, payload, record)
+             except FileExistsError:
+                 return failed(exists)
+             except OSError as exc:
+@@ -772,40 +940,36 @@ class Quarantine:
+             path=entry.original_path, entry_id=entry_id,
+         )
+         return ActionResult(
+-            kind=ActionKind.RESTORE, target=entry.original_path, ok=True, detail=entry_id
++            kind=ActionKind.RESTORE, target=entry.original_path, ok=True, detail=entry_id,
++            note=" ".join(lost),
+         )
+ 
+-    def _put_back(self, folder: str, name: str, payload: bytes, record: _Record) -> None:
++    def _put_back(self, folder: str, name: str, payload: bytes, record: _Record) -> list[str]:
++        """Returns what could not be made as it was."""
+         tmp = os.path.join(folder, f".restore-{secrets.token_hex(8)}")
+-        with _held(folder, create=True) as at:
++        of_file: list[str] = []
++        of_folders: list[str] = []
++
++        def finish(file: int | str) -> None:
++            of_file[:] = record.rights.give_to(file)
++            if record.mtime_ns is not None:
++                os.utime(file, ns=(record.mtime_ns, record.mtime_ns))
++
++        create = record.folders if folder == record.folder else []
++        with _held(folder, create=create, lost=of_folders) as at:
+             try:
+                 with _open(tmp, "xb", at) as fh:
+                     fh.write(payload)
+                     fh.flush()
+                     os.fsync(fh.fileno())
+                     if os.utime in os.supports_fd:
+-                        self._restore_attributes(fh.fileno(), record)
++                        finish(fh.fileno())
+                 if os.utime not in os.supports_fd:  # pragma: no cover - Windows
+-                    self._restore_attributes(tmp, record)
+-                _place_new(tmp, os.path.join(folder, name), at)
++                    finish(tmp)
++                _place_new(tmp, os.path.join(folder, name), at, payload, finish)
+             finally:
+                 _remove(tmp, at)              # never leave the sample lying around
+-
+-    @staticmethod
+-    def _restore_attributes(file: int | str, record: _Record) -> None:
+-        """Give a restored file its owner, mode and date back, as far as allowed.
+-
+-        *file* is open wherever possible.  Under its name there may be another one by
+-        now, and root would give that away.
+-        """
+-        if record.owner is not None:
+-            try:
+-                os.chown(file, *record.owner)
+-            except OSError:
+-                pass                      # only root may give files away
+-        os.chmod(file, record.entry.original_mode or 0o600)
+-        if record.mtime_ns is not None:
+-            os.utime(file, ns=(record.mtime_ns, record.mtime_ns))
++        return of_file + of_folders[:1]
+ 
+     def delete(self, entry_id: str) -> ActionResult:
+         """Destroy a quarantined sample for good."""
+diff --git a/antivirus/tests/test_core_quarantine.py b/antivirus/tests/test_core_quarantine.py
+index 5a868bf..46a3d48 100644
+--- a/antivirus/tests/test_core_quarantine.py
++++ b/antivirus/tests/test_core_quarantine.py
+@@ -7,7 +7,9 @@ import hashlib
+ import io
+ import json
+ import os
++import shutil
+ import stat
++import struct
+ import sys
+ import tarfile
+ import threading
+@@ -444,6 +446,180 @@ def test_restore_brings_back_the_modification_time(vault, victim) -> None:
+     assert os.stat(victim).st_mtime_ns == 10**18
+ 
+ 
++# --------------------------------------------------------------------------
++# who may do what with a restored file
++# --------------------------------------------------------------------------
++ACL, DEFAULT_ACL = "system.posix_acl_access", "system.posix_acl_default"
++
++
++def access_list(**rights: int) -> bytes:
++    """As Linux keeps it: for the owner, one more person, the group, all of these, others."""
++    kinds = {"user": 1, "friend": 2, "group": 4, "mask": 16, "other": 32}
++    return struct.pack("<L", 2) + b"".join(
++        struct.pack("<HHL", kinds[who], what, 3299 if who == "friend" else 0xFFFFFFFF)
++        for who, what in rights.items()
++    )
++
++
++SHARED = access_list(user=6, friend=6, group=0, mask=6, other=0)
++
++
++def attach(path, name: str, value: bytes) -> None:
++    try:
++        os.setxattr(path, name, value)
++    except (AttributeError, OSError) as exc:
++        pytest.skip(f"system plików nie ma takich atrybutów: {exc}")
++
++
++def described(path) -> tuple[int, dict[str, bytes]]:
++    names = os.listxattr(path) if hasattr(os, "listxattr") else []
++    return stat.S_IMODE(os.stat(path).st_mode), {name: os.getxattr(path, name) for name in names}
++
++
++def without_hard_links(monkeypatch) -> None:
++    def refuse(*_args, **_kwargs):
++        raise OSError(errno.EPERM, "Operation not permitted")
++
++    monkeypatch.setattr(module.os, "link", refuse)
++
++
++@pytest.mark.parametrize("links", [True, False], ids=["dowiązania", "bez-dowiązań"])
++@pytest.mark.parametrize("mode", [0o660, 0o444])
++def test_a_file_that_was_shared_is_shared_again(vault, victim, monkeypatch, links, mode) -> None:
++    """The friend was locked out, and the group, which had no rights, could write to it."""
++    attach(victim, "user.xdg.origin.url", b"https://example.org/\xff\x00")
++    attach(victim, ACL, SHARED if mode == 0o660 else access_list(user=4, friend=4, group=0, mask=4, other=4))
++    before = described(victim)
++    assert before[0] == mode and len(before[1]) == 2
++    if not links:
++        without_hard_links(monkeypatch)
++    result = vault.restore(quarantine_one(vault, victim))
++    assert (result.ok, result.note) == (True, "") and described(victim) == before
++
++
++def test_a_lost_access_list_opens_the_file_to_nobody(vault, victim, monkeypatch) -> None:
++    """The bits of the group say then what the whole list allows."""
++    attach(victim, "user.a", b"1")
++    attach(victim, ACL, SHARED)
++    entry_id, genuine = quarantine_one(vault, victim), os.setxattr
++
++    def only_ordinary_ones(path, name, value):
++        if name == ACL:
++            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
++        genuine(path, name, value)
++
++    monkeypatch.setattr(module.os, "setxattr", only_ordinary_ones)
++    result = vault.restore(entry_id)
++    assert result.ok and "ACL" in result.note and "ACL" in result.describe()
++    assert described(victim) == (0o600, {"user.a": b"1"})
++
++
++def test_attributes_that_do_not_come_back_are_named(vault, victim, monkeypatch) -> None:
++    attach(victim, "user.a", b"1")
++    entry_id = quarantine_one(vault, victim)
++    monkeypatch.setattr(
++        module.os, "setxattr", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "nie"))
++    )
++    result = vault.restore(entry_id)
++    assert result.ok and "user.a" in result.note
++    assert described(victim) == (0o644, {})
++
++
++def test_nobody_gets_rights_from_the_folder_the_file_did_not_give(vault, victim) -> None:
++    """New files in a shared folder inherit its access list.  This one is not new."""
++    attach(victim.parent, DEFAULT_ACL, access_list(user=7, friend=7, group=7, mask=7, other=0))
++    victim.chmod(0o640)
++    assert vault.restore(quarantine_one(vault, victim)).ok
++    assert described(victim) == (0o640, {})
++
++
++@pytest.mark.skipif(not hasattr(os, "chown"), reason="wymaga właścicieli plików")
++@pytest.mark.parametrize("before, after", [(0o664, 0o644), (0o640, 0o600), (0o4755, 0o755), (0o604, 0o600)])
++def test_another_group_does_not_get_the_rights_of_the_former(
++    vault, victim, monkeypatch, before, after
++) -> None:
++    """Somebody who is no member any more cannot give the file back to it.  On some systems
++    all users share the one that the file has then."""
++    victim.chmod(before)
++    entry_id = quarantine_one(vault, victim)
++    meta = vault.vault_dir / f"{entry_id}{META_SUFFIX}"
++    saved = json.loads(meta.read_text())
++    saved["owner"][1] += 1
++    meta.write_text(json.dumps(saved))
++    monkeypatch.setattr(
++        module.os, "chown", lambda *_, **__: (_ for _ in ()).throw(OSError(errno.EPERM, "nie"))
++    )
++    result = Quarantine(vault.config).restore(entry_id)
++    assert result.ok and "grup" in result.note
++    assert stat.S_IMODE(victim.stat().st_mode) == after
++
++
++@pytest.mark.skipif(os.name == "nt", reason="nie ma tam takich praw")
++@pytest.mark.parametrize("mode", [0o000, 0o200, 0o7777])
++def test_unusual_rights_come_back_as_they_were(vault, victim, monkeypatch, mode) -> None:
++    if os.geteuid() != 0 and not mode & 0o400:
++        victim.chmod(0o600)
++        entry_id = quarantine_one(vault, victim)
++        meta = vault.vault_dir / f"{entry_id}{META_SUFFIX}"
++        meta.write_text(meta.read_text().replace('"original_mode": 384', f'"original_mode": {mode}'))
++        vault = Quarantine(vault.config)
++    else:
++        victim.chmod(mode)
++        entry_id = quarantine_one(vault, victim)
++    without_hard_links(monkeypatch)
++    assert vault.restore(entry_id).ok
++    assert stat.S_IMODE(victim.stat().st_mode) == mode
++
++
++@pytest.mark.skipif(os.name == "nt", reason="nie ma tam takich praw")
++def test_a_private_folder_is_private_again(vault, tmp_path, eicar_bytes) -> None:
++    """It was made anew for everybody to look into."""
++    modes = {"tajne": 0o700, "tajne/a": 0o750, "tajne/a/tylko-do-odczytu": 0o500}
++    for name in modes:
++        (tmp_path / name).mkdir()
++    target = tmp_path / "tajne" / "a" / "tylko-do-odczytu" / "e.com"
++    target.write_bytes(eicar_bytes)
++    for name, mode in modes.items():
++        (tmp_path / name).chmod(mode)
++    target.parent.chmod(0o700)                                 # or it could not be taken away
++    entry_id = quarantine_one(vault, target)
++    meta = vault.vault_dir / f"{entry_id}{META_SUFFIX}"
++    saved = json.loads(meta.read_text())
++    saved["folders"][-1]["mode"] = 0o500
++    meta.write_text(json.dumps(saved))
++    shutil.rmtree(tmp_path / "tajne")
++    result = Quarantine(vault.config).restore(entry_id)
++    assert (result.ok, result.note) == (True, "") and target.read_bytes() == eicar_bytes
++    assert {name: stat.S_IMODE((tmp_path / name).stat().st_mode) for name in modes} == modes
++    target.parent.chmod(0o700)
++
++
++def test_entries_without_these_details_are_restored_all_the_same(config, victim) -> None:
++    """Those of the version before."""
++    entry_id = quarantine_one(Quarantine(config), victim)
++    meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"
++    saved = json.loads(meta.read_text())
++    del saved["attributes"], saved["folders"]
++    meta.write_text(json.dumps(saved))
++    victim.parent.rmdir()
++    result = Quarantine(config).restore(entry_id)
++    assert (result.ok, result.note) == (True, "") and victim.exists()
++
++
++def test_what_an_interrupted_run_has_left_is_removed(config, victim) -> None:
++    """Twenty of them took up 174 MB, and neither the list nor "purge" knew about them."""
++    entry_id = quarantine_one(Quarantine(config), victim)
++    vault, long_ago = config.quarantine_dir, time.time() - 7200
++    for name in (".q-abc.tmp", ".meta-abc.tmp", ".q-nowy.tmp", "moje.tmp", ".q-notatki"):
++        (vault / name).write_bytes(b"x" * 100)
++        if name != ".q-nowy.tmp":                              # somebody is writing that now
++            os.utime(vault / name, (long_ago, long_ago))
++    assert [entry.entry_id for entry in Quarantine(config).list()] == [entry_id]
++    assert sorted(path.name for path in vault.iterdir() if entry_id not in path.name) == [
++        ".q-notatki", ".q-nowy.tmp", "moje.tmp"
++    ]
++
++
+ def test_restore_rejects_a_target_inside_the_product(config, victim) -> None:
+     entry_id = quarantine_one(Quarantine(config), victim)
+     meta = config.quarantine_dir / f"{entry_id}{META_SUFFIX}"

@@ -1,0 +1,225 @@
+diff --git a/README.md b/README.md
+index b5d5ebd..7951b2b 100644
+--- a/README.md
++++ b/README.md
+@@ -120,48 +120,50 @@ Z wyniku `--json` odtworzy ją w Pythonie `os.fsencode`.
+ 
+ ## Pokaz: antywirus kontra atrapa
+ 
+-Trzy terminale, wszystkie w katalogu repozytorium.
++Trzy terminale, wszystkie w katalogu repozytorium (`antywirus`). Dzięki nawiasom każdy
++w nim zostaje, więc kolejne polecenia też można wpisywać tak, jak są wydrukowane.
+ 
+ **1.** Przygotuj dokumenty, które będą celem ataku (piaskownica powstaje
+ w katalogu tymczasowym):
+ 
+ ```bash
+-cd malware-sim && python3 -m simulator prepare --sandbox /tmp/aegis-sim-lab
++(cd malware-sim && python3 -m simulator prepare --sandbox /tmp/aegis-sim-lab)
+ ```
+ 
+ **2.** Włącz ochronę tego katalogu — w terminalu albo w oknie, dodając folder
+ `/tmp/aegis-sim-lab`:
+ 
+ ```bash
+-cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab
++(cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab)
+ ```
+ 
+ **3.** Zaatakuj:
+ 
+ ```bash
+-cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm
++(cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm)
+ ```
+ 
+ Po kilkunastu dokumentach atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ
+-ATRAPĘ`. Zdecyduj w oknie albo z terminala (`PID` podaje pierwsze polecenie):
++ATRAPĘ`. Zdecyduj w oknie albo w pierwszym terminalu, bo pozostałe są zajęte (`PID`
++podaje pierwsze polecenie):
+ 
+ ```bash
+-cd antivirus && python3 -m aegis suspended list
++(cd antivirus && python3 -m aegis suspended list)
+ ```
+ 
+ ```bash
+-cd antivirus && python3 -m aegis suspended end PID
++(cd antivirus && python3 -m aegis suspended end PID)
+ ```
+ 
+ Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
+ Na koniec odzyskaj je i posprzątaj:
+ 
+ ```bash
+-cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab
++(cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab)
+ ```
+ 
+ ```bash
+-cd malware-sim && python3 -m simulator clean --sandbox /tmp/aegis-sim-lab --confirm
++(cd malware-sim && python3 -m simulator clean --sandbox /tmp/aegis-sim-lab --confirm)
+ ```
+ 
+ Pozostałe scenariusze (`python3 -m simulator list`) i to, czego po każdym się
+@@ -251,19 +253,19 @@ antywirus/
+ 
+ ## Testy
+ 
+-Potrzebny jest `pytest`: na Ubuntu z paczki `python3-pytest`, a w środowisku
+-wirtualnym razem z resztą:
++Polecenia wpisuj w katalogu repozytorium. Potrzebny jest `pytest`: na Ubuntu z paczki
++`python3-pytest`, a w środowisku wirtualnym razem z resztą:
+ 
+ ```bash
+ python3 -m pip install -r antivirus/requirements-dev.txt
+ ```
+ 
+ ```bash
+-cd antivirus && python3 -m pytest
++(cd antivirus && python3 -m pytest)
+ ```
+ 
+ ```bash
+-cd malware-sim && python3 -m pytest
++(cd malware-sim && python3 -m pytest)
+ ```
+ 
+ Testy nie sięgają do internetu ani do prawdziwego `~/.aegis`. Część z nich
+diff --git a/antivirus/tests/test_simulator_demo.py b/antivirus/tests/test_simulator_demo.py
+index 9d2d4ff..bf3cc73 100644
+--- a/antivirus/tests/test_simulator_demo.py
++++ b/antivirus/tests/test_simulator_demo.py
+@@ -18,6 +18,7 @@ from pathlib import Path
+ 
+ import pytest
+ 
++from aegis.cli import build_parser
+ from aegis.core.heuristics import HEURISTIC_RULES
+ from aegis.core.scanner import Scanner
+ from aegis.core.signatures import SignatureDB
+@@ -76,10 +77,10 @@ def free_port() -> str:
+ class Terminal:
+     """A shell that somebody types into, and that whatever it runs is booked on."""
+ 
+-    def __init__(self, folder: Path) -> None:
++    def __init__(self, folder: Path, environment: dict[str, str] | None = None) -> None:
+         self.shell = subprocess.Popen(
+             ["bash"], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+-            stderr=subprocess.STDOUT,
++            stderr=subprocess.STDOUT, env=environment and {**os.environ, **environment},
+         )
+ 
+     def enter(self, line: str) -> None:
+@@ -110,8 +111,8 @@ def terminal():
+     """Opens one after another; at the end of the test all of them are closed."""
+     opened: list[Terminal] = []
+ 
+-    def open_one(folder: Path) -> Terminal:
+-        opened.append(Terminal(folder))
++    def open_one(folder: Path, environment: dict[str, str] | None = None) -> Terminal:
++        opened.append(Terminal(folder, environment))
+         return opened[-1]
+ 
+     yield open_one
+@@ -349,3 +350,82 @@ def test_what_is_announced_is_noticed_as_it_happens(lab, config, scenario, paylo
+         time.sleep(0.1)
+     assert expected <= found
+     assert lab.ever_suspended == []
++
++
++# --------------------------------------------------------------------------
++# What is printed in the documentation, typed the way it is printed
++# --------------------------------------------------------------------------
++REPOSITORY = SIMULATOR.parent
++
++#: Stands in for python3, git and sudo: takes down where it was called, and with what.
++STAND_IN = """#!/bin/sh
++{ printf '%s\\037' "$(basename "$0")" "$PWD" "$@"; echo; } >> "$DIARY"
++case "$(basename "$0") $1 $2" in
++    "git clone "*) mkdir antywirus && cp -r "$ORIGINAL"/*/ "$ORIGINAL"/*.md antywirus ;;
++    "python3 -m venv") mkdir -p "$3/bin" && : > "$3/bin/activate" ;;
++esac
++"""
++
++
++def printed(document: Path) -> dict[str, list[str]]:
++    """The commands in the blocks of *document*, by the headline they are under."""
++    sections: dict[str, list[str]] = {}
++    for section in document.read_text(encoding="utf-8").split("\n## ")[1:]:
++        blocks = re.findall(r"^```bash\n(.*?)^```$", section, re.M | re.S)
++        sections[section.splitlines()[0]] = [line for block in blocks for line in block.splitlines()]
++    return sections
++
++
++def test_every_printed_command_works_where_it_is_typed(terminal, tmp_path):
++    """Each of them began with ``cd antivirus`` or ``cd malware-sim``, and nothing led back:
++    after the first one a terminal was in the wrong place for all the others."""
++    home, diary = tmp_path / "dom", tmp_path / "dziennik"
++    home.mkdir()
++    for name in ("python3", "git", "sudo"):
++        (tmp_path / name).write_text(STAND_IN)
++        (tmp_path / name).chmod(0o755)
++    environment = {
++        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "HOME": str(home),
++        "DIARY": str(diary), "ORIGINAL": str(REPOSITORY),
++    }
++
++    def type_all(where: Terminal, lines: list[str]) -> None:
++        for line in lines:
++            code, said = where.type(line)
++            assert code == 0, f"{line}\n{said}"
++
++    readme = printed(REPOSITORY / "README.md")
++    show = readme.pop("Pokaz: antywirus kontra atrapa")
++    tests = readme.pop("Testy")
++    assert len(show) == 7 and len(tests) == 3
++    type_all(terminal(home, environment), [line for lines in readme.values() for line in lines])
++    repository = home / "antywirus"
++    first, second, third = (terminal(repository, environment) for _ in range(3))
++    for where, line in zip((first, second, third), show):
++        type_all(where, [line])
++    type_all(first, show[3:])                # there protection and the attack are running
++    type_all(terminal(repository, environment), tests)
++    simulator = [line for lines in printed(SIMULATOR / "README.md").values() for line in lines]
++    type_all(terminal(repository / "malware-sim", environment), simulator)
++
++    calls = [entry.split("\037")[:-1] for entry in diary.read_text(encoding="utf-8").splitlines()]
++    asked: dict[str, list[list[str]]] = {"aegis": [], "simulator": []}
++    for program, place, *arguments in calls:
++        folder = Path(place)
++        if arguments[:2] == ["-m", "pytest"]:
++            assert (folder / "pytest.ini").is_file(), folder
++        elif arguments[:4] == ["-m", "pip", "install", "-r"]:
++            assert (folder / arguments[4]).is_file(), arguments
++        elif arguments[0] == "-m" and arguments[1] in asked:
++            assert (folder / arguments[1]).is_dir(), f"{arguments} w {folder}"
++            asked[arguments[1]].append(["7" if a == "PID" else a for a in arguments[2:]])
++        elif program == "python3" and arguments[0] != "-m":
++            assert (folder / arguments[0]).is_file(), arguments
++    assert len(asked["aegis"]) >= 4 and len(asked["simulator"]) >= 10
++    for arguments in asked["aegis"]:         # an option that does not exist ends the program
++        build_parser().parse_args(arguments)
++    subprocess.run(
++        [sys.executable, "-c", "import json, sys; from simulator.cli import build_parser\n"
++         "for arguments in json.loads(sys.argv[1]): build_parser().parse_args(arguments)",
++         json.dumps(asked["simulator"])], cwd=SIMULATOR, check=True, timeout=30,
++    )
+diff --git a/malware-sim/README.md b/malware-sim/README.md
+index 6b8473d..69441df 100644
+--- a/malware-sim/README.md
++++ b/malware-sim/README.md
+@@ -89,9 +89,12 @@ python3 -m simulator run full-demo --confirm
+ ```
+ 
+ ```bash
+-cd ../antivirus && python3 -m aegis scan /tmp/aegis-sim-lab
++(cd ../antivirus && python3 -m aegis scan /tmp/aegis-sim-lab)
+ ```
+ 
++Zablokowanych dokumentów skan nie zgłosi: szum sam w sobie niczego nie dowodzi. Że ktoś
++zniszczył dokument, widać tylko wtedy, gdy się to dzieje.
++
+ ### Próbki kontrolne
+ 
+ Bez nich nie dałoby się nic powiedzieć o fałszywych alarmach:
