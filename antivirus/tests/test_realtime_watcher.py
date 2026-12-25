@@ -49,6 +49,9 @@ EICAR = (
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
 
+#: Linux never gives out a higher process number than four million and some.
+NOBODY = 2**22 + 1
+
 
 # --------------------------------------------------------------------------
 # Fakes for the modules Agent A owns
@@ -585,7 +588,7 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
         harness.behavior.observe(
             BehaviorEvent(
                 kind=BehaviorKind.PROCESS_START,
-                pid=31337,
+                pid=NOBODY,
                 process="cmd.exe",
                 cmdline="vssadmin delete shadows /all /quiet",
             )
@@ -595,23 +598,23 @@ def test_process_evidence_alone_still_reaches_the_responder(config, bus):
                 BehaviorEvent(
                     kind=BehaviorKind.FILE_MODIFY,
                     path=f"/home/u/docs/f{i}.dat",
-                    pid=31337,
+                    pid=NOBODY,
                     process="cmd.exe",
                     size=4_096,
                     entropy=5.0,
                 )
             )
-        verdict = harness.behavior.verdict_for(31337)
+        verdict = harness.behavior.verdict_for(NOBODY)
         assert verdict.severity in (Severity.HIGH, Severity.CRITICAL), verdict.score
 
         assert monitor.drain_once() == 0          # still zero files
         actions = [
             e
             for e in bus.history(types={EventType.ACTION_TAKEN})
-            if e.payload.get("pid") == 31337
+            if e.payload.get("pid") == NOBODY
         ]
         assert actions, "werdykt procesowy nie dotarł do modułu reakcji"
-        # A made-up pid: nobody can confirm who that is now, so nothing is touched.
+        # There is no such process: nobody can confirm who that is now, so nothing is touched.
         assert actions[0].payload["ok"] is False
         assert "ten sam proces" in actions[0].payload["detail"]
         assert monitor.status()["actions"] >= 1
