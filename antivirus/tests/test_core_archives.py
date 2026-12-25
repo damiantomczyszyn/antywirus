@@ -362,10 +362,66 @@ def test_a_member_the_directory_does_not_mention(scanner, method, piped) -> None
         assert look(scanner, data) == (0 if lost else 1, archives.NOTE_LIES), names
 
 
-def test_a_zip_without_its_end(scanner) -> None:
+@pytest.mark.parametrize("piped", [False, True], ids=["zwykły", "do-potoku"])
+def test_a_zip_without_its_end(scanner, piped) -> None:
     """A download that broke off.  The directory is gone, but not what is in front of it."""
-    data = make_zip({"a.txt": b"nic", "zly.bin": SECRET, "b.txt": b"nic"})
+    buffer = _Unseekable() if piped else io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, body in (("a.txt", b"nic"), ("zly.bin", SECRET), ("b.txt", b"nic")):
+            archive.writestr(name, body)
+    data = buffer.getvalue()
     assert look(scanner, data[: data.find(b"PK\x01\x02")]) == (1, archives.NOTE_BROKEN)
+
+
+def listed(name: bytes, offset: int, body: bytes, extra: bytes = b"") -> bytes:
+    """One entry of a directory, for a member that is just stored."""
+    return struct.pack(
+        "<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0,
+        0xFFFFFFFF if extra else len(body), len(body), len(name), len(extra), 0, 0, 0, 0,
+        0xFFFFFFFF if extra else offset,
+    ) + name + extra
+
+
+def member(name: bytes, body: bytes) -> bytes:
+    sizes = zlib.crc32(body), len(body), len(body), len(name), 0
+    return struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 0, 0, 0, *sizes) + name + body
+
+
+def end_record(size: int, offset: int, comment: bytes = b"") -> bytes:
+    return struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, size, offset, len(comment)) + comment
+
+
+def test_numbers_out_of_this_world_concern_only_one_member(scanner) -> None:
+    first = b"MZ" + bytes(500) + member(b"a", b"nic")
+    evil = member(b"zly", SECRET)
+    for numbers in ((1 << 64) - 1, 502), (5, (1 << 64) - 1), (1 << 63, 1 << 63):
+        nonsense = listed(b"a", 502, b"nic", struct.pack("<HH2Q", 1, 16, *numbers))
+        directory = nonsense + listed(b"zly", len(first), SECRET)
+        data = first + evil + directory + end_record(len(directory), len(first + evil))
+        found, incomplete = look(scanner, data)
+        assert found and incomplete, numbers
+
+
+def test_an_end_record_that_contradicts_itself(scanner) -> None:
+    """The directory ends where this record begins, and it says how long it is - but also
+    where it begins.  Programs differ in what they go by."""
+    decoy, evil = member(b"a", b"nic"), member(b"zly", SECRET)
+    stub = b"MZ" + bytes(500)                       # so that there is no chain to follow
+    body = stub + evil + decoy
+    real, fake = listed(b"zly", 502, SECRET), listed(b"a", 502 + len(evil), b"nic")
+    data = body + real + b"PK\x05\x05\0\0" + fake + end_record(len(fake), len(body))
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.namelist() == ["a"]
+    assert look(scanner, data) == (1, archives.NOTE_LIES)
+
+
+def test_a_comment_that_looks_like_the_end(scanner) -> None:
+    """Whoever checks what an end record says goes on to the one in front of it."""
+    evil = b"MZ" + bytes(500) + member(b"zly", SECRET)
+    directory = listed(b"zly", 502, SECRET)
+    for comment in (end_record(0, 0), end_record(1 << 31, 7), b"PK\x05\x06" * 9 + bytes(20)):
+        data = evil + directory + end_record(len(directory), len(evil), comment)
+        assert look(scanner, data) == (1, None)
 
 
 def test_a_member_passed_off_as_something_that_cannot_be_read(scanner) -> None:
