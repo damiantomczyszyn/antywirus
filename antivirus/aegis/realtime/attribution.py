@@ -12,10 +12,17 @@ process may look at, for processes of the same user:
   those files were changed.  The counters are cumulative, so nothing is missed
   between two looks.  Linux keeps two of them: bytes sent to a disk, which ignores
   terminals, pipes and sockets, and bytes written anywhere, which also covers file
-  systems kept in memory.  And it adds a finished child's writes to its parent, so
-  a script that runs ``openssl`` once per file is recognised as the common cause.
+  systems kept in memory.  And it adds a finished child's writes to its parent.
 
-A program and its own worker processes count as one: that is who gets named.
+Whoever gets named is a program, not a process, because nothing is easier than to
+spread the work over many processes.  One program are:
+
+* a process and the workers it has started, also when it ends and they go on;
+* copies of the same program, related or not, whatever their files are called;
+* a script and the tool it uses again and again, ``openssl`` once per file for
+  instance.  A script that ran something *once* is another matter: that it is still
+  there while the culprit has ended is no reason to blame it.
+
 Numbers never speak against installed software that has no business ruining
 files - see :func:`aegis.realtime.programs.could_ruin_files`.
 
@@ -42,7 +49,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 try:  # pragma: no cover - presence depends on the environment
     import psutil
@@ -50,7 +57,8 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 __all__ = [
-    "Change", "ProcessInfo", "WriterTracker", "describe_process", "is_kernel_thread",
+    "Change", "ProcessInfo", "WriterTracker", "boot_id", "describe_process", "is_kernel_thread",
+    "wall_clock",
 ]
 
 #: Pause between looks while files are changing, and while nothing happens.
@@ -93,10 +101,28 @@ _CLOSE_WATCH_REST = 2
 #: This many files by one author at once are a piece of work, not a coincidence.
 _SEVERAL = 5
 
+#: Whoever starts the same program this many times, one right after the other, is
+#: using it as a tool.
+_AGAIN_AND_AGAIN = 3
+_RIGHT_AFTER = 1.5
+#: A program that has gone on under another number this many times lately cannot be
+#: measured: what each of its processes has written is lost with it.
+_ALL_THE_TIME = 3
+_LATELY_SEC = 2.0
+#: Changes too small to say anything are put together with earlier ones this recent.
+_TOGETHER_SEC = 10.0
+#: More threads than this are not worth adding up.
+_MAX_THREADS = 64
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessInfo:
-    """Identity of a process.  ``created`` tells a recycled pid apart."""
+    """Identity of a process.
+
+    ``created`` tells a recycled pid apart.  On Linux it is counted from the start of
+    the system: a clock that is put right must not turn everybody into somebody else.
+    See :func:`wall_clock`.
+    """
 
     pid: int
     name: str = ""
@@ -134,6 +160,10 @@ class _Total:
     to_disk: int = 0             # memory pages made ready for the disk, in bytes
     name: str = ""
     stopped: bool = False        # suspended, by us or by somebody else
+    ended: bool = False          # not collected yet by whoever started it
+    # Both counters, of what was added since the previous look: written by children
+    # that have ended meanwhile.
+    inherited: tuple[int, int] = (0, 0)
 
 
 _ANYWHERE, _TO_DISK = 0, 1
@@ -155,24 +185,34 @@ class _Look:
     start: float
     end: float
     written: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # How much of that was the work of children nobody has seen, that have ended.
+    by_children: dict[int, int] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
 # reading processes
 # --------------------------------------------------------------------------
-def _boot_time() -> float:
-    try:
-        with open("/proc/stat", encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith("btime "):
-                    return float(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        pass
-    return 0.0
-
-
-_BOOT = _boot_time()
 _TICKS = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
+_HAVE_PROC = os.path.isdir("/proc/self")
+
+
+def _their_clock() -> float:
+    """Now, on the clock that start times of processes are given by."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) if _HAVE_PROC else time.time()
+
+
+def wall_clock(created: float) -> float:
+    """When a process was started, by the clock on the wall as it is set now."""
+    return created + (time.time() - _their_clock())
+
+
+def boot_id() -> str:
+    """Start times and process numbers mean nothing once the system has been restarted."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 
 
 def _stat(pid: int) -> tuple[str, list[bytes]]:
@@ -181,6 +221,10 @@ def _stat(pid: int) -> tuple[str, list[bytes]]:
         raw = fh.read()
     end = raw.rindex(b")")                   # the name may contain anything, even ")"
     return raw[raw.index(b"(") + 1 : end].decode("utf-8", "replace"), raw[end + 2 :].split()
+
+
+def _has_ended(fields: list[bytes]) -> bool:
+    return fields[0] in (b"Z", b"X")
 
 
 def _is_kernel(fields: list[bytes]) -> bool:
@@ -196,19 +240,43 @@ def is_kernel_thread(pid: int) -> bool:
 
 
 def _created_procfs(fields: list[bytes]) -> float:
-    return _BOOT + int(fields[19]) / _TICKS
+    return int(fields[19]) / _TICKS
+
+
+def _counters(path: str) -> tuple[int, int]:
+    """Bytes written anywhere, and to a disk."""
+    with open(path, "rb") as fh:
+        found = dict(line.split(b": ") for line in fh.read().splitlines())
+    return int(found[b"wchar"]), int(found[b"write_bytes"])
+
+
+def _own_writes(pid: int) -> tuple[int, int] | None:
+    """What the threads of a process have written themselves, without its children."""
+    anywhere = to_disk = 0
+    try:
+        threads = os.listdir(f"/proc/{pid}/task")
+        if len(threads) > _MAX_THREADS:
+            return None
+        for thread in threads:
+            try:
+                counters = _counters(f"/proc/{pid}/task/{thread}/io")
+            except FileNotFoundError:
+                continue                     # has just ended
+            anywhere, to_disk = anywhere + counters[0], to_disk + counters[1]
+    except (OSError, ValueError, KeyError):
+        return None
+    return anywhere, to_disk
 
 
 def describe_process(pid: int) -> ProcessInfo | None:
     """Who is *pid*?  ``None`` when it is gone or not ours to look at."""
-    if os.path.isdir("/proc/self"):
+    if _HAVE_PROC:
         try:
             name, fields = _stat(pid)
             created = _created_procfs(fields)
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                argv = tuple(
-                    part.decode("utf-8", "replace") for part in fh.read().split(b"\x00") if part
-                )
+                # Names of files are bytes, and have to be found again as they are.
+                argv = tuple(os.fsdecode(part) for part in fh.read().split(b"\x00") if part)
         except (OSError, ValueError, IndexError):
             return None
         links = {}
@@ -235,6 +303,12 @@ def describe_process(pid: int) -> ProcessInfo | None:
             )
     except (psutil.Error, OSError):
         return None
+
+
+def _identity_of(info: ProcessInfo) -> str | None:
+    from .programs import identity_of
+
+    return identity_of(info)
 
 
 def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
@@ -272,7 +346,13 @@ class WriterTracker:
         self._lock = threading.RLock()
         self._looking = threading.Lock()                    # one reading at a time
         self._totals: dict[int, _Total] = {}
+        # pid -> created, a number that grows with every child collected, whether it has
+        # just done so, and what others have written on its account as far as measured
+        self._accounts: dict[int, tuple[float, int, bool, tuple[int, int] | None]] = {}
+        self._not_ours: set[int] = set()                    # processes we may not look into
+        self._ended: set[int] = set()                       # since the last look, as far as known
         self._last_look: float | None = None
+        self._last_look_theirs = 0.0                        # by the clock of start times
         self._looks: deque[_Look] = deque()
         self._open: dict[str, _Sighting] = {}
         self._held: set[str] = set()                        # open at the last look
@@ -280,13 +360,23 @@ class WriterTracker:
         self._rested = 0.0                                  # when a close look is allowed again
         self._roots: tuple[str, ...] = ()
         self._people: dict[int, ProcessInfo] = {}
-        self._leaders: dict[int, tuple[float, int]] = {}    # pid -> (created, program it belongs to)
+        # A program is known by one of its processes, its leader.
+        self._leaders: dict[int, tuple[float, int]] = {}    # pid -> (created, its leader)
+        self._programs: dict[str, int] = {}                 # identity -> leader of all copies
+        self._gone: dict[int, float] = {}                   # pid -> when it was last there
+        self._heirs: dict[int, int] = {}                    # a former leader -> the one after it
+        self._joined: list[tuple[int, int]] = []            # the same, for others to catch up
+        self._runs: dict[tuple[int, float, str], list[int]] = {}   # who started what, in a row
+        self._renewed: dict[int, list[float]] = {}          # when it went on under another number
         self._above_suspicion: dict[int, float] = {}        # pid -> created
         # Both per topic: whoever is copying photos has no bearing on the question of
         # who is ruining documents.
         self._matches: dict[str, deque[tuple[float, int, dict[int, float]]]] = {}
         # topic -> when, and pid -> how badly its numbers fit, likeliest author first
         self._rankings: dict[str, tuple[float, dict[int, float]]] = {}
+        self._too_small: dict[str, list[Change]] = {}       # to be judged with later ones
+        #: Those of the last answers that somebody was seen with, not just likely to have made.
+        self.seen_with: frozenset[str] = frozenset()
         self._wake = threading.Event()
         self._busy_until = 0.0
         self._thread: threading.Thread | None = None
@@ -362,6 +452,7 @@ class WriterTracker:
             self._look(time.time() if now is None else now)
 
     def _look(self, now: float) -> None:
+        theirs = _their_clock()
         totals = self._read_totals()
         # The counters are read over a few milliseconds, so what happened meanwhile
         # may belong to this look or to the next one.
@@ -369,38 +460,88 @@ class WriterTracker:
         end = now + elapsed if 0.0 <= elapsed < 5.0 else now
         with self._lock:
             previous, last = self._totals, self._last_look
+            if last is not None and now < last - 1.0:
+                self._forget_when()
+                last = now
+            before_theirs, self._last_look_theirs = self._last_look_theirs, theirs
             self._totals, self._last_look = totals, now
+            self._ended.clear()
+            if last is not None:
+                self._gone.update({
+                    pid: last for pid, total in previous.items()
+                    if not total.ended and (pid not in totals or totals[pid].ended)
+                })
             written: dict[int, tuple[int, int]] = {}
+            by_children: dict[int, int] = {}
             workers: dict[int, int] = {}
-            for pid, (anywhere, to_disk) in self._growth(previous, totals, last).items():
-                workers[pid] = leader = self._leader_of(pid)
-                so_far = written.get(leader, (0, 0))
-                written[leader] = (so_far[0] + anywhere, so_far[1] + to_disk)
-        holding = {
-            path: leader for pid, leader in workers.items() for path in self._files_written_by(pid)
-        }
-        with self._lock:
+            own, left = self._growth(
+                previous, totals, before_theirs if last is not None else None
+            )
+            for growth in (own, left):
+                for pid, (anywhere, to_disk) in growth.items():
+                    leader = self._leader_of(pid)
+                    so_far = written.get(leader, (0, 0))
+                    written[leader] = (so_far[0] + anywhere, so_far[1] + to_disk)
+                    if growth is own:
+                        workers[pid] = leader
+                    else:
+                        by_children[leader] = by_children.get(leader, 0) + max(anywhere, to_disk)
             before = self._looks[-1].end if self._looks else 0.0
             if last is not None:
-                self._looks.append(_Look(last, end, written))
+                look = _Look(last, end)
+                for pid, part in written.items():
+                    # Some may have turned out to belong to somebody else on the way.
+                    self._credit(look, self._now_led_by(pid), part, by_children.get(pid, 0))
+                self._looks.append(look)
+        holding = {path: pid for pid in workers for path in self._files_written_by(pid)}
+        with self._lock:
             while self._looks and self._looks[0].end < now - _HISTORY_SEC:
                 self._looks.popleft()
             for path, pid in holding.items():
+                leader = self._leader_of(pid)
                 earlier = self._open.pop(path, None)
-                same = earlier is not None and earlier.pid == pid and path in self._held
-                self._open[path] = _Sighting(pid, earlier.after if same else before, end)
+                same = earlier is not None and earlier.pid == leader and path in self._held
+                self._open[path] = _Sighting(leader, earlier.after if same else before, end)
             self._held = set(holding)
-            while self._open:
-                oldest = next(iter(self._open))
-                if self._open[oldest].last >= now - _HISTORY_SEC and len(self._open) <= _MAX_OPEN:
-                    break
-                del self._open[oldest]
-            if len(self._people) > 2048:
-                self._people = {p: i for p, i in self._people.items() if p in totals}
-                self._leaders = {p: v for p, v in self._leaders.items() if p in totals}
-                self._above_suspicion = {
-                    p: v for p, v in self._above_suspicion.items() if p in totals
-                }
+            self._tidy_up(now)
+
+    @staticmethod
+    def _credit(look: _Look, pid: int, part: tuple[int, int], by_children: int) -> None:
+        so_far = look.written.get(pid, (0, 0))
+        look.written[pid] = (so_far[0] + part[0], so_far[1] + part[1])
+        if by_children:
+            look.by_children[pid] = look.by_children.get(pid, 0) + by_children
+
+    def _forget_when(self) -> None:
+        """The clock has been put back: nothing that was timed by it can be compared."""
+        for history in (
+            self._looks, self._open, self._held, self._gone, self._matches, self._rankings,
+            self._too_small, self._renewed,
+        ):
+            history.clear()
+        self._recent = None
+
+    def _tidy_up(self, now: float) -> None:
+        while self._open:
+            oldest = next(iter(self._open))
+            if self._open[oldest].last >= now - _HISTORY_SEC and len(self._open) <= _MAX_OPEN:
+                break
+            del self._open[oldest]
+        while self._gone:
+            first = next(iter(self._gone))
+            if self._gone[first] >= now - _HISTORY_SEC:
+                break
+            del self._gone[first]
+        if len(self._people) > 2048:
+            keep = self._totals.keys() | self._gone.keys()
+            for known in (
+                self._people, self._leaders, self._above_suspicion, self._heirs, self._renewed,
+            ):
+                for pid in known.keys() - keep:
+                    del known[pid]
+            self._programs = {what: pid for what, pid in self._programs.items() if pid in keep}
+        if len(self._runs) > 1024:
+            self._runs = {key: runs for key, runs in self._runs.items() if key[0] in self._totals}
 
     def _person(self, pid: int) -> ProcessInfo | None:
         """Description of *pid*, remembered for as long as it is the same process."""
@@ -412,6 +553,7 @@ class WriterTracker:
             and (known.created != total.created or (total.name and known.name != total.name))
         ):
             self._leaders.pop(pid, None)
+            self._heirs.pop(pid, None)
             known = describe_process(pid)
             if known is not None:
                 self._people[pid] = known
@@ -421,82 +563,280 @@ class WriterTracker:
                     self._above_suspicion[pid] = known.created
         return known
 
+    # -- which processes are one program ----------------------------------
     def _leader_of(self, pid: int) -> int:
-        """The first process of the program that *pid* is a worker of."""
+        """Whoever stands for the program that *pid* is a process of."""
         total = self._totals.get(pid)
-        if total is None:
-            return self._leaders.get(pid, (0.0, pid))[1]
-        self._person(pid)
+        if total is not None:
+            self._person(pid)                # drops what was known if it is another program now
         known = self._leaders.get(pid)
-        if known is not None and known[0] == total.created:
-            return known[1]
+        if total is None:
+            return known[1] if known is not None else pid
+        former = known[1] if known is not None and known[0] == total.created else None
+        if former is not None and self._is_alive(former):
+            return former
+        leader = self._find_leader(pid)
+        self._leaders[pid] = (total.created, leader)
+        if former is not None:
+            self._join(former, leader)       # it has ended, and the others go on
+        return leader
+
+    def _is_alive(self, pid: int) -> bool:
+        total = self._totals.get(pid)
+        return total is not None and not total.ended and pid not in self._ended
+
+    def _now_led_by(self, pid: int) -> int:
+        """Whoever stands for the program *pid* used to stand for."""
+        for _ in range(64):
+            if pid not in self._heirs:
+                break
+            pid = self._heirs[pid]
+        return pid
+
+    def _find_leader(self, pid: int) -> int:
         leader = pid
         for _ in range(8):
             person, above = self._person(leader), self._totals.get(leader)
-            boss = self._person(above.parent) if above and above.parent in self._totals else None
-            if person is None or boss is None or not _same_program(person, boss):
+            boss = self._person(above.parent) if above and self._is_alive(above.parent) else None
+            if person is None or boss is None or boss.pid <= 0:
+                break
+            if not _same_program(person, boss) and not self._is_a_tool_of(person, boss):
                 break
             leader = boss.pid
-        self._leaders[pid] = (total.created, leader)
-        return leader
+        return self._first_copy(leader)
 
+    def _first_copy(self, pid: int) -> int:
+        """The leader of all copies of the program *pid* is running."""
+        person = self._people.get(pid)
+        identity = _identity_of(person) if person is not None else None
+        if identity is None:
+            return pid
+        first = self._now_led_by(self._programs.get(identity, pid))
+        if first != pid and self._is_alive(first):
+            return first
+        self._programs[identity] = pid
+        if first != pid and self._was_there_lately(first):
+            self._join(first, pid)           # carries on where that one has left off
+            if self._last_look is not None:
+                self._renewed.setdefault(pid, []).append(self._last_look)
+        return pid
+
+    def _was_there_lately(self, pid: int) -> bool:
+        return self._is_alive(pid) or pid in self._ended or (
+            self._last_look is not None
+            and self._last_look - self._gone.get(pid, 0.0) <= _RIGHT_AFTER
+        )
+
+    def _is_a_tool_of(self, person: ProcessInfo, boss: ProcessInfo) -> bool:
+        """Does *boss* run this program again and again, once per file perhaps?
+
+        Then it is the one to be stopped, or the next one is started right away.  Not
+        so for several that go on side by side.
+        """
+        from .programs import program_of
+
+        what = program_of(person) or _identity_of(person) or person.exe
+        if not what or boss.pid in self._above_suspicion:
+            return False                     # the desktop starts all sorts of things
+        runs = self._runs.setdefault((boss.pid, boss.created, what), [])
+        if person.pid not in runs:
+            if runs and not self._was_there_lately(runs[-1]):
+                runs.clear()
+            runs.append(person.pid)
+        ended = [pid for pid in runs if not self._is_alive(pid)]
+        if len(ended) < _AGAIN_AND_AGAIN - 1:
+            return False
+        for pid in ended:
+            if self._now_led_by(pid) == pid:
+                self._join(pid, boss.pid)
+        del runs[:-_AGAIN_AND_AGAIN]
+        return True
+
+    def _join(self, former: int, leader: int) -> None:
+        """Whatever was put down to *former* is the business of *leader* from now on."""
+        former, leader = self._now_led_by(former), self._now_led_by(leader)
+        if former == leader:
+            return
+        for look in self._looks:
+            part = look.written.pop(former, None)
+            if part is not None:
+                self._credit(look, leader, part, look.by_children.pop(former, 0))
+        for sighting in self._open.values():
+            if sighting.pid == former:
+                sighting.pid = leader
+        rankings = [ranking for _when, ranking in self._rankings.values()]
+        for match in [*(m for matches in self._matches.values() for _, _, m in matches), *rankings]:
+            if former in match:
+                match[leader] = min(match.pop(former), match.get(leader, _MISS))
+        if self._recent is not None and self._recent[1] == former:
+            self._recent = (self._recent[0], leader)
+        if former in self._renewed:
+            self._renewed.setdefault(leader, [])[:0] = self._renewed.pop(former)[-_ALL_THE_TIME:]
+        for pid, (created, boss) in self._leaders.items():
+            if boss == former:
+                self._leaders[pid] = (created, leader)
+        self._heirs.pop(leader, None)        # the number may have been in use before
+        self._heirs[former] = leader
+        self._joined.append((former, leader))
+
+    def joined(self) -> list[tuple[int, int]]:
+        """Programs that turned out to be the same since this was last asked.
+
+        Pairs of numbers: what has been said about the first one goes for the second.
+        """
+        with self._lock:
+            news, self._joined = self._joined, []
+            return news
+
+    def members(self, pid: int) -> list[int]:
+        """Every process of the program that *pid* stands for, or did until it ended.
+
+        The one that stands for it now comes first.  Those that have been started this
+        very moment are found as well: this is asked when a program has to be stopped.
+        """
+        if self._backend == "none":
+            return [pid]
+        with self._lock:
+            self._notice_changes()
+            while True:
+                for other in [other for other in self._totals if self._is_alive(other)]:
+                    self._leader_of(other)
+                leader = self._now_led_by(pid)
+                if self._is_alive(leader):
+                    leader = self._leader_of(leader)
+                found = [
+                    other for other, (_created, boss) in self._leaders.items()
+                    if boss == leader and self._is_alive(other)
+                ]
+                # One that ends stays listed until it is collected.
+                ended = {other for other in found if self._ended_just_now(other)}
+                if not ended:
+                    return sorted(found, key=lambda other: other != leader)
+                self._ended |= ended
+
+    def _ended_just_now(self, pid: int) -> bool:
+        if self._backend != "procfs":
+            return False
+        try:
+            return _has_ended(_stat(pid)[1])
+        except (OSError, ValueError, IndexError):
+            return True
+
+    def _notice_changes(self) -> None:
+        """Processes that have ended since the last look, or been started.
+
+        What the new ones have written counts at the next one.
+        """
+        if self._backend != "procfs":
+            return
+        here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
+        self._ended = self._totals.keys() - here
+        for pid in here - self._totals.keys() - self._not_ours - {self._own}:
+            try:
+                name, fields = _stat(pid)
+                if _has_ended(fields):
+                    continue
+                with open(f"/proc/{pid}/io", "rb"):
+                    pass                     # allowed to?
+            except PermissionError:
+                self._not_ours.add(pid)
+                continue
+            except (OSError, ValueError, IndexError):
+                continue
+            if not _is_kernel(fields):
+                self._totals[pid] = _Total(_created_procfs(fields), int(fields[1]), 0, 0, name)
+
+    def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
+        """Did *pid* write what it seems to have written then, or did a program it had
+        started and that has ended since?  One or two at most: many are its tools."""
+        with self._lock:
+            span = [look for look in self._looks if look.end >= begin and look.start <= end]
+            written = sum(max(look.written.get(pid, (0, 0))) for look in span)
+            left = [part for look in span if (part := look.by_children.get(pid))]
+            return sum(left) * 2 > written and len(left) < _AGAIN_AND_AGAIN
+
+    # -- reading the counters ----------------------------------------------
     @staticmethod
     def _growth(
         previous: dict[int, _Total], current: dict[int, _Total], last: float | None
-    ) -> dict[int, tuple[int, int]]:
-        """What each process has written since the previous look."""
-        out: dict[int, tuple[int, int]] = {}
+    ) -> tuple[dict[int, tuple[int, int]], dict[int, tuple[int, int]]]:
+        """What each process has written since the previous look.
+
+        And, apart from that, what has been added to its account by children that have
+        ended and that nobody has seen: the system lets their parent have it.
+        """
+        own: dict[int, tuple[int, int]] = {}
+        left: dict[int, tuple[int, int]] = {}
         for pid, now in current.items():
             before = previous.get(pid)
             if before is not None and before.created == now.created:
-                anywhere, to_disk = now.anywhere - before.anywhere, now.to_disk - before.to_disk
+                grown = now.anywhere - before.anywhere, now.to_disk - before.to_disk
             elif last is not None and now.created >= last - 1.0:
-                anywhere, to_disk = now.anywhere, now.to_disk        # started meanwhile
+                grown = now.anywhere, now.to_disk                    # started meanwhile
             else:
                 continue                                             # seen for the first time
-            if anywhere > 0 or to_disk > 0:
-                out[pid] = (max(anywhere, 0), max(to_disk, 0))
+            by_children = now.inherited
+            mine = max(grown[0] - by_children[0], 0), max(grown[1] - by_children[1], 0)
+            if any(mine):
+                own[pid] = mine
+            if any(by_children):
+                left[pid] = by_children
 
-        # When a program ends, its whole lifetime of writes appears on the
-        # account of whoever started it - a terminal, the desktop.  If we have
-        # seen that program, it answers for them itself.
+        # Children that have been seen answer for themselves, also for what they did
+        # between the last look and their end.
+        ended: dict[int, list[int]] = {}
         for pid, before in previous.items():
-            if pid in current or before.parent not in out:
+            now = current.get(pid)
+            if before.parent in left and (now is None or now.created != before.created):
+                ended.setdefault(before.parent, []).append(pid)
+        for parent, children in ended.items():
+            anywhere, to_disk = left.pop(parent)
+            anywhere -= sum(previous[pid].anywhere for pid in children)
+            to_disk -= sum(previous[pid].to_disk for pid in children)
+            rest = max(anywhere, 0), max(to_disk, 0)
+            if not any(rest):
                 continue
-            anywhere, to_disk = out[before.parent]
-            if before.anywhere * 2 >= anywhere:
-                own = out.get(pid, (0, 0))
-                out[pid] = (own[0] + anywhere, own[1] + to_disk)
-                del out[before.parent]
+            writers = [pid for pid in children if previous[pid].anywhere or previous[pid].to_disk]
+            if len(writers) == 1 and writers[0] not in current:
+                own[writers[0]] = rest
             else:
-                out[before.parent] = (
-                    anywhere - before.anywhere, max(0, to_disk - before.to_disk)
-                )
-        return out
+                left[parent] = rest
+        return own, left
 
     def _read_totals(self) -> dict[int, _Total]:
         out: dict[int, _Total] = {}
         if self._backend == "procfs":
+            accounts: dict[int, tuple[float, int, bool, tuple[int, int] | None]] = {}
+            not_ours: set[int] = set()
             for entry in os.listdir("/proc"):
                 if not entry.isdigit() or int(entry) == self._own:
                     continue
                 pid = int(entry)
                 try:
-                    with open(f"/proc/{pid}/io", "rb") as fh:
-                        counters = dict(line.split(b": ") for line in fh.read().splitlines())
+                    written = _counters(f"/proc/{pid}/io")
                     name, fields = _stat(pid)
                     if _is_kernel(fields):
                         continue      # carries other people's data to the disk
+                    created = _created_procfs(fields)
+                    # The page faults of children; there is no child without any.
+                    accounts[pid], inherited = self._settle_accounts(
+                        pid, created, written, int(fields[8])
+                    )
                     out[pid] = _Total(
-                        created=_created_procfs(fields),
+                        created=created,
                         parent=int(fields[1]),
-                        anywhere=int(counters[b"wchar"]),
-                        to_disk=int(counters[b"write_bytes"]),
+                        anywhere=written[0],
+                        to_disk=written[1],
                         name=name,
                         stopped=fields[0] in (b"T", b"t"),
+                        inherited=inherited,
                     )
+                except PermissionError:
+                    if not self._keep_ended(pid, out):
+                        not_ours.add(pid)
                 except (OSError, ValueError, IndexError, KeyError):
-                    continue          # gone, a kernel thread, or somebody else's
+                    continue          # gone, or a kernel thread
+            self._accounts, self._not_ours = accounts, not_ours
             return out
         for proc in psutil.process_iter():
             if proc.pid == self._own:
@@ -507,6 +847,52 @@ class WriterTracker:
             except (psutil.Error, OSError, AttributeError):
                 continue
         return out
+
+    def _keep_ended(self, pid: int, totals: dict[int, _Total]) -> bool:
+        """Nothing can be read any more about one that has ended.  But what it has
+        written is only added to its parent's account once it is collected."""
+        try:
+            name, fields = _stat(pid)
+            created, parent = _created_procfs(fields), int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return False
+        if not _has_ended(fields):
+            return False
+        before = self._totals.get(pid)
+        if before is not None and before.created == created:
+            totals[pid] = replace(before, ended=True, inherited=(0, 0))
+        else:
+            totals[pid] = _Total(created, parent, 0, 0, name, ended=True)
+        return True
+
+    def _settle_accounts(
+        self, pid: int, created: float, written: tuple[int, int], collected: int
+    ) -> tuple[tuple[float, int, bool, tuple[int, int] | None], tuple[int, int]]:
+        """How much of what was added since the last look comes from children that ended?
+
+        Measured only if there were any, because it takes a look at every thread.
+        """
+        nothing = (0, 0)
+        known, before = self._accounts.get(pid), self._totals.get(pid)
+        if before is not None and before.created != created:
+            before = None
+        if known is None or known[0] != created:
+            # Started since the last look, unless this is the first one.
+            known = (created, collected if self._last_look is None else 0, False, None)
+        _, had, late, others = known
+        news = collected != had
+        if not news and not late:            # the two files are not read at the same moment
+            return (created, collected, False, others), nothing
+        mine = _own_writes(pid)
+        if mine is None:
+            return (created, collected, news, others), nothing
+        now = max(written[0] - mine[0], 0), max(written[1] - mine[1], 0)
+        inherited = []
+        for i in (0, 1):
+            total = written[i] - ((before.anywhere, before.to_disk)[i] if before is not None else 0)
+            part = now[i] - others[i] if others is not None else total - mine[i]
+            inherited.append(min(max(part, 0), max(total, 0)))
+        return (created, collected, news, now), (inherited[0], inherited[1])
 
     def _files_written_by(self, pid: int) -> list[str]:
         """Files below the watched directories that *pid* has open for writing."""
@@ -540,6 +926,7 @@ class WriterTracker:
         whole they are much harder to match by accident.  *topic* sets apart kinds
         of changes that are likely to have different authors.
         """
+        self.seen_with = frozenset()
         if self._backend == "none" or not changes:
             return {}
         out: dict[str, int] = {}
@@ -554,16 +941,26 @@ class WriterTracker:
                 pid = out[change.path] = sighting.pid
                 if path not in self._held:
                     moved[pid] = moved.get(pid, 0) + 1
+            self.seen_with = frozenset(out)
             rest = [change for change in changes if change.path not in out]
-        now = max(change.end for change in changes)
-        suspects, exact = self._suspects(rest, [c for c in changes if c.path in out], looks)
+            now = max(change.end for change in changes)
+            judged = self._together(rest, now, topic) if topic else rest
+        suspects, exact = self._suspects(judged, [c for c in changes if c.path in out], looks)
         if suspects:
-            suspects = self._averaged(suspects, len(rest), now, topic)
+            suspects = self._averaged(suspects, len(judged), now, topic)
         culprit = self._settle(suspects, exact, moved)
+        if culprit is not None and culprit not in moved:
+            begin = min((change.begin for change in judged), default=now)
+            if self.merely_started_it(culprit, begin - _SLACK, now + _SLACK):
+                culprit = None
 
         with self._lock:
+            if topic and culprit is None:
+                self._too_small[topic] = judged[-64:]
+            elif topic:
+                self._too_small.pop(topic, None)
             before = self._recent
-            if culprit is not None and len(rest) >= _SEVERAL:
+            if culprit is not None and len(judged) >= _SEVERAL:
                 self._recent = (now, culprit)
             for change in rest:
                 if culprit is not None:
@@ -573,6 +970,19 @@ class WriterTracker:
                     # changes with a clear author, they are the same piece of work.
                     out[change.path] = before[1]
             return {path: self._people[pid] for path, pid in out.items() if pid in self._people}
+
+    def _together(self, changes: list[Change], now: float, topic: str) -> list[Change]:
+        """Small changes, along with the ones before them that nobody was found for.
+
+        A few kilobytes are nothing, everybody writes that much now and then.  But
+        hardly anybody does so each time a document is changed.
+        """
+        if not changes or sum(change.written for change in changes) >= _MIN_VOLUME:
+            return changes
+        return [
+            *(c for c in self._too_small.get(topic, ()) if now - _TOGETHER_SEC <= c.end <= now),
+            *changes,
+        ]
 
     def suspects(self, exclude: Iterable[int] = (), topic: str = "") -> list[ProcessInfo]:
         """Whose work the last changes could be, likeliest first, clear or not.
@@ -584,9 +994,10 @@ class WriterTracker:
             when, ranking = self._rankings.get(topic, (0.0, {}))
             if self._last_look is None or self._last_look - when > _RECENT_TTL:
                 return []                    # about something long gone
+            # One that has just ended may go on under another number, see members().
             left = [
                 pid for pid in ranking
-                if pid not in ruled_out and pid in self._totals and pid in self._people
+                if pid not in ruled_out and self._was_there_lately(pid) and pid in self._people
             ]
             return [
                 self._people[pid] for pid in left if ranking[pid] < ranking[left[0]] + _LEAD
@@ -656,7 +1067,19 @@ class WriterTracker:
                 bills = [(min(size, _MIN_PER_FILE), span) for size, span in bills]
                 able, exact = self._able_to_pay(bills, extra, looks), False
         with self._lock:
-            return {p: s for p, s in able.items() if p not in self._above_suspicion}, exact
+            able = {pid: s for pid, s in able.items() if pid not in self._above_suspicion}
+            if bills and not able:
+                able, exact = dict.fromkeys(self._ever_changing(), _EXACT), False
+            return able, exact
+
+    def _ever_changing(self) -> list[int]:
+        """Programs that have become another process again and again just now."""
+        since = (self._last_look or 0.0) - _LATELY_SEC
+        return [
+            pid for pid, times in self._renewed.items()
+            if sum(1 for when in times if when >= since) >= _ALL_THE_TIME
+            and pid not in self._above_suspicion
+        ]
 
     @classmethod
     def _able_to_pay(

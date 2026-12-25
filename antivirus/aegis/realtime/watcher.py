@@ -63,7 +63,7 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
-from .attribution import Change, ProcessInfo, WriterTracker
+from .attribution import Change, ProcessInfo, WriterTracker, wall_clock
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .filetypes import content_fits_name, is_program, is_recognised
 from .programs import program_of
@@ -107,6 +107,8 @@ _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
 #: How often to look after programs that are suspended.
 _GUARD_SEC = 0.1
+#: A smaller step back is a clock being adjusted and does no harm.
+_CLOCK_PUT_BACK_SEC = 1.0
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
@@ -285,6 +287,10 @@ class RealtimeMonitor:
             setter = getattr(responder, "set_scanner", None)
             if callable(setter):
                 setter(scanner)
+        # And let it find every process of a program that has to be stopped.
+        members = getattr(self._tracker, "members", None)
+        if hasattr(responder, "set_members") and members is not None:
+            responder.set_members(members)
 
         self._lock = threading.RLock()
         # One event per run.  A thread that outlived stop() keeps its own, set
@@ -302,6 +308,7 @@ class RealtimeMonitor:
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
         self._snapshot: dict[str, tuple[int, int]] = {}
         self._polled_at = 0.0
+        self._clock = (time.time(), time.monotonic())
         self._poll_cost = 0.0                         # seconds one round takes
         self._primed = False
         self._file_state: dict[str, tuple[int, float | None]] = {}
@@ -316,6 +323,7 @@ class RealtimeMonitor:
         )
         self._own_actions: dict[str, float] = {}
         self._authors_known: set[tuple[int, float]] = set()
+        self._caught_with: frozenset[str] = frozenset()   # ruined files somebody was seen with
         self._handled_actors: dict[tuple[int | None, float], tuple[float, float]] = {}
         self._programs: dict[tuple[int, float], tuple[str | None, list[Detection]]] = {}
 
@@ -507,26 +515,69 @@ class RealtimeMonitor:
         if self._backend == "polling":
             interval = max(interval, 0.5)
         while not stop.is_set():
-            try:
-                self.drain_once(force=False)
-            except Exception as exc:  # noqa: BLE001 - the thread must survive anything
-                self._count("errors")
-                self._log(f"Błąd pętli ochrony: {exc}", level="error")
+            self._survive(self._mind_the_clock)
+            self._survive(self.drain_once, False)
             # Going through the folders again and again must not take more than a
             # tenth of one core, however many files there are.
             due = time.monotonic() + max(interval, self._poll_cost * 9)
-            while not stop.is_set() and (left := due - time.monotonic()) > 0:
-                held = self._responder is not None and self._responder.holding
-                if self._rush.wait(min(left, _GUARD_SEC) if held else left):
-                    self._rush.clear()
-                    stop.wait(0.05)                  # let a few more arrive, not hundreds
-                    break
-                if held:
-                    # Somebody may wake up whoever is suspended, and somebody on
-                    # trial may be innocent.  Neither can wait.
-                    self._note_results(self._responder.enforce())
-                    if self._on_trial and self._backend != "polling":
-                        break
+            if not self._survive(self._keep_guard, stop, due):
+                stop.wait(interval)
+
+    def _survive(self, step: Callable[..., object], *args: object) -> bool:
+        """Protection has to go on, whatever goes wrong in one of its steps."""
+        try:
+            step(*args)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the thread must survive anything
+            self._count("errors")
+            self._log(f"Błąd pętli ochrony: {exc}", level="error")
+            return False
+
+    def _keep_guard(self, stop: threading.Event, due: float) -> None:
+        """Wait for something to do, with an eye on those who are suspended."""
+        while not stop.is_set() and (left := due - time.monotonic()) > 0:
+            held = self._responder is not None and self._responder.holding
+            if self._rush.wait(min(left, _GUARD_SEC) if held else left):
+                self._rush.clear()
+                stop.wait(0.05)                      # let a few more arrive, not hundreds
+                return
+            if held:
+                # Somebody may wake up whoever is suspended, and somebody on
+                # trial may be innocent.  Neither can wait.
+                self._note_results(self._responder.enforce())
+                if self._on_trial and self._backend != "polling":
+                    return
+
+    def _mind_the_clock(self) -> None:
+        """Start afresh if the clock has been put back.
+
+        That is ordinary: a computer that has another system on it as well starts with
+        its clock an hour or two ahead, until it asks somebody for the right time.
+        Everything seen before would lie in the future then, and what comes next would
+        look long out of date.
+        """
+        wall, steady = time.time(), time.monotonic()
+        (was, then), self._clock = self._clock, (wall, steady)
+        back = (was - wall) + (steady - then)
+        if back < _CLOCK_PUT_BACK_SEC:
+            return
+        with self._lock:
+            for item in self._pending.values():
+                item.first_ts -= back
+                item.last_ts -= back
+            self._overflow = {path: since - back for path, since in self._overflow.items()}
+            self._last_handled.clear()
+            self._handled_actors.clear()
+            self._own_actions.clear()
+            self._roots_checked = 0.0
+            self._polled_at -= back
+        if self._behavior is not None:
+            self._behavior.reset()
+        if self._responder is not None:
+            self._responder.clock_put_back(back)
+        if self._trial is not None:
+            self._trial.clock_put_back(back)
+        self._log("Zegar systemowy został cofnięty - obserwuję programy od nowa.", level="info")
 
     # ------------------------------------------------------------------
     # Protected directories that come and go
@@ -769,9 +820,13 @@ class RealtimeMonitor:
         # Asked separately, because the two may be the work of different programs:
         # photos being copied while something encrypts the documents next to them.
         authors: dict[str, ProcessInfo] = {}
+        self._caught_with = frozenset()
         for noise, topic in ((True, RUINED), (False, "")):
             group = [finding for finding in findings if finding.noise is noise]
             authors.update(self._find_authors(group, topic))
+            if noise and group and self._behavior is not None:
+                self._caught_with = self._tracker.seen_with
+        self._join_accounts()
 
         handled = 0
         for finding in findings:
@@ -782,6 +837,17 @@ class RealtimeMonitor:
                 self._failed(finding.item, exc)
         self._introduce(now)
         return handled
+
+    def _join_accounts(self) -> None:
+        """Processes that turned out to be one program are held to account together."""
+        if self._behavior is None:
+            return
+        for former, leader in self._tracker.joined():
+            info = self._tracker.info(leader)
+            if info is not None:
+                self._behavior.adopt(info, source=former)
+            if self._trial is not None:
+                self._trial.joined(former, leader)
 
     def _failed(self, item: _Pending, exc: Exception) -> None:
         self._count("errors")
@@ -963,8 +1029,9 @@ class RealtimeMonitor:
             self._forget(item.old_path)
         if self._trial is not None:
             pid = author.pid if author is not None else None
-            if self._behavior.spoiled(path, pid):
-                self._trial.harm(path, finding.touched, pid)
+            # Not when good content is put back in its place.
+            if finding.noise and self._behavior.spoiled(path, pid):
+                self._trial.harm(path, finding.touched, pid, seen=path in self._caught_with)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:
             self._last_handled[path] = (now, finding.size, finding.mtime_ns)
@@ -1035,7 +1102,10 @@ class RealtimeMonitor:
             if not severity_at_least(verdict.severity, floor):
                 continue
             if self._trial is not None and (verdict.pid is None or verdict.circumstantial):
-                if verdict.pid is not None and self._trial.in_progress and self._trial.guessing:
+                if (
+                    verdict.pid is not None and self._trial.in_progress
+                    and self._trial.should_join(verdict.pid)
+                ):
                     pass                     # named by the evidence, which beats a guess
                 elif self._trial.in_progress or self._trial.explained(now):
                     continue                 # somebody else is already standing still for it
@@ -1057,6 +1127,8 @@ class RealtimeMonitor:
             if len(self._handled_actors) > 512:
                 self._handled_actors.clear()
             self._handled_actors[key] = (now, verdict.score)
+            if self._trial is not None:
+                self._trial.charge(verdict)
             try:
                 results = self._responder.handle_process_threat(verdict)
             except Exception as exc:  # noqa: BLE001
@@ -1263,7 +1335,9 @@ class RealtimeMonitor:
         if self._behavior is None:
             return
         if author is not None:
-            extra.update(exe=author.exe, create_time=author.created)
+            extra.update(
+                exe=author.exe, create_time=author.created, started=wall_clock(author.created)
+            )
             values.update(pid=author.pid, process=author.name, cmdline=author.cmdline)
         event = BehaviorEvent(
             kind=kind, path=item.path, old_path=item.old_path, extra=extra, **values

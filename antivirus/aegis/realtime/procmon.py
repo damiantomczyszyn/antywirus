@@ -51,7 +51,7 @@ from ..models import BehaviorEvent, BehaviorKind
 if TYPE_CHECKING:  # pragma: no cover - optional sibling module
     from ..core.signatures import SignatureDB
 
-from .attribution import _BOOT, _TICKS, describe_process
+from .attribution import _TICKS, describe_process, wall_clock
 from .behavior import BehaviorEngine
 
 try:  # pragma: no cover - presence depends on the environment
@@ -142,6 +142,7 @@ class ProcessMonitor:
         # back to life by the next start().
         self._stop = threading.Event()
         self._known: dict[int, _ProcInfo] = {}
+        self._starts: dict[int, tuple[float, float]] = {}     # pid -> by the wall, and ours
         self._connections: set[Connection] = set()
         self._talkers: dict[tuple[str, int], int] = {}    # address -> pid last seen using it
         self._db_revision: Any = None
@@ -268,6 +269,7 @@ class ProcessMonitor:
             events = [] if first else self._process_events(snapshot, now)
             events.extend(self._connection_events(connections, snapshot, now, first))
             self._known = snapshot
+            self._starts = {pid: known for pid, known in self._starts.items() if pid in snapshot}
             self._events += len(events)
         return self._hand_over(events)
 
@@ -382,7 +384,12 @@ class ProcessMonitor:
             ppid=info.ppid,
             process=info.name,
             cmdline=info.cmdline,
-            extra={"exe": info.exe, "create_time": info.create_time, "backend": self._backend},
+            extra={
+                "exe": info.exe,
+                "create_time": info.create_time,
+                "started": wall_clock(info.create_time) if info.create_time else 0.0,
+                "backend": self._backend,
+            },
         )
 
     def _read_db_revision(self) -> Any:
@@ -427,17 +434,29 @@ class ProcessMonitor:
             try:
                 info = proc.info
                 cmdline = info.get("cmdline") or []
+                created = float(info.get("create_time") or 0.0)
                 out[int(info["pid"])] = _ProcInfo(
                     pid=int(info["pid"]),
                     name=info.get("name") or "",
                     ppid=info.get("ppid"),
                     exe=info.get("exe") or "",
                     cmdline=" ".join(cmdline) if isinstance(cmdline, list) else str(cmdline),
-                    create_time=float(info.get("create_time") or 0.0),
+                    create_time=self._start_time(int(info["pid"]), created),
                 )
             except Exception:  # noqa: BLE001 - process vanished or is unreadable
                 continue
         return out
+
+    def _start_time(self, pid: int, by_the_wall: float) -> float:
+        """The start time that everybody else knows this process by.
+
+        psutil gives the one by the clock on the wall, which moves if that is put right.
+        """
+        known = self._starts.get(pid)
+        if known is None or known[0] != by_the_wall:
+            info = describe_process(pid)
+            known = self._starts[pid] = (by_the_wall, info.created if info else by_the_wall)
+        return known[1]
 
     def _sample_processes_procfs(self) -> dict[int, _ProcInfo]:
         out: dict[int, _ProcInfo] = {}
@@ -471,7 +490,7 @@ class ProcessMonitor:
             name = raw[start + 1 : end].decode("utf-8", "replace")
             tail = raw[end + 2 :].split()
             ppid = int(tail[1])
-            create_time = _BOOT + int(tail[19]) / _TICKS
+            create_time = int(tail[19]) / _TICKS
         except (ValueError, IndexError):
             pass
         cmdline = ""

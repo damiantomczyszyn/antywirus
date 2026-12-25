@@ -60,7 +60,6 @@ from ..engine.verdict import apply_to_process_verdict, count_pl
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_BEHAVIOR_STRONG,
-    SCORE_BEHAVIOR_WEAK,
     SCORE_INTEL_NETWORK,
     SEVERITY_ORDER,
     BehaviorEvent,
@@ -71,7 +70,7 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
-from .attribution import ProcessInfo
+from .attribution import ProcessInfo, wall_clock
 from .filetypes import known_extension
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
@@ -762,6 +761,7 @@ class BehaviorEngine:
             self._proc_names.clear()
             self._path_info.clear()
             self._path_order.clear()
+            self._latest = 0.0
             self._observed = 0
             self._fired = 0
             self._since_gc = 0
@@ -844,22 +844,28 @@ class BehaviorEngine:
             self._expire(state, self._latest)
             return self._build_verdict(state)
 
-    def adopt(self, who: ProcessInfo, since: float = 0.0) -> None:
+    def adopt(
+        self, who: ProcessInfo, since: float = 0.0, *, source: int | None = None
+    ) -> None:
         """Put unattributed observations since then down to *who*.
 
         The author of a burst is usually found out a moment after it began.
         Without this, what happened before would stay with nobody, and the count
-        would start from zero.
+        would start from zero.  With *source* it is those put down to that process,
+        which turned out to be part of the same program.
         """
         with self._lock:
-            nobody = self._actors.get(None)
-            if nobody is None:
+            nobody = self._actors.get(source)
+            if nobody is None or source == who.pid:
                 return
             state = self._state_for(
                 BehaviorEvent(
                     kind=BehaviorKind.FILE_MODIFY, pid=who.pid, process=who.name,
                     cmdline=who.cmdline, timestamp=self._latest or time.time(),
-                    extra={"exe": who.exe, "create_time": who.created},
+                    extra={
+                        "exe": who.exe, "create_time": who.created,
+                        "started": wall_clock(who.created),
+                    },
                 )
             )
             self._hand_over(nobody, state, since)
@@ -997,7 +1003,7 @@ class BehaviorEngine:
             return True
         # A start may be reported after the first file events of that process
         # were already attributed to it, so compare with when it was created.
-        created = float(event.extra.get("create_time") or 0.0)
+        created = float(event.extra.get("started") or event.extra.get("create_time") or 0.0)
         return created > state.first_seen + 1.0
 
     def _evict_actor(self) -> None:

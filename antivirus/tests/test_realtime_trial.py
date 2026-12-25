@@ -31,12 +31,16 @@ class GuessingTracker:
     def __init__(self, *suspects) -> None:
         self.order = list(suspects)
         self.alike = 1                       # how many the numbers cannot tell apart
+        self.only_started: set[int] = set()  # what wrote the files, and ended since
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
 
     def likelihood(self, topic=""):
         return [who.pid for who in self.order]
+
+    def merely_started_it(self, pid, begin, end):
+        return pid in self.only_started
 
 
 @pytest.fixture()
@@ -62,7 +66,9 @@ def court(config, bus, programs):
             self.engine, self.responder, self.trial, self.tracker = engine, responder, trial, tracker
             self.lost = 0
 
-        def documents_lost(self, count: int, when: float | None = None, by=None) -> None:
+        def documents_lost(
+            self, count: int, when: float | None = None, by=None, seen: bool = False
+        ) -> None:
             """Files turned into noise by nobody knows whom, unless *by* says."""
             if when is None:
                 time.sleep(module.GRACE + 0.03)        # clearly after the last suspension
@@ -79,7 +85,7 @@ def court(config, bus, programs):
                     )
                 )
                 assert engine.spoiled(path, by.pid if by else None)
-                trial.harm(path, when, by.pid if by else None)
+                trial.harm(path, when, by.pid if by else None, seen=seen)
 
         def attack(self) -> float:
             """Twelve documents, the last one just now."""
@@ -156,7 +162,19 @@ def test_an_attack_that_ended_by_itself_proves_nothing(court, programs):
 
 
 def test_the_evidence_holds_even_if_the_attack_is_over(court, programs):
-    """Seen doing it is seen doing it."""
+    """Seen with the very files, that is.  To have written about as much proves nothing."""
+    now = time.time()
+    for number in range(12):
+        court.documents_lost(1, now - 1.6 + number * 0.05, by=programs[2], seen=number % 3 == 0)
+    verdict = court.engine.verdict_for(programs[2].pid)
+    verdict.circumstantial = True
+    court.responder.handle_process_threat(verdict)
+    court.trial.review(time.time() + 2.5)
+    assert court.waiting() == {programs[2].pid: False}
+
+
+def test_numbers_alone_do_not_hold_once_the_attack_is_over(court, programs):
+    """An innocent program saving photos into the same folder was found guilty like that."""
     now = time.time()
     for number in range(12):
         court.documents_lost(1, now - 1.6 + number * 0.05, by=programs[2])
@@ -164,7 +182,7 @@ def test_the_evidence_holds_even_if_the_attack_is_over(court, programs):
     verdict.circumstantial = True
     court.responder.handle_process_threat(verdict)
     court.trial.review(time.time() + 2.5)
-    assert court.waiting() == {programs[2].pid: False}
+    assert court.waiting() == {} and court.stopped() == [False, False, False]
 
 
 # --------------------------------------------------------------------------
@@ -225,15 +243,20 @@ def test_the_others_are_let_go_once_somebody_is_found_guilty(court, programs, ho
 
 def test_the_evidence_beats_a_guess(court, programs):
     """Named while somebody else is on trial for want of a better idea."""
+    first, _, third = programs
     court.attack()
     court.trial.accuse_next(time.time())
-    assert court.trial.guessing, "wskazany przez dowody ma do nich dołączyć od razu"
-    court.documents_lost(12, time.time() - 0.2, by=programs[2])
-    assert court.trial.guessing
-    verdict = court.engine.verdict_for(programs[2].pid)
+    assert not court.trial.should_join(third.pid), "nic na niego nie wskazuje"
+    # A program saving files into the same folder is taken for the author now and then.
+    court.documents_lost(4, time.time() - 0.25, by=first)
+    court.documents_lost(3, time.time() - 0.2, by=third)
+    assert not court.trial.should_join(third.pid)
+    court.documents_lost(9, time.time() - 0.2, by=third)
+    assert court.trial.should_join(third.pid), "ma do nich dołączyć od razu"
+    verdict = court.engine.verdict_for(third.pid)
     verdict.circumstantial = True
     court.responder.handle_process_threat(verdict)
-    assert court.stopped() == [True, False, True] and not court.trial.guessing
+    assert court.stopped() == [True, False, True] and not court.trial.should_join(third.pid)
     court.trial.review(time.time() + 0.3)
     assert court.stopped() == [False, False, True]
     court.trial.review(time.time() + 2.5)
@@ -363,16 +386,34 @@ def test_switching_protection_off_leaves_nobody_hanging(court, programs, goes_on
     assert court.waiting() == ({} if goes_on else {programs[1].pid: False})
 
 
-def test_nobody_is_killed_on_suspicion(court, config, programs):
-    """Even if the user wants dangerous programs ended at once."""
+def test_nobody_is_killed_as_long_as_the_verdict_may_be_wrong(court, config, programs):
+    """Even if the user wants dangerous programs ended at once.  Quiet alone is no more
+    than a good reason: an attack that merely pauses looks just the same."""
     config.behavior_action = ActionKind.KILL_PROCESS.value
     court.attack()
     court.trial.accuse_next(time.time())
     assert court.stopped()[0] and court.waiting() == {programs[0].pid: True}
 
-    results = court.trial.review(time.time() + 2.5)
-    assert results[0].kind is ActionKind.KILL_PROCESS and results[0].ok
+    now = time.time()
+    results = court.trial.review(now + 2.5)
+    assert [r.kind for r in results] == [ActionKind.SUSPEND_PROCESS]
+    assert "za minutę go zakończę" in results[0].detail
+    assert court.waiting() == {programs[0].pid: False} and court.stopped()[0]
+    assert court.trial.review(now + 30.0) == [], "jeszcze może się okazać, że to nie on"
+    results = court.trial.review(now + 2.5 + module.REOPEN_SEC)
+    assert [(r.kind, r.ok) for r in results] == [(ActionKind.KILL_PROCESS, True)]
     assert process_state(programs[0].pid) in ("", "Z")
+
+
+def test_whoever_started_the_culprit_is_not_the_culprit(court, programs):
+    """A script runs a program that ruins files and comes to its end.  All of its writes
+    are on the script's account then, and it has been quiet since the script stands still."""
+    court.tracker.only_started = {programs[0].pid}
+    court.attack()
+    assert court.trial.accuse_next(time.time())
+    results = court.trial.review(time.time() + 2.5)
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    assert court.waiting() == {} and court.stopped() == [False, False, False]
 
 
 def test_reporting_only_means_reporting_only(court, config):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 
 import pytest
@@ -626,6 +627,7 @@ class FakeTracker:
     """Answers with whatever the test has decided."""
 
     backend = "fake"
+    seen_with: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         self.by_name: dict[str, ProcessInfo] = {}
@@ -647,6 +649,8 @@ class FakeTracker:
     def poke(self): ...
     def look(self, now=None): ...
     def info(self, pid): return None
+    def joined(self): return []
+    def members(self, pid): return [pid]
 
 
 def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
@@ -719,3 +723,74 @@ def test_integration_with_the_real_scanner(config, bus):
     finally:
         monitor.stop(timeout=5)
         db.close()
+
+
+def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
+    """A program saving photos wrote over some that had just been encrypted.  Each of them
+    was held against it once more, so it was found guilty when the culprit was long gone."""
+    tracker = FakeTracker()
+    tracker.busy = ProcessInfo(os.getppid(), "album", created=1.0)
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    harm: list[str] = []
+    try:
+        photo = b"\xff\xd8\xff\xe0" + os.urandom(3000)
+        path = harness.write("IMG_1.jpg", photo)
+        harness.monitor.start(background=False)
+        monkeypatch.setattr(
+            harness.monitor._trial, "harm", lambda path, *_, **__: harm.append(path)       # noqa: SLF001
+        )
+        harness.write("IMG_1.jpg", os.urandom(3000))
+        harness.monitor.drain_once()
+        assert harm == [path] and harness.behavior.spoiled(path, os.getppid())
+        for size in (3100, 3200):
+            harness.write("IMG_1.jpg", b"\xff\xd8\xff\xe0" + os.urandom(size))
+            harness.monitor.drain_once()
+        assert harm == [path]
+    finally:
+        harness.stop()
+
+
+def test_protection_goes_on_whatever_goes_wrong(config, bus, monkeypatch):
+    """One exception while keeping an eye on a suspended program used to end it for good."""
+    harness = Harness(config, bus, "polling")
+    asked = threading.Event()
+
+    def trouble() -> list:
+        asked.set()
+        raise RuntimeError("coś poszło nie tak")
+
+    try:
+        monkeypatch.setattr(Responder, "holding", True)
+        monkeypatch.setattr(harness.responder, "enforce", trouble)
+        harness.monitor.start()
+        assert asked.wait(5)
+        time.sleep(0.3)
+        assert harness.monitor.is_running
+        assert any("coś poszło nie tak" in event.message for event in bus.history())
+    finally:
+        monkeypatch.undo()
+        harness.stop()
+
+
+def test_a_clock_put_back_does_not_hold_anything_up(config, bus, monkeypatch):
+    """What was seen before lies in the future then.  Files stayed unexamined for as long."""
+    wall, ahead = time.time, [7200.0]
+    monkeypatch.setattr(time, "time", lambda: wall() + ahead[0])
+    harness = Harness(config, bus, "polling")
+    try:
+        harness.monitor.start(background=False)
+        harness.write("stary.txt", b"tekst")
+        harness.monitor._poll_filesystem()                           # noqa: SLF001
+        assert harness.monitor.status()["pending"] == 1
+        ahead[0] = 0.0
+        harness.monitor._mind_the_clock()                            # noqa: SLF001
+        time.sleep(harness.config.realtime_debounce_ms / 1000 + 0.1)
+        assert harness.monitor.drain_once(force=False) == 1
+        assert any("cofnięty" in event.message for event in bus.history())
+        # Putting it forward, or waking up from sleep, needs nothing of the kind.
+        ahead[0] = 7200.0
+        before = len(bus.history())
+        harness.monitor._mind_the_clock()                            # noqa: SLF001
+        assert len(bus.history()) == before
+    finally:
+        harness.stop()

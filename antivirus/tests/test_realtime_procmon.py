@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from aegis.models import BehaviorEvent, BehaviorKind, DetectionLayer, Indicator, IndicatorKind
+from aegis.realtime.attribution import describe_process, wall_clock
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.procmon import HAVE_PSUTIL, ProcessMonitor
 
@@ -487,13 +488,15 @@ def test_restart_does_not_leave_a_second_thread(config, bus, monkeypatch):
     monitor.stop()
 
 
-def test_start_times_are_real_dates(config, bus, spawn):
-    """They are compared with event times to tell a recycled pid apart."""
+def test_start_times_are_the_ones_everybody_uses(config, bus, spawn):
+    """They tell a recycled pid apart, and are compared with those of other modules."""
     proc = spawn()
+    known = describe_process(proc.pid).created
     for backend in ["procfs"] + (["psutil"] if psutil is not None else []):
         monitor = ProcessMonitor(config, bus, RecordingEngine())
         monitor._backend = backend                                   # noqa: SLF001
-        assert abs(monitor._sample_processes()[proc.pid].create_time - time.time()) < 30
+        started = monitor._sample_processes()[proc.pid].create_time  # noqa: SLF001
+        assert started == known and abs(wall_clock(started) - time.time()) < 30
 
 
 @pytest.mark.skipif(not os.path.isfile("/proc/net/tcp"), reason="wymaga /proc/net/tcp")
