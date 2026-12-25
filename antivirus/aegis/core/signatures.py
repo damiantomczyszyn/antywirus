@@ -16,6 +16,11 @@ Design constraints that shaped this module
   scheduled ``aegis update`` can all be open at once, so cached state is checked
   against ``PRAGMA data_version`` before use.  Without that a running window
   would go on matching yesterday's patterns until it was restarted.
+* **Lists overlap.**  What an indicator is called, how bad it is and whether it is
+  still listed is for each source to say, so there is one row per indicator *and
+  source*.  When one of them withdraws it, it stays for as long as another lists it.
+  Whoever asks gets a single answer (:func:`_best`), and in the numbers shown to the
+  user it is one indicator, however many sources know it.
 
 A ``PATTERN`` may carry modifiers in its tags.  ``nocase`` ignores ASCII case
 (Windows commands are case-insensitive, so any capitalisation has to match) and
@@ -35,13 +40,16 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from ..events import EventBus, EventType
-from ..models import Indicator, IndicatorKind, Severity
+from ..models import SEVERITY_ORDER, Indicator, IndicatorKind, Severity
 
 __all__ = [
     "SignatureDB",
@@ -76,12 +84,13 @@ _STREAM_WINDOW = 8 << 20
 #: import holds the write lock for about a second.
 _BUSY_TIMEOUT = 15.0
 
-#: Rows shipped with the product.  A feed may not rename, downgrade or take over
-#: one of these: ``clear_source(feed)`` would then delete it with the feed.
+#: Rows shipped with the product.  A feed may not rename or downgrade one of these,
+#: nor take off the tags that keep a pattern away from documents, so where there is
+#: such a row it answers, whatever anybody else says.
 _BUILTIN = "builtin"
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS indicators (
+_INDICATORS = """
+CREATE TABLE indicators (
     kind        TEXT NOT NULL,
     value       TEXT NOT NULL,
     name        TEXT NOT NULL DEFAULT 'Unnamed.Threat',
@@ -90,24 +99,37 @@ CREATE TABLE IF NOT EXISTS indicators (
     tags        TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     added_at    REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (kind, value)
-);
-CREATE INDEX IF NOT EXISTS idx_indicators_value  ON indicators(value);
-CREATE INDEX IF NOT EXISTS idx_indicators_source ON indicators(source);
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+    PRIMARY KEY (kind, value, source)
+)
 """
+_META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 _COLUMNS = "kind, value, name, severity, source, tags, description, added_at"
 
-_ON_CONFLICT = (
-    "ON CONFLICT(kind, value) DO UPDATE SET "
-    "name=excluded.name, severity=excluded.severity, source=excluded.source, "
-    "tags=excluded.tags, description=excluded.description, added_at=excluded.added_at "
-    f"WHERE indicators.source IS NOT '{_BUILTIN}' OR excluded.source IS '{_BUILTIN}'"
+#: What a source may change its mind about.
+_CONTENT = ("name", "severity", "tags", "description")
+
+_ON_CONFLICT = "ON CONFLICT(kind, value, source) DO UPDATE SET " + ", ".join(
+    f"{column}=excluded.{column}" for column in (*_CONTENT, "added_at")
 )
+
+#: What sources write when all they know about a threat is that it is one.
+_NO_FAMILY = frozenset(
+    {"c2", "download", "ioc", "malware", "malwareurl", "sample", "threat", "unknown"}
+)
+
+
+def _differs(old: str, new: str) -> str:
+    """SQL: do these two rows about the same thing say something different?"""
+    return " OR ".join(f"{old}.{column} IS NOT {new}.{column}" for column in _CONTENT)
+
+
+def _not_shipped(row: str) -> str:
+    """SQL: *row* counts, because the product has no row of its own that outranks it."""
+    return (
+        f"({row}.source = '{_BUILTIN}' OR ({row}.kind, {row}.value) NOT IN "
+        f"(SELECT kind, value FROM indicators WHERE source = '{_BUILTIN}'))"
+    )
 
 
 class PatternError(ValueError):
@@ -266,6 +288,28 @@ def _spellings(ind: Indicator) -> list[tuple[bytes, bytes | None, bool]]:
     return [(b"".join(_escape_byte(b) for b in text), text, folded) for text in texts]
 
 
+def _names_a_family(name: str) -> bool:
+    """``Feodo.QakBot`` says what it is, ``Feodo.C2`` only who says so."""
+    words = name.lower().split(".")
+    return not _NO_FAMILY.issuperset(words[1:] or words)
+
+
+def _best(rows: Sequence[Sequence[Any]]) -> Sequence[Any]:
+    """Of what several sources say about one indicator, the row to go by.
+
+    The product's own if there is one, else the gravest, and of those one that names a
+    family.  *rows* are sorted by source, so the answer is always the same.
+    """
+    if len(rows) == 1:
+        return rows[0]
+    return max(
+        rows,
+        key=lambda row: (
+            row[4] == _BUILTIN, SEVERITY_ORDER[Severity(row[3])], _names_a_family(row[2])
+        ),
+    )
+
+
 def _row_to_indicator(row: Sequence[Any]) -> Indicator:
     tags = tuple(t for t in str(row[5] or "").split(",") if t)
     return Indicator(
@@ -280,13 +324,13 @@ def _row_to_indicator(row: Sequence[Any]) -> Indicator:
     )
 
 
-def _indicator_to_row(ind: Indicator) -> tuple[Any, ...]:
+def _indicator_to_row(ind: Indicator, source: str | None = None) -> tuple[Any, ...]:
     return (
         ind.kind.value,
         ind.value,
         ind.name,
         ind.severity.value,
-        ind.source,
+        ind.source if source is None else source,
         ",".join(ind.tags),
         ind.description,
         ind.added_at or time.time(),
@@ -324,13 +368,30 @@ class SignatureDB:
                 self._conn.execute(pragma)
             except sqlite3.DatabaseError:  # pragma: no cover - exotic filesystems
                 pass
-        self._conn.executescript(_SCHEMA)
+        self._up_to_date = False      # have the tables their present form?
+        try:
+            self._prepare()
+        except sqlite3.OperationalError as exc:
+            if not self._key():
+                raise
+            # No room to rebuild it, no right to, or somebody else is writing.  For
+            # looking things up the former tables do as well; the next change tries again.
+            self._publish(
+                EventType.LOG,
+                f"Nie udało się przebudować bazy sygnatur do nowej postaci ({exc}). "
+                "Wykrywanie działa, ale dopóki się to nie uda, baza nie będzie aktualizowana.",
+                level="warning",
+            )
         self._data_version = self._read_data_version()
         self._revision = self._read_revision()
+        #: Tells this database from any other that has stood, or will stand, in its
+        #: place.  Empty for one begun by a version that did not make the difference.
+        self.identity = self._read_meta("identity") or ""
+        count = len(self)
         self._publish(
             EventType.DB_LOADED,
-            f"Baza sygnatur gotowa: {len(self)} wskaźników (wersja {self.version()})",
-            count=len(self),
+            f"Baza sygnatur gotowa: {count} wskaźników (wersja {self.version()})",
+            count=count,
             version=self.version(),
             path=str(self.path) if self.path else ":memory:",
         )
@@ -338,16 +399,49 @@ class SignatureDB:
     # ------------------------------------------------------------------
     # internals
     # ------------------------------------------------------------------
+    def _key(self) -> list[str]:
+        """Columns of the primary key; none while there is no table."""
+        table = self._conn.execute("PRAGMA table_info(indicators)").fetchall()
+        return [column[1] for column in table if column[5]]
+
+    def _prepare(self) -> None:
+        """Create the tables, or rebuild those of the previous version.
+
+        There an indicator belonged to the one source that had listed it last, and
+        went when that source withdrew it.  The rebuilding is a single transaction: it
+        either happens as a whole or, whatever interrupts it, not at all.
+        """
+        if "source" not in self._key():
+            with self._transaction() as run:
+                former = self._key()              # another Aegis may have been faster
+                if "source" not in former:
+                    if former:
+                        run("ALTER TABLE indicators RENAME TO former_indicators")
+                    run(_INDICATORS)
+                    if former:
+                        run(
+                            f"INSERT INTO indicators ({_COLUMNS}) SELECT {_COLUMNS} "
+                            "FROM former_indicators ORDER BY kind, value"
+                        )
+                        run("DROP TABLE former_indicators")
+                    run("CREATE INDEX idx_indicators_source ON indicators(source)")
+                    run(_META)
+                    if not former:
+                        run("INSERT INTO meta VALUES('identity', ?)", (uuid.uuid4().hex,))
+        self._up_to_date = True
+
     def _publish(self, kind: EventType, message: str, **payload: Any) -> None:
         if self._bus is not None:
             self._bus.publish(kind, message, **payload)
 
+    def _read_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
     def _read_revision(self) -> int:
-        cur = self._conn.execute("SELECT value FROM meta WHERE key='revision'")
-        row = cur.fetchone()
         try:
-            return int(row[0]) if row else 0
-        except (TypeError, ValueError):  # pragma: no cover - corrupted meta
+            return int(self._read_meta("revision") or 0)
+        except ValueError:  # pragma: no cover - corrupted meta
             return 0
 
     def _read_data_version(self) -> int:
@@ -383,16 +477,29 @@ class SignatureDB:
         self._pattern_cache = None
 
     @contextmanager
-    def _write(self) -> Iterator[None]:
+    def _transaction(self) -> Iterator[Callable[..., sqlite3.Cursor]]:
+        """All or nothing.  Hands out :meth:`sqlite3.Connection.execute`."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn.execute
+            self._conn.execute("COMMIT")
+        except BaseException:
+            # After some errors, a full disk for one, SQLite has done it already.
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    @contextmanager
+    def _write(self) -> Iterator[Callable[..., sqlite3.Cursor]]:
         """One write transaction, rolled back as a whole on any error."""
         with self._lock:
             self._check_open()
-            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._up_to_date:
+                self._prepare()
             try:
-                yield
-                self._conn.execute("COMMIT")
+                with self._transaction() as run:
+                    yield run
             except BaseException:
-                self._conn.execute("ROLLBACK")
                 self._pattern_cache = None
                 self._revision = self._read_revision()
                 raise
@@ -405,28 +512,27 @@ class SignatureDB:
     # writing
     # ------------------------------------------------------------------
     def add(self, indicator: Indicator) -> bool:
-        """Insert or update one indicator.  Returns ``True`` if it was new."""
-        with self._write():
-            cur = self._conn.execute(
+        """Insert or update one row.  Returns ``True`` if nobody listed it before."""
+        with self._write() as run:
+            known = run(
                 "SELECT 1 FROM indicators WHERE kind=? AND value=?",
                 (indicator.kind.value, indicator.value),
-            )
-            is_new = cur.fetchone() is None
-            self._conn.execute(
+            ).fetchone()
+            run(
                 f"INSERT INTO indicators ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?) {_ON_CONFLICT}",
                 _indicator_to_row(indicator),
             )
             self._bump()
-            return is_new
+            return known is None
 
     def add_many(self, indicators: Iterable[Indicator]) -> tuple[int, int]:
         """Bulk upsert in a single transaction.  Returns ``(added, updated)``.
 
-        ``added`` counts rows that did not exist, ``updated`` counts rows that
-        existed *and whose payload actually changed*.  Re-importing an
-        unchanged feed therefore reports ``(0, 0)`` instead of pretending to
-        have done work.  Rows shipped with the product stay as they are: a feed
-        listing the same hash neither renames nor takes them over.
+        ``added`` counts indicators nobody listed before, ``updated`` those that were
+        known and about which something new is on record.  Re-importing an unchanged feed
+        therefore reports ``(0, 0)`` instead of pretending to have done work.  What a
+        feed says about something the product knows itself is recorded, but does not
+        count: nothing changes for whoever asks.
         """
         return self._merge(indicators)[:2]
 
@@ -435,7 +541,8 @@ class SignatureDB:
 
         For lists that describe the present.  An address dropped by its publisher
         has been cleaned up or given to somebody else, and must stop raising
-        alarms here as well.
+        alarms here as well - unless another source still lists it.  Such an indicator
+        counts as updated; ``removed`` are those that nobody lists any more.
         """
         return self._merge(indicators, replacing=source)
 
@@ -444,75 +551,83 @@ class SignatureDB:
     ) -> tuple[int, int, int]:
         # Deduplicate inside the batch - feeds happily list the same hash twice
         # and SQLite would otherwise abort the whole executemany.
-        deduped: dict[tuple[str, str], Indicator] = {}
+        deduped: dict[tuple[str, str, str], tuple[Any, ...]] = {}
         for ind in indicators:
-            deduped[(ind.kind.value, ind.value)] = ind
+            row = _indicator_to_row(ind, replacing)
+            deduped[row[0], row[1], row[4]] = row
         if not deduped and replacing is None:
             return (0, 0, 0)
-        rows = [_indicator_to_row(ind) for ind in deduped.values()]
-        removed = 0
 
-        with self._write():
-            self._conn.execute("DROP TABLE IF EXISTS temp.incoming")
-            self._conn.execute(
+        with self._write() as run:
+            run("DROP TABLE IF EXISTS temp.incoming")
+            run("DROP TABLE IF EXISTS temp.touched")
+            run(
                 "CREATE TEMP TABLE incoming ("
                 "kind TEXT, value TEXT, name TEXT, severity TEXT, source TEXT, "
-                "tags TEXT, description TEXT, added_at REAL, PRIMARY KEY(kind, value))"
+                "tags TEXT, description TEXT, added_at REAL, PRIMARY KEY(kind, value, source))"
             )
             self._conn.executemany(
-                f"INSERT OR REPLACE INTO temp.incoming ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)",
-                rows,
+                f"INSERT INTO temp.incoming ({_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)",
+                deduped.values(),
             )
-            added = self._conn.execute(
-                "SELECT COUNT(*) FROM temp.incoming i "
-                "LEFT JOIN indicators x ON x.kind=i.kind AND x.value=i.value "
-                "WHERE x.value IS NULL"
-            ).fetchone()[0]
-            updated = self._conn.execute(
-                "SELECT COUNT(*) FROM temp.incoming i "
-                "JOIN indicators x ON x.kind=i.kind AND x.value=i.value "
-                "WHERE (x.name IS NOT i.name OR x.severity IS NOT i.severity "
-                "OR x.source IS NOT i.source OR x.tags IS NOT i.tags "
-                "OR x.description IS NOT i.description) "
-                f"AND (x.source IS NOT '{_BUILTIN}' OR i.source IS '{_BUILTIN}')"
-            ).fetchone()[0]
-            self._conn.execute(
-                f"INSERT INTO indicators ({_COLUMNS}) "
-                f"SELECT {_COLUMNS} FROM temp.incoming WHERE true {_ON_CONFLICT}"
+            # Every indicator something changes about, and whether it was known before.
+            run(
+                "CREATE TEMP TABLE touched "
+                "(kind TEXT, value TEXT, known INTEGER, PRIMARY KEY(kind, value))"
+            )
+            run(
+                "INSERT OR IGNORE INTO temp.touched SELECT i.kind, i.value, EXISTS ("
+                "SELECT 1 FROM indicators a WHERE a.kind=i.kind AND a.value=i.value) "
+                "FROM temp.incoming i LEFT JOIN indicators x "
+                "ON x.kind=i.kind AND x.value=i.value AND x.source=i.source "
+                f"WHERE (x.value IS NULL OR {_differs('x', 'i')}) AND {_not_shipped('i')}"
+            )
+            withdrawn = (
+                "FROM indicators WHERE source=? AND NOT EXISTS ("
+                "SELECT 1 FROM temp.incoming i "
+                "WHERE i.kind=indicators.kind AND i.value=indicators.value)"
             )
             if replacing is not None:
-                removed = self._conn.execute(
-                    "DELETE FROM indicators WHERE source=? AND NOT EXISTS ("
-                    "SELECT 1 FROM temp.incoming i "
-                    "WHERE i.kind=indicators.kind AND i.value=indicators.value)",
+                run(
+                    f"INSERT OR IGNORE INTO temp.touched SELECT kind, value, 1 {withdrawn} "
+                    f"AND {_not_shipped('indicators')}",
                     (replacing,),
-                ).rowcount
-            self._conn.execute("DROP TABLE temp.incoming")
-            if added or updated or removed:
+                )
+                run(f"DELETE {withdrawn}", (replacing,))
+            run(
+                f"INSERT INTO indicators ({_COLUMNS}) SELECT {_COLUMNS} FROM temp.incoming "
+                f"WHERE true {_ON_CONFLICT} WHERE {_differs('indicators', 'excluded')}"
+            )
+            touched, known, left = run(
+                "SELECT COUNT(*), TOTAL(known), TOTAL(EXISTS ("
+                "SELECT 1 FROM indicators x WHERE x.kind=t.kind AND x.value=t.value)) "
+                "FROM temp.touched t"
+            ).fetchone()
+            run("DROP TABLE temp.incoming")
+            run("DROP TABLE temp.touched")
+            if touched:
                 self._bump()
-        return (int(added), int(updated), int(removed))
+        added, removed = int(touched - known), int(touched - left)
+        return (added, touched - added - removed, removed)
 
     def remove(self, kind: IndicatorKind, value: str) -> bool:
-        """Delete one indicator.  Returns ``True`` if a row disappeared."""
+        """Delete one indicator, whoever lists it.  ``True`` if there was one."""
         probe = Indicator(kind=kind, value=value)  # reuse value normalisation
-        with self._write():
-            cur = self._conn.execute(
+        with self._write() as run:
+            gone = run(
                 "DELETE FROM indicators WHERE kind=? AND value=?",
                 (probe.kind.value, probe.value),
-            )
-            if cur.rowcount:
+            ).rowcount
+            if gone:
                 self._bump()
-                return True
-            return False
+            return bool(gone)
 
     def clear_source(self, source: str) -> int:
-        """Drop every indicator that came from *source*.  Returns the count."""
-        with self._write():
-            cur = self._conn.execute("DELETE FROM indicators WHERE source=?", (source,))
-            removed = cur.rowcount or 0
-            if removed:
-                self._bump()
-            return removed
+        """Drop everything *source* has provided.
+
+        Returns how many indicators are gone for good, because no other source lists them.
+        """
+        return self._merge((), replacing=source)[2]
 
     # ------------------------------------------------------------------
     # reading
@@ -533,15 +648,9 @@ class SignatureDB:
         with self._lock:
             self._check_open()
             for kind, digest in candidates:
-                if not digest:
-                    continue
-                cur = self._conn.execute(
-                    f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=?",
-                    (kind.value, digest.strip().lower()),
-                )
-                row = cur.fetchone()
-                if row is not None:
-                    return _row_to_indicator(row)
+                found = self._lookup_one(kind, digest.strip().lower()) if digest else None
+                if found is not None:
+                    return found
         return None
 
     def lookup_network(
@@ -576,44 +685,42 @@ class SignatureDB:
     def _lookup_one(self, kind: IndicatorKind, value: str) -> Indicator | None:
         if not value:
             return None
-        cur = self._conn.execute(
-            f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=?",
+        rows = self._conn.execute(
+            f"SELECT {_COLUMNS} FROM indicators WHERE kind=? AND value=? ORDER BY source",
             (kind.value, value),
-        )
-        row = cur.fetchone()
-        return _row_to_indicator(row) if row is not None else None
+        ).fetchall()
+        return _row_to_indicator(_best(rows)) if rows else None
 
     def iter_indicators(self, kind: IndicatorKind | None = None) -> Iterator[Indicator]:
-        """Stream indicators out of the database in batches.
+        """Stream indicators out of the database, each of them once."""
+        for _indicator, rows in groupby(self._rows(kind), key=itemgetter(0, 1)):
+            yield _row_to_indicator(_best(list(rows)))
+
+    def _rows(self, kind: IndicatorKind | None = None) -> Iterator[tuple[Any, ...]]:
+        """What every source says, sorted by kind, value and source, in batches.
 
         The lock is released between batches so a 400k-row export does not
-        block the realtime monitor for the whole walk.
+        block the realtime monitor for the whole walk.  A batch starts after the last
+        row seen rather than at a count: an update in between must not make us skip any.
         """
-        offset = 0
+        only = None if kind is None else IndicatorKind(kind).value
+        last = (only or "", "", "")
         batch = 1000
         while True:
             with self._lock:
                 self._check_open()
-                if kind is None:
-                    cur = self._conn.execute(
-                        f"SELECT {_COLUMNS} FROM indicators ORDER BY kind, value "
-                        "LIMIT ? OFFSET ?",
-                        (batch, offset),
-                    )
-                else:
-                    cur = self._conn.execute(
-                        f"SELECT {_COLUMNS} FROM indicators WHERE kind=? ORDER BY value "
-                        "LIMIT ? OFFSET ?",
-                        (IndicatorKind(kind).value, batch, offset),
-                    )
-                rows = cur.fetchall()
-            if not rows:
-                return
+                rows = self._conn.execute(
+                    f"SELECT {_COLUMNS} FROM indicators WHERE (kind, value, source) > (?, ?, ?) "
+                    "ORDER BY kind, value, source LIMIT ?",
+                    (*last, batch),
+                ).fetchall()
             for row in rows:
-                yield _row_to_indicator(row)
+                if only is not None and row[0] != only:
+                    return
+                yield row
             if len(rows) < batch:
                 return
-            offset += len(rows)
+            last = (rows[-1][0], rows[-1][1], rows[-1][4])
 
     # ------------------------------------------------------------------
     # pattern matching
@@ -790,15 +897,29 @@ class SignatureDB:
     # ------------------------------------------------------------------
     # bookkeeping
     # ------------------------------------------------------------------
-    def stats(self) -> dict[str, Any]:
-        """Counters for the GUI dashboard."""
+    def count_of(self, source: str) -> int:
+        """How many indicators *source* lists, whoever else may list them."""
         with self._lock:
             self._check_open()
-            total = self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0]
+            return int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM indicators WHERE source=?", (source,)
+                ).fetchone()[0]
+            )
+
+    def stats(self) -> dict[str, Any]:
+        """Counters for the GUI dashboard.
+
+        What two sources list is one indicator in ``total`` and ``by_kind``, and one for
+        each of them in ``by_source``.
+        """
+        with self._lock:
+            self._check_open()
             by_kind = {
                 str(k): int(c)
                 for k, c in self._conn.execute(
-                    "SELECT kind, COUNT(*) FROM indicators GROUP BY kind ORDER BY kind"
+                    "SELECT kind, COUNT(DISTINCT value) FROM indicators "
+                    "GROUP BY kind ORDER BY kind"
                 )
             }
             by_source = {
@@ -809,7 +930,7 @@ class SignatureDB:
                 )
             }
             return {
-                "total": int(total),
+                "total": sum(by_kind.values()),
                 "by_kind": by_kind,
                 "by_source": by_source,
                 "version": self.version(),
@@ -826,12 +947,12 @@ class SignatureDB:
         with self._lock:
             self._check_open()
             self._sync()
-            row = self._conn.execute("SELECT value FROM meta WHERE key='changed_at'").fetchone()
+            stored = self._read_meta("changed_at")
             changed_at: float | None = None
-            if row:
+            if stored:
                 try:
-                    changed_at = float(row[0])
-                except (TypeError, ValueError):  # pragma: no cover
+                    changed_at = float(stored)
+                except ValueError:  # pragma: no cover
                     changed_at = None
             if changed_at is None:
                 return f"0000.00.00.0000.{self._revision}"
@@ -849,18 +970,22 @@ class SignatureDB:
     # import / export
     # ------------------------------------------------------------------
     def export_json(self, path: str | os.PathLike[str]) -> int:
-        """Write every indicator to *path* as JSON.  Returns the row count."""
+        """Write everything to *path* as JSON.  Returns the number of indicators.
+
+        One that several sources list appears once for each of them.
+        """
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        rows = [_row_to_indicator(row) for row in self._rows()]
         payload = {
             "version": self.version(),
             "exported_at": time.time(),
-            "indicators": [ind.to_dict() for ind in self.iter_indicators()],
+            "indicators": [ind.to_dict() for ind in rows],
         }
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, target)
-        return len(payload["indicators"])
+        return len({ind.key for ind in rows})
 
     def import_json(self, path: str | os.PathLike[str]) -> tuple[int, int]:
         """Load indicators written by :meth:`export_json`.  ``(added, updated)``.
@@ -900,7 +1025,11 @@ class SignatureDB:
         with self._lock:
             if self._closed:
                 return 0
-            return int(self._conn.execute("SELECT COUNT(*) FROM indicators").fetchone()[0])
+            return int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT kind, value FROM indicators)"
+                ).fetchone()[0]
+            )
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         where = str(self.path) if self.path else ":memory:"

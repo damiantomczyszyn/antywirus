@@ -15,6 +15,7 @@ import gzip
 import io
 import json
 import socket
+import sqlite3
 import tarfile
 import threading
 import time
@@ -1455,6 +1456,119 @@ def test_unchanged_is_no_answer_when_the_database_is_new(monkeypatch, real_db, c
     with SignatureDB(None) as fresh:
         IntelUpdater(fresh, config).update_feed("feodo_ipblocklist")
         assert asked[2]["etag"] is None and len(fresh) == 2
+
+
+class Publisher:
+    """Answers in place of ``fetch`` like a web server that knows ETags."""
+
+    def __init__(self, **pages: bytes) -> None:
+        self.pages = pages
+        self.asked: list[tuple[str, bool]] = []       # what for, and "only if it has changed"?
+
+    def __call__(self, url: str, **kwargs: Any) -> tuple[bytes | None, dict[str, str]]:
+        feed_id = next(i for i in self.pages if AVAILABLE_FEEDS[i].url.split("{key}")[0] in url)
+        page, etag = self.pages[feed_id], str(hash(self.pages[feed_id]))
+        self.asked.append((feed_id, bool(kwargs.get("etag"))))
+        if kwargs.get("etag") == etag:
+            return None, {"status": "304", "etag": etag}
+        return page, {"status": "200", "etag": etag}
+
+
+@pytest.fixture()
+def publisher(monkeypatch: pytest.MonkeyPatch) -> Publisher:
+    both = Publisher(feodo_ipblocklist=FEODO_JSON, feodo_aggressive=b"50.16.16.211\n45.99.0.1\n")
+    monkeypatch.setattr(feeds, "fetch", both)
+    return both
+
+
+BOTH = ["feodo_ipblocklist", "feodo_aggressive"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_one_list_dropping_an_address_does_not_speak_for_the_other(
+    real_db, config, publisher, order
+) -> None:
+    """The first list answered "nothing has changed", so its address never came back."""
+    updater = IntelUpdater(real_db, config)
+    updater.update(BOTH[::order])
+    assert real_db.lookup_network(ip="50.16.16.211").name == "Feodo.QakBot"
+    publisher.pages["feodo_aggressive"] = b"45.99.0.1\n"
+    results = {r.feed_id: r for r in updater.update(BOTH[::order])}
+    assert results["feodo_ipblocklist"].skipped_unchanged
+    assert results["feodo_aggressive"].removed == 0, "wskaźnik wciąż jest w bazie"
+    found = real_db.lookup_network(ip="50.16.16.211")
+    assert found and (found.name, found.source) == ("Feodo.QakBot", "feodo_ipblocklist")
+
+
+def of_an_earlier_version(config: Any) -> None:
+    """Turn database and state into what an earlier version would have left behind."""
+    with contextlib.closing(sqlite3.connect(config.db_path)) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key='identity'")
+    state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
+    del state["database"]
+    config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_after_an_upgrade_every_list_is_read_once_more(config, publisher) -> None:
+    """There used to be room for one source per indicator only, so what the others say
+    about it is missing - and "nothing has changed" would keep it that way."""
+    from aegis.core.signatures import SignatureDB
+
+    with SignatureDB(config.db_path) as db:
+        IntelUpdater(db, config).update(BOTH)
+    of_an_earlier_version(config)
+    aged(config, days=0.5)
+    publisher.asked.clear()
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        assert updater.last_update() is not None, "dane zostały, więc ich wiek też"
+        updater.update(BOTH)
+        assert publisher.asked == [(feed_id, False) for feed_id in BOTH]
+    with SignatureDB(config.db_path) as db:
+        IntelUpdater(db, config).update(BOTH)
+    assert publisher.asked[2:] == [(feed_id, True) for feed_id in BOTH]
+
+
+@pytest.mark.parametrize("before", ["this-version", "earlier-version"])
+def test_dates_and_etags_do_not_outlive_the_database(config, publisher, before: str) -> None:
+    """Somebody deletes signatures.db.  It was called up to date with 18 rows in it."""
+    from aegis.core.signatures import SignatureDB
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        updater.update(BOTH)
+        assert updater.last_update()
+    if before == "earlier-version":
+        of_an_earlier_version(config)
+    config.db_path.unlink()
+    publisher.asked.clear()
+
+    with SignatureDB(config.db_path) as db:
+        updater = IntelUpdater(db, config)
+        assert updater.last_update() is None
+        assert not any(row["last_success"] for row in updater.available())
+        updater.update(BOTH)
+        assert publisher.asked == [(feed_id, False) for feed_id in BOTH] and len(db) == 3
+
+
+def test_rows_that_went_missing_are_fetched_again(real_db, config, publisher) -> None:
+    from aegis.models import IndicatorKind as Kind
+
+    updater = IntelUpdater(real_db, config)
+    updater.update(BOTH)
+    real_db.remove(Kind.IPV4, "45.99.0.1")
+    updater.update(BOTH)
+    assert publisher.asked[2:] == [("feodo_ipblocklist", True), ("feodo_aggressive", False)]
+    assert real_db.lookup_network(ip="45.99.0.1")
+
+
+@pytest.mark.parametrize("junk", ['{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7"])
+def test_a_state_file_of_nonsense_is_no_obstacle(real_db, config, publisher, junk: str) -> None:
+    config.feed_state_path.write_text(junk, encoding="utf-8")
+    updater = IntelUpdater(real_db, config)
+    assert updater.available() and updater.last_update() is None
+    assert all(result.ok for result in updater.update(BOTH))
 
 
 def test_patterns_withdrawn_from_the_product_disappear(real_db) -> None:

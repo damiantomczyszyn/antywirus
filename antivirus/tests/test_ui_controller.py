@@ -480,6 +480,54 @@ def test_feed_enable_flag_follows_config(ctrl):
     assert "nowy_feed" not in ctrl.config.feeds_enabled
 
 
+FEODO = json.dumps(
+    [
+        {"ip_address": f"45.10.0.{n}", "port": 443, "malware": "QakBot", "status": "online"}
+        for n in (1, 2)
+    ]
+).encode()
+
+
+@pytest.fixture()
+def published(monkeypatch) -> dict[str, bytes]:
+    """What the sources have to offer, without a network: ``{feed id: list}``."""
+    from aegis.intel import baseline, feeds
+
+    pages = {
+        "github_curated": baseline.baseline_path().read_bytes(),
+        "feodo_ipblocklist": FEODO,
+        "feodo_aggressive": b"45.10.0.1\n45.99.0.1\n45.99.0.2\n",
+    }
+
+    def fetch(url, **kwargs):
+        feed_id = next(i for i in pages if feeds.AVAILABLE_FEEDS[i].url.split("{key}")[0] in url)
+        return pages[feed_id], {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", fetch)
+    return pages
+
+
+def updated(controller: AegisController, **kwargs) -> dict[str, dict]:
+    """Run an update to its end; the table of sources afterwards, by id."""
+    assert controller.update_database(**kwargs) and controller.wait_for_update(30)
+    return {row["id"]: row for row in controller.feeds()}
+
+
+def test_sources_show_what_they_have_in_the_database(ctrl, published):
+    """An empty answer withdraws nothing, but the table said 0 all the same."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    rows = updated(ctrl)
+    shipped = rows["builtin"]["indicators"]
+    assert (rows["github_curated"]["indicators"], rows["feodo_ipblocklist"]["indicators"]) == (shipped, 2)
+    assert rows["feodo_aggressive"]["indicators"] == 3
+    # Listed twice, counted once.
+    assert ctrl.dashboard()["db_indicators"] == ctrl.db_stats()["total"] == shipped + 4
+
+    published["feodo_ipblocklist"] = b"[]"
+    assert updated(ctrl)["feodo_ipblocklist"]["indicators"] == 2
+    assert ctrl.db.lookup_network(ip="45.10.0.2")
+
+
 def test_update_database_runs_on_a_thread_without_network(ctrl, monkeypatch):
     if ctrl.updater is None:
         pytest.skip("aegis.intel.feeds jest niedostępny")

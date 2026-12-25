@@ -1316,8 +1316,30 @@ def _load_state(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"feeds": {}, "last_update": None}
     feeds = data.get("feeds")
-    data["feeds"] = feeds if isinstance(feeds, dict) else {}
+    data["feeds"] = {
+        feed_id: entry for feed_id, entry in feeds.items() if isinstance(entry, dict)
+    } if isinstance(feeds, dict) else {}
     return data
+
+
+def _state_about(database: str | None, state: dict[str, Any]) -> dict[str, Any]:
+    """What *state* has to say about this *database* (see ``SignatureDB.identity``).
+
+    A new one, because the former was deleted or damaged, is as good as never updated,
+    and "nothing has changed since your last download" would leave it empty.
+    """
+    if database is None:                         # one that cannot be told from others
+        return state
+    if "database" not in state:
+        # Written by an earlier version, where a row had room for one source only.  All
+        # lists have to be read once more, for what each of them says about the rest.
+        state["database"] = ""
+        for entry in state["feeds"].values():
+            entry.pop("etag", None)
+            entry.pop("last_modified", None)
+    if state["database"] != database:
+        state = {"feeds": {}, "last_update": None, "database": database}
+    return state
 
 
 def _save_state(path: Path, state: dict[str, Any]) -> None:
@@ -1368,6 +1390,7 @@ class IntelUpdater:
         if stamp is not None and stamp != self._state_seen:
             self._state = _load_state(self.config.feed_state_path)
         self._state_seen = stamp
+        self._state = _state_about(getattr(self.db, "identity", None), self._state)
 
     def _keep_state(self) -> None:
         _save_state(self.config.feed_state_path, self._state)
@@ -1513,8 +1536,8 @@ class IntelUpdater:
             )
 
         entry = self._state["feeds"].get(spec.id, {})
-        if force or (entry.get("kept") and self._rows_of(spec.id) == 0):
-            # "Nothing has changed" is no help when the database was reset.
+        if force or entry.get("kept") != self._rows_of(spec.id):
+            # "Nothing has changed" is no help when something has, on our side.
             entry = {}
         max_bytes = CLAMAV_MAX_BYTES if spec.id == "clamav_daily" else 64 * 1024 * 1024
 
@@ -1640,7 +1663,7 @@ class IntelUpdater:
     def _rows_of(self, source: str) -> int | None:
         """How many rows of the database came from *source*, if it can tell."""
         try:
-            return int(self.db.stats()["by_source"].get(source, 0))
+            return int(self.db.count_of(source))
         except Exception:  # noqa: BLE001
             return None
 

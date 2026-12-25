@@ -25,6 +25,7 @@ Scanner(db, config, bus=None)
 SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .add_many(indicators) -> (nowe, zmienione)
     .sync_source(source, indicators) -> (nowe, zmienione, wycofane)
+    .clear_source(source) -> int                       # ile wskaźników znikło całkiem
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
 
@@ -35,6 +36,8 @@ Quarantine(config, bus=None)
     .list() -> list[QuarantineEntry]
 ```
 
+* Wiersz bazy to `(rodzaj, wartość, źródło)`. Zapytania i liczby dotyczą
+  wskaźników: to samo z dwóch źródeł liczy się raz i daje jedną odpowiedź.
 * Wzorzec to zapis szesnastkowy, w którym `??` oznacza dowolny bajt.
 * `FileVerdict.incomplete`, `.skipped` i `.error` odróżniają „czysty” od „nie
   sprawdzono”. Kto pokazuje wynik, musi pokazać i to.

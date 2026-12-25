@@ -82,10 +82,13 @@ liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
 ## Baza wirusów — `aegis/intel/`
 
-Każdy wskaźnik zna swoje źródło. Po pobraniu listy, która jest pełnym obrazem
-stanu, wskaźniki z niej wycofane znikają też u nas — inaczej adres oddany komuś
-uczciwemu zgłaszałby się w nieskończoność. Prywatne adresy IP, wielkie wspólne
-hosty i zbyt ogólne wzorce są odrzucane, skądkolwiek przyszły.
+Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy,
+która jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej
+adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźnik zostaje,
+dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
+ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
+w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty
+i zbyt ogólne wzorce są odrzucane, skądkolwiek przyszły.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:

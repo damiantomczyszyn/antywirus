@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
+from aegis.core import signatures
 from aegis.core.signatures import PatternError, SignatureDB, compile_pattern
 from aegis.models import Indicator, IndicatorKind, Severity
 
@@ -146,6 +151,257 @@ def test_add_many_is_fast_enough_for_a_real_feed(db: SignatureDB) -> None:
     elapsed = time.perf_counter() - started
     assert (added, updated) == (20000, 0)
     assert elapsed < 10.0, f"add_many(20k) took {elapsed:.1f}s"
+
+
+# --------------------------------------------------------------------------
+# several sources, one indicator
+# --------------------------------------------------------------------------
+ADDRESS = "45.10.0.1"
+
+
+def listed(source: str, name: str = "Feodo.C2", severity: Severity = Severity.MEDIUM, **kwargs):
+    return ind(IndicatorKind.IPV4, ADDRESS, name=name, severity=severity, source=source, **kwargs)
+
+
+def test_a_withdrawal_leaves_alone_what_others_still_list(db: SignatureDB) -> None:
+    """The source updated last used to take the row over, and then to delete it."""
+    db.sync_source("feodo_ipblocklist", [listed("feodo_ipblocklist", "Feodo.QakBot", Severity.HIGH)])
+    db.sync_source("feodo_aggressive", [listed("feodo_aggressive")])
+    assert db.lookup_network(ip=ADDRESS).name == "Feodo.QakBot"
+
+    assert db.sync_source("feodo_aggressive", []) == (0, 1, 0), "wskaźnik został, zmienił się wpis"
+    found = db.lookup_network(ip=ADDRESS)
+    assert found is not None and found.source == "feodo_ipblocklist"
+    assert db.sync_source("feodo_ipblocklist", []) == (0, 0, 1)
+    assert db.lookup_network(ip=ADDRESS) is None and len(db) == 0
+
+
+LISTINGS = [
+    # what two sources say about the same thing, the one that should answer first
+    (("a", "Feodo.QakBot", Severity.MEDIUM), ("b", "Feodo.C2", Severity.MEDIUM)),
+    (("a", "ThreatFox.Cobalt.Strike", Severity.HIGH), ("b", "URLhaus.malware.download", Severity.HIGH)),
+    (("a", "Emotet", Severity.HIGH), ("b", "Unnamed.Threat", Severity.HIGH)),
+    (("a", "Feodo.C2", Severity.HIGH), ("b", "Feodo.QakBot", Severity.MEDIUM)),
+    (("a", "ThreatFox.IOC", Severity.CRITICAL), ("b", "ClamAV.Win.Trojan.X", Severity.LOW)),
+    # what ships with the product keeps its name and its tags whatever a list says
+    (("builtin", "Wbudowana", Severity.LOW), ("b", "Zmyslona.Groza", Severity.CRITICAL)),
+    # nothing to choose between them, but the answer must not change from day to day
+    (("a", "Pierwsza.Nazwa", Severity.HIGH), ("b", "Druga.Nazwa", Severity.HIGH)),
+]
+
+
+@pytest.mark.parametrize("first, second", LISTINGS)
+@pytest.mark.parametrize("order", [1, -1])
+def test_the_gravest_and_most_telling_listing_answers(db: SignatureDB, first, second, order) -> None:
+    for source, name, severity in (first, second)[::order]:
+        db.sync_source(source, [listed(source, name, severity)])
+    assert db.lookup_network(ip=ADDRESS).source == first[0]
+    assert [i.source for i in db.iter_indicators()] == [first[0]]
+
+
+def test_files_and_patterns_are_judged_the_same_way(db: SignatureDB) -> None:
+    text = Indicator.pattern_from_text("ZLY-NAPIS")
+    for source, name, tags in (("a", "Lista.Sample", ()), ("builtin", "Nasza.Nazwa", ("runnable",))):
+        db.sync_source(
+            source,
+            [ind(IndicatorKind.MD5, MD5, name=name), ind(IndicatorKind.PATTERN, text, name=name, tags=tags)],
+        )
+    assert db.lookup_hash(md5=MD5).name == "Nasza.Nazwa"
+    # The tag keeps the pattern away from documents, so no feed may take it off.
+    assert [(i.name, i.tags) for i, _ in db.match_bytes(b"..ZLY-NAPIS..")] == [
+        ("Nasza.Nazwa", ("runnable",))
+    ]
+
+
+def test_two_listings_are_still_one_indicator(tmp_path, db: SignatureDB) -> None:
+    both = [ind(IndicatorKind.SHA256, f"{n:064x}", source=s) for s in "ab" for n in range(1500)]
+    assert db.add_many(both) == (1500, 0)
+    assert db.add_many(both) == (0, 0)
+    assert db.add(ind(IndicatorKind.SHA256, f"{7:064x}", source="c")) is False
+    assert len(db) == 1500 == sum(1 for _ in db.iter_indicators())
+    stats = db.stats()
+    assert stats["total"] == 1500 and stats["by_kind"] == {"sha256": 1500}
+    assert stats["by_source"] == {"a": 1500, "b": 1500, "c": 1}
+    assert db.count_of("a") == 1500 and db.count_of("nie ma takiego") == 0
+
+    # A copy keeps who said what, or a later withdrawal would hit the wrong one.
+    assert db.export_json(tmp_path / "kopia.json") == 1500
+    with SignatureDB(None) as copy:
+        assert copy.import_json(tmp_path / "kopia.json")[:2] == (1500, 0)
+        assert copy.stats()["by_source"] == stats["by_source"]
+        assert copy.clear_source("a") == 0 and len(copy) == 1500
+        assert copy.clear_source("b") == 1499 and len(copy) == 1
+
+
+def test_an_unchanged_list_writes_nothing(db: SignatureDB) -> None:
+    rows = [listed("a", added_at=1.0), ind(IndicatorKind.MD5, MD5, source="a", added_at=1.0)]
+    db.sync_source("a", rows)
+    before = db.version(), db._conn.total_changes                      # noqa: SLF001
+    assert db.sync_source("a", [listed("a", added_at=2.0), rows[1]]) == (0, 0, 0)
+    changes = db._conn.total_changes - before[1] - len(rows)           # noqa: SLF001
+    assert db.version() == before[0] and changes == 0
+    assert db.lookup_network(ip=ADDRESS).added_at == 1.0, "od kiedy go znamy"
+
+
+# --------------------------------------------------------------------------
+# databases of the previous version
+# --------------------------------------------------------------------------
+#: Word for word what the version before sources became part of the key wrote.
+FORMER_SCHEMA = """
+CREATE TABLE indicators (
+    kind        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT 'Unnamed.Threat',
+    severity    TEXT NOT NULL DEFAULT 'high',
+    source      TEXT NOT NULL DEFAULT 'builtin',
+    tags        TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    added_at    REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, value)
+);
+CREATE INDEX idx_indicators_value  ON indicators(value);
+CREATE INDEX idx_indicators_source ON indicators(source);
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT INTO meta VALUES('revision', '41');
+INSERT INTO meta VALUES('changed_at', '1798168952.4209445');
+"""
+FORMER_ROWS = [
+    ("ipv4", ADDRESS, "Feodo.QakBot", "high", "feodo_ipblocklist", "c2,network", "Serwer C2", 12.5),
+    ("sha256", SHA, "Zażółć.Gęślą", "critical", "moje", "", "", 1.0),
+    ("pattern", Indicator.pattern_from_text("STARY-WZORZEC"), "Stary", "high", "x", "nocase", "", 1.0),
+    *(("md5", f"{n:032x}", f"M{n}", "low", "malwarebazaar_recent", "", "opis " * 20, 1.0) for n in range(1200)),
+]
+
+
+def former_database(path: Path) -> Path:
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(FORMER_SCHEMA)
+        conn.executemany("INSERT INTO indicators VALUES (?,?,?,?,?,?,?,?)", FORMER_ROWS)
+    conn.close()
+    return path
+
+
+def rows_in(path: Path) -> list[tuple]:
+    conn = sqlite3.connect(path)
+    try:
+        return sorted(conn.execute("SELECT * FROM indicators"))
+    finally:
+        conn.close()
+
+
+def key_of(path: Path) -> list[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(indicators)") if row[5]]
+    finally:
+        conn.close()
+
+
+def test_a_former_database_is_converted_when_opened(tmp_path) -> None:
+    path = former_database(tmp_path / "s.db")
+    with SignatureDB(path) as db:
+        assert len(db) == len(FORMER_ROWS)
+        assert db.revision() == 41, "treść ta sama, więc pamięć podręczna skanera zostaje"
+        assert db.lookup_hash(sha256=SHA).name == "Zażółć.Gęślą"
+        assert [i.name for i, _ in db.match_bytes(b"..stary-wzorzec..")] == ["Stary"]
+        db.sync_source("feodo_aggressive", [listed("feodo_aggressive")])
+        db.sync_source("feodo_aggressive", [])
+        assert db.lookup_network(ip=ADDRESS).tags == ("c2", "network")
+    assert rows_in(path) == sorted(FORMER_ROWS) and key_of(path) == ["kind", "value", "source"]
+    with SignatureDB(path) as db:                      # and only once
+        assert len(db) == len(FORMER_ROWS)
+
+
+#: Dies at the Nth statement of the conversion, as abruptly as in a power cut.  With so
+#: little memory to work in, half-finished pages have reached the disk by then.
+MORTAL = """
+import os, sqlite3, sys
+from aegis.core.signatures import SignatureDB
+connect, left = sqlite3.connect, int(sys.argv[2])
+
+class Mortal(sqlite3.Connection):
+    def execute(self, sql, *args):
+        global left
+        left -= self.in_transaction
+        if left < 0:
+            os._exit(9)
+        return super().execute(sql, *args)
+
+def feeble(*args, **kwargs):
+    conn = connect(*args, factory=Mortal, **kwargs)
+    conn.execute("PRAGMA cache_size=1")
+    return conn
+
+sqlite3.connect = feeble
+SignatureDB(sys.argv[1]).close()
+"""
+
+
+def test_an_interrupted_conversion_loses_nothing(tmp_path) -> None:
+    path = former_database(tmp_path / "s.db")
+    for step in range(50):
+        child = subprocess.run(
+            [sys.executable, "-c", MORTAL, str(path), str(step)],
+            cwd=Path(__file__).resolve().parents[1], timeout=30,
+        )
+        assert rows_in(path) == sorted(FORMER_ROWS), f"po śmierci w kroku {step}"
+        if child.returncode == 0:
+            break
+        assert child.returncode == 9 and key_of(path) in (["kind", "value"], ["kind", "value", "source"])
+    assert step >= 5, "przebudowa ma kilka kroków i każdy trzeba przeżyć"
+    assert key_of(path) == ["kind", "value", "source"]
+    with SignatureDB(path) as db:
+        assert len(db) == len(FORMER_ROWS)
+
+
+@pytest.fixture()
+def pinched(monkeypatch):
+    """Databases opened from now on have no room to grow - until ``.clear()``."""
+    connect, limits = sqlite3.connect, ["full"]
+
+    def open_pinched(path, *args, **kwargs):
+        conn = connect(path, *args, **kwargs)
+        if limits:
+            pages = conn.execute("PRAGMA page_count").fetchone()[0]
+            conn.execute(f"PRAGMA max_page_count={pages}")
+        return conn
+
+    monkeypatch.setattr(signatures.sqlite3, "connect", open_pinched)
+    return limits
+
+
+def test_without_room_to_convert_detection_goes_on(tmp_path, bus, pinched) -> None:
+    """Rebuilding takes as much space again.  Whoever has none still wants protection."""
+    path = former_database(tmp_path / "s.db")
+    with SignatureDB(path, bus) as db:
+        assert db.lookup_network(ip=ADDRESS).name == "Feodo.QakBot"
+        assert len(db) == len(FORMER_ROWS) == sum(1 for _ in db.iter_indicators())
+        assert db.match_bytes(b"STARY-WZORZEC") and db.stats()["by_source"]["x"] == 1
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            db.add_many([listed("feodo_aggressive")])
+        db._conn.execute("PRAGMA max_page_count=1000000")               # noqa: SLF001
+        assert db.add_many([listed("feodo_aggressive")]) == (0, 1), "miejsce się znalazło"
+    assert any("przebudować" in event.message for event in bus.history())
+    assert key_of(path) == ["kind", "value", "source"] and len(rows_in(path)) == len(FORMER_ROWS) + 1
+
+
+def test_while_somebody_else_writes_the_conversion_waits(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    path = former_database(tmp_path / "s.db")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    with SignatureDB(path) as db:
+        assert db.lookup_network(ip=ADDRESS)
+        other.execute("ROLLBACK")
+        assert db.clear_source("moje") == 1
+        # Another Aegis had the same idea at the same time.
+        with SignatureDB(path) as second:
+            assert len(second) == len(db) == len(FORMER_ROWS) - 1
+    other.close()
 
 
 # --------------------------------------------------------------------------
@@ -313,8 +569,6 @@ def test_nocase_and_wide_patterns(db: SignatureDB) -> None:
 
 def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB) -> None:
     """One row like that would send the user's own files to quarantine."""
-    import json
-
     rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
     (tmp_path / "x.json").write_text(json.dumps(rows), encoding="utf-8")
     assert db.import_json(tmp_path / "x.json") == (1, 0)

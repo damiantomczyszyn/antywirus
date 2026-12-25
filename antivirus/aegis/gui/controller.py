@@ -1806,7 +1806,7 @@ class AegisController:
             last = row.get("last_success")
             row["status"], row["tag"] = self._feed_status(row, last)
             row["source"] = "część programu" if builtin else row.get("homepage") or row.get("url", "")
-            row["indicators"] = own.get("builtin", 0) if builtin else row.get("last_count") or 0
+            row["indicators"] = own.get(row["id"], 0)
             row["last_update"] = last
             row["last_update_text"] = "-" if builtin else _fmt_timestamp(last)
             rows.append(row)
