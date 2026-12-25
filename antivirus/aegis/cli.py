@@ -372,9 +372,8 @@ def _build_config(args: argparse.Namespace) -> Config:
 def _report_degraded(controller: AegisController, json_mode: bool) -> None:
     if json_mode:
         return
-    notice = controller.db_notice()
-    if notice:
-        _err(f"Uwaga: {notice}")
+    for notice in controller.notices():
+        _err(f"Uwaga: {_shown(notice)}")
     if controller.degraded:
         _err(
             "Uwaga: tryb ograniczony — niedostępne moduły: "

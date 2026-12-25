@@ -58,7 +58,7 @@ from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
 from ..models import ActionKind, ActionResult, FileVerdict, QuarantineEntry, Severity
 
-__all__ = ["Quarantine", "ENTRY_SUFFIX", "META_SUFFIX"]
+__all__ = ["delete_file", "ENTRY_SUFFIX", "META_SUFFIX", "Quarantine"]
 
 ENTRY_SUFFIX = ".aegis-quarantine"
 META_SUFFIX = ".json"
@@ -261,6 +261,40 @@ def _place_new(src: str, dst: str, at: int | None) -> None:
                 _remove(dst, at)
                 raise
     os.unlink(_name(src, at), dir_fd=at)
+
+
+def delete_file(path: str | os.PathLike[str], sha256: str = "") -> str | None:
+    """Delete for good what *path* leads to.  Returns why not, if that is not possible.
+
+    There is no way back, so with *sha256* only if that is still what is in the file.  As for
+    the rest, the same goes as for the vault: nobody can lead us to a file that is none of
+    theirs, neither by a link nor by swapping a folder for one.
+    """
+    try:
+        with _saying("{}"):
+            real, makers = _resolve(path)
+            with _held(os.path.dirname(real)) as at:
+                info = os.stat(_name(real, at), dir_fd=at, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    raise _Refused("to folder, a nie plik")
+                if makers - {info.st_uid}:
+                    raise _Refused(
+                        f"ścieżka prowadzi przez dowiązanie do {real}, a założył je ktoś inny niż "
+                        "właściciel tego pliku"
+                    )
+                if sha256 and stat.S_ISREG(info.st_mode):
+                    with _open(real, "rb", at) as handle:
+                        digest = hashlib.sha256()
+                        while chunk := handle.read(_CHUNK):
+                            digest.update(chunk)
+                    if digest.hexdigest() != sha256:
+                        raise _Refused(
+                            "plik zmienił się od czasu, gdy był sprawdzany - przeskanuj go ponownie"
+                        )
+                os.unlink(_name(real, at), dir_fd=at)
+    except _Refused as exc:
+        return str(exc)
+    return None
 
 
 def _remove(path: str | os.PathLike[str], at: int | None = None) -> None:

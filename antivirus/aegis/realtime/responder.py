@@ -391,25 +391,19 @@ class Responder:
                     detail=f"[próba] plik zostałby usunięty ({verdict.threat_name})",
                 )
             )
-        try:
-            # The content is what is dangerous, not a link that leads to it.
-            os.remove(os.path.realpath(verdict.path))
-        except FileNotFoundError:
+        from ..core.quarantine import delete_file
+
+        why_not = (
+            delete_file(verdict.path, verdict.sha256) if os.path.lexists(verdict.path)
+            else "już nie istnieje"
+        )
+        if why_not is not None:
             return self._bump(
                 ActionResult(
                     kind=ActionKind.DELETE,
                     target=verdict.path,
                     ok=False,
-                    detail="plik już nie istnieje",
-                )
-            )
-        except OSError as exc:
-            return self._bump(
-                ActionResult(
-                    kind=ActionKind.DELETE,
-                    target=verdict.path,
-                    ok=False,
-                    detail=f"nie udało się usunąć pliku: {exc}",
+                    detail=f"nie udało się usunąć pliku: {why_not}",
                 )
             )
         return self._bump(

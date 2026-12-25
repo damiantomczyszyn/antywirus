@@ -426,6 +426,8 @@ class AegisController:
             self._errors["config"] = str(exc)
 
         self._bus_token = self.bus.subscribe(self._on_event)
+        if self.config.notice:
+            self._warn(self.config.notice)
         self._build_subsystems()
 
     # ------------------------------------------------------------------
@@ -1279,17 +1281,15 @@ class AegisController:
 
     def delete_path(self, path: str) -> ActionResult:
         """Remove one file from disk permanently."""
+        from ..core.quarantine import delete_file
+
         target = str(path)
-        try:
-            # What is dangerous is the content, not a link that leads to it.
-            os.remove(os.path.realpath(target))
-            result = ActionResult(
-                kind=ActionKind.DELETE, target=target, ok=True, detail="Plik usunięty trwale."
-            )
-        except OSError as exc:
-            result = ActionResult(
-                kind=ActionKind.DELETE, target=target, ok=False, detail=f"Nie można usunąć pliku: {exc}"
-            )
+        verdict = self.verdict_for_path(target)
+        why_not = delete_file(target, verdict.sha256 if verdict is not None else "")
+        result = ActionResult(
+            kind=ActionKind.DELETE, target=target, ok=why_not is None,
+            detail=f"Nie można usunąć pliku: {why_not}" if why_not else "Plik usunięty trwale.",
+        )
         self._after_action(result, target)
         return result
 
@@ -1912,6 +1912,10 @@ class AegisController:
         except Exception:  # noqa: BLE001
             return "nieznana"
 
+    def notices(self) -> list[str]:
+        """What the user has to know about our own files."""
+        return [notice for notice in (self.config.notice, self.db_notice()) if notice]
+
     def db_notice(self) -> str:
         """What the user has to know about the file with the database, if anything."""
         if self.db is None:
@@ -2277,9 +2281,7 @@ class AegisController:
             warnings.append(f"Tryb ograniczony — brak modułów: {names}.")
         if not realtime["running"] and not realtime["guarded_by"]:
             warnings.append("Ochrona w czasie rzeczywistym jest wyłączona.")
-        notice = self.db_notice()
-        if notice:
-            warnings.append(notice)
+        warnings.extend(self.notices())
         if self.db is None:
             pass                                 # nothing else to be said about it
         elif not stats.get("total"):

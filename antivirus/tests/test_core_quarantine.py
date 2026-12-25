@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import io
 import json
 import os
@@ -14,7 +15,7 @@ import time
 import pytest
 
 from aegis.core import quarantine as module
-from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine
+from aegis.core.quarantine import ENTRY_SUFFIX, META_SUFFIX, Quarantine, delete_file
 from aegis.models import ActionKind, FileVerdict, Severity
 
 
@@ -815,3 +816,40 @@ def test_stats(vault: Quarantine, victim, eicar_bytes) -> None:
 
 def test_quarantine_without_a_bus_works(config, victim) -> None:
     assert Quarantine(config).quarantine(victim).ok is True
+
+
+# --------------------------------------------------------------------------
+# Deleting for good
+# --------------------------------------------------------------------------
+def test_deleting_removes_what_a_link_leads_to(tmp_path):
+    target, link = tmp_path / "wirus.com", tmp_path / "skrot"
+    target.write_bytes(b"zly")
+    link.symlink_to(target)
+    assert delete_file(link) is None
+    assert not target.exists()
+    assert delete_file(link), "nie ma już czego usuwać"
+
+
+def test_what_has_changed_since_is_not_deleted(tmp_path):
+    """There is no way back.  The new version may be the user's own work."""
+    target = tmp_path / "raport.docm"
+    target.write_bytes(b"zly")
+    known = hashlib.sha256(b"zly").hexdigest()
+    target.write_bytes(b"nowa wersja")
+    assert "zmienił się" in delete_file(target, known) and target.read_bytes() == b"nowa wersja"
+    target.write_bytes(b"zly")
+    assert delete_file(target, known) is None and not target.exists()
+
+
+def test_a_folder_is_not_deleted(tmp_path):
+    assert "folder" in delete_file(tmp_path) and tmp_path.is_dir()
+
+
+def test_nobody_leads_us_to_a_file_that_is_none_of_theirs(tmp_path, monkeypatch):
+    """Somebody makes a folder with a virus in it and swaps it for a link to another one.
+    Aegis run by root used to delete whatever had the same name there."""
+    target = tmp_path / "passwd"
+    target.write_bytes(b"root:x:0:0")
+    real = module._resolve
+    monkeypatch.setattr(module, "_resolve", lambda path: (real(path)[0], {os.geteuid() + 1}))
+    assert "dowiązanie" in delete_file(target) and target.exists()

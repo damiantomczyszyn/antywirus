@@ -193,6 +193,21 @@ def test_status_json_output(run_cli):
     assert "counts" in data and "realtime" in data and "db_version" in data
 
 
+def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
+    """The defaults applied without a word: no trusted files, no exclusions, and other
+    folders than the ones that were to be guarded."""
+    run_cli.data_dir.mkdir()
+    settings = run_cli.data_dir / "config.json"
+    settings.write_text('{"trusted_files": ["abc"],}')
+    code, out, err = run_cli("status")
+    assert code == cli.EXIT_CLEAN
+    assert f"Nie da się odczytać ustawień z pliku {settings}" in err and str(settings) in out
+    assert settings.read_text() == '{"trusted_files": ["abc"],}', "da się to jeszcze poprawić"
+    config = Config.load(settings)
+    config.save()
+    assert config.notice == "" and "ustawień" not in run_cli("status")[2]
+
+
 def test_status_tells_about_a_damaged_database_once(run_cli):
     run_cli("status")
     (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)

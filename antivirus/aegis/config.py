@@ -300,6 +300,8 @@ class Config:
         # here from what has been changed there.
         self._known: dict[str, Any] | None = None
         self._stamp: tuple[int, ...] | None = None
+        #: What the user has to know about the file, if anything.
+        self.notice = ""
 
     @property
     def config_path(self) -> Path:
@@ -519,8 +521,15 @@ class Config:
         cfg_path = Path(path).expanduser() if path else default_data_dir() / "config.json"
         try:
             stored, stamp = _read_settings(cfg_path)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return cls(data_dir=cfg_path.parent)
+        except (OSError, ValueError):
+            cfg = cls(data_dir=cfg_path.parent)
+            cfg.notice = (
+                f"Nie da się odczytać ustawień z pliku {cfg_path}, więc obowiązują domyślne. "
+                "Zaufane pliki, wykluczenia i lista pilnowanych folderów wymagają sprawdzenia."
+            )
+            return cfg
         if not path or not isinstance(stored.get("data_dir"), str):
             stored["data_dir"] = str(cfg_path.parent)
         cfg = cls.from_dict(stored)
@@ -573,4 +582,5 @@ class Config:
                 for name, value in settings.items():
                     self._follow(name, mine[name], value)
                 self._known, self._stamp = settings, stamp
+                self.notice = ""
         return target
