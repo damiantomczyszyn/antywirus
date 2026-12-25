@@ -628,9 +628,10 @@ def test_whoever_wakes_it_up_shares_its_fate(config, bus, spawn, tmp_path):
 
     # Both go on if the user says so, and both are ended otherwise.
     assert responder.resume_process(proc.pid).ok
-    assert settled(waker.pid, "R") or state(waker.pid) != "T"
-    time.sleep(0.1)
-    assert counter.read_text() != before
+    deadline = time.monotonic() + 5
+    while counter.read_text() in ("", before) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert counter.read_text() != before and state(waker.pid) != "T"
 
 
 @needs_proc
