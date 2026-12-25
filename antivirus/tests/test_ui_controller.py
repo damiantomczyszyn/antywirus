@@ -30,6 +30,7 @@ from aegis.models import (
     FileVerdict,
     Severity,
 )
+from aegis.realtime.attribution import describe_process
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
 
@@ -1152,8 +1153,12 @@ def test_protection_running_elsewhere_counts(ctrl, config, keeper):
     keeper.kill()
     keeper.wait(5)
     assert ctrl.guarded_by() is None
-    mark.write_text(json.dumps({"pid": os.getppid(), "created": said["created"] + 3600}))
-    assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
+    parent = {**said, "pid": os.getppid(), "created": describe_process(os.getppid()).created}
+    mark.write_text(json.dumps(parent))
+    assert ctrl.guarded_by() == os.getppid()
+    for wrong in ({"created": parent["created"] + 3600}, {"boot": "poprzednie"}):
+        mark.write_text(json.dumps({**parent, **wrong}))
+        assert ctrl.guarded_by() is None, "cudzy proces o tym samym numerze to nie Aegis"
     mark.write_text("nie json")
     assert ctrl.guarded_by() is None
 

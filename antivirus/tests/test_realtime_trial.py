@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -415,6 +416,50 @@ def test_what_the_user_vouched_for_explains_the_damage(court, programs):
     court.documents_lost(12)
     assert court.trial.accuse_next(time.time()) == []
     assert court.stopped() == [False, False, False]
+
+
+@pytest.mark.parametrize("switched_off", [False, True], ids=["pracuje", "konczy"])
+def test_another_aegis_has_cases_of_its_own(court, config, bus, programs, switched_off):
+    """The window guards one folder, a terminal another one.  From where nothing is being
+    destroyed it looks as if it had been quiet all along, with or without the suspect."""
+    suspect, _other, terminal = programs
+    court.responder._me = (terminal.pid, terminal.created)           # noqa: SLF001
+    now = court.attack()
+    court.trial.accuse_next(now)
+    window = Trial(
+        GuessingTracker(*programs), BehaviorEngine(config, bus), Responder(config, bus, None),
+        known_until=lambda: float("inf"),
+    )
+
+    def comes_to_a_verdict():
+        return window.close(now + 9.0) if switched_off else window.review(now + 9.0)
+
+    assert comes_to_a_verdict() == [] and court.waiting() == {suspect.pid: True}
+    # But nobody is left behind by one that has ended.
+    os.kill(terminal.pid, signal.SIGKILL)
+    while process_state(terminal.pid) not in ("", "Z"):
+        time.sleep(0.01)
+    assert [r.kind for r in comes_to_a_verdict()] == [ActionKind.RESUME_PROCESS]
+    assert court.waiting() == {} and court.stopped()[0] is False
+
+
+def test_two_that_see_the_same_do_not_convict_two(court, config, bus, programs):
+    """They guard the same folder.  It becomes quiet, and each has a suspect of its own."""
+    culprit, bystander, terminal = programs
+    court.responder._me = (terminal.pid, terminal.created)           # noqa: SLF001
+    now = court.attack()
+    court.trial.accuse_next(now)
+    tracker = GuessingTracker(bystander, culprit)
+    window = Trial(
+        tracker, BehaviorEngine(config, bus), Responder(config, bus, None),
+        known_until=lambda: float("inf"),
+    )
+    for number in range(12):
+        window.harm(f"/dom/{number}", now - 0.6 + number * 0.05)
+    tracker.order = [culprit, bystander]
+    assert window.review(now + 0.5) == [], "za wcześnie"
+    window.review(now + 3.0)
+    assert court.waiting() == {culprit.pid: False}
 
 
 def test_vouching_for_one_says_nothing_about_the_others(court, programs):

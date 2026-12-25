@@ -648,7 +648,7 @@ class RealtimeMonitor:
                 for path in self._walk([root.path]).files:
                     self.submit(path, BehaviorKind.FILE_CREATE)
             self._tracker.watch(item.path for item in self._roots)
-            self._log(f"Ochrona katalogu wznowiona: {root.path}", level="success")
+            self._log(f"Katalog jest na miejscu, więc go pilnuję: {root.path}", level="success")
 
     def _watch_is_dead(self, root: _Root) -> bool:
         if self._observer is None or root.watch is None:

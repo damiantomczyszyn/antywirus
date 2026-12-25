@@ -719,14 +719,17 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     show_progress = not args.json and not args.quiet and _interactive()
+    interrupted = False
     try:
         while not controller.wait_for_update(0.5):
             if show_progress:
                 sys.stdout.write(".")
                 sys.stdout.flush()
     except KeyboardInterrupt:
-        _out()
-        _out("Przerwano — czekam na zakończenie pobierania...")
+        interrupted = True
+        if not args.json:
+            _out()
+            _out("Przerwano — czekam na zakończenie pobierania...")
         controller.wait_for_update(30.0)
     if show_progress:
         _out()
@@ -740,7 +743,7 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
             {
                 "feeds": [r.to_dict() for r in results if hasattr(r, "to_dict")],
                 "db": stats,
-                "ok": not failed,
+                "ok": not failed and not interrupted,
             }
         )
     else:
@@ -763,7 +766,7 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
         )
         _out()
         _out(f"Baza wirusów: wersja {stats.get('version', '?')}, wskaźników {stats.get('total', 0)}.")
-    return EXIT_ERROR if failed else EXIT_CLEAN
+    return EXIT_ERROR if failed or interrupted else EXIT_CLEAN
 
 
 # --------------------------------------------------------------------------

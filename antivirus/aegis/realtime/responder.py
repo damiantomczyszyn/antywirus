@@ -138,6 +138,8 @@ class SuspendedProcess:
     wakes: list[tuple[int, float]] = field(default_factory=list)
     # What there is to say about it besides what it has been seen doing to files.
     remarks: list[str] = field(default_factory=list)
+    # The Aegis that wants to find out whether it was this one; there may be several.
+    examiner: tuple[int, float] | None = None
 
     @property
     def label(self) -> str:
@@ -166,6 +168,8 @@ class SuspendedProcess:
         record.tree = {int(pid): float(created) for pid, created in dict(record.tree).items()}
         record.formerly = [(int(pid), float(created)) for pid, created in record.formerly]
         record.wakes = [(int(pid), float(created)) for pid, created in record.wakes]
+        if record.examiner is not None:
+            record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
         return record
 
 
@@ -199,6 +203,7 @@ class Responder:
         self._grip = Grip()
         self._searched_at = 0.0                           # for whoever keeps waking them
         self._cleared: set[tuple[int, float]] = set()     # let go by the user
+        self._me = (os.getpid(), self._start_time(os.getpid()))
         self._suspended: dict[int, SuspendedProcess] = {}
         self._decisions_seen: tuple[int, ...] | None = None
         self._read_decisions()
@@ -526,6 +531,7 @@ class Responder:
             presumed=verdict.circumstantial,
             proven=not verdict.circumstantial,
             formerly=formerly,
+            examiner=self._me if verdict.circumstantial else None,
         )
         with self._lock:
             self._read_decisions()
@@ -778,12 +784,16 @@ class Responder:
                 program=program_of(info) if info else None,
                 threat_name=woken[0].threat_name, score=woken[0].score,
                 severity=woken[0].severity, reasons=[remark], remarks=[remark],
-                tree=tree, presumed=True,
+                tree=tree, presumed=True, examiner=woken[0].examiner,
                 wakes=[
                     *((record.pid, record.created) for record in woken),
                     *((pid, stopped[pid]) for pid in programs if pid != leader),
                 ] if waker in tree else [],
             )
+
+    def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
+        """Is another Aegis about to find out whether it was this one?"""
+        return record.examiner not in (None, self._me) and self._is_there(*record.examiner)
 
     def share_fate(self, pid: int, helpers: Iterable[int]) -> None:
         """*pid* is the culprit, and these are the ones who would not let it stand still."""

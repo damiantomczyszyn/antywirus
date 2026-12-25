@@ -24,6 +24,7 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -667,6 +668,23 @@ def test_update_reports_a_failing_feed(run_cli, fake_feeds):
     code, out, _err = run_cli("update")
     assert code == cli.EXIT_ERROR
     assert "brak sieci" in out
+
+
+@pytest.mark.parametrize("options", [(), ("--json",)])
+def test_an_update_that_was_broken_off_is_no_success(run_cli, fake_feeds, monkeypatch, options):
+    """Nothing had been downloaded by then, so nothing had failed either."""
+    _calls, outcome = fake_feeds
+    outcome["results"] = []
+    real = AegisController.wait_for_update
+
+    def interrupted(self, timeout=None):
+        monkeypatch.setattr(AegisController, "wait_for_update", real)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(AegisController, "wait_for_update", interrupted)
+    code, out, _err = run_cli("update", *options)
+    assert code == cli.EXIT_ERROR
+    assert (json.loads(out)["ok"] is False) if options else ("Przerwano" in out)
 
 
 # --------------------------------------------------------------------------

@@ -45,7 +45,7 @@ from ..models import (
     QuarantineEntry,
     Severity,
 )
-from ..realtime.attribution import describe_process
+from ..realtime.attribution import boot_id, describe_process
 from ..realtime.behavior import describe_threat
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1583,7 +1583,8 @@ class AegisController:
         try:
             if running and me is not None:
                 mark.write_text(
-                    json.dumps({"pid": me.pid, "created": me.created}), encoding="utf-8"
+                    json.dumps({"pid": me.pid, "created": me.created, "boot": boot_id()}),
+                    encoding="utf-8",
                 )
                 self._marked_running = True
             elif self._marked_running:
@@ -1598,12 +1599,13 @@ class AegisController:
             try:
                 said = json.loads(mark.read_text(encoding="utf-8"))
                 pid, created = int(said["pid"]), float(said["created"])
+                same_boot = said["boot"] == boot_id()      # start times count from there
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             if pid == os.getpid():
                 continue
             info = describe_process(pid)
-            if info is not None and abs(info.created - created) < 1.5:
+            if same_boot and info is not None and abs(info.created - created) < 1.5:
                 return pid
             try:
                 mark.unlink(missing_ok=True)  # killed, it could not do so itself

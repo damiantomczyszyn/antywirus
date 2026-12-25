@@ -23,8 +23,16 @@ from aegis.config import Config
 from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
-from aegis.models import FileVerdict, QuarantineEntry, Severity
-from aegis.realtime.responder import SuspendedProcess
+from aegis.models import (
+    Detection,
+    DetectionLayer,
+    FileVerdict,
+    ProcessVerdict,
+    QuarantineEntry,
+    Severity,
+)
+from aegis.realtime.attribution import describe_process
+from aegis.realtime.responder import Responder, SuspendedProcess
 
 tk = pytest.importorskip("tkinter")
 
@@ -616,7 +624,7 @@ def test_a_suspect_of_another_aegis_is_its_own_affair(window, suspect, suspended
     assert suspect.poll() is None and state(suspect) == "T", "ktoś go właśnie sprawdza"
 
 
-def test_a_window_that_is_told_to_end_does_so_tidily(config, eicar_bytes):
+def test_a_window_that_is_told_to_end_does_so_tidily(config, bus):
     """``kill``, a closed terminal, Ctrl+C.  Tk swallowed the last one now and then, and what
     remained was a window in which nothing happened any more."""
     pytest.importorskip("tkinter")
@@ -634,11 +642,16 @@ def test_a_window_that_is_told_to_end_does_so_tidily(config, eicar_bytes):
                 pytest.skip("brak ekranu")
             assert time.monotonic() < deadline and aegis.poll() is None
             time.sleep(0.02)
-        os.kill(suspect.pid, signal.SIGSTOP)
-        held = SuspendedProcess(pid=suspect.pid, created=0.0, tree=[suspect.pid], presumed=True)
-        (config.data_dir / "suspended.json").write_text(
-            json.dumps({"suspended": [held.to_dict()], "cleared": []})
+        verdict = ProcessVerdict(
+            pid=suspect.pid, created=describe_process(suspect.pid).created, score=90.0,
+            severity=Severity.HIGH, circumstantial=True,
+            detections=[Detection(DetectionLayer.BEHAVIOR, "mass_file_modify", "Test", 90.0)],
         )
+        responder = Responder(config, bus, None)
+        assert responder.handle_process_threat(verdict)[0].ok and state(suspect) == "T"
+        # Whoever wanted to find out about it has ended meanwhile.
+        responder.suspended()[0].examiner = (2**22 + 7, 1.0)
+        responder._save_suspended()                                  # noqa: SLF001
         aegis.terminate()
         assert aegis.wait(10) == 0
         assert aegis.stderr.read() == b""

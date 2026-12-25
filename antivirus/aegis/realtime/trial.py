@@ -398,7 +398,7 @@ class Trial:
         if goes_on:
             self._reconsider(everybody, now)
         held = self._on_trial()
-        if not held:
+        if not held or self._is_not_our_case(held):
             return []
         if self._found_at > max(record.since for record in held):
             # One that kept being woken up, for instance.  If these had a hand in it as
@@ -426,6 +426,15 @@ class Trial:
         if self._quiet_for(now) < self._quiet_needed(QUIET_SEC):
             return []
         return self._conclude(suspect, now)
+
+    def _is_not_our_case(self, held: Iterable[SuspendedProcess]) -> bool:
+        """Another Aegis is examining them for what happened where we are not looking.
+
+        Seen from here it is quiet, with or without them.  That is no reason to let them go.
+        """
+        return not self._harm_since(self._first_stop - QUIET_LONGEST, time.time()) and all(
+            self._responder.is_examined_elsewhere(record) for record in held
+        )
 
     def _it_goes_on(self, held: Sequence[SuspendedProcess], now: float) -> list[ActionResult]:
         """In spite of everybody who stands still: somebody else has to join them."""
@@ -555,7 +564,7 @@ class Trial:
     ) -> list[ActionResult]:
         """This is the culprit.  Everybody else is let go."""
         self._put_down_to(record)
-        others = self._join_helpers(record)
+        others = self._join_helpers(record, self._on_trial())
         self._start_afresh()
         evidence = self._behavior.verdict_for(record.pid)
         if evidence is not None:
@@ -567,9 +576,10 @@ class Trial:
         self._standing_still()
         return results + self._let_go(others, f"za niszczeniem plików stał {record.label}")
 
-    def _join_helpers(self, culprit: SuspendedProcess) -> list[SuspendedProcess]:
+    def _join_helpers(
+        self, culprit: SuspendedProcess, held: Sequence[SuspendedProcess]
+    ) -> list[SuspendedProcess]:
         """Whoever would not let it stand still belongs to it.  Returns all the others."""
-        held = self._on_trial()
         helpers = self._helpers(culprit, held)
         self._responder.share_fate(culprit.pid, [helper.pid for helper in helpers])
         for helper in helpers:
@@ -613,14 +623,17 @@ class Trial:
         clear them.  Only the likeliest one stays, if that did put an end to it.
         """
         self._standing_still()
-        held = self._on_trial()
+        held = [
+            record for record in self._on_trial()
+            if not self._responder.is_examined_elsewhere(record)
+        ]
         if not held:
             return []
         guilty = min(held, key=self._suspicion())
         quiet = self._harm_since(self._last_change, now) < ENOUGH_HARM
         results: list[ActionResult] = []
         if quiet and self._became_quiet_with(guilty):
-            held = self._join_helpers(guilty)
+            held = self._join_helpers(guilty, held)
             results = self._responder.confirm(guilty.pid, ask=True, beyond_doubt=False)
         return results + self._let_go(
             held, "wyłączono ochronę, a były przeciw niemu tylko poszlaki"

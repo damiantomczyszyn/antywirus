@@ -192,6 +192,9 @@ class World:
     def is_let_go(self, pid: int, created: float) -> bool:
         return False
 
+    def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
+        return False
+
     def handle_process_threat(self, verdict: ProcessVerdict) -> list[ActionResult]:
         assert verdict.pid not in self.records, "dwa razy ten sam"
         self.orders += 1

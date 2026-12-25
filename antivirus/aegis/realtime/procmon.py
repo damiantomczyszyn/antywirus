@@ -326,11 +326,22 @@ class ProcessMonitor:
             if previous is None or (
                 previous.create_time and info.create_time
                 and previous.create_time != info.create_time
-            ):
+            ) or self._became_another_program(previous, info):
                 event = self._event(BehaviorKind.PROCESS_START, info, now)
                 event.extra["parent_name"] = self._name_of(pid=info.ppid, snapshot=snapshot)
                 events.append(event)
         return events
+
+    def _became_another_program(self, before: _ProcInfo, now: _ProcInfo) -> bool:
+        """A process begins as a copy of its parent, and may be seen before it starts what
+        it is there for.  Not every new title is a new program: some show what they do."""
+        was, is_now = (exe.removesuffix(" (deleted)") for exe in (before.exe, now.exe))
+        if was and is_now and was != is_now:
+            return True
+        parent = self._known.get(before.ppid) if before.ppid is not None else None
+        return now.cmdline != before.cmdline and (
+            parent is not None and parent.cmdline == before.cmdline
+        )
 
     def _connection_events(
         self,
