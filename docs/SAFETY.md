@@ -31,13 +31,15 @@ Scenariusz działa jako osobny program: symulator zapisuje w piaskownicy krótki
 skrypt `atrapa_<scenariusz>.py`, który przedstawia się w pierwszych wierszach
 i tylko wywołuje symulator. Dzięki temu antywirus może tę atrapę wstrzymać,
 zakończyć i zabrać do kwarantanny, nie ruszając źródeł. Innych plików symulator
-nigdy nie uruchamia.
+nigdy nie uruchamia. Python startuje przy tym w trybie odizolowanym (`-I`), więc
+nie wczyta też modułu, który ktoś położyłby obok skryptu.
 
 ## Jak wymuszona jest piaskownica
 
 1. To katalog, który symulator sam utworzył i oznaczył plikiem
    `.aegis-sim-sandbox`. Istniejącego, niepustego katalogu bez znacznika nie
-   przejmie.
+   przejmie. Odmawia też, gdy katalog należy do innego użytkownika albo inni mogą
+   w nim zapisywać; nowe piaskownice są dostępne tylko dla właściciela.
 2. Bezwarunkowo odmawia dla `/`, katalogu domowego, repozytorium i ich
    nadkatalogów, katalogów systemowych oraz wszystkiego poza katalogiem
    tymczasowym (albo wskazanym w `AEGIS_SIM_SANDBOX_ROOT`).
