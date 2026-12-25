@@ -729,6 +729,36 @@ def test_who_changed_a_file_is_asked_before_it_is_clear_what_became_of_it(config
         harness.stop()
 
 
+def test_tiny_files_are_asked_about_together(config, bus):
+    """A handful of notes of one line could be anybody's work, but not dozens of them."""
+    asked: list[int] = []
+
+    class Listener(FakeTracker):
+        def authors(self, changes, topic=""):
+            if topic:
+                asked.append(sum(change.written for change in changes))
+                if asked[-1] >= 4096:
+                    self.busy = ProcessInfo(1, "sprawca", created=1.0)
+            return super().authors(changes, topic)
+
+        def suspects(self, exclude=(), topic=""):
+            return []
+
+    harness = Harness(config, bus, "polling", tracker=Listener())
+    try:
+        for number in range(90):
+            harness.write(f"haslo{number}.txt", b"login jan, haslo Kot1Pies2!")
+        harness.monitor.start(background=False)
+        for turn in range(3):
+            for number in range(turn * 30, turn * 30 + 30):
+                harness.write(f"haslo{number}.txt", bytes(range(60)))
+            harness.monitor.drain_once()
+        assert asked == [1800, 3600, 5400]
+        assert len(harness.behavior.lost_files(1)) >= 30
+    finally:
+        harness.stop()
+
+
 # --------------------------------------------------------------------------
 # Integration with the real static engine, when Agent A's modules exist
 # --------------------------------------------------------------------------

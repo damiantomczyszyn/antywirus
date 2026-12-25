@@ -138,6 +138,7 @@ _PROCESS_ACTION_COOLDOWN = 60.0
 _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
 _ADOPT_SEC = 3.0
+_TELLING_BYTES = 4096                # changes smaller than that could be anybody's
 _BATCH = 64                          # files examined between two looks at the culprits
 #: How often to look after programs that are suspended.
 _GUARD_SEC = 0.1
@@ -379,6 +380,7 @@ class RealtimeMonitor:
             )
             if behavior is not None and responder is not None else None
         )
+        self._unexplained: list[Change] = []          # ruined files too small to tell by whom
         self._own_actions: dict[str, float] = {}
         self._authors_known: set[tuple[int, float]] = set()
         self._handled_actors: dict[tuple[int | None, float], tuple[float, float]] = {}
@@ -995,12 +997,20 @@ class RealtimeMonitor:
             elif not finding.touched:
                 begin = end                                  # deleted: no more to learn
             changes.append(Change(item.path, begin, end, finding.size if item.wrote else 0))
+        if topic and sum(change.written for change in changes) < _TELLING_BYTES:
+            # Everybody writes a few bytes now and then, so notes of one line each tell
+            # nothing about their author - but dozens of them, taken together, do.
+            now = max(change.end for change in changes)
+            before = [c for c in self._unexplained if now - _ADOPT_SEC < c.end <= now]
+            changes = self._unexplained = [*before, *changes]
         try:
             authors = self._tracker.authors(changes, topic)
         except Exception as exc:  # noqa: BLE001 - attribution is best effort
             self._log(f"Nie udało się ustalić autora zmian: {exc}", level="error")
             return {}
-        self._count("attributed", len(authors))
+        if authors:
+            self._unexplained = []
+        self._count("attributed", sum(finding.item.path in authors for finding in findings))
         return authors
 
     def _introduce(self, now: float) -> None:
