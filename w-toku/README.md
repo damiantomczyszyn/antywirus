@@ -6,7 +6,7 @@ Ostatni przegląd potwierdził 48 usterek, każdą z odtwarzalnym przykładem. 1
 słowami osób, które je znalazły (po angielsku); ścieżki do ich skryptów w `/tmp` mogą już nie istnieć.
 
 Pliki `niedokonczone-*.patch` to rozpoczęte, nieprzetestowane zmiany. Pasują do gałęzi sprzed połączenia
-(`f8d1ea4` i poprawki z tej samej dziedziny), więc trzeba je nanieść ręcznie: `git apply --3way`.
+(`06cfaa4` i poprawki z tej samej dziedziny), więc trzeba je nanieść ręcznie: `git apply --3way`.
 
 | | dziedzina | waga | usterka | stan |
 |---|---|---|---|---|
