@@ -112,6 +112,10 @@ w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne 
 strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
 odrzucane, skądkolwiek przyszły.
 
+Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o coś pyta
+— ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu
+widzi jej poprzedni stan.
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.

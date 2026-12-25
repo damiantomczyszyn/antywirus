@@ -241,8 +241,7 @@ def test_an_unchanged_list_writes_nothing(db: SignatureDB) -> None:
     db.sync_source("a", rows)
     before = db.version(), db._conn.total_changes                      # noqa: SLF001
     assert db.sync_source("a", [listed("a", added_at=2.0), rows[1]]) == (0, 0, 0)
-    changes = db._conn.total_changes - before[1] - len(rows)           # noqa: SLF001
-    assert db.version() == before[0] and changes == 0
+    assert (db.version(), db._conn.total_changes) == before            # noqa: SLF001
     assert db.lookup_network(ip=ADDRESS).added_at == 1.0, "od kiedy go znamy"
 
 
@@ -683,6 +682,210 @@ def test_a_disk_that_spoils_everything_is_not_tried_for_ever(tmp_path, monkeypat
         monkeypatch.setattr(SignatureDB, "_write", spoiled)
         with pytest.raises(sqlite3.DatabaseError, match="malformed"):
             db.add_many([ind(IndicatorKind.MD5, MD5)])
+
+
+# --------------------------------------------------------------------------
+# looking things up while somebody is writing
+# --------------------------------------------------------------------------
+NEEDLE = Indicator.pattern_from_text("IGLA-W-STOGU")
+
+
+@pytest.fixture()
+def stocked(tmp_path) -> Path:
+    path = tmp_path / "signatures.db"
+    with SignatureDB(path) as db:
+        db.add_many([
+            ind(IndicatorKind.SHA256, SHA, name="Znany.Plik", source="a"), listed("a"),
+            ind(IndicatorKind.URL, "http://zly.example/x", source="a"),
+            ind(IndicatorKind.PATTERN, NEEDLE, name="Igla", source="a"),
+        ])
+    return path
+
+
+#: Everything protection and the window ask while they are at work.
+QUESTIONS: dict[str, Callable[[SignatureDB], object]] = {
+    "a file": lambda db: db.lookup_hash(sha256=SHA, sha1=SHA1, md5=MD5).name,
+    "an unknown file": lambda db: db.lookup_hash(sha256=SHA_B, sha1=SHA1, md5=MD5),
+    "a connection": lambda db: db.lookup_network(host=ADDRESS).source,
+    "a command": lambda db: db.listed_addresses([b"curl http://zly.example/x"], hosts=True)[0][0],
+    "patterns": lambda db: [i.name for i, _ in db.match_bytes(b"..IGLA-W-STOGU..")],
+    "version": lambda db: db.version(),
+    "revision": lambda db: db.revision(),
+    "numbers": lambda db: (len(db), db.stats()["total"], db.count_of("a")),
+    "all rows": lambda db: len(list(db.iter_indicators())),
+}
+
+
+def answers(db: SignatureDB) -> dict[str, object]:
+    """What the database says, provided that it says so without waiting."""
+    found: dict[str, object] = {}
+
+    def ask() -> None:
+        for about, question in QUESTIONS.items():
+            found[about] = question(db)
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    asking.join(5)
+    missing = [about for about in QUESTIONS if about not in found]
+    assert not asking.is_alive() and not missing, f"czeka na tego, kto pisze: {missing[0]}"
+    return found
+
+
+def test_lookups_do_not_wait_while_another_thread_stores_a_list(stocked) -> None:
+    """Storing 180,000 rows takes three seconds.  Protection stood still for as long, and
+    an attack that began then cost 200 to 300 documents instead of 34."""
+    with SignatureDB(stocked) as db:
+        before = answers(db)
+        with db._write() as run:                                       # noqa: SLF001
+            run("DELETE FROM indicators")
+            assert answers(db) == before, "póki zapis trwa, obowiązuje to, co było"
+        assert db.lookup_hash(sha256=SHA) is None and len(db) == 0, "a potem to, co jest"
+
+
+def test_lookups_do_not_wait_while_another_process_stores_a_list(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        before = answers(db)
+        with contextlib.closing(sqlite3.connect(stocked, isolation_level=None)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("DELETE FROM indicators")
+            assert answers(db) == before
+            with SignatureDB(stocked) as started_meanwhile:
+                assert answers(started_meanwhile) == before
+            other.execute("ROLLBACK")
+
+
+def test_starting_does_not_wait_for_whoever_is_writing(stocked, monkeypatch) -> None:
+    """What the product brings along is compared at every start, and as a rule it is all
+    there.  That is no reason to queue up behind somebody who is storing a list."""
+    from aegis.intel.baseline import ensure_baseline
+
+    with SignatureDB(stocked) as db:
+        ensure_baseline(db)
+    monkeypatch.setattr(signatures, "_BUSY_TIMEOUT", 0.05)
+    with contextlib.closing(sqlite3.connect(stocked, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with SignatureDB(stocked) as db:
+            assert ensure_baseline(db) == 0 and db.count_of("builtin") == 18
+
+
+def test_whoever_asks_never_sees_half_of_a_change(tmp_path) -> None:
+    """Many threads, a list that changes all the time, and every answer is a true one."""
+    rows = [[ind(IndicatorKind.MD5, f"{n:032x}", name=f"Wersja.{turn}", source="a") for n in range(400)]
+            for turn in range(2)]
+    text = Indicator.pattern_from_text("STALY-WZORZEC")
+    with SignatureDB(tmp_path / "s.db") as db:
+        db.sync_source("a", rows[0])
+        db.add(ind(IndicatorKind.PATTERN, text, source="b"))
+        wrong: list[object] = []
+        stop = threading.Event()
+
+        def ask() -> None:
+            try:
+                while not stop.is_set():
+                    stats = db.stats()
+                    names = {db.lookup_hash(md5=f"{n:032x}").name for n in (0, 7, 399)}
+                    if stats["total"] != 401 or stats["by_source"] != {"a": 400, "b": 1}:
+                        wrong.append(stats)
+                    if not names <= {"Wersja.0", "Wersja.1"} or not db.match_bytes(b"STALY-WZORZEC"):
+                        wrong.append(names)
+            except Exception as exc:  # noqa: BLE001
+                wrong.append(exc)
+
+        threads = [threading.Thread(target=ask) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        versions = {db.version()}
+        for turn in range(30):
+            assert db.sync_source("a", rows[(turn + 1) % 2]) == (0, 400, 0)
+            versions.add(db.version())
+        stop.set()
+        for thread in threads:
+            thread.join(10)
+        assert not wrong and len(versions) == 31
+
+
+def test_closing_waits_for_nobody_and_leaves_nothing_behind(tmp_path) -> None:
+    db = SignatureDB(tmp_path / "s.db")
+    db.add_many([ind(IndicatorKind.MD5, f"{n:032x}") for n in range(3000)])
+    ends: list[object] = []
+
+    def ask() -> None:
+        try:
+            while True:
+                len(db) and db.lookup_hash(md5=f"{5:032x}")
+                list(db.iter_indicators())
+        except Exception as exc:  # noqa: BLE001
+            ends.append(exc)
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    db.close()
+    for thread in threads:
+        thread.join(10)
+    assert [str(end) for end in ends] == ["SignatureDB jest zamknięta"] * 4
+    assert [path.name for path in tmp_path.iterdir()] == ["s.db"], "dziennik został scalony"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zastąpi otwartego pliku")
+@pytest.mark.parametrize("first", ["version", "patterns", "writing"])
+def test_a_database_replaced_by_another_process_is_followed(tmp_path, first: str) -> None:
+    """The terminal has put a damaged file aside and begun a new one.  The window went on
+    with the old one, and wrote its updates to a file nobody would ever open again."""
+    path = database(tmp_path / "s.db")
+    with SignatureDB(path) as window:
+        assert window.lookup_hash(md5=KNOWN) and not window.match_bytes(b"IGLA-W-STOGU")
+        for part in tmp_path.glob("s.db*"):
+            part.rename(tmp_path / part.name.replace("s.db", "s.uszkodzona.db"))
+        with SignatureDB(path) as terminal:
+            terminal.add(ind(IndicatorKind.PATTERN, NEEDLE, name="Igla"))
+            if first == "version":
+                assert window.version() == terminal.version()
+            elif first == "patterns":
+                assert window.match_bytes(b"IGLA-W-STOGU")
+            assert window.add(ind(IndicatorKind.MD5, MD5)) is True
+            assert terminal.lookup_hash(md5=MD5), "zapis trafił do nowej bazy"
+            assert window.identity == terminal.identity and window.lookup_hash(md5=KNOWN) is None
+            assert len(window) == len(terminal) == 2
+    with SignatureDB(path) as db:
+        assert len(db) == 2 and db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"    # noqa: SLF001
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zastąpi otwartego pliku")
+def test_the_old_database_is_better_than_a_new_one_that_is_of_no_use(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        stocked.rename(stocked.with_name("dawna.db"))
+        stocked.write_bytes(b"to nie jest baza danych" * 300)
+        assert db.version() and db.lookup_hash(sha256=SHA) and db.match_bytes(b"IGLA-W-STOGU")
+        assert db.add(ind(IndicatorKind.MD5, MD5)) and db.lookup_hash(md5=MD5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie usunie otwartego pliku")
+def test_a_database_that_was_deleted_still_answers(stocked) -> None:
+    with SignatureDB(stocked) as db:
+        stocked.unlink()
+        assert db.lookup_hash(sha256=SHA) and db.match_bytes(b"IGLA-W-STOGU") and db.version()
+        assert not stocked.exists(), "zapytanie nie zakłada nowej, pustej bazy"
+
+
+def test_a_place_with_odd_letters_is_fine(tmp_path) -> None:
+    folder = tmp_path / os.fsdecode("ściągnięte #1 100%? a&b=c;".encode())
+    if os.name != "nt":
+        folder = folder / os.fsdecode(b"\xb3\xb1cza")              # not valid UTF-8
+    with SignatureDB(folder / "s.db") as db:
+        db.add(ind(IndicatorKind.MD5, MD5))
+        with db._write():                                              # noqa: SLF001
+            assert answers_about(db, MD5)
+    assert [path.name for path in folder.iterdir()] == ["s.db"]
+
+
+def answers_about(db: SignatureDB, md5: str) -> bool:
+    found: list[object] = []
+    asking = threading.Thread(target=lambda: found.append(db.lookup_hash(md5=md5)), daemon=True)
+    asking.start()
+    asking.join(5)
+    return found != [] and found[0] is not None
 
 
 # --------------------------------------------------------------------------
