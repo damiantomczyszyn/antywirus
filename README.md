@@ -97,8 +97,8 @@ To samo z terminala:
 | `python3 -m aegis status` | stan ochrony |
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
-zagrożenia lub ktoś czeka na decyzję, `2` błąd albo pliki, których nie dało się
-odczytać.
+zagrożenia lub ktoś czeka na decyzję, `2` błąd albo pliki lub foldery, których
+nie dało się odczytać.
 
 ## Pokaz: antywirus kontra atrapa
 

@@ -71,7 +71,13 @@ z maskami `??`), potem heurystyka, a archiwa są otwierane z limitami głęboko�
 liczby plików i rozmiaru, żeby bomba dekompresyjna nie zapchała pamięci.
 
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
-  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty.
+  sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. Folder,
+  którego nie da się otworzyć, liczy się tak samo.
+* **Kto wskazuje miejsce, wie, co robi.** Skan całego systemu omija `/proc`, `/sys`,
+  `/dev`, `/run` i `/snap`, a z nich zagląda tylko do `/run/media`, gdzie wiele
+  dystrybucji montuje pendrive'y. Folder podany wprost jest sprawdzany i pilnowany
+  także tam, chyba że wykluczył go sam użytkownik. Widoku jądra (`/proc`, `/sys`)
+  Aegis nie czyta nigdy, bo nie ma tam plików, a czytanie niektórych się nie kończy.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie.

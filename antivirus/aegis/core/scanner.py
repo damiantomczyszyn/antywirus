@@ -25,6 +25,7 @@ sequence of :meth:`iter_scan`.
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
@@ -79,8 +80,15 @@ _SKIP_INTERNAL = "dane robocze Aegis"
 _SKIP_EXCLUDED = "wykluczony ze skanowania"
 _SKIP_TOO_BIG = "plik zbyt duży"
 _SKIP_NOT_FILE = "nie jest zwykłym plikiem"
+_SKIP_KERNEL = "widok jądra systemu"
 _SKIP_ERROR = "błąd odczytu"
 _KEEP_SKIPPED = 1000
+
+# What to say to somebody who has asked for just that.
+_NOTHING_IN_KERNEL = "To nie są pliki, tylko widok jądra systemu - nie ma tu czego skanować"
+_NOTHING_IN_DEVICE = (
+    "To urządzenie, a nie plik. Jeśli to dysk, wskaż katalog, w którym jest zamontowany"
+)
 
 
 class CancellationToken:
@@ -135,6 +143,33 @@ class _Walked:
     skipped: str | None = None
     stat_result: os.stat_result | None = None
     error: str | None = None
+
+
+#: File systems that look like files, while in truth the kernel is answering.  There is
+#: nothing in them that could be infected, and reading some of it never ends.
+_KERNEL_FILE_SYSTEMS = frozenset(
+    {
+        b"proc", b"sysfs", b"cgroup", b"cgroup2", b"debugfs", b"tracefs", b"securityfs",
+        b"configfs", b"pstore", b"bpf", b"efivarfs", b"fusectl", b"binfmt_misc", b"nsfs",
+        b"selinuxfs", b"smackfs", b"rpc_pipefs", b"nfsd",
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel_devices() -> frozenset[int]:
+    """Device numbers of those, wherever they are mounted.  A chroot has its own /proc."""
+    found: set[int] = set()
+    try:
+        with open("/proc/self/mountinfo", "rb") as fh:
+            for line in fh:
+                mount, _, system = line.partition(b" - ")
+                if system.split()[0] in _KERNEL_FILE_SYSTEMS:
+                    major, minor = mount.split()[2].split(b":")
+                    found.add(os.makedev(int(major), int(minor)))
+    except (OSError, ValueError, IndexError):
+        pass                                     # not Linux
+    return frozenset(found)
 
 
 class Scanner:
@@ -345,6 +380,8 @@ class Scanner:
                     error=f"Zepsuty link symboliczny: {exc.strerror or exc}",
                 )
 
+        if lstat.st_dev in _kernel_devices():
+            return _Walked(path, skipped=_SKIP_KERNEL, stat_result=lstat)
         if not stat_module.S_ISREG(lstat.st_mode):
             return _Walked(path, skipped=_SKIP_NOT_FILE, stat_result=lstat)
         if self.config.is_internal(path):
@@ -539,70 +576,85 @@ class Scanner:
         paths: Iterable[str | os.PathLike[str]],
         recursive: bool,
         token: CancellationToken | None,
-    ) -> Iterator[Path]:
+    ) -> Iterator[Path | FileVerdict]:
+        """The files to look at, and a verdict on whatever cannot be gone through.
+
+        A place asked for by name is not passed over without a word.
+        """
         for raw in paths:
             if token is not None and token.cancelled:
                 return
             root = Path(raw)
             try:
-                is_dir = root.is_dir()
-            except OSError:
-                is_dir = False
-            if not is_dir:
+                info = os.stat(root)
+            except (OSError, ValueError):
+                yield root                       # what is wrong with it will show
+                continue
+            is_dir = stat_module.S_ISDIR(info.st_mode)
+            if stat_module.S_ISCHR(info.st_mode) or stat_module.S_ISBLK(info.st_mode):
+                yield FileVerdict(str(root), skipped=_SKIP_NOT_FILE, error=_NOTHING_IN_DEVICE)
+            elif not is_dir and root.is_symlink():
                 yield root
-                continue
-            if self.config.is_internal(root) or self.config.is_excluded(root):
-                continue
-            yield from self._walk_dir(root, recursive, token)
+            elif info.st_dev in _kernel_devices():
+                yield FileVerdict(str(root), skipped=_SKIP_KERNEL, error=_NOTHING_IN_KERNEL)
+            elif not is_dir:
+                yield root
+            elif self.config.is_internal(root):
+                yield FileVerdict(str(root), skipped=_SKIP_INTERNAL)
+            elif self.config.is_excluded(root, below=str(root)):
+                yield FileVerdict(str(root), skipped=_SKIP_EXCLUDED)
+            else:
+                yield from self._walk_dir(root, recursive, token)
 
     def _walk_dir(
         self, root: Path, recursive: bool, token: CancellationToken | None
-    ) -> Iterator[Path]:
+    ) -> Iterator[Path | FileVerdict]:
         stack: list[Path] = [root]
         visited: set[tuple[int, int]] = set()
         while stack:
             if token is not None and token.cancelled:
                 return
             current = stack.pop()
-            if self.config.follow_symlinks:
-                # A link back to a parent directory would otherwise be walked
-                # again and again until the path gets too long.
-                try:
-                    info = current.stat()
-                except OSError:
-                    continue
-                if (info.st_dev, info.st_ino) in visited:
-                    continue
-                visited.add((info.st_dev, info.st_ino))
+            entries: list[os.DirEntry[str]] = []
             try:
+                info = os.stat(current)
+                if info.st_dev in _kernel_devices():
+                    continue
+                if self.config.follow_symlinks:
+                    # A link back to a parent directory would otherwise be walked
+                    # again and again until the path gets too long.
+                    if (info.st_dev, info.st_ino) in visited:
+                        continue
+                    visited.add((info.st_dev, info.st_ino))
                 with os.scandir(current) as scan:
-                    entries = list(scan)
+                    entries.extend(scan)
             except OSError as exc:
-                self._publish(
-                    EventType.LOG,
-                    f"Nie można otworzyć katalogu {current}: {exc.strerror or exc}",
-                    level="warning",
-                    path=str(current),
-                )
-                continue
+                if current is root or not isinstance(exc, FileNotFoundError):    # not just gone
+                    yield self._unopened(current, exc)
             for entry in entries:
                 if token is not None and token.cancelled:
                     return
                 child = Path(entry.path)
                 try:
                     entry_is_dir = entry.is_dir(follow_symlinks=self.config.follow_symlinks)
-                except OSError:  # pragma: no cover - racing filesystem
-                    continue
-                if entry_is_dir:
-                    if not recursive:
-                        continue
-                    if self.config.is_excluded(child, below=str(current)):
-                        continue
-                    if self.config.is_internal(child):
-                        continue
-                    stack.append(child)
-                else:
+                except OSError:
+                    entry_is_dir = False         # what is wrong with it will show
+                if not entry_is_dir:
                     yield child
+                elif not recursive:
+                    continue
+                elif self.config.is_excluded(child, below=str(current)):
+                    stack.extend(map(Path, self.config.mount_points(child)))
+                elif not self.config.is_internal(child):
+                    stack.append(child)
+
+    def _unopened(self, folder: Path, exc: OSError) -> FileVerdict:
+        """Nobody knows what is in there, which is not the same as nothing."""
+        error = f"Nie można otworzyć katalogu: {exc.strerror or exc}"
+        self._publish(
+            EventType.LOG, f"Pomijam {folder}: {error}", level="warning", path=str(folder)
+        )
+        return FileVerdict(str(folder), skipped=_SKIP_ERROR, error=error)
 
     # ------------------------------------------------------------------
     # jobs
@@ -659,6 +711,7 @@ class Scanner:
         else:
             targets = list(paths)
         token = token if token is not None else CancellationToken()
+        _kernel_devices.cache_clear()            # something may have been mounted since
 
         self._publish(
             EventType.SCAN_STARTED,
@@ -672,11 +725,14 @@ class Scanner:
             walker = self._walk(targets, recursive, token)
             threads = max(1, int(self.config.scan_threads or 1))
             if threads == 1:
-                for path in walker:
+                for found in walker:
                     if token is not None and token.cancelled:
                         cancelled = True
                         break
-                    verdict = self._safe_scan_file(path, token)
+                    verdict = (
+                        found if isinstance(found, FileVerdict)
+                        else self._safe_scan_file(found, token)
+                    )
                     self._account(stats, verdict)
                     self._maybe_progress(stats, verdict.path)
                     yield verdict
@@ -708,7 +764,7 @@ class Scanner:
 
     def _run_pool(
         self,
-        walker: Iterator[Path],
+        walker: Iterator[Path | FileVerdict],
         token: CancellationToken | None,
         stats: ScanStats,
         threads: int,
@@ -724,11 +780,15 @@ class Scanner:
                             exhausted = True
                             break
                         try:
-                            path = next(walker)
+                            found = next(walker)
                         except StopIteration:
                             exhausted = True
                             break
-                        pending.add(pool.submit(self._safe_scan_file, path, token))
+                        if isinstance(found, FileVerdict):
+                            self._account(stats, found)
+                            yield found
+                        else:
+                            pending.add(pool.submit(self._safe_scan_file, found, token))
                     if not pending:
                         break
                     done, pending = futures.wait(

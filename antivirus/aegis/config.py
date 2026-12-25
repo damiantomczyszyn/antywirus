@@ -37,11 +37,17 @@ DECISIONS = ("trusted_files", "excluded_paths")
 #: only ever held for a moment, and never while waiting for another process.
 _MEMORY = threading.RLock()
 
+#: Parts of the system that are left out on the way through the whole disk.  Whoever
+#: starts in one of them, or in a folder inside, wants it looked at.
+SYSTEM_PLACES: tuple[str, ...] = ("/proc", "/sys", "/dev", "/run", "/snap")
+
+#: Never left out along with them: on many distributions USB sticks appear here.
+MOUNT_POINTS: tuple[str, ...] = ("/run/media",)
+
 # Directory names that are pointless or dangerous to walk.
 DEFAULT_EXCLUDED_NAMES: tuple[str, ...] = (
     "__pycache__", ".git", ".hg", ".svn", "node_modules", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages",
-    "/proc", "/sys", "/dev", "/run", "/snap",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages", *SYSTEM_PLACES,
 )
 
 # Extensions worth a deep look even when "fast mode" is on.
@@ -112,6 +118,18 @@ def _merge(before: Any, mine: Any, theirs: Any) -> Any:
         kept = {key: item for key, item in theirs.items() if key in mine or key not in before}
         return {**kept, **{key: item for key, item in mine.items() if before.get(key) != item}}
     return theirs if mine == before else mine
+
+
+# --------------------------------------------------------------------------
+# Places
+# --------------------------------------------------------------------------
+def _plain(path: str | os.PathLike[str]) -> str:
+    """Absolute, with slashes, and with none at the end - so "" is the root."""
+    return os.path.abspath(path).replace("\\", "/").rstrip("/")
+
+
+def _inside(path: str, place: str) -> bool:
+    return path == place or path.startswith(place + "/")
 
 
 def _home() -> Path | None:
@@ -347,27 +365,50 @@ class Config:
     def is_excluded(self, path: str | os.PathLike[str], below: str = "") -> bool:
         """Has the user asked not to look at *path*?
 
-        Names such as ``node_modules`` are compared with every part of the path under
-        *below* - and with nothing above it, or a folder somebody explicitly chose
-        would be skipped for where it happens to be.  Without *below* only places
-        count, not names.
+        *below* is where somebody has chosen to start.  Names such as ``node_modules``
+        are compared with every part of the path under it - and with nothing above it,
+        or a folder would be skipped for where it happens to be.  For the same reason
+        a part of the system does not count if that is what was chosen, or if the
+        choice lies in it.  What the user has excluded always counts.  Without *below*
+        only places do, not names.
         """
-        text = os.path.abspath(path).replace("\\", "/")
-        names, places = self.exclusions()
-        if any(text == place or text.startswith(place + "/") for place in places):
+        self.refresh()
+        text = _plain(path)
+        start = _plain(below) if below else None
+        own, system = self._places()
+        if any(_inside(text, place) for place in own):
             return True
-        if not below:
+        if not any(_inside(text, place) for place in MOUNT_POINTS) and any(
+            _inside(text, place) and (start is None or not _inside(start, place))
+            for place in system
+        ):
+            return True
+        if start is None or not text.startswith(start + "/"):
             return False
-        start = os.path.abspath(below).replace("\\", "/").rstrip("/") + "/"
-        return text.startswith(start) and not names.isdisjoint(text[len(start):].split("/"))
+        return not self._names().isdisjoint(text[len(start) + 1:].split("/"))
 
     def exclusions(self) -> tuple[set[str], list[str]]:
         """``(names, absolute places)``; the lists in the settings mix both."""
         self.refresh()
-        names = {name for name in self.excluded_names if name and not name.startswith("/")}
-        places = [name for name in self.excluded_names if name.startswith("/")]
-        places += [os.path.abspath(os.path.expanduser(str(p))) for p in self.excluded_paths if p]
-        return names, [place.replace("\\", "/").rstrip("/") for place in places]
+        own, system = self._places()
+        return self._names(), own + system
+
+    def mount_points(self, place: str | os.PathLike[str]) -> list[str]:
+        """What is to be looked at inside *place* although it is left out."""
+        return [
+            path for path in MOUNT_POINTS
+            if _inside(path, _plain(place)) and os.path.isdir(path) and not self.is_excluded(path)
+        ]
+
+    def _names(self) -> set[str]:
+        return {name for name in self.excluded_names if name and not name.startswith("/")}
+
+    def _places(self) -> tuple[list[str], list[str]]:
+        """Those the user has excluded, and parts of the system."""
+        absolute = [name for name in self.excluded_names if name.startswith("/")]
+        own = [name.rstrip("/") for name in absolute if name not in SYSTEM_PLACES]
+        own += [_plain(os.path.expanduser(str(path))) for path in self.excluded_paths if path]
+        return own, [name for name in absolute if name in SYSTEM_PLACES]
 
     # ------------------------------------------------------------------
     # Decisions shared with other Aegis processes

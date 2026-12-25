@@ -291,6 +291,23 @@ def test_unreadable_files_are_named_and_reported(run_cli, tmp_path, monkeypatch)
 
 
 @requires_scanner
+def test_a_folder_that_stayed_shut_is_named_and_reported(run_cli, clean_dir, monkeypatch):
+    shut, scandir = clean_dir / "prywatne", os.scandir
+    shut.mkdir()
+
+    def refusing(path="."):
+        if str(path) == str(shut):
+            raise PermissionError(13, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    for start in (clean_dir, shut):
+        code, out, _err = run_cli("scan", str(start))
+        assert code == cli.EXIT_ERROR
+        assert str(shut) in out and "Obiekty czyste" not in out
+
+
+@requires_scanner
 def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -174,6 +175,21 @@ def test_a_protected_folder_may_be_called_anything(guard, eicar_bytes, backend):
     (folder / "node_modules" / "e.com").write_bytes(eicar_bytes)
     assert wait(lambda: not (folder / "e.com").exists())
     assert (folder / "node_modules" / "e.com").exists()
+
+
+@pytest.mark.skipif(not os.access("/dev/shm", os.W_OK), reason="brak /dev/shm")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_protected_folder_may_lie_anywhere(guard, eicar_bytes, backend):
+    """A USB stick in /run/media was listed as guarded, and then ignored."""
+    folder = Path(tempfile.mkdtemp(dir="/dev/shm", prefix="aegis-test-"))
+    try:
+        (folder / "sub").mkdir()
+        guard(backend, path=folder)
+        (folder / "e.com").write_bytes(eicar_bytes)
+        (folder / "sub" / "e.com").write_bytes(eicar_bytes)
+        assert wait(lambda: not list(folder.rglob("e.com")))
+    finally:
+        shutil.rmtree(folder)
 
 
 # --------------------------------------------------------------------------
