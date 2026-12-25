@@ -342,13 +342,18 @@ def test_a_scan_does_not_make_it_blind(stack, tmp_path):
         helpers=Helpers(stack.config, stack.config.db_path, 4, after=0.3),
     )
     token = CancellationToken()
-    scan = threading.Thread(target=scanner.scan_paths, args=([much],), kwargs={"token": token})
+    stack.config.use_scan_cache = False
+
+    def again_and_again() -> None:
+        while not token.cancelled:
+            scanner.scan_paths([much], token=token)
+
+    scan = threading.Thread(target=again_and_again)
     stack.monitor.start([str(stack.folder)])
     scan.start()
     try:
         time.sleep(0.8)
         caught = stack.watch([sys.executable, str(script), str(stack.folder)])
-        assert scan.is_alive(), "skan miał jeszcze trwać"
         assert caught is not None and Path(caught.program) == script
         survived = len(contents(stack.folder).keys() & before.keys())
         assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
