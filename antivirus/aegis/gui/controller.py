@@ -917,8 +917,10 @@ class AegisController:
         """Directories a quick scan covers: the protected user folders."""
         paths = [p for p in (self.config.realtime_paths or []) if p and os.path.isdir(p)]
         if not paths:
-            home = str(Path.home())
-            paths = [home]
+            try:
+                paths = [str(Path.home())]
+            except RuntimeError:
+                pass                     # no home directory: nothing to choose from
         return paths
 
     def full_scan_paths(self) -> list[str]:

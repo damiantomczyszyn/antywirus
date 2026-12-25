@@ -131,6 +131,43 @@ def test_data_dir_picks_up_a_saved_config(run_cli, tmp_path):
     assert str(run_cli.data_dir) in out
 
 
+@requires_scanner
+@pytest.mark.parametrize(
+    "content",
+    ["[]", "null", '{"trusted_files": null}', '{"max_file_size": null}', '{"excluded_names": null}'],
+)
+def test_a_damaged_settings_file_does_not_stop_a_scan(run_cli, eicar_dir, content):
+    run_cli.data_dir.mkdir()
+    (run_cli.data_dir / "config.json").write_text(content)
+    code, out, _err = run_cli("scan", str(eicar_dir))
+    assert code == cli.EXIT_THREATS and "eicar.com" in out
+
+
+@pytest.fixture()
+def homeless(monkeypatch):
+    """A user the system knows nothing about, as in ``docker run --user 4321``."""
+    pwd = pytest.importorskip("pwd")
+    for name in ("HOME", "XDG_DATA_HOME", "AEGIS_DATA_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: (_ for _ in ()).throw(KeyError(uid)))
+
+
+@requires_scanner
+def test_no_home_directory_is_needed(run_cli, eicar_dir, homeless):
+    for _ in range(2):                                    # without a settings file, and with one
+        assert run_cli("scan", str(eicar_dir))[0] == cli.EXIT_THREATS
+        assert run_cli("status")[0] == cli.EXIT_CLEAN
+        Config(data_dir=run_cli.data_dir).save()
+    code, _out, err = run_cli("scan", "--quick")
+    assert code == cli.EXIT_ERROR and "ścieżkę" in err
+
+
+def test_without_a_home_directory_the_user_is_told_what_to_do(capsys, homeless):
+    assert cli.main(["status"]) == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "--data-dir" in err and "AEGIS_DATA_DIR" in err
+
+
 # --------------------------------------------------------------------------
 # status
 # --------------------------------------------------------------------------

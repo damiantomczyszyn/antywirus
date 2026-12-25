@@ -8,9 +8,11 @@ is asked to protect.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,57 @@ DEFAULT_PRIORITY_EXTENSIONS: tuple[str, ...] = (
 )
 
 
+# --------------------------------------------------------------------------
+# Reading stored settings
+# --------------------------------------------------------------------------
+def _one_of(value: Any, *kinds: type) -> Any:
+    if type(value) not in kinds:               # True is an int, but not a number of threads
+        raise TypeError(type(value).__name__)
+    return value
+
+
+def _amount(value: Any) -> int | float:
+    if not 0 <= _one_of(value, int, float) < math.inf:                      # nor is it NaN
+        raise ValueError(value)
+    return value
+
+
+#: How to read a setting of each type.  Whatever raises here is left at its default.
+_READERS: dict[str, Callable[[Any], Any]] = {
+    "Path": Path,
+    "bool": lambda value: _one_of(value, bool),
+    "int": lambda value: int(_amount(value)),
+    "float": lambda value: float(_amount(value)),
+    "str": lambda value: _one_of(value, str),
+    "list[str]": lambda value: [
+        item for item in _one_of(value, list, tuple) if isinstance(item, str)
+    ],
+    "dict[str, str]": lambda value: {
+        key: item for key, item in _one_of(value, dict).items() if isinstance(item, str)
+    },
+    "ActionKind": ActionKind,
+}
+
+
+def _read_settings(path: Path) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as fh:
+        try:
+            data = json.load(fh)
+        except RecursionError as exc:
+            raise ValueError("nested without end") from exc
+    if not isinstance(data, dict):
+        raise ValueError("not a set of settings")
+    return data
+
+
+def _home() -> Path | None:
+    """None for a user the system knows nothing about, as there are in containers."""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
 def default_data_dir() -> Path:
     """Per-user state directory, honouring platform conventions."""
     env = os.environ.get("AEGIS_DATA_DIR")
@@ -45,17 +98,27 @@ def default_data_dir() -> Path:
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         if base:
             return Path(base) / "Aegis"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "Aegis"
     xdg = os.environ.get("XDG_DATA_HOME")
-    if xdg:
+    if xdg and sys.platform != "darwin":
         return Path(xdg) / "aegis"
-    return Path.home() / ".aegis"
+    home = _home()
+    if home is None:
+        # A place of our own choosing would not do: a temporary directory is emptied now
+        # and then, and the quarantine holds the only copy of the user's files.
+        raise RuntimeError(
+            "nie ma katalogu domowego, więc nie wiadomo, gdzie trzymać dane programu. "
+            "Wskaż miejsce opcją --data-dir albo zmienną AEGIS_DATA_DIR."
+        )
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "Aegis"
+    return home / ".aegis"
 
 
 def default_scan_roots() -> list[str]:
     """Sensible directories to protect in realtime."""
-    home = Path.home()
+    home = _home()
+    if home is None:
+        return []
     candidates = [home / "Downloads", home / "Desktop", home / "Documents", home / "Pobrane", home / "Pulpit", home / "Dokumenty"]
     found = [str(p) for p in candidates if p.is_dir()]
     return found or [str(home)]
@@ -284,24 +347,31 @@ class Config:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Config":
-        known = {f.name for f in fields(cls)}
-        kwargs = {k: v for k, v in data.items() if k in known}
-        return cls(**kwargs)
+        """Build a configuration from stored settings.
+
+        What cannot be used is replaced by its default, and nothing else is: a slip in a
+        file edited by hand must neither break every scan nor cost the user the rest.
+        """
+        usable: dict[str, Any] = {}
+        for f in fields(cls):
+            read = _READERS.get(str(f.type))
+            try:
+                usable[f.name] = read(data[f.name]) if read is not None else data[f.name]
+            except (KeyError, TypeError, ValueError):
+                continue
+        return cls(**usable)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
-        """Load settings, falling back to defaults on any problem."""
+        """Load settings, falling back to defaults for whatever cannot be used."""
         cfg_path = Path(path).expanduser() if path else default_data_dir() / "config.json"
-        if cfg_path.is_file():
-            try:
-                data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                cfg = cls.from_dict(data)
-                if not path:
-                    cfg.data_dir = cfg_path.parent
-                return cfg
-            except (OSError, ValueError, TypeError):
-                pass
-        return cls()
+        try:
+            stored = _read_settings(cfg_path)
+        except (OSError, ValueError):
+            return cls(data_dir=cfg_path.parent)
+        if not path or not isinstance(stored.get("data_dir"), str):
+            stored["data_dir"] = str(cfg_path.parent)
+        return cls.from_dict(stored)
 
     def save(self, path: str | os.PathLike[str] | None = None) -> Path:
         """Atomically persist settings."""
