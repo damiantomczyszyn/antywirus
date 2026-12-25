@@ -14,6 +14,7 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -268,6 +269,76 @@ def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     assert "krytyczny" in out
 
 
+@pytest.fixture()
+def interrupt(run_cli, monkeypatch):
+    """``interrupt(3)``: Ctrl+C arrives when three files have been examined, not earlier
+    and not later."""
+    from aegis.core.scanner import Scanner
+    from aegis.gui.controller import AegisController
+
+    Config(data_dir=run_cli.data_dir, scan_threads=1).save()         # one file after another
+    reached, cancelled = threading.Event(), threading.Event()
+    cancel, wait = AegisController.cancel_scan, AegisController.wait_for_scan
+
+    def cancelling(self):
+        cancel(self)
+        cancelled.set()
+
+    def waiting(self, timeout=None):
+        if cancelled.is_set():
+            return wait(self, timeout)
+        assert reached.wait(10)
+        raise KeyboardInterrupt
+
+    def after(files: int) -> None:
+        name, owner = ("_read_and_hash", Scanner) if files else ("_estimate_total", AegisController)
+        real, seen = getattr(owner, name), []
+
+        def halting(*args, **kwargs):
+            if len(seen) == files:
+                reached.set()
+                cancelled.wait(10)
+            seen.append(args)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, halting)
+        monkeypatch.setattr(AegisController, "cancel_scan", cancelling)
+        monkeypatch.setattr(AegisController, "wait_for_scan", waiting)
+
+    return after
+
+
+@requires_scanner
+@pytest.mark.parametrize(
+    "files, code, verdict",
+    [
+        (0, cli.EXIT_ERROR, "Nie sprawdzono żadnego pliku."),
+        (2, cli.EXIT_ERROR, "W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono."),
+        (5, cli.EXIT_THREATS, "Wykryte zagrożenia: 1"),
+    ],
+)
+def test_what_was_not_reached_is_not_called_clean(
+    run_cli, interrupt, tmp_path, eicar_bytes, files, code, verdict
+):
+    """After Ctrl+C it said "Obiekty czyste" and exited with 0, a virus or not."""
+    for number in range(8):
+        (tmp_path / f"{number}.txt").write_bytes(eicar_bytes if number == 4 else b"notatka")
+    targets = [str(tmp_path / f"{number}.txt") for number in range(8)]
+    interrupt(files)
+    got, out, _err = run_cli("scan", *targets)
+    assert got == code
+    assert verdict in out and "Obiekty czyste" not in out
+    assert "Przerwano skanowanie" in out
+
+
+@requires_scanner
+def test_an_interrupted_scan_says_so_in_json(run_cli, interrupt, clean_dir):
+    interrupt(0)
+    code, out, _err = run_cli("scan", str(clean_dir), "--json")
+    said = json.loads(out)
+    assert (code, said["exit_code"], said["cancelled"]) == (cli.EXIT_ERROR, cli.EXIT_ERROR, True)
+
+
 @requires_scanner
 @pytest.mark.parametrize("reaction", ["delete", "report", "quarantine"])
 def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, reaction):
@@ -495,13 +566,16 @@ def test_realtime_json_summary(run_cli, tmp_path):
 # --------------------------------------------------------------------------
 # Interrupts and failures must never show a traceback
 # --------------------------------------------------------------------------
-def test_ctrl_c_exits_cleanly(run_cli, monkeypatch):
+@pytest.mark.parametrize("command", ["scan", "status", "realtime"])
+def test_ctrl_c_shows_no_traceback(run_cli, monkeypatch, command):
+    """At any moment, also before there is anything to say.  Whatever was interrupted is
+    not finished, so 0 would be a lie - unless it is protection, which ends that way."""
     def interrupt(controller, args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "_cmd_status", interrupt)
-    code, out, _err = run_cli("status")
-    assert code == cli.EXIT_CLEAN
+    monkeypatch.setattr(cli, f"_cmd_{command}", interrupt)
+    code, out, _err = run_cli(command)
+    assert code == (cli.EXIT_CLEAN if command == "realtime" else cli.EXIT_ERROR)
     assert "Przerwano przez użytkownika." in out
 
 

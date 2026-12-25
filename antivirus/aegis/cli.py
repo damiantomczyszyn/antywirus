@@ -5,7 +5,8 @@ Exit codes are deliberately script friendly::
     0   wszystko czyste (lub operacja się udała)
     1   znaleziono zagrożenia
     2   błąd (zły argument, niedostępny moduł, awaria operacji) - także wtedy, gdy
-        nic nie znaleziono, ale części plików nie udało się odczytać
+        nic nie znaleziono, ale części plików nie udało się odczytać albo skanowanie
+        przerwano
 
 Every user facing string is Polish; docstrings and comments stay English per
 the integration contract.  ``--json`` switches the output to machine readable
@@ -386,7 +387,6 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     show_progress = not args.json and not args.quiet and _interactive()
-    interrupted = False
     try:
         while not controller.wait_for_scan(0.2):
             if show_progress:
@@ -398,7 +398,6 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                 sys.stdout.write(f"\r  skanowanie {counter} — {current:<48}")
                 sys.stdout.flush()
     except KeyboardInterrupt:
-        interrupted = True
         controller.cancel_scan()
         controller.wait_for_scan(15.0)
     finally:
@@ -416,7 +415,9 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         v for v in (getattr(result, "verdicts", []) or [])
         if isinstance(v, FileVerdict) and v.error
     ]
-    exit_code = EXIT_THREATS if threats else EXIT_ERROR if unread or missing else EXIT_CLEAN
+    cancelled = bool(getattr(result, "cancelled", False))
+    incomplete = bool(unread or missing or cancelled)
+    exit_code = EXIT_THREATS if threats else EXIT_ERROR if incomplete else EXIT_CLEAN
     actions: list[Any] = []
     if args.quarantine and threats:
         actions = controller.handle_threats(threats, action=ActionKind.QUARANTINE)
@@ -426,7 +427,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
             {
                 "paths": paths,
                 "recursive": bool(args.recursive),
-                "cancelled": bool(getattr(result, "cancelled", False)) or interrupted,
+                "cancelled": cancelled,
                 "stats": getattr(getattr(result, "stats", None), "to_dict", dict)(),
                 "threats": [v.to_dict() for v in threats],
                 "verdicts": [
@@ -439,7 +440,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
             }
         )
     else:
-        if interrupted:
+        if cancelled:
             _out("Przerwano skanowanie na żądanie użytkownika.")
         _print_scan_summary(result, threats, unread, actions)
 
@@ -482,6 +483,8 @@ def _print_scan_summary(
     if not threats:
         if not int(getattr(stats, "files_scanned", 0) or 0):
             _out("Nie sprawdzono żadnego pliku.")
+        elif getattr(result, "cancelled", False):
+            _out("W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono.")
         elif unread:
             _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
         else:
@@ -955,7 +958,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         _out()
         _out("Przerwano przez użytkownika.")
-        return EXIT_CLEAN
+        # Protection is meant to be ended like this.  Anything else has not been
+        # finished, and 0 would say that it has, or that everything is clean.
+        return EXIT_CLEAN if args.command == "realtime" else EXIT_ERROR
     except Exception as exc:  # noqa: BLE001 - a CLI must not print a traceback
         _err(f"Błąd: {type(exc).__name__}: {exc}")
         return EXIT_ERROR
