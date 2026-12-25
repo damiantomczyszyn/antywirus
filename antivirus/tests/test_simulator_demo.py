@@ -24,7 +24,7 @@ from aegis.core.signatures import SignatureDB
 from aegis.engine.verdict import explain
 from aegis.events import EventType
 from aegis.intel.baseline import ensure_baseline
-from aegis.models import ActionKind, Severity
+from aegis.models import ActionKind, BehaviorKind, Severity
 from aegis.realtime import filetypes
 from aegis.realtime.behavior import BEHAVIOR_RULES
 from aegis.realtime.procmon import ProcessMonitor
@@ -291,6 +291,14 @@ def test_what_is_announced_is_found_on_the_disk(scanner, full_demo):
         if payload == "heuristic_samples":
             harmless = {Path(v.path).name for v in verdicts if not v.is_threat}
             assert harmless == {"entropia.bin", "kopie_w_tle.txt"}
+        if payload == "fake_ransomware":     # noise says nothing; that it was a document would
+            assert {Path(v.path).name for v in verdicts if v.is_threat} == {"PRZECZYTAJ_MNIE.txt"}
+
+
+def test_a_report_can_be_compared_with_what_was_noticed(full_demo):
+    report = json.loads((full_demo[0] / "aegis-sim-report.json").read_text(encoding="utf-8"))
+    kinds = {act["kind"] for run in report["przebiegi"] for act in run["wynik"]["dzialania"]}
+    assert kinds - {kind.value for kind in BehaviorKind} == {"file_read"}, "tego Aegis nie widzi"
 
 
 def test_nothing_but_the_samples_is_taken_for_a_threat(scanner, full_demo, tmp_path):
@@ -321,14 +329,14 @@ def test_nothing_but_the_samples_is_taken_for_a_threat(scanner, full_demo, tmp_p
     assert not found, "\n".join(f"{v.path}: {explain(v.detections)}" for v in found)
 
 
-@pytest.mark.parametrize("scenario, payload", [
-    ("persistence", "fake_persistence"), ("propagation", "fake_dropper"),
-    ("ransomware", "fake_ransomware"),
-])
-def test_what_is_announced_is_noticed_as_it_happens(lab, config, scenario, payload):
+@pytest.mark.parametrize("scenario, payload, options", [
+    ("persistence", "fake_persistence", []), ("propagation", "fake_dropper", []),
+    ("ransomware", "fake_ransomware", ["--rate", "40"]),         # or it takes four seconds
+], ids=["persistence", "propagation", "ransomware"])
+def test_what_is_announced_is_noticed_as_it_happens(lab, config, scenario, payload, options):
     """With nobody stopping it, or the ransom notes would never get written."""
     config.behavior_action = ActionKind.REPORT
-    simulate("run", lab.folder, scenario, "--confirm", "--rate", "40")
+    simulate("run", lab.folder, scenario, "--confirm", *options)
     expected = promises()[payload] & BEHAVIOR
     assert expected
     deadline = time.monotonic() + 8
