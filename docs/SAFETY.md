@@ -20,7 +20,7 @@ intencje:
 | nie niszczy danych użytkownika | rusza wyłącznie pliki, które sam utworzył w piaskownicy i zapisał w rejestrze |
 | nie utrwala się w systemie | „autostart” to katalog `fake-autostart/` w piaskownicy, a „rejestr” to plik JSON; prawdziwych miejsc nikt nie otwiera do zapisu |
 | nie szyfruje nieodwracalnie | to XOR z kluczem leżącym obok; `restore` sprawdza sumę kontrolną każdego pliku |
-| nie łączy się z internetem | tylko `127.0.0.1`, sprawdzane po rozwiązaniu nazwy, bez przekierowań i bez serwerów proxy |
+| nie łączy się z internetem | tylko pętla zwrotna (`127.0.0.1`): łączy się z adresem, który sprawdził, bez przekierowań i bez serwerów proxy |
 | nie podnosi uprawnień i nie wstrzykuje się w procesy | nie ma takiego kodu |
 | nie ukrywa się i nie przeszkadza antywirusowi | ma być **łatwy** do wykrycia, bo po to istnieje |
 | nie rozprzestrzenia się | „rozsiewanie” to kopie plików tekstowych w podkatalogach piaskownicy |
@@ -48,7 +48,8 @@ nie wczyta też modułu, który ktoś położyłby obok skryptu.
    zewnątrz są odrzucane.
 4. **Cudzego pliku nie nadpisze.** Jeśli w piaskownicy leży coś, czego symulator
    nie utworzył, odmawia. `clean` usuwa tylko własne pliki, a resztę zostawia
-   i wymienia.
+   i wymienia. Poza piaskownicą może powstać najwyżej dziennik serwera-atrapy,
+   jeśli sam wskażesz mu plik (`sink --log`); do cudzego nic nie dopisze.
 5. **Można go zabić w dowolnej chwili.** Antywirus właśnie to robi. Rejestr
    plików jest zapisywany *przed* utworzeniem każdego z nich, a klucz i lista
    dokumentów przed pierwszym „zaszyfrowaniem”, więc `restore` i `clean` działają
