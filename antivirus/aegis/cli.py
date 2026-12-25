@@ -573,15 +573,8 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
 
     token, events = controller.bus.listen()
     status: dict[str, Any] = {}
-    threats_seen = 0
-    alerts_seen = 0
 
     def take_note(event: Event) -> None:
-        nonlocal threats_seen, alerts_seen
-        if event.type is EventType.THREAT_FOUND:
-            threats_seen += 1
-        elif event.type is EventType.BEHAVIOR_ALERT:
-            alerts_seen += 1
         if not args.json and event.type in REALTIME_EVENTS:
             _out(_format_event(event))
 
@@ -641,10 +634,12 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
 
     waiting = controller.suspended_rows()
     missing = controller.realtime_status().get("missing") or []
+    # Programs as well as files, like in the window.
+    counts = controller.dashboard()["counts"]
     summary = {
         "suspended": waiting,
-        "threats": threats_seen,
-        "behavior_alerts": alerts_seen,
+        "threats": counts["threats"],
+        "behavior_alerts": counts["behavior_alerts"],
         "backend": status.get("backend", "?"),
         "paths": status.get("paths", []),
         "missing": missing,
@@ -657,8 +652,8 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
             _table(
                 ["pozycja", "wartość"],
                 [
-                    ["wykryte zagrożenia", threats_seen],
-                    ["alerty behawioralne", alerts_seen],
+                    ["wykryte zagrożenia", counts["threats"]],
+                    ["alerty behawioralne", counts["behavior_alerts"]],
                     *(["nieistniejący katalog", path] for path in missing),
                 ],
             )
@@ -666,16 +661,17 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         if waiting:
             _out()
             _print_suspended(controller, waiting)
-            _out()
-            _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
-    return EXIT_THREATS if threats_seen or waiting else EXIT_CLEAN
+            if any(row["running"] for row in waiting):
+                _out()
+                _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
+    return EXIT_THREATS if counts["threats"] or waiting else EXIT_CLEAN
 
 
 # --------------------------------------------------------------------------
 # suspended programs
 # --------------------------------------------------------------------------
 def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]) -> None:
-    _out(f"Wstrzymane programy: {len(rows)}")
+    _out(f"Programy czekające na decyzję: {len(rows)}")
     _out(
         _table(
             ["PID", "program", "rozpoznanie", "od", "stan"],
@@ -701,6 +697,8 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _out(f"  Wznów:    {PROG} suspended resume PID")
         if not all(row["running"] for row in rows):
             _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
+        if not all(row["certain"] for row in rows):
+            _out("  Kto skończył się, zanim dało się go sprawdzić, jest tylko podejrzany.")
 
 
 def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int:
@@ -957,6 +955,8 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     _out(f"Stan ochrony: {data['status_label'].upper()}")
     for reason in data["status_reasons"]:
         _out(f"  • {reason}")
+    if data["suspended"]:
+        _out(f"  Kto czeka na decyzję i co zrobił:  {PROG} suspended list")
     _out()
     counts = data["counts"]
     _out(

@@ -25,7 +25,9 @@ from aegis.realtime.attribution import (
     is_kernel_thread,
     wall_clock,
 )
-from aegis.realtime.programs import could_ruin_files, identity_of, is_system_file, program_of
+from aegis.realtime.programs import (
+    could_ruin_files, identity_of, is_system_file, name_of, program_of,
+)
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
 
@@ -758,6 +760,22 @@ def test_program_behind_a_process(tmp_path):
     }
     for argv, expected in cases.items():
         assert program_of(info(tmp_path, *argv)) == (str(expected) if expected else None), argv
+
+
+def test_nobody_is_called_by_the_name_of_the_interpreter(tmp_path):
+    """"python3 zniszczył 12 dokumentów": he did not, and nobody would know who it was."""
+    (tmp_path / "pakiet").mkdir()
+    (tmp_path / "pakiet" / "__main__.py").write_text("")
+    (tmp_path / "zly.py").write_text("")
+    for argv, name in {
+        ("/usr/bin/python3", "zly.py"): "zly.py",
+        ("/usr/bin/python3", "-m", "pakiet"): "pakiet",
+        ("/usr/bin/python3", "/tmp/usunal-sie.py", "/dom"): "usunal-sie.py",
+        ("/usr/bin/python3", "-c", "import os"): "python3 -c …",
+        ("/usr/bin/python3",): "python3",
+        ("/usr/bin/openssl", "enc"): "openssl",
+    }.items():
+        assert name_of(info(tmp_path, *argv)) == name, argv
 
 
 @pytest.mark.parametrize(

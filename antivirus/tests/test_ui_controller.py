@@ -1362,11 +1362,13 @@ def program(tmp_path):
     """Programs of the user, each a script of its own that waits until it is ended."""
     started = []
 
-    def start(name: str = "zly.py", body: str = "time.sleep(60)") -> subprocess.Popen:
+    def start(name: str = "zly.py", command: list[str] | None = None) -> subprocess.Popen:
         script = tmp_path / name
-        script.write_text(f"import time\nprint(flush=True)\n{body}\n")
-        process = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE)
-        process.stdout.readline()                      # it is Python by now, and not our copy
+        if command is None and not script.exists():
+            script.write_text(f"# {name}\nimport time\nprint(flush=True)\ntime.sleep(60)\n")
+        process = subprocess.Popen(command or [sys.executable, str(script)], stdout=subprocess.PIPE)
+        if command is None:
+            process.stdout.readline()                  # it is Python by now, and not our copy
         process.script = script
         started.append(process)
         return process
@@ -1418,7 +1420,7 @@ def test_the_destroyed_files_can_be_named_wherever_the_decision_is_made(
     ctrl.responder.confirm(culprit.pid, beyond_doubt=False)            # as the trial does
     assert names_in(told(ctrl)) == set(BILLS)
     said = told(ctrl).count(BILLS[0])
-    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    look_around(ctrl)
     assert told(ctrl).count(BILLS[0]) == said == 1, "raz, a nie przy każdym spojrzeniu"
 
     # In a terminal, in the window after the next start.
@@ -1437,7 +1439,7 @@ def test_the_destroyed_files_can_be_named_wherever_the_decision_is_made(
 
     # And whatever becomes known only now is not forgotten either.
     destroy(ctrl, culprit, ["umowa.docx"])
-    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    look_around(ctrl)
     assert "umowa.docx" in told(ctrl).splitlines()[-1] and told(ctrl).count(BILLS[0]) == 1
 
 
@@ -1455,11 +1457,37 @@ def test_the_destroyed_files_are_named_if_aegis_ends_the_program_by_itself(ctrl,
 
 def test_the_destroyed_files_are_named_even_if_nobody_knows_who_it_was(ctrl):
     destroy(ctrl, None, BILLS)
-    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    look_around(ctrl)
     assert names_in(told(ctrl)) == set(BILLS) and "sprawca nieznany" in told(ctrl)
     before = len(ctrl.log_history())
-    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    look_around(ctrl)
     assert len(ctrl.log_history()) == before
+
+
+@needs_proc
+def test_the_destroyed_files_are_named_whenever_there_is_an_alarm_about_them(ctrl, program):
+    """"4 dokumenty zamienione w szum", and that is not enough to stop anybody.  Which ones?"""
+    destroy(ctrl, program("notatnik.py"), BILLS[:4])
+    destroy(ctrl, None, BILLS[4:9])
+    look_around(ctrl)
+    assert names_in(told(ctrl)) == set(BILLS[:9]) and "program notatnik.py" in told(ctrl)
+    assert ctrl.suspended_rows() == [] and "notatnik.py" not in news(ctrl)
+
+
+def test_nothing_is_concluded_while_news_is_still_waiting(ctrl, config):
+    """While files are being scanned nobody looks at what else has been changed.  Of twelve
+    documents eight were listed, and the other four turned up a moment later."""
+    monitor = ctrl.monitor
+    destroy(ctrl, None, BILLS)
+    monitor._alarm_until = time.monotonic() + 3.0 - 1.5       # noqa: SLF001 - 1.5 s ago
+    monitor.submit(os.path.join(config.realtime_paths[0], "umowa.pdf"), BehaviorKind.FILE_MODIFY)
+    [waiting] = monitor._pending.values()                              # noqa: SLF001
+    waiting.last_ts -= 1.4
+    look_around(ctrl)
+    assert names_in(told(ctrl)) == set()
+    waiting.last_ts += 1.4                   # it has been changed only now, by somebody else
+    look_around(ctrl)
+    assert names_in(told(ctrl)) == set(BILLS)
 
 
 @needs_proc
@@ -1470,9 +1498,278 @@ def test_the_list_of_destroyed_files_does_not_grow_without_limit(ctrl, config, p
     destroy(ctrl, culprit, many)
     verdict = ctrl.behavior.verdict_for(culprit.pid)
     assert ctrl.responder.handle_process_threat(verdict)[0].ok
-    ctrl.monitor._check_process_threats()                              # noqa: SLF001
+    look_around(ctrl)
     [row] = AegisController(Config(data_dir=config.data_dir)).suspended_rows()
     assert row["lost_in_all"] == 1200 and len(row["lost"]) == 500
     log = [line for line in told(ctrl).splitlines() if "Zniszczone pliki" in line]
     assert sum(line.count(".pdf") for line in log) == 1200
     assert max(map(len, log)) < 10_000, "okno ma to jeszcze narysować"
+
+
+# --------------------------------------------------------------------------
+# Whoever was over before anybody could stop him
+# --------------------------------------------------------------------------
+@pytest.fixture()
+def got_away(ctrl, program):
+    """``got_away()``: a program destroys 12 documents in no time and ends by itself."""
+    def run(
+        name: str = "zly.py", command: list[str] | None = None, bills: list[str] = BILLS[:12],
+        seen_by: tuple[AegisController, ...] = (ctrl,), leaves=lambda process: None,
+    ) -> subprocess.Popen:
+        process = program(name, command)
+        for controller in seen_by:
+            destroy(controller, process, bills)
+        leaves(process)
+        process.kill()
+        process.wait(5)
+        look_around(*seen_by)
+        return process
+
+    return run
+
+
+def look_around(*controllers: AegisController) -> None:
+    """What the thread of realtime protection does all the time."""
+    for controller in controllers:
+        controller.monitor._check_process_threats()                    # noqa: SLF001
+
+
+def news(controller: AegisController) -> str:
+    data = controller.dashboard()
+    return f"{data['status_label'].upper()}: " + " | ".join(data["status_reasons"])
+
+
+@needs_proc
+@pytest.mark.parametrize("reaction", ["suspend_process", "kill_process", "report"])
+def test_a_culprit_that_has_ended_by_itself_is_news(ctrl, config, got_away, reaction):
+    """The window was green: everything works as it should.  The log knew who had done it."""
+    config.behavior_action = ActionKind(reaction)
+    culprit = got_away()
+    said = news(ctrl)
+    assert said.startswith("ZAGROŻENIE") and "zly.py" in said and "12 dokumentów" in said
+    assert "już nie działa" in said and "Działa niebezpieczny" not in said
+    assert "prawdopodobnie" in said, "nikt go nie sprawdził, są tylko liczby"
+    assert ctrl.dashboard()["counts"]["threats"] == 1
+
+    [row] = ctrl.suspended_rows()
+    assert (row["name"], row["running"], row["program"]) == ("zly.py", False, str(culprit.script))
+    assert culprit.script.exists(), "o pliku decyduje użytkownik, cokolwiek mówią ustawienia"
+    text = ctrl.explain_suspended(row)
+    assert "Zniszczone pliki (12)" in text and "wstrzymany o" not in text
+    assert ctrl.end_suspended(culprit.pid)[0].ok
+    assert not culprit.script.exists() and ctrl.quarantine_items()
+    for _ in range(2):                       # neither at once nor at the next look
+        assert ctrl.suspended_rows() == [] and "zly.py" not in news(ctrl)
+        look_around(ctrl)
+
+
+@needs_proc
+def test_a_culprit_that_was_only_reported_is_not_forgotten_when_it_ends(ctrl, config, program):
+    """All of 60 documents destroyed, and as soon as the program was over: all is well."""
+    config.behavior_action = ActionKind.REPORT
+    culprit = program()
+    destroy(ctrl, culprit, BILLS)
+    look_around(ctrl)
+    assert f"Działa niebezpieczny program zly.py (PID {culprit.pid})" in news(ctrl)
+    assert names_in(told(ctrl)) == set(BILLS), "spisane, choć nikogo nie zatrzymano"
+    culprit.kill()
+    culprit.wait(5)
+    for _ in range(2):                       # before protection has noticed, and after
+        assert "zly.py prawdopodobnie zniszczył 23 dokumenty i już nie działa" in news(ctrl)
+        look_around(ctrl)
+    [row] = ctrl.suspended_rows()
+    assert row["lost_in_all"] == 23 and told(ctrl).count(BILLS[0]) == 1
+
+
+@needs_proc
+def test_it_can_be_told_after_the_next_start_and_only_until_it_is_decided(ctrl, config, got_away):
+    culprit = got_away()
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        assert "zly.py prawdopodobnie zniszczył 12 dokumentów" in news(later)
+        kept = later.resume_suspended(culprit.pid)
+        assert kept.ok and "zostaje na miejscu" in kept.detail and culprit.script.exists()
+        assert later.suspended_rows() == []
+    look_around(ctrl)                        # who has been watching all the time
+    assert ctrl.suspended_rows() == [] and "zly.py" not in news(ctrl)
+
+
+@needs_proc
+@pytest.mark.parametrize("how", ["polecenie", "usunął-się"])
+def test_nobody_is_blamed_by_the_name_of_the_interpreter(ctrl, got_away, how):
+    """There is no file to be put away, but the documents are gone all the same."""
+    if how == "polecenie":
+        command, name = [sys.executable, "-c", "import time; time.sleep(60)"], "-c …"
+        culprit = got_away(command=command)
+    else:
+        culprit, name = got_away(leaves=lambda process: process.script.unlink()), "zly.py"
+    said = news(ctrl)
+    assert f"{name} prawdopodobnie zniszczył 12 dokumentów i już nie działa." in said
+    [row] = ctrl.suspended_rows()
+    assert name in row["name"] and not row["file_left"]
+    assert ctrl.choices(row)["end"] == "" and "kopii zapasowej" in ctrl.advise_suspended(row)
+    assert ctrl.resume_suspended(culprit.pid).ok, "przyjęto do wiadomości"
+    look_around(ctrl)
+    assert ctrl.suspended_rows() == [] and name not in news(ctrl)
+
+
+@needs_proc
+def test_a_browser_is_not_blamed_after_the_event(ctrl, got_away):
+    """Numbers can fit anybody.  What is installed and has no business ruining files would
+    have been put to the test, and there is no testing it any more."""
+    installed = got_away(command=["/usr/bin/env", "sleep", "60"], leaves=lambda p: time.sleep(0.05))
+    look_around(ctrl)
+    assert ctrl.suspended_rows() == [] and "sleep" not in news(ctrl)
+    assert "nie udało się ustalić, który to program" in news(ctrl)
+    assert "sprawca nieznany" in told(ctrl) and str(installed.pid) not in news(ctrl)
+
+
+@needs_proc
+@pytest.mark.parametrize("how", ["wznowiony", "zostawiony", "przywrócony"])
+def test_somebody_the_user_vouches_for_is_no_news(ctrl, config, program, got_away, how):
+    if how == "wznowiony":                   # and then he carries on and comes to his end
+        culprit = program()
+        destroy(ctrl, culprit, BILLS[:12])
+        verdict = ctrl.behavior.verdict_for(culprit.pid)
+        verdict.program = str(culprit.script)
+        ctrl.responder.handle_process_threat(verdict)
+        assert ctrl.resume_suspended(culprit.pid).ok
+        for outcome in ctrl.responder._settled.values():               # noqa: SLF001
+            outcome.when -= 3600                                       # an hour later
+        ctrl.responder._save_suspended()                               # noqa: SLF001
+        destroy(ctrl, culprit, BILLS[12:])
+        culprit.kill()
+        culprit.wait(5)
+    else:
+        culprit = got_away()
+        if how == "zostawiony":
+            assert ctrl.resume_suspended(culprit.pid).ok
+        else:
+            ctrl.end_suspended(culprit.pid)
+            assert ctrl.restore(ctrl.quarantine_items()[0].entry_id).ok
+        got_away()                           # the same one, on another day
+    look_around(ctrl)
+    assert ctrl.suspended_rows() == [] and "zly.py" not in news(ctrl)
+    assert culprit.script.exists()
+
+
+@needs_proc
+@pytest.mark.parametrize("decided_by", [0, 1])
+def test_what_two_of_us_have_seen_happens_only_once(ctrl, config, got_away, decided_by):
+    """The window and ``aegis realtime`` guard the same folder, as they often do."""
+    with AegisController(Config(data_dir=config.data_dir)) as terminal:
+        both = (ctrl, terminal)
+        culprit = got_away(seen_by=both)
+        log = config.log_path.read_text(encoding="utf-8")
+        assert log.count(BILLS[0]) == 1 and log.count("prawdopodobnie zniszczył") == 1
+        for one in both:
+            assert [row["lost_in_all"] for row in one.suspended_rows()] == [12]
+        assert both[decided_by].end_suspended(culprit.pid)[0].ok
+        look_around(*both)
+        for one in both:
+            assert one.suspended_rows() == [] and "zly.py" not in news(one)
+
+
+@needs_proc
+def test_whoever_was_ended_by_another_aegis_has_not_got_away(ctrl, config, program):
+    """It is gone, and the evidence against it is still there.  That looks the same."""
+    config.behavior_action = ActionKind.KILL_PROCESS
+    culprit = program()
+    with AegisController(Config(data_dir=config.data_dir)) as window:
+        for one in (ctrl, window):
+            destroy(one, culprit, BILLS[:12])
+        verdict = ctrl.behavior.verdict_for(culprit.pid)
+        verdict.program = str(culprit.script)
+        assert ctrl.responder.handle_process_threat(verdict)[0].ok
+        culprit.wait(5)
+        look_around(window)
+        assert window.suspended_rows() == [] and "zly.py" not in news(window)
+
+
+@needs_proc
+@pytest.mark.parametrize("decision", ["koniec", "zostaje"])
+def test_a_program_that_is_running_again_is_not_said_to_be_over(ctrl, program, got_away, decision):
+    before = got_away()
+    now = program()
+    [row] = ctrl.suspended_rows()
+    assert row["again"] == [now.pid] and "już nie działa" not in str(row) + news(ctrl)
+    assert f"zly.py prawdopodobnie zniszczył 12 dokumentów, a teraz znowu działa (PID {now.pid})" in (
+        news(ctrl)
+    )
+    assert ctrl.responder.left_behind() == [] and str(now.pid) in ctrl.advise_suspended(row)
+    if decision == "koniec":
+        assert ctrl.end_suspended(before.pid)[0].ok
+        assert now.wait(5) is not None and not now.script.exists()
+    else:
+        assert ctrl.resume_suspended(before.pid).ok
+        assert now.poll() is None and now.script.exists()
+        assert ctrl.responder.is_let_go(now.pid, describe_process(now.pid).created)
+    assert ctrl.suspended_rows() == [] and "zly.py" not in news(ctrl)
+
+
+@needs_proc
+def test_a_program_run_again_and_again_is_one_entry(ctrl, got_away):
+    first, second = got_away(), got_away(bills=BILLS[8:20])
+    [row] = ctrl.suspended_rows()
+    assert (row["pid"], row["lost_in_all"]) == (second.pid, 20), "cztery pliki dwa razy"
+    assert "20 dokumentów" in news(ctrl) and news(ctrl).count("zly.py") == 1
+    assert ctrl.end_suspended(first.pid)[0].ok, "pod tym numerem użytkownik widział go wcześniej"
+    assert ctrl.suspended_rows() == [] and not first.script.exists()
+
+
+@needs_proc
+def test_a_copy_of_the_program_is_the_same_program(ctrl, config, tmp_path, got_away):
+    """Wherever it was run from, also if that was seen by an Aegis that has ended since."""
+    first = got_away()
+    (tmp_path / "pod").mkdir()
+    copy = tmp_path / "pod" / "inna-nazwa.py"
+    copy.write_bytes(first.script.read_bytes())
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        second = got_away("pod/inna-nazwa.py", seen_by=(later,), bills=BILLS[12:])
+        [row] = later.suspended_rows()
+        assert (row["name"], row["lost_in_all"]) == ("inna-nazwa.py", 23)
+        assert all(result.ok for result in later.end_suspended(second.pid))
+        assert not first.script.exists() and not copy.exists()
+        assert later.suspended_rows() == []
+
+
+@needs_proc
+def test_the_wrong_one_is_cleared_when_the_right_one_is_found(ctrl, program, got_away):
+    """Whoever happened to write as much at that moment ended first, and was named."""
+    culprit = program("prawdziwy.py")
+    record = describe_process(culprit.pid)
+    time.sleep(0.05)
+    innocent = got_away("kopiuje-zdjecia.py")
+    ctrl.responder._left_behind[0].since += 5                          # noqa: SLF001
+    assert "kopiuje-zdjecia.py" in news(ctrl)
+    # It goes on.  Found guilty, he is held responsible for everything before that, too.
+    ctrl.behavior.disown(innocent.pid)
+    destroy(ctrl, culprit, BILLS[12:])
+    ctrl.behavior.adopt(record)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program, verdict.circumstantial = str(culprit.script), True
+    assert ctrl.responder.handle_process_threat(verdict)[0].ok
+    ctrl.responder.confirm(culprit.pid, beyond_doubt=False)
+    assert [row["name"] for row in ctrl.suspended_rows()] == ["prawdziwy.py"]
+    assert "To jednak nie kopiuje-zdjecia.py" in told(ctrl) and innocent.script.exists()
+
+
+def test_records_of_an_older_version_are_still_understood(config, bus, tmp_path):
+    """It knew nothing about destroyed files and those who had got away."""
+    from aegis.realtime.attribution import boot_id
+    from aegis.realtime.responder import Responder
+
+    program = tmp_path / "zly.py"
+    program.write_text("pass")
+    old = {
+        "pid": 4321, "created": 5.0, "name": "python3", "cmdline": "python3 zly.py",
+        "program": str(program), "threat_name": "Behav.EncryptInPlace", "score": 85.0,
+        "severity": "high", "reasons": ["12 dokumentów"], "since": 1.0, "tree": {"4321": 5.0},
+        "presumed": False, "proven": False, "woken": 0, "woken_at": 0.0, "formerly": [],
+        "wakes": [], "companion": False, "decided": False, "remarks": [], "content": "",
+        "copies": [], "examiner": None,
+    }
+    (config.data_dir / "suspended.json").write_text(json.dumps(
+        {"boot": boot_id(), "suspended": [], "left_behind": [old], "cleared": [[1, 2.0]]}
+    ))
+    [record] = Responder(config, bus, None).left_behind()
+    assert (record.pid, record.lost, record.lost_in_all, record.is_certain) == (4321, [], 0, True)

@@ -365,7 +365,7 @@ class RealtimeMonitor:
         if hasattr(responder, "set_members") and members is not None:
             responder.set_members(members, getattr(self._tracker, "files_of", None))
         if hasattr(responder, "set_witness") and behavior is not None:
-            responder.set_witness(behavior.lost_files)
+            responder.set_witness(behavior.lost_files, getattr(self._tracker, "info", None))
 
         self._lock = threading.RLock()
         # One event per run.  A thread that outlived stop() keeps its own, set
@@ -1424,20 +1424,26 @@ class RealtimeMonitor:
             self._note_results(results)
         # In the middle of it the list would come in pieces, and with somebody on trial it
         # is not settled whose doing it was.
-        if not self._on_trial and time.monotonic() >= self._alarm_until - _ALARM_SEC + _CALM_SEC:
+        behind = time.time() - self._known_until()
+        if not self._on_trial and (
+            time.monotonic() - behind >= self._alarm_until - _ALARM_SEC + _CALM_SEC
+        ):
             self._take_stock()
 
     def _take_stock(self) -> None:
-        """Have it written down which documents are lost, and to whom."""
+        """Have it written down which documents are lost, to whom, and who has got away."""
         if self._behavior is None or self._responder is None:
             return
         floor = getattr(self._responder, "process_min_severity", Severity.HIGH)
-        serious = []
+        serious, others = [], []
         for verdict in self._behavior.verdicts(min_severity=Severity.MEDIUM, now=time.time()):
             self._add_program_evidence(verdict)
-            if severity_at_least(verdict.severity, floor):
-                serious.append(verdict)
-        self._responder.take_stock(serious)
+            (serious if severity_at_least(verdict.severity, floor) else others).append(verdict)
+        done, wronged = self._responder.take_stock(serious, others)
+        for pid in done:
+            self._behavior.forget(pid)
+        for pid in wronged:
+            self._behavior.disown(pid)
 
     def _note_results(self, results: Sequence[ActionResult]) -> None:
         self._note_own(results)

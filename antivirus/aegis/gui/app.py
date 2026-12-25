@@ -194,6 +194,7 @@ class AegisApp:
         self._ranks: list[int] = []                  # of the rows on top of the results, in order
         self._row_ranks: dict[str, int] = {}
         self._suspended_shown: list[tuple[Any, ...]] | None = None
+        self._suspended_rows: dict[str, dict[str, Any]] = {}     # by their place in the table
 
         self._event_token, self._events = self.controller.bus.listen(maxsize=8000)
 
@@ -520,24 +521,27 @@ class AegisApp:
 
         # Only there when there is something to decide.
         self.suspended_box = ttk.LabelFrame(
-            parent, text="Wstrzymane programy — potrzebna Twoja decyzja", padding=10
+            parent, text="Programy — potrzebna Twoja decyzja", padding=10
         )
         self.suspended_tree = self._make_tree(
             self.suspended_box,
             ("name", "threat", "since", "state", "path"),
             ("Program", "Rozpoznanie", "Od", "Stan", "Położenie"),
-            (140, 215, 165, 130, 230),
+            (135, 190, 155, 185, 215),
             height=3,
         )
         self.suspended_tree.bind("<Double-1>", self.on_suspended_details)
+        self.suspended_tree.bind("<<TreeviewSelect>>", self.on_suspended_select)
         decisions = ttk.Frame(self.suspended_box)
         decisions.pack(fill="x", pady=(8, 0))
-        ttk.Button(
+        self.btn_end = ttk.Button(
             decisions, text="Zakończ program", command=self.on_suspended_end, style="Accent.TButton"
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
+        )
+        self.btn_end.pack(side="left", padx=(0, 8))
+        self.btn_keep = ttk.Button(
             decisions, text="Wznów — znam ten program", command=self.on_suspended_resume
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.btn_keep.pack(side="left", padx=(0, 8))
         ttk.Button(decisions, text="Co zrobił?", command=self.on_suspended_details).pack(side="left")
 
         switch_box = ttk.LabelFrame(parent, text="Ochrona w czasie rzeczywistym", padding=10)
@@ -1029,14 +1033,16 @@ class AegisApp:
 
     def _refresh_suspended(self, rows: Sequence[dict[str, Any]]) -> None:
         """Show programs waiting for a decision, and ask about new ones."""
-        shown = [(row["pid"], row["created"], row["state"]) for row in rows]
+        # Numbers are given out again after a restart of the computer.
+        self._suspended_rows = {f"{row['pid']}/{row['created']}": row for row in rows}
+        shown = [(key, row["state"]) for key, row in self._suspended_rows.items()]
         if shown != self._suspended_shown:
             self._suspended_shown = shown
             chosen = self._selected(self.suspended_tree)
             self._clear_tree(self.suspended_tree)
-            for row in rows:
+            for key, row in self._suspended_rows.items():
                 self.suspended_tree.insert(
-                    "", "end", iid=str(row["pid"]),
+                    "", "end", iid=key,
                     values=_cells(
                         row["name"], row["threat"], row["since"], row["state"],
                         row["program"] or row["cmdline"],
@@ -1044,7 +1050,7 @@ class AegisApp:
                     tags=(row["severity"],),
                 )
             if rows:
-                known = [str(row["pid"]) for row in rows]
+                known = list(self._suspended_rows)
                 self.suspended_tree.selection_set(chosen if chosen in known else known[0])
             self._arrange_dashboard(deciding=bool(rows))
         for row in rows:
@@ -1061,11 +1067,10 @@ class AegisApp:
         self._guard("question_geometry", self._place, window, 780, 520)
         self._guard("question_top", window.attributes, "-topmost", True)
 
-        name, runs = one_line(row["name"]), row["running"]
+        choices = self.controller.choices(row)
         tk.Label(
-            window, font=FONT_H1,
-            text=f"Zatrzymałem program „{name}”" if runs else f"Został plik programu „{name}”",
-            bg=STATUS_COLORS["threat"], fg="#ffffff", padx=16, pady=12, anchor="w",
+            window, font=FONT_H1, text=choices["title"], bg=STATUS_COLORS["threat"], fg="#ffffff",
+            padx=16, pady=12, anchor="w",
         ).pack(fill="x")
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
@@ -1084,16 +1089,16 @@ class AegisApp:
             window.destroy()
             self._carry_out(label, action, row["pid"])
 
+        if choices["end"]:
+            ttk.Button(
+                buttons, text=choices["end"], style="Accent.TButton",
+                command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
+            ).pack(side="left", padx=(0, 8))
+            ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
         ttk.Button(
-            buttons, text="Zakończ program" if runs else "Zabierz do kwarantanny",
-            style="Accent.TButton",
-            command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            buttons, text=f"{'Wznów' if runs else 'Zostaw'} — znam ten program",
+            buttons, text=choices["keep"],
             command=lambda: decide(self.controller.resume_suspended, "wznowienie programu"),
         ).pack(side="left")
-        ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
         return window
 
     def _refresh_progress(self) -> None:
@@ -1491,11 +1496,22 @@ class AegisApp:
     # ==================================================================
     # Commands - suspended programs
     # ==================================================================
+    def on_suspended_select(self, event: Any = None) -> None:
+        """What can be done depends on whether the program is still there, and its file."""
+        row = self._suspended_rows.get(self._selected(self.suspended_tree) or "")
+        if row is not None:
+            choices = self.controller.choices(row)
+            self.btn_keep.configure(text=choices["keep"])
+            self.btn_end.configure(
+                text=choices["end"] or "Zakończ program",
+                state="normal" if choices["end"] else "disabled",
+            )
+
     def _chosen_suspended(self) -> dict[str, Any] | None:
-        pid = self._selected(self.suspended_tree)
+        chosen = self._selected(self.suspended_tree)
         rows = self.controller.suspended_rows()
         for row in rows:
-            if str(row["pid"]) == pid:
+            if f"{row['pid']}/{row['created']}" == chosen:
                 return row
         if rows:                                     # else it has been decided a moment ago
             messagebox.showinfo("Wstrzymane programy", "Zaznacz program na liście.")

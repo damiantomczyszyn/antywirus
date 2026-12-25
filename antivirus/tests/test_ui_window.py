@@ -31,6 +31,7 @@ from aegis.models import (
 )
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.responder import Responder, SuspendedProcess
+from test_ui_controller import BILLS, destroy, look_around
 
 tk = pytest.importorskip("tkinter")
 
@@ -576,6 +577,41 @@ def test_the_user_is_asked_about_a_file_that_was_left(window, left_behind, trust
     settle(window, lambda: not window.controller.suspended_rows())
     settle(window, lambda: left_behind.exists() is trusted)
     assert window.answers == [], "żadnego błędu"
+
+
+@pytest.mark.parametrize("left", [True, False], ids=["z-plikiem", "bez-pliku"])
+def test_the_user_is_told_about_a_program_that_got_away(window, tmp_path, left):
+    """It had destroyed documents and ended by itself.  The window was green."""
+    program = tmp_path / "zly.py"
+    program.write_text("import time; print(flush=True); time.sleep(60)")
+    process = subprocess.Popen([sys.executable, str(program)], stdout=subprocess.PIPE)
+    process.stdout.readline()
+    destroy(window.controller, process, BILLS[:12])
+    if not left:
+        program.unlink()
+    process.kill()
+    process.wait(5)
+    process.stdout.close()
+    look_around(window.controller)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    assert window.banner.cget("text") == "ZAGROŻENIE"
+    assert "zly.py prawdopodobnie zniszczył 12 dokumentów" in window.var_banner_detail.get()
+    asked = question(window)
+    said, answers = texts(asked), buttons(asked)
+    assert BILLS[0] in said and "tylko poszlaki" in said and "Zatrzymałem" not in said
+    # What stands below the table says the same as the question.
+    shown = {str(button.cget("text")) for button in (window.btn_end, window.btn_keep)}
+    if left:
+        assert shown == {"Zabierz do kwarantanny", "Zostaw — znam ten program"} < set(answers)
+        answers["Zabierz do kwarantanny"].invoke()
+    else:
+        assert set(answers) == {"Rozumiem"} and window.btn_end.instate(["disabled"])
+        answers["Rozumiem"].invoke()
+    settle(window, lambda: not window.controller.suspended_rows())
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert "zly.py" not in window.var_banner_detail.get() and window.answers == []
+    settle(window, lambda: not program.exists())
 
 
 def test_closing_the_window_does_not_ask_about_what_has_ended(window, left_behind):

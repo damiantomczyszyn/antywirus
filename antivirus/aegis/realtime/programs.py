@@ -17,7 +17,8 @@ from itertools import islice
 from .attribution import ProcessInfo
 
 __all__ = [
-    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "program_of",
+    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "name_of",
+    "program_of", "title_of",
 ]
 
 _INTERPRETER = re.compile(
@@ -100,6 +101,22 @@ def could_ruin_files(info: ProcessInfo) -> bool:
 def program_of(info: ProcessInfo) -> str | None:
     """Path of the program or script behind a process, or ``None``."""
     return _file_or_code(info)[0]
+
+
+def name_of(info: ProcessInfo) -> str:
+    """What to call a process in front of people: never just "python3", which is innocent."""
+    path, code = _file_or_code(info)
+    if path is None and os.path.isabs(code) and "\n" not in code:
+        path = code                          # it is not there any more
+    if path is not None:
+        return title_of(path)
+    return f"{info.name} -c …" if code else info.name
+
+
+def title_of(path: str) -> str:
+    """What to call the program in that file.  With ``python3 -m`` its folder has the name."""
+    folder, name = os.path.split(path)
+    return os.path.basename(folder) or name if name == "__main__.py" else name
 
 
 def identity_of(info: ProcessInfo) -> str | None:
