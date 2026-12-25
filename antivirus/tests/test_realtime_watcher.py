@@ -31,9 +31,12 @@ from aegis.models import (
     Indicator,
     IndicatorKind,
     Severity,
+    ProcessVerdict,
 )
 from aegis.engine.verdict import apply_to_file_verdict
-from aegis.realtime.attribution import ProcessInfo, WriterTracker
+from aegis.realtime.attribution import (
+    ProcessInfo, WriterTracker, describe_process, wall_clock,
+)
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
@@ -794,3 +797,16 @@ def test_a_clock_put_back_does_not_hold_anything_up(config, bus, monkeypatch):
         assert len(bus.history()) == before
     finally:
         harness.stop()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="wymaga /proc")
+def test_nobody_is_judged_by_what_happened_before_he_was_there(config, bus):
+    """The number may have belonged to somebody else then."""
+    me = describe_process(os.getpid())
+    tracker = FakeTracker()
+    tracker.info = lambda pid: me                                    # type: ignore[method-assign]
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    for since_start, counts in ((-100.0, False), (5.0, True)):
+        verdict = ProcessVerdict(pid=me.pid, first_seen=wall_clock(me.created) + since_start)
+        harness.monitor._add_static_evidence(verdict)                # noqa: SLF001
+        assert (verdict.created == me.created) is counts

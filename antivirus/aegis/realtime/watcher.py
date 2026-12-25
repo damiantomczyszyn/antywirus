@@ -1167,7 +1167,7 @@ class RealtimeMonitor:
         # Is this still the process the evidence is about?  It cannot have done
         # anything before it was started.
         if abs(info.created - verdict.created) > 1.5 if verdict.created else (
-            info.created > verdict.first_seen + 1.5
+            wall_clock(info.created) > verdict.first_seen + 1.5
         ):
             return
         verdict.created = info.created
