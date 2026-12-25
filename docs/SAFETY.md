@@ -58,7 +58,7 @@ nie wczyta też modułu, który ktoś położyłby obok skryptu.
 6. **Jeden program naraz.** Dopóki atrapa istnieje, także wstrzymana przez
    antywirusa, `run`, `prepare` i `clean` odmawiają; `restore` działa. Gdyby ktoś
    mimo to usunął piaskownicę ręcznie, wznowiona atrapa niczego już nie zapisze.
-7. Obowiązuje limit liczby plików i bajtów na przebieg.
+7. Obowiązuje limit 2000 plików i 32 MiB na przebieg. Można go tylko obniżyć.
 8. Uruchomienie wymaga zgody (`--confirm` albo odpowiedzi w terminalu),
    a `--dry-run` nie ma nawet możliwości zapisu.
 
