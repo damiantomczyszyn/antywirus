@@ -78,6 +78,7 @@ CACHE_REVISION = 5
 _SKIP_SYMLINK = "link symboliczny"
 _SKIP_INTERNAL = "dane robocze Aegis"
 _SKIP_EXCLUDED = "wykluczony ze skanowania"
+_SKIP_FOLDER = "folder wykluczony ze skanowania"
 _SKIP_TOO_BIG = "plik zbyt duży"
 _SKIP_NOT_FILE = "nie jest zwykłym plikiem"
 _SKIP_KERNEL = "widok jądra systemu"
@@ -127,6 +128,11 @@ class ScanResult:
     @property
     def threats(self) -> list[FileVerdict]:
         return [v for v in self.verdicts if v.is_threat]
+
+    @property
+    def left_out(self) -> list[FileVerdict]:
+        """What nobody has looked at because the settings say so."""
+        return [v for v in self.verdicts if v.skipped in (_SKIP_EXCLUDED, _SKIP_FOLDER)]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -668,6 +674,8 @@ class Scanner:
                     continue
                 elif self.config.is_excluded(child, below=str(current)):
                     stack.extend(map(Path, self.config.mount_points(child)))
+                    if not self.config.is_system_place(child):
+                        yield FileVerdict(str(child), skipped=_SKIP_FOLDER)
                 elif not self.config.is_internal(child):
                     stack.append(child)
 
@@ -713,7 +721,7 @@ class Scanner:
         for verdict in self._run(paths, token=token, recursive=recursive, stats=stats, sink=sink):
             if (
                 keep_clean or verdict.is_threat or verdict.incomplete or verdict.error
-                or verdict.trusted or verdict.skipped == _SKIP_TOO_BIG
+                or verdict.trusted or verdict.skipped in (_SKIP_TOO_BIG, _SKIP_FOLDER)
                 # Links, sockets and exclusions: worth a mention, not a million.
                 or (verdict.skipped and len(verdicts) < _KEEP_SKIPPED)
             ):

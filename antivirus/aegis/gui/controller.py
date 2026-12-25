@@ -1015,7 +1015,7 @@ class AegisController:
         return paths
 
     def full_scan_paths(self) -> list[str]:
-        """Everything the OS exposes; excluded names keep /proc & co out."""
+        """Everything the OS exposes; /proc & co are left out on the way."""
         if os.name == "nt":  # pragma: no cover - Windows only
             drives = [f"{letter}:\\" for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ"]
             found = [d for d in drives if os.path.isdir(d)]

@@ -348,6 +348,7 @@ def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
 
 def test_excluded_directory_names_are_skipped(harness):
     monitor = harness.monitor
+    harness.config.excluded_names = ["__pycache__"]
     monitor.start(background=False)
     path = harness.write("__pycache__/mod.pyc", b"skompilowane")
     assert monitor.submit(path, BehaviorKind.FILE_CREATE) is False

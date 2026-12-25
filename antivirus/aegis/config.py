@@ -46,11 +46,13 @@ SYSTEM_PLACES: tuple[str, ...] = ("/proc", "/sys", "/dev", "/run", "/snap")
 #: Never left out along with them: on many distributions USB sticks appear here.
 MOUNT_POINTS: tuple[str, ...] = ("/run/media",)
 
-# Directory names that are pointless or dangerous to walk.
-DEFAULT_EXCLUDED_NAMES: tuple[str, ...] = (
+#: What ``excluded_names`` used to be as long as nobody had touched it, so this is what
+#: stands in the settings of whoever has used an older version.  Nobody has decided that,
+#: and anybody can call a folder "venv": packages are a usual way in.
+_FORMER_EXCLUDED_NAMES = [
     "__pycache__", ".git", ".hg", ".svn", "node_modules", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages", *SYSTEM_PLACES,
-)
+]
 
 #: The program that is running lies here, wherever it was unpacked or installed.
 PROGRAM_DIR = Path(__file__).resolve().parent
@@ -208,7 +210,9 @@ class Config:
     archive_max_depth: int = 2
     archive_max_members: int = 5000             # per file, nested archives included
     archive_max_uncompressed: int = 256 * 1024 * 1024
-    excluded_names: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_NAMES))
+    #: Names of files and folders to be left out wherever they are.  For the settings file
+    #: only: what is left out because of it is named in the result of every scan.
+    excluded_names: list[str] = field(default_factory=list)
     excluded_paths: list[str] = field(default_factory=list)
     #: SHA-256 of files the user has restored from quarantine, i.e. vouched for.
     #: Tied to the content: a file that changes in any way is judged again.
@@ -384,9 +388,9 @@ class Config:
     def is_excluded(self, path: str | os.PathLike[str], below: str = "") -> bool:
         """Has the user asked not to look at *path*?
 
-        *below* is where somebody has chosen to start.  Names such as ``node_modules``
-        are compared with every part of the path under it - and with nothing above it,
-        or a folder would be skipped for where it happens to be.  For the same reason
+        *below* is where somebody has chosen to start.  Excluded names are compared
+        with every part of the path under it - and with nothing above it, or a folder
+        would be skipped for where it happens to be.  For the same reason
         a part of the system does not count if that is what was chosen, or if the
         choice lies in it.  What the user has excluded always counts.  Without *below*
         only places do, not names.
@@ -406,6 +410,11 @@ class Config:
             return False
         return not self._names().isdisjoint(text[len(start) + 1:].split("/"))
 
+    @staticmethod
+    def is_system_place(path: str | os.PathLike[str]) -> bool:
+        """Is it one of those that nobody has to exclude, and everybody has been told about?"""
+        return _plain(path) in SYSTEM_PLACES
+
     def exclusions(self) -> tuple[set[str], list[str]]:
         """``(names, absolute places)``; the lists in the settings mix both."""
         self.refresh()
@@ -423,11 +432,16 @@ class Config:
         return {name for name in self.excluded_names if name and not name.startswith("/")}
 
     def _places(self) -> tuple[list[str], list[str]]:
-        """Those the user has excluded, and parts of the system."""
+        """Those the user has excluded, and parts of the system.
+
+        The latter used to be on the list as well.  Whoever has taken one of them off it
+        wants it looked at, and has left the others there.
+        """
         absolute = [name for name in self.excluded_names if name.startswith("/")]
         own = [name.rstrip("/") for name in absolute if name not in SYSTEM_PLACES]
         own += [_plain(os.path.expanduser(str(path))) for path in self.excluded_paths if path]
-        return own, [name for name in absolute if name in SYSTEM_PLACES]
+        system = [name for name in absolute if name in SYSTEM_PLACES]
+        return own, system or list(SYSTEM_PLACES)
 
     # ------------------------------------------------------------------
     # Decisions shared with other Aegis processes
@@ -530,6 +544,8 @@ class Config:
                 usable[f.name] = read(data[f.name]) if read is not None else data[f.name]
             except (KeyError, TypeError, ValueError):
                 continue
+        if usable.get("excluded_names") == _FORMER_EXCLUDED_NAMES:
+            del usable["excluded_names"]
         return cls(**usable)
 
     @classmethod

@@ -364,6 +364,19 @@ def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clea
 
 
 @requires_scanner
+def test_what_the_settings_leave_out_is_not_called_clean(run_cli, eicar_dir):
+    settings = run_cli.data_dir / "config.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"excluded_names": ["node_modules"]}))
+    (eicar_dir / "node_modules").mkdir()
+    (eicar_dir / "eicar.com").rename(eicar_dir / "node_modules" / "eicar.com")
+    code, out, _err = run_cli("scan", str(eicar_dir))
+    assert code == cli.EXIT_CLEAN
+    assert str(eicar_dir / "node_modules") in out and "Obiekty czyste" not in out
+    code, out, _err = run_cli("scan", str(eicar_dir / "node_modules"))
+    assert code == cli.EXIT_THREATS, "wskazany wprost jest sprawdzany"
+
+
 def test_scan_with_quarantine_moves_the_file(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     code, out, _err = run_cli("scan", str(eicar_dir), "--quarantine")

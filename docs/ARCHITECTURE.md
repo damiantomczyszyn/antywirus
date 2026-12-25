@@ -77,8 +77,12 @@ nie zapchała pamięci.
   wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
   sprawdzony częściowo jest tak opisany; nigdy nie uchodzi za czysty. To samo
-  dotyczy folderu, którego nie da się otworzyć, archiwum z hasłem i formatów, których
-  Aegis nie otwiera: 7z, RAR, Zstandard, LZ4, lzip, CAB, deb i RPM.
+  dotyczy folderu, którego nie da się otworzyć albo który wykluczono w ustawieniach,
+  archiwum z hasłem i formatów, których Aegis nie otwiera: 7z, RAR, Zstandard, LZ4,
+  lzip, CAB, deb i RPM.
+* **Nazwa folderu nikogo nie zwalnia.** `venv`, `node_modules` czy `.git` może założyć
+  każdy, a paczki to częsta droga na dysk. Kto mimo to chce coś pomijać po nazwie,
+  wpisuje ją w `excluded_names` w pliku `config.json`.
 * **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
   jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
   do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.
