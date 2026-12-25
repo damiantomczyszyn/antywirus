@@ -565,6 +565,8 @@ class AegisController:
             )
         else:
             self._errors.setdefault("updater", "brak bazy sygnatur")
+        if self.updater is not None:
+            self.updater.considerate = lambda: self.realtime_running
 
         missing = self.missing_subsystems()
         if missing:
