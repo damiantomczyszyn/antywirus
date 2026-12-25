@@ -238,8 +238,8 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         url="https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv",
         description=(
             "Skróty SHA256/SHA1/MD5 próbek z ostatnich 48 godzin wraz z nazwą "
-            "rodziny. Skróty z kolejnych aktualizacji sumują się. Wymaga "
-            "darmowego klucza z auth.abuse.ch."
+            "rodziny. Skróty z kolejnych aktualizacji sumują się i zostają w bazie "
+            "także po wyłączeniu źródła. Wymaga darmowego klucza z auth.abuse.ch."
         ),
         kind=IndicatorKind.SHA256,
         threat_prefix="MalwareBazaar",
@@ -289,7 +289,8 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
             "tar, z którego czytamy sekcje .hdb/.hsb (skróty plików). Duża "
             "(dziesiątki MB), więc domyślnie wyłączona i pobierana "
             "strumieniowo z limitem rozmiaru. Z tego kontenera endpoint "
-            "odpowiada HTTP 403 (blokada Cloudflare)."
+            "odpowiada HTTP 403 (blokada Cloudflare). Pobrane skróty zostają "
+            "w bazie także po wyłączeniu źródła."
         ),
         kind=IndicatorKind.SHA256,          # mixed md5/sha1/sha256
         threat_prefix="ClamAV",
@@ -1346,6 +1347,9 @@ class IntelUpdater:
         self.bus = bus
         self._state: dict[str, Any] = {"feeds": {}, "last_update": None}
         self._state_seen: tuple[int, ...] | None = None
+        # Held while a list is stored or taken out.  Otherwise one that is switched off
+        # while it is still being downloaded would come back a moment later.
+        self._storing = threading.Lock()
         self._sync_state()
 
     def _sync_state(self) -> None:
@@ -1411,6 +1415,9 @@ class IntelUpdater:
     ) -> list[FeedResult]:
         """Refresh *feed_ids* (default: ``config.feeds_enabled``)."""
         self._sync_state()
+        by_name = feed_ids is not None
+        if not by_name:
+            self._drop_what_is_off()
         ids = self._select(feed_ids)
         started = time.time()
         self._publish(
@@ -1423,7 +1430,9 @@ class IntelUpdater:
         results: list[FeedResult] = []
         budget = max(0, int(self.config.feed_max_indicators))
         for feed_id in ids:
-            result = self.update_feed(feed_id, force=force, _budget=budget)
+            if not by_name and not self._is_on(feed_id):
+                continue                              # switched off in the meantime
+            result = self.update_feed(feed_id, force=force, _budget=budget, _by_name=by_name)
             results.append(result)
             budget = max(0, budget - result.added - result.updated)
             level = "success" if result.ok else "warning"
@@ -1466,8 +1475,21 @@ class IntelUpdater:
         )
         return results
 
+    def forget(self, feed_id: str) -> int:
+        """Take out whatever *feed_id* has provided, and what we remember about it.
+
+        Returns how many indicators are gone.  Those another source lists stay.
+        """
+        with self._storing:
+            gone = int(self.db.clear_source(feed_id))
+            self._sync_state()
+            if self._state["feeds"].pop(feed_id, None) is not None:
+                self._keep_state()
+        return gone
+
     def update_feed(
-        self, feed_id: str, *, force: bool = False, _budget: int | None = None
+        self, feed_id: str, *, force: bool = False, _budget: int | None = None,
+        _by_name: bool = True,
     ) -> FeedResult:
         """Refresh exactly one feed.  Never raises - failures become the result."""
         started = time.time()
@@ -1592,42 +1614,78 @@ class IntelUpdater:
                 level="warning",
             )
 
-        added = updated = removed = 0
-        if indicators:
-            try:
-                if spec.snapshot and complete:
-                    added, updated, removed = self.db.sync_source(spec.id, indicators)
-                else:
-                    added, updated = self.db.add_many(indicators)
-            except Exception as exc:  # noqa: BLE001 - DB problem is a feed failure
-                return self._finish(
-                    spec,
-                    FeedResult(
-                        feed_id=spec.id,
-                        ok=False,
-                        indicators=indicators,
-                        error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
-                        duration_ms=(time.time() - started) * 1000.0,
-                    ),
+        with self._storing:
+            if not _by_name and not self._is_on(spec.id):
+                return FeedResult(
+                    feed_id=spec.id,
+                    ok=True,
+                    skipped_unchanged=True,
+                    duration_ms=(time.time() - started) * 1000.0,
                 )
+            added = updated = removed = 0
+            if indicators:
+                try:
+                    if spec.snapshot and complete:
+                        added, updated, removed = self.db.sync_source(spec.id, indicators)
+                    else:
+                        added, updated = self.db.add_many(indicators)
+                except Exception as exc:  # noqa: BLE001 - DB problem is a feed failure
+                    return self._finish(
+                        spec,
+                        FeedResult(
+                            feed_id=spec.id,
+                            ok=False,
+                            indicators=indicators,
+                            error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
+                            duration_ms=(time.time() - started) * 1000.0,
+                        ),
+                    )
 
-        return self._finish(
-            spec,
-            FeedResult(
-                feed_id=spec.id,
-                ok=True,
-                indicators=indicators,
-                added=int(added),
-                updated=int(updated),
-                removed=int(removed),
-                duration_ms=(time.time() - started) * 1000.0,
-            ),
-            # Having kept only a part, we must not be told next time that nothing
-            # has changed.
-            meta=meta if complete else None,
-        )
+            return self._finish(
+                spec,
+                FeedResult(
+                    feed_id=spec.id,
+                    ok=True,
+                    indicators=indicators,
+                    added=int(added),
+                    updated=int(updated),
+                    removed=int(removed),
+                    duration_ms=(time.time() - started) * 1000.0,
+                ),
+                # Having kept only a part, we must not be told next time that nothing
+                # has changed.
+                meta=meta if complete else None,
+            )
 
     # -- internals -------------------------------------------------------
+    def _is_on(self, feed_id: str) -> bool:
+        return feed_id in self._select(None)
+
+    def _drop_what_is_off(self) -> None:
+        """Take out lists of the present that are switched off.
+
+        Usually that happens at once.  What is left are lists switched off in a version
+        that let them stay, or while another process was just storing them.  Whoever asks
+        for one by name, though, wants to have it, switched on or not.
+        """
+        for feed_id, entry in list(self._state["feeds"].items()):
+            spec = AVAILABLE_FEEDS.get(feed_id)
+            if (
+                spec is None or not spec.snapshot or spec.id == "builtin"
+                or entry.get("by_name") or self._is_on(feed_id)
+            ):
+                continue
+            try:
+                gone = self.forget(feed_id)
+            except Exception:  # noqa: BLE001 - must not keep the others from being updated
+                continue
+            if gone:
+                self._publish(
+                    EventType.LOG,
+                    f"Źródło „{spec.name}” jest wyłączone. Usunięte wskaźniki, których nie "
+                    f"podaje nikt inny: {gone}.",
+                )
+
     def _rows_of(self, source: str) -> int | None:
         """How many rows of the database came from *source*, if it can tell."""
         try:
@@ -1691,6 +1749,7 @@ class IntelUpdater:
     ) -> FeedResult:
         """Record per-feed bookkeeping and persist it atomically."""
         entry = dict(self._state["feeds"].get(spec.id, {}))
+        entry["by_name"] = not self._is_on(spec.id)
         if attempted:
             entry["last_attempt"] = result.fetched_at
         if result.ok:

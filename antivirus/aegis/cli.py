@@ -223,6 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
     db_import = db_sub.add_parser("import", help="zaimportuj wskaźniki z pliku JSON")
     db_import.add_argument("path", metavar="PLIK")
     db_import.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+    db_remove = db_sub.add_parser(
+        "remove", help="usuń z bazy wszystko z jednego źródła, na przykład import"
+    )
+    db_remove.add_argument("source", metavar="ŹRÓDŁO", help="nazwa taka, jak w `db stats`")
+    db_remove.add_argument("--json", action="store_true", help="wynik w formacie JSON")
 
     # -- quarantine ----------------------------------------------------
     quarantine = sub.add_parser("quarantine", help="zarządzaj kwarantanną")
@@ -674,7 +679,7 @@ def _failed(controller: AegisController, args: argparse.Namespace) -> int:
     reasons = controller.log_history(1, min_level="warning")
     reason = reasons[-1].message if reasons else "Operacja nie udała się."
     if args.json:
-        _dump_json({"error": reason, "path": args.path})
+        _dump_json({"error": reason})
     _err(reason)
     return EXIT_ERROR
 
@@ -682,7 +687,7 @@ def _failed(controller: AegisController, args: argparse.Namespace) -> int:
 def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
     command = getattr(args, "db_command", None)
     if command is None:
-        _err("Podaj podpolecenie: stats, export albo import.")
+        _err("Podaj podpolecenie: stats, export, import albo remove.")
         return EXIT_ERROR
 
     if command == "stats":
@@ -736,6 +741,16 @@ def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
             _out(f"Zaimportowano: nowych {added}, zmienionych {updated}.")
             if left_out:
                 _out(f"Pominięto {left_out}: są niepoprawne albo wywoływałyby fałszywe alarmy.")
+        return EXIT_CLEAN
+
+    if command == "remove":
+        gone = controller.remove_source(args.source)
+        if gone is None:
+            return _failed(controller, args)
+        if args.json:
+            _dump_json({"removed": gone, "source": args.source})
+        else:
+            _out(f"Usunięto źródło {args.source}. Ubyło wskaźników: {gone}.")
         return EXIT_CLEAN
 
     _err(f"Nieznane podpolecenie: {command}")

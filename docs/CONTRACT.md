@@ -49,6 +49,7 @@ Quarantine(config, bus=None)
 ```python
 IntelUpdater(db, config, bus=None)
     .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]
 parse_feed(spec, raw, limit=None) -> list[Indicator]
@@ -56,7 +57,8 @@ ensure_baseline(db) -> int                                          # można wo�
 ```
 
 Nowe źródło to wpis `FeedSpec` i parser. Domyślne `snapshot=True` oznacza, że
-lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy.
+lista jest pełnym obrazem stanu, więc to, co z niej zniknęło, znika też z bazy,
+a po wyłączeniu źródła znika wszystko, co podawało tylko ono.
 
 ## `aegis/realtime/` — ochrona
 

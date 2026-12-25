@@ -421,6 +421,29 @@ def test_exporting_an_empty_database_is_no_failure(run_cli, tmp_path, monkeypatc
     assert code == cli.EXIT_CLEAN
 
 
+def test_db_remove_takes_an_import_back(run_cli, tmp_path):
+    """An imported list stays for good now, so there has to be a way to get rid of it."""
+    source = tmp_path / "moje.json"
+    source.write_text(json.dumps([{"kind": "md5", "value": f"{n:032x}"} for n in range(3)]))
+    run_cli("db", "import", str(source))
+    code, out, _err = run_cli("db", "remove", "import")
+    assert code == cli.EXIT_CLEAN and "3" in out and "import" in out
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert set(json.loads(out)["by_source"]) == {"builtin"}
+
+    run_cli("db", "import", str(source))
+    code, out, _err = run_cli("db", "remove", "import", "--json")
+    assert code == cli.EXIT_CLEAN and json.loads(out) == {"removed": 3, "source": "import"}
+
+
+@pytest.mark.parametrize("source, reason", [("import", "builtin"), ("builtin", "częścią programu")])
+def test_db_remove_says_what_it_cannot_do(run_cli, source, reason):
+    code, out, err = run_cli("db", "remove", source)
+    assert code == cli.EXIT_ERROR and reason in err and not out
+    code, out, _err = run_cli("db", "remove", source, "--json")
+    assert code == cli.EXIT_ERROR and reason in json.loads(out)["error"]
+
+
 def test_db_import_of_a_missing_file_fails(run_cli, tmp_path):
     code, _out, err = run_cli("db", "import", str(tmp_path / "nie-ma.json"))
     assert code == cli.EXIT_ERROR

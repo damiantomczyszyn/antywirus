@@ -1809,9 +1809,9 @@ class AegisController:
             row = dict(item)
             builtin = row["id"] == "builtin"
             last = row.get("last_success")
+            row["indicators"] = own.get(row["id"], 0)
             row["status"], row["tag"] = self._feed_status(row, last)
             row["source"] = "część programu" if builtin else row.get("homepage") or row.get("url", "")
-            row["indicators"] = own.get(row["id"], 0)
             row["last_update"] = last
             row["last_update_text"] = "-" if builtin else _fmt_timestamp(last)
             rows.append(row)
@@ -1823,6 +1823,8 @@ class AegisController:
         if row["id"] == "builtin":
             return "wbudowane", "clean"
         if not row.get("enabled"):
+            if row.get("indicators"):
+                return "wyłączone, wskaźniki zostały", "unchecked"
             return ("wyłączone, wymaga klucza" if no_key else "wyłączone"), "unchecked"
         if no_key:
             return "wymaga klucza", "medium"
@@ -1840,7 +1842,57 @@ class AegisController:
             feeds.append(feed_id)
         elif not enabled and feed_id in feeds:
             feeds.remove(feed_id)
+            self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
         self._persist()
+
+    def _feed_switched_off(self, feed_id: str) -> None:
+        """Whoever switches off a list because of its false alarms wants to be rid of them,
+        and nobody would keep it up to date any more.  Hashes that have been collected
+        day by day are another matter: they cannot be downloaded a second time."""
+        spec = getattr(self._feeds_mod, "AVAILABLE_FEEDS", {}).get(feed_id)
+        if spec is None or feed_id == "builtin" or self.updater is None:
+            return
+        if spec.snapshot:
+            if feed_id in self.config.feeds_enabled:
+                return                                   # and on again, just as quickly
+            gone = self.updater.forget(feed_id)
+            message = f"Usunięte wskaźniki, których nie podaje nikt inny: {gone}."
+        else:
+            kept = self.db.count_of(feed_id)
+            if not kept:
+                return
+            message = (
+                f"Zebrane wskaźniki ({kept}) zostają w bazie, bo nie da się ich pobrać drugi "
+                f"raz. Usuwa je polecenie: python3 -m aegis db remove {feed_id}"
+            )
+        self._expire_db_stats()
+        self.bus.publish(EventType.LOG, f"Źródło „{spec.name}” wyłączone. {message}")
+
+    def remove_source(self, source: str) -> int | None:
+        """Take everything *source* has provided out of the database, be it a feed or an
+        import; how many indicators that were.  None means that nothing was done, and the
+        log says why."""
+        if self.db is None:
+            self._warn(self._unavailable("db", "usunąć wskaźników"))
+            return None
+        if source == "builtin":
+            self._warn("Wbudowanych wskaźników nie da się usunąć, bo są częścią programu.")
+            return None
+        try:
+            if not self.db.count_of(source):
+                known = ", ".join(sorted(self.db.stats()["by_source"])) or "żadnego"
+                self._warn(f"W bazie nie ma wskaźników ze źródła „{source}”, a tylko z: {known}.")
+                return None
+            gone = (self.updater.forget if self.updater else self.db.clear_source)(source)
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"Nie udało się usunąć wskaźników ze źródła „{source}”: {_reason(exc)}.")
+            return None
+        self._expire_db_stats()
+        message = f"Usunięto z bazy źródło „{source}”. Ubyło wskaźników: {gone}."
+        if source in self.config.feeds_enabled:
+            message += " Jest wciąż włączone, więc najbliższa aktualizacja pobierze je znowu."
+        self.bus.publish(EventType.LOG, message, level="success")
+        return int(gone)
 
     @property
     def update_running(self) -> bool:

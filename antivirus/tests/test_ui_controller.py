@@ -529,6 +529,114 @@ def test_sources_show_what_they_have_in_the_database(ctrl, published):
     assert ctrl.db.lookup_network(ip="45.10.0.2")
 
 
+def switch(controller: AegisController, feed_id: str, on: bool) -> dict:
+    """Switch a source, and wait until everything that entails is done."""
+    controller.set_feed_enabled(feed_id, on)
+    for task in list(controller._tasks):                               # noqa: SLF001
+        task.join(10)
+    controller._db_stats_cache = None                                  # noqa: SLF001
+    return next(row for row in controller.feeds() if row["id"] == feed_id)
+
+
+def told(controller: AegisController) -> str:
+    return "\n".join(event.message for event in controller.log_history())
+
+
+def test_a_list_switched_off_no_longer_raises_alarms(ctrl, config, published):
+    """Whoever got false alarms from the aggressive list, as its description warns, and
+    switched it off kept getting them, from addresses nobody updated any more."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+
+    row = switch(ctrl, "feodo_aggressive", False)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+    assert ctrl.db.lookup_network(ip="45.10.0.1").source == "feodo_ipblocklist"
+    assert (row["status"], row["indicators"], row["last_update"]) == ("wyłączone", 0, None)
+    assert "nie podaje nikt inny: 2" in told(ctrl)
+    assert "feodo_aggressive" not in Config.load(config.config_path).feeds_enabled
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+
+    assert switch(ctrl, "feodo_aggressive", True)["status"] == "jeszcze nie pobrane"
+    assert updated(ctrl)["feodo_aggressive"]["indicators"] == 3
+
+
+def test_collected_hashes_outlive_their_source(ctrl, config, published):
+    """MalwareBazaar lists 48 hours.  A click on the wrong row must not cost the hashes of
+    a whole year, so they stay until somebody says that they are to go."""
+    published["malwarebazaar_recent"] = f'"2026-12-24","{"ab" * 32}","","","r","x","exe"\n'.encode()
+    config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("malwarebazaar_recent", True)
+    updated(ctrl)
+
+    row = switch(ctrl, "malwarebazaar_recent", False)
+    assert ctrl.db.lookup_hash(sha256="ab" * 32)
+    assert row["indicators"] == 1 and "wskaźniki zostały" in row["status"]
+    assert "db remove malwarebazaar_recent" in told(ctrl)
+    updated(ctrl)
+    assert ctrl.db.lookup_hash(sha256="ab" * 32)
+
+    assert ctrl.remove_source("malwarebazaar_recent") == 1
+    assert ctrl.db.lookup_hash(sha256="ab" * 32) is None
+    assert ctrl.remove_source("malwarebazaar_recent") is None, "nie ma już czego usuwać"
+    assert "malwarebazaar_recent" in told(ctrl).splitlines()[-1]
+
+
+@pytest.mark.parametrize("feed_id", ["feodo_aggressive", "malwarebazaar_recent"])
+def test_a_source_switched_off_while_it_downloads_stays_off(ctrl, config, monkeypatch, feed_id):
+    from aegis.intel import feeds
+
+    pages = {"feodo_aggressive": b"45.99.0.1\n", "malwarebazaar_recent": f'"x","{"ab" * 32}"\n'.encode()}
+    downloading, go_on = threading.Event(), threading.Event()
+
+    def slow(url, **kwargs):
+        downloading.set()
+        assert go_on.wait(10)
+        return pages[feed_id], {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id, "github_curated"]
+    assert ctrl.update_database() and downloading.wait(10)
+    config.feeds_enabled.remove("github_curated")
+    switch(ctrl, feed_id, False)
+    go_on.set()
+    assert ctrl.wait_for_update(10)
+    assert ctrl.db.count_of(feed_id) == 0
+    assert [r.feed_id for r in ctrl.last_update_results()] == [feed_id], "drugie też już wyłączone"
+    assert ctrl.last_update_results()[0].ok
+
+
+def test_what_an_earlier_version_left_behind_goes_as_well(ctrl, config, published):
+    """There, a source switched off kept its rows for ever."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    updated(ctrl)
+    config.feeds_enabled.remove("feodo_aggressive")       # all that used to happen
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+    updated(ctrl)
+    assert ctrl.db.lookup_network(ip="45.99.0.1") is None
+    assert ctrl.db.lookup_network(ip="45.10.0.1")
+
+
+def test_a_source_asked_for_by_name_need_not_be_switched_on(ctrl, published):
+    """``aegis update --feed feodo_aggressive``: once, or every day from cron."""
+    updated(ctrl, feed_ids=["feodo_aggressive"])
+    assert ctrl.db.lookup_network(ip="45.99.0.1")
+    row = updated(ctrl)["feodo_aggressive"]
+    assert ctrl.db.lookup_network(ip="45.99.0.1"), "zwykła aktualizacja ma to uszanować"
+    assert row["indicators"] == 3 and "wskaźniki zostały" in row["status"]
+
+
+def test_the_built_in_rows_cannot_be_removed(ctrl, published):
+    shipped = ctrl.db.count_of("builtin")
+    switch(ctrl, "builtin", False)
+    updated(ctrl)
+    assert ctrl.remove_source("builtin") is None
+    assert "częścią programu" in told(ctrl).splitlines()[-1]
+    assert ctrl.db.count_of("builtin") == shipped > 0
+
+
 def test_update_database_runs_on_a_thread_without_network(ctrl, monkeypatch):
     if ctrl.updater is None:
         pytest.skip("aegis.intel.feeds jest niedostępny")

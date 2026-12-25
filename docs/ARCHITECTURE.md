@@ -90,6 +90,10 @@ ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co
 w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
 zbyt ogólne wzorce i skrót pustego pliku są odrzucane, skądkolwiek przyszły.
 
+Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
+z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
+raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
+
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
 pobieranie jest powtarzane, a gdy to nie pomoże, baza zostaje taka, jaka była.
