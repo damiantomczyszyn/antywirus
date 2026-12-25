@@ -196,6 +196,7 @@ def forge(data: bytes, *changes: tuple[str, int, str, int]) -> bytes:
     return bytes(out)
 
 
+_LOCAL = b"PK\x03\x04"
 PACKED, SIZE = 20, 24                         # where they are in the directory
 LOCAL_PACKED, LOCAL_SIZE = 18, 22             # and in front of the data
 
@@ -449,6 +450,153 @@ def test_lzma_that_does_not_say_where_it_ends(scanner) -> None:
 
 
 # --------------------------------------------------------------------------
+# more than one zip in a file
+# --------------------------------------------------------------------------
+STUB = b"MZ" + bytes(500)
+
+
+def adjusted(data: bytes, by: int) -> bytes:
+    """The offsets are right although so much is in front, as after ``zip -A``."""
+    out, at = bytearray(data), data.find(b"PK\x01\x02")
+    while out[at : at + 4] == b"PK\x01\x02":
+        struct.pack_into("<L", out, at + 42, struct.unpack_from("<L", out, at + 42)[0] + by)
+        at += 46 + sum(struct.unpack_from("<3H", out, at + 28))
+    struct.pack_into("<L", out, at + 16, struct.unpack_from("<L", out, at + 16)[0] + by)
+    return bytes(out)
+
+
+@pytest.mark.parametrize("front", [b"", STUB], ids=["od-początku", "za-programem"])
+@pytest.mark.parametrize("right", [False, True], ids=["przesunięte", "poprawione"])
+@pytest.mark.parametrize("order", ["zły dobry", "dobry zły", "zły dobry dobry", "dobry zły dobry"])
+def test_all_zips_in_one_file_are_looked_at(scanner, front, right, order) -> None:
+    """``cat wirus.zip niewinny.zip > oferta.zip``: unzip opens the last one, PHP the first,
+    and Java one or the other."""
+    parts = {"zły": make_zip({"zly.bin": SECRET}), "dobry": make_zip({"oferta.txt": b"nic " * 50})}
+    data = front
+    for name in order.split():
+        data += adjusted(parts[name], len(data)) if right else parts[name]
+    for end in (b"", b"\0"):                       # Java takes that for a reason to look elsewhere
+        assert look(scanner, data + end) == (1, archives.NOTE_LIES)
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+@pytest.mark.parametrize("piped", [False, True], ids=["zwykły", "do-potoku"])
+def test_a_zip_in_a_zip_is_looked_at_once(scanner, method, piped) -> None:
+    """All of it is there to be seen, end record included.  Nothing is wrong with that."""
+    inner = make_zip({"zly.bin": SECRET, "b/": b"", "c.txt": b"nic"})
+    buffer = _Unseekable() if piped else io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", method, compresslevel=0) as archive:
+        archive.writestr("a.txt", b"nic")
+        archive.writestr("w-srodku.zip", inner)
+        archive.writestr("w-srodku.docx", make_zip({"d.txt": b"nic"}))
+    data = buffer.getvalue()
+    assert inner[-60:] in data, "test niczego nie sprawdza"
+    for end in (b"", b"\0"):
+        assert look(scanner, data + end) == (1, None)
+
+
+def test_an_end_record_inside_a_member(scanner) -> None:
+    """It is part of a file in the last zip, but speaks of what is in front of that."""
+    evil = member(b"zly", SECRET)
+    directory = listed(b"zly", len(STUB), SECRET)
+    data = STUB + evil + directory
+    body = end_record(len(directory), len(STUB + evil))
+    last = listed(b"a.bin", len(data), body)
+    data += member(b"a.bin", body)
+    data += last + end_record(len(last), len(data))
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.namelist() == ["a.bin"]
+    assert look(scanner, data) == (1, archives.NOTE_LIES)
+
+
+def test_a_directory_that_has_to_be_searched_for(scanner) -> None:
+    """All numbers in the end record are wrong.  File managers find it nevertheless."""
+    data = bytearray(STUB + make_zip({"zly.bin": SECRET}))
+    end = data.rfind(b"PK\x05\x06")
+    struct.pack_into("<L", data, end + 12, struct.unpack_from("<L", data, end + 12)[0] + 8)
+    assert archives.archive_kind(bytes(data)) == "zip"
+    assert look(scanner, bytes(data)) == (1, None)
+
+
+@pytest.mark.parametrize("honest", ["zwykły", "zip64", "wskazany"])
+def test_two_end_records_for_different_programs(scanner, honest) -> None:
+    """Some do not know the one with room for bigger numbers, or look only where they are told."""
+    files = STUB + member(b"zly", SECRET) + member(b"a", b"nic")
+    evil = listed(b"zly", len(STUB), SECRET)
+    decoy = listed(b"a", len(files) - 34, b"nic")
+    data, places = files, {}
+    for name, directory in (("zly", evil), ("a", decoy)):
+        places[name] = len(directory), len(data)
+        data += directory + b"PK\5\5\0\0"
+    told = len(data)
+    for name in ("zly" if honest == "wskazany" else "a", "zly" if honest == "zip64" else "a"):
+        data += struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, *places[name])
+    data += struct.pack("<4sLQL", b"PK\x06\x07", 0, told, 1)
+    data += end_record(*places["zly" if honest == "zwykły" else "a"])
+    found, incomplete = look(scanner, data)
+    assert found == 1 and archives.NOTE_LIES in incomplete
+
+
+def folder_and_more(local: bytes, entry: bytes) -> bytes:
+    """A folder, a member the directory does not mention, and an innocent one."""
+    body = local + member(b"zly", SECRET)
+    directory = entry + listed(b"a", len(body), b"nic")
+    body += member(b"a", b"nic")
+    return body + directory + end_record(len(directory), len(body))
+
+
+@pytest.mark.parametrize("kind", ["dwa bajty", "z deskryptorem", "bez znaku", "zapisany"])
+def test_a_folder_does_not_hide_what_follows_it(scanner, kind) -> None:
+    """The directory says that it is empty.  Whoever reads from a pipe unpacks what is in it."""
+    method, flags, size, body = {
+        "dwa bajty": (8, 0, 2, b"\3\0"), "zapisany": (0, 0, 7, b"1234567"),
+        "z deskryptorem": (8, 8, 0, b"\3\0PK\x07\x08" + struct.pack("<3L", 0, 2, 0)),
+        "bez znaku": (8, 8, 0, b"\3\0" + struct.pack("<3L", 0, 2, 0)),
+    }[kind]
+    local = struct.pack("<4s5H3L2H", _LOCAL, 20, flags, method, 0, 0, 0, size, 0, 2, 0) + b"d/"
+    data = folder_and_more(local + body, listed(b"d/", 0, b""))
+    assert look(scanner, data) == (1, archives.NOTE_LIES)
+
+
+def test_a_folder_as_java_writes_it(scanner) -> None:
+    """Two bytes that unpack to nothing.  That is no contradiction."""
+    java = struct.pack("<4s5H3L2H", _LOCAL, 20, 8, 8, 0, 0, 0, 0, 0, 2, 0) + b"d/\3\0PK\x07\x08"
+    java += struct.pack("<3L", 0, 2, 0)
+    entry = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 8, 8, 0, 0, 0, 2, 0, 2, *[0] * 6) + b"d/"
+    body = java + member(b"zly", SECRET)
+    directory = entry + listed(b"zly", len(java), SECRET)
+    assert look(scanner, body + directory + end_record(len(directory), len(body))) == (1, None)
+
+
+def test_nonsense_in_front_of_a_member_nobody_mentions(scanner) -> None:
+    """Programs that use libarchive pass over it."""
+    for gap in (b"smieci", bytes(30_000)):
+        body = member(b"a", b"nic") + gap + member(b"zly", SECRET)
+        directory = listed(b"a", 0, b"nic")
+        data = body + directory + end_record(len(directory), len(body))
+        assert look(scanner, data) == (1, archives.NOTE_LIES)
+
+
+def test_members_that_end_in_front_of_a_lot_of_nothing(scanner) -> None:
+    """Going through all of it for every single one would take hours."""
+    count, name, big = 3000, b"b%05d", 20 << 20
+    row = 30 + 6 + 1
+    heads, directory = b"", b""
+    for n in range(count):
+        size = (count - n) * row + 5
+        heads += struct.pack("<4s5H3L2H", _LOCAL, 20, 0, 8, 0, 0, 0, size, 0, 6, 0) + name % n + b"\7"
+        directory += struct.pack(
+            "<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 8, 0, 0, 0, size, 0, 6, *[0] * 5, n * row
+        ) + name % n
+    directory += listed(b"zly", len(heads) + big, SECRET)
+    body = heads + bytes(big) + member(b"zly", SECRET)
+    started = time.perf_counter()
+    found, incomplete = look(scanner, body + directory + end_record(len(directory), len(body)))
+    assert found == 1 and incomplete
+    assert time.perf_counter() - started < 5
+
+
+# --------------------------------------------------------------------------
 # tars and compressed files that are not what they seem
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["tar", "tar.gz"])
@@ -611,6 +759,32 @@ def test_a_zip_inside_an_archive_is_not_taken_for_one_glued_on(scanner, pack) ->
         data = gzip.compress(data, 0) if pack == "gzip" else lzma.compress(data, preset=0)
     assert b"PK\x05\x06" in data[-(1 << 16):], "test niczego nie sprawdza"
     assert look(scanner, data) == (1, None)
+
+
+def test_a_zip_with_the_right_offsets_inside_a_tar(scanner) -> None:
+    """Made for whoever opens the file as a zip.  Inside a tar none is, unless on purpose."""
+    front = bytes(512) + STUB                                       # the header of the tar
+    body = front + member(b"zly", SECRET)
+    directory = listed(b"zly", len(front), SECRET)
+    content = (body + directory + bytes(99) + end_record(len(directory), len(body)))[512:]
+    data = make_tar({"a.bin": content, "b.zip": make_zip({"b.txt": b"nic"})})
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.namelist() == ["b.txt"]
+    found, incomplete = look(scanner, data, "a.zip")
+    assert found == 1 and archives.NOTE_LIES in incomplete
+
+
+@pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["tar", "tar.gz"])
+def test_a_tar_behind_a_zip(scanner, pack) -> None:
+    """tar passes over it: "Skipping to next header"."""
+    front = make_zip({"oferta.txt": b"nic"})
+    front = make_zip({"oferta.txt": os.urandom(512 - len(front) % 512)})
+    front += bytes(-len(front) % 512)
+    name = "a.tar" if pack is bytes else "a.tar.gz"
+    data = pack(front + make_tar({"zly.bin": SECRET}))
+    assert look(scanner, data, name) == (1, archives.NOTE_BROKEN)
+    # Somebody has given a zip the wrong name, that is all.
+    assert look(scanner, pack(make_zip({"zly.bin": SECRET})), name) == (1, None)
 
 
 def test_several_streams_in_one_file(scanner) -> None:

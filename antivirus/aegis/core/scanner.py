@@ -71,7 +71,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 4
+CACHE_REVISION = 5
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.

@@ -28,6 +28,7 @@ import io
 import lzma
 import math
 import os
+import re
 import struct
 import tarfile
 import zipfile
@@ -36,8 +37,9 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 __all__ = [
     "ArchiveBudget",
@@ -88,7 +90,10 @@ _READ_CHUNK = 1 << 20
 _FEED = 1 << 13                      # compressed bytes taken at a time...
 _PIECE = 1 << 12                     # ...and decompressed ones: all that an error can cost
 
-_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+#: What a member of a zip begins with, an entry of its directory, and the record behind that.
+_MEMBER, _ENTRY, _LAST = b"PK\x03\x04", b"PK\x01\x02", b"PK\x05\x06"
+_SIGNATURE = re.compile(rb"PK(?:\x03\x04|\x01\x02|\x05\x06|\x06\x06)")
+_ZIP_MAGIC = (_MEMBER, _LAST, b"PK\x07\x08")
 _BZ2_START = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")      # data, or none
 
 #: Formats that are recognised, but not opened.
@@ -117,6 +122,7 @@ class ArchiveBudget:
     members_left: int
     bytes_left: int
     notes: set[str] = field(default_factory=set)
+    gaps_left: int = 1 << 28                 # to be searched for members nobody has mentioned
 
     def take_member(self) -> bool:
         """Pay for looking at one more member; False when out of budget."""
@@ -170,7 +176,7 @@ def archive_kind(source: bytes | Path, name: str = "") -> str | None:
                     return foreign
             # A zip is read from its end, so one glued to a program or a
             # picture opens normally in every archiver.
-            if _directories(fh):
+            if next(_directories(fh), None):
                 return "zip"
             # A tar can be damaged so badly that only its name still tells.  Its
             # program passes over whatever is in front of the first good header.
@@ -190,6 +196,11 @@ def _is_tar_header(block: bytes) -> bool:
     except (tarfile.HeaderError, ValueError):
         return False
     return True
+
+
+def _has_tar_header(fh: BinaryIO) -> bool:
+    fh.seek(0)
+    return any(map(_is_tar_header, iter(partial(fh.read, _BLOCK), b"")))
 
 
 def _compressed_kind(head: bytes) -> str | None:
@@ -393,6 +404,7 @@ class ZipEntry:
     compress_type: int
     flag_bits: int
     header_offsets: tuple[int, ...]           # where its own header may be
+    listed: bool = True                       # False: all we have is that header
 
 
 def _peek(fh: BinaryIO, position: int, size: int) -> bytes:
@@ -404,60 +416,104 @@ def _peek(fh: BinaryIO, position: int, size: int) -> bytes:
         return b""
 
 
-def _directories(fh: BinaryIO) -> list[tuple[int, int, int]]:
-    """``(position, room, shift)`` of the central directory, if there is one.
+class _Directory(NamedTuple):
+    """Where the central directory of a zip is, going by one of its end records."""
 
-    Offsets in it are wrong by *shift* if something was glued in front of the zip.
-    Finding an end record is not enough: every program that can read zips contains
-    those four bytes as a constant, and they may be part of the comment.
+    begin: int
+    end: int                                  # there the end record begins...
+    behind: int                               # ...and there it is over
+    shift: int                                # so much is to be added to the offsets in it
 
-    There are two if the record contradicts itself.  It says how long the directory is,
-    which ends right there, and also where it begins.  Most programs go by the former.
+
+def _end_records(fh: BinaryIO) -> Iterator[tuple[int, int, int, int, int]]:
+    """``(begin, behind, size, offset, search)`` of what looks like one, the last one first.
+
+    A directory ends where its end record begins.  It is *size* bytes long and begins at
+    *offset*, or so it says.  libarchive, which file managers use, looks for it from *search* on.
     """
     fh.seek(0, io.SEEK_END)
     start = max(0, fh.tell() - (1 << 16) - 100)
     fh.seek(start)
     tail = fh.read()
-    end = len(tail)
-    while (end := tail.rfind(b"PK\x05\x06", 0, end)) >= 0:
-        if len(tail) - end < 22:
+    at = len(tail)
+    while (at := tail.rfind(_LAST, 0, at)) >= 0:
+        if len(tail) - at < 22:
             continue
-        size, offset = struct.unpack_from("<LL", tail, end + 12)
-        stop = start + end
-        if end >= 20 and tail[end - 20 : end - 16] == b"PK\x06\x07":
-            # "See the zip64 record", which has room for bigger numbers.
-            record = tail.rfind(b"PK\x06\x06", 0, end)
-            if record >= 0 and end - record >= 56:
-                size, offset = struct.unpack_from("<QQ", tail, record + 40)
-                stop = start + record
+        behind = start + at + 22
+        if at >= 20 and tail[at - 20 : at - 16] == b"PK\x06\x07":
+            # "See the zip64 record", which has room for bigger numbers.  It should be right in
+            # front of these words, but they also say where it is.
+            (told,) = struct.unpack_from("<Q", tail, at - 12)
+            for record in dict.fromkeys((tail.rfind(b"PK\x06\x06", 0, at), told - start)):
+                if 0 <= record <= at - 56 and tail[record : record + 4] == b"PK\x06\x06":
+                    size, offset = struct.unpack_from("<QQ", tail, record + 40)
+                    yield start + record, behind, size, offset, offset
+        disk, first, here, total, size, offset = struct.unpack_from("<4H2L", tail, at + 4)
+        begin = start + at
+        plausible = disk == first == 0 and here == total and offset + size <= begin
+        yield begin, behind, size, offset, begin - size if plausible else begin
+
+
+def _directories(fh: BinaryIO) -> Iterator[list[_Directory]]:
+    """The central directory that nearly everybody uses, and then any others there may be.
+
+    Offsets in it are wrong if something was glued in front of the zip.  Finding an end
+    record is not enough: every program that can read zips contains those four bytes as a
+    constant, and they may be part of the comment.
+
+    There are two if the record contradicts itself.  It says how long the directory is,
+    which ends right there, and also where it begins.  Most programs go by the former.
+
+    They also go by the last record.  But some turn that down if they do not like something
+    about it, and take the one in front: that of another zip which this one was glued to.
+    """
+    seen: set[tuple[int, int]] = set()
+    for number, (end, behind, size, offset, search) in enumerate(_end_records(fh)):
+        places = [at for at in (end - size, offset) if at < end and _peek(fh, at, 4) == _ENTRY]
+        if not places and number == 0:
+            places = _first_entry(fh, search, end)
         found = [
-            (position, stop - position, position - offset)
-            for position in dict.fromkeys((stop - size, offset))
-            if 0 <= position < stop and _peek(fh, position, 4) == b"PK\x01\x02"
+            _Directory(at, end, behind, at - offset)
+            for at in dict.fromkeys(places) if (at, at - offset) not in seen
         ]
         if found:
-            return found
+            seen.update((directory.begin, directory.shift) for directory in found)
+            yield found
+
+
+def _first_entry(fh: BinaryIO, begin: int, end: int) -> list[int]:
+    for at in range(max(0, begin), end, _READ_CHUNK):
+        found = _peek(fh, at, min(_READ_CHUNK + 3, end - at)).find(_ENTRY)
+        if found >= 0:
+            return [at + found]
     return []
 
 
-def _read_directory(fh: BinaryIO, notes: set[str]) -> list[ZipEntry]:
+def _read_directory(
+    fh: BinaryIO, directories: list[_Directory], notes: set[str]
+) -> list[ZipEntry]:
     """Raises :class:`_BudgetExceeded` for a directory that would exhaust memory."""
     entries: list[ZipEntry] = []
-    for position, room, shift in _directories(fh):
-        data = _peek(fh, position, min(room, MAX_ZIP_DIRECTORY))
-        listed, at = _entries(data, shift)
+    for directory in directories:
+        room = directory.end - directory.begin
+        data = _peek(fh, directory.begin, min(room, MAX_ZIP_DIRECTORY))
+        listed, at = _entries(data, directory.shift)
         if len(data) < room and at + 46 > len(data):
             raise _BudgetExceeded
         # A signature may follow, or, if the directory is in front, the members.
-        if at < len(data) and data[at : at + 4] not in (b"PK\5\5", b"PK\5\6", b"PK\3\4"):
+        if at < len(data) and data[at : at + 4] not in (b"PK\5\5", _LAST, _MEMBER):
             notes.add(NOTE_BROKEN)
+        if directory.shift:
+            # The member is read from the first of two places that has one.  There may be
+            # another one in the second, but that has not been looked at then.
+            for entry in listed:
+                places = (at for at in entry.header_offsets if _peek(fh, at, 4) == _MEMBER)
+                entry.header_offsets = tuple(islice(places, 1))
         known = {offset for entry in entries for offset in entry.header_offsets}
         more = [entry for entry in listed if known.isdisjoint(entry.header_offsets)]
         if known and more:
             notes.add(NOTE_LIES)
         entries += more
-    if not entries and _peek(fh, 0, 4) != b"PK\5\6":      # an empty zip is nothing but an end record
-        notes.add(NOTE_BROKEN)
     return entries
 
 
@@ -502,7 +558,7 @@ def zip_directory(source: bytes | Path) -> list[ZipEntry]:
     """The member list of a zip; empty when it cannot or should not be read."""
     try:
         with _open(source) as fh:
-            return _read_directory(fh, set())
+            return _read_directory(fh, next(_directories(fh), []), set())
     except (*_BROKEN, _BudgetExceeded):
         return []
 
@@ -516,23 +572,32 @@ def _entry_at(fh: BinaryIO, offset: int) -> ZipEntry | None:
     packed, size, name_len, extra_len = struct.unpack_from("<LLHH", head, 18)
     name = fh.read(name_len)[-1024:]
     size, packed = _zip64(fh.read(extra_len), size, packed)
-    return ZipEntry(_member_name(name, flags), size, packed, method, flags, (offset,))
+    return ZipEntry(_member_name(name, flags), size, packed, method, flags, (offset,), listed=False)
 
 
 def _member_name(name: bytes, flags: int) -> str:
     return name.decode("utf-8" if flags & 0x800 else "cp437", "surrogateescape")
 
 
-def _following(fh: BinaryIO, ends: set[int]) -> list[int]:
-    """Where there is a header right behind a member that ends at one of *ends*.
+def _following(fh: BinaryIO, ends: set[int], budget: ArchiveBudget) -> list[int]:
+    """Where there is another header behind a member that ends at one of *ends*.
 
-    In between there may be its checksum and sizes, if they were not known before.
+    In between there may be its checksum and sizes, if they were not known before.  Programs
+    that use libarchive pass over anything else as well, up to the directory.
     """
     found = []
     for end in ends:
-        gap = _peek(fh, end, 28).find(b"PK\x03\x04")
-        if gap in (0, 12, 16, 20, 24):
-            found.append(end + gap)
+        at, size = end, 28                                   # as a rule it is right there
+        while block := _peek(fh, at, size):
+            if (sign := _SIGNATURE.search(block)) is not None:
+                if sign.group() == _MEMBER:
+                    found.append(at + sign.start())
+                break
+            at, size = at + max(1, len(block) - 3), _FEED
+            budget.gaps_left -= size
+            if budget.gaps_left < 0:                         # a file is not that long
+                budget.notes.add(NOTE_LIES)
+                break
     return found
 
 
@@ -577,43 +642,73 @@ def _zip_data(
 
 
 def _zip_members(
-    fh: BinaryIO, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool]
+    fh: BinaryIO, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool], passed: int = 0
 ) -> Iterator[tuple[str, bytes]]:
-    """What is in the directory, and what a program that reads from a pipe finds besides.
+    """What is in the directory, and what other programs find besides.
 
-    Such a program has never seen the directory.  It goes from one header to the next, as
-    each member is followed by another one, and can be shown what others do not see.
+    One that reads from a pipe has never seen the directory.  It goes from one header to the
+    next, as each member is followed by another one, and can be shown what others do not see.
+    And there may be more than one directory, see :func:`_directories`.
+
+    Up to *passed* the file has been looked at as something else, with the archives in it.
     """
-    entries = _read_directory(fh, budget.notes)
+    directories = _directories(fh)
+    entries = _read_directory(fh, next(directories, []), budget.notes)
+    if not entries and _peek(fh, 0, 4) != _LAST:              # an empty zip is nothing but that
+        budget.notes.add(NOTE_BROKEN)
     listed = len(entries)
     known = {offset for entry in entries for offset in entry.header_offsets}
-    ends, at = {0}, 0
+    others = [directory for found in directories for directory in found]
+    # As a rule they belong to an archive inside a member, and are looked at along with that.
+    # But then their offsets count from where that one begins, and cannot be right here.
+    within = {other: range(passed) for other in others if other.shift and other.behind <= passed}
+    room = MAX_ZIP_DIRECTORY
+    ends, at = {0} if _peek(fh, 0, 4) in (*_ZIP_MAGIC, b"PK00") else set(), 0
     while True:
-        for offset in _following(fh, ends):
+        for offset in _following(fh, ends, budget):
             if offset not in known and (entry := _entry_at(fh, offset)) is not None:
                 known.add(offset)
                 entries.append(entry)
                 if listed:
                     budget.notes.add(NOTE_LIES)
+        ends = set()
+        while at == len(entries) and others:
+            other = others.pop(0)
+            room -= other.end - other.begin
+            if room < 0:
+                raise _BudgetExceeded
+            seen = within.get(other, range(0))
+            more = [
+                entry for entry in _read_directory(fh, [other], set() if seen else budget.notes)
+                if known.isdisjoint(entry.header_offsets)
+                and not (seen and all(offset in seen for offset in entry.header_offsets))
+            ]
+            if more:
+                budget.notes.add(NOTE_LIES)
+            known.update(offset for entry in more for offset in entry.header_offsets)
+            entries += more
         if at == len(entries) or _stopped(budget, cancelled):
             return
-        entry, ends = entries[at], set()
+        entry = entries[at]
         at += 1
         local = next(filter(None, (_entry_at(fh, offset) for offset in entry.header_offsets)), None)
         if local is None:
             budget.notes.add(NOTE_BROKEN)
             continue
         start = fh.tell()
-        ends.add(start + entry.compress_size)
         folder = entry.filename.endswith("/")
         if folder != local.filename.endswith("/"):
             budget.notes.add(NOTE_LIES)
             folder = False
         # There is nothing to look at in a folder.  How many are listed is limited by the
         # size of the directory, but the chain could go on for ever.
-        if (not folder or at > listed) and not budget.take_member():
+        if (not folder or not entry.listed) and not budget.take_member():
             return
+        if local.flag_bits & 0x8:                       # it was not known when that was written
+            local.compress_size, local.file_size = entry.compress_size, entry.file_size
+        ends |= {start + entry.compress_size, start + local.compress_size}
         if folder:
+            ends.add(start)                             # what else it says may be a lie
             continue
         if (entry.flag_bits | local.flag_bits) & 0x1:
             budget.notes.add(NOTE_ENCRYPTED)
@@ -622,8 +717,6 @@ def _zip_members(
         # unzip goes by the header, others by the directory.  The size only matters for
         # stored data, as the rest shows where it ends: then there are up to four of them,
         # and somebody to believe each one.
-        if local.flag_bits & 0x8:                       # it was not known when that was written
-            local.compress_size, local.file_size = entry.compress_size, entry.file_size
         versions = set()
         for claim in (entry, local):
             stored = claim.compress_type == zipfile.ZIP_STORED
@@ -635,9 +728,15 @@ def _zip_members(
             tape = _Tape(_zip_data(fh, entry, start, method, size), budget)
             payload, whole = _collect(tape.read, budget, cap)
             if whole:
-                ends.add(fh.tell())
+                end = fh.tell()
+                ends.add(end)
+                for other in others:
+                    if other.shift and start <= other.begin and other.behind <= end:
+                        # It may also be there only as long as nobody unpacks the member.
+                        if _peek(fh, other.begin, other.behind - other.begin) in payload:
+                            within[other] = range(start, end)
                 # Nobody knows the size of what was written to a pipe and is not listed.
-                if len(payload) != entry.file_size and (at <= listed or not entry.flag_bits & 0x8):
+                if len(payload) != entry.file_size and (entry.listed or not entry.flag_bits & 0x8):
                     budget.notes.add(NOTE_LIES)
             yield entry.filename, payload
 
@@ -764,30 +863,39 @@ def iter_members(
         return
     zipped = kind == "zip"
     with _noting(budget), _open(source) as fh:
-        directory = max((position for position, _, _ in _directories(fh)), default=-1)
+        directories = [directory for found in _directories(fh) for directory in found]
+        last = max((directory.begin for directory in directories), default=-1)
+        # Offsets that are right for this very file.  Those of a zip that was packed are not.
+        of_this_file = any(directory.shift == 0 for directory in directories)
+        passed = 0
+        # tar passes over a zip just like over anything else in front of the first good header.
+        both = zipped and name.lower().endswith(".tar") and _has_tar_header(fh)
         fh.seek(0)
-        if kind == "tar":
+        if kind == "tar" or both:
             tape = _Tape(iter(partial(fh.read, _READ_CHUNK), b""), budget)
             ends_at = None
             with _noting(budget):
                 ends_at = yield from _tar_members(tape, budget, member_cap, cancelled)
-            zipped = ends_at is not None and directory >= ends_at
+            if not both:
+                zipped = of_this_file or (ends_at is not None and last >= ends_at)
+                passed = ends_at or 0
         elif kind in _UNPACKERS:
             tape = _Tape(_streams(fh, kind), budget)
             with _noting(budget):
                 yield from _compressed_members(tape, budget, member_cap, name, cancelled)
-            if directory >= 0:
+            if directories:
                 # Data that does not compress is stored as it is.  So this may be a zip
                 # that was packed, and has been looked at, rather than one glued on.
                 with _noting(budget):
                     while tape.read(_READ_CHUNK):
                         pass
-                zipped = tape.trouble is not None or directory >= fh.tell()
+                passed = fh.tell() if tape.trouble is None else 0
+                zipped = of_this_file or last >= passed
         elif not zipped:
             budget.notes.add(note_foreign(kind))
-            zipped = directory >= 0
+            zipped = bool(directories)
         if zipped:
-            yield from _zip_members(fh, budget, member_cap, cancelled)
+            yield from _zip_members(fh, budget, member_cap, cancelled, passed)
 
 
 def _stopped(budget: ArchiveBudget, cancelled: Callable[[], bool]) -> bool:
