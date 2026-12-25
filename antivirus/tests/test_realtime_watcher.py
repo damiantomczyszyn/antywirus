@@ -674,6 +674,25 @@ def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
         harness.stop()
 
 
+def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
+    """Scanning dozens of big files takes longer than encrypting them."""
+    harness = Harness(config, bus, "polling")
+    order: list[str] = []
+    try:
+        harness.monitor.start(background=False)
+        monkeypatch.setattr(harness.monitor, "_check_process_threats", lambda: order.append("sąd"))
+        scan = harness.scanner.scan_file
+        monkeypatch.setattr(
+            harness.scanner, "scan_file", lambda *a, **k: order.append("skan") or scan(*a, **k)
+        )
+        for number in range(3):
+            harness.write(f"plik{number}.txt", b"tresc")
+        harness.monitor.drain_once()
+        assert order == ["sąd", "skan", "skan", "skan"]
+    finally:
+        harness.stop()
+
+
 def test_who_changed_a_file_is_asked_before_it_is_clear_what_became_of_it(config, bus):
     """A document of nothing but zeros may be one that somebody is about to write.  The
     author is told by how much was written at that moment, together with the other files,

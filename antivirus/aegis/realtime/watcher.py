@@ -861,10 +861,14 @@ class RealtimeMonitor:
         ready = self._take_ready(now, debounce, force)
         handled = 0
         for start in range(0, len(ready), _BATCH):
-            handled += self._handle(ready[start : start + _BATCH], debounce, now, force)
+            findings = self._handle(ready[start : start + _BATCH], debounce, now, force)
             # With hundreds of files waiting, whoever keeps changing them should
-            # not have to wait as well.
+            # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
+            for finding in findings:
+                if finding.kind is not BehaviorKind.FILE_DELETE:
+                    self._scan_and_respond(finding.item.path, finding.size, finding.data)
+            handled += len(findings)
         self._count("processed", handled)
         self._recover_overflow()
         if not ready:
@@ -886,8 +890,8 @@ class RealtimeMonitor:
 
     def _handle(
         self, batch: Sequence[_Pending], debounce: float, now: float, force: bool
-    ) -> int:
-        """Examine a batch of changed files, find out who changed them, react."""
+    ) -> list[_Finding]:
+        """Examine a batch of changed files and find out who changed them."""
         # The counters have to include what these very changes wrote.
         self._tracker.look()
         findings: list[_Finding] = []
@@ -912,7 +916,7 @@ class RealtimeMonitor:
             group = [finding for finding in findings if finding.noise is noise]
             authors.update(self._find_authors(group, topic))
 
-        handled = 0
+        concluded = []
         for finding in findings:
             item = finding.item
             author = item.author if item.asked == finding.stamp else authors.get(item.path)
@@ -922,11 +926,11 @@ class RealtimeMonitor:
                 continue
             try:
                 self._conclude(finding, author)
-                handled += 1
+                concluded.append(finding)
             except Exception as exc:  # noqa: BLE001
                 self._failed(item, exc)
         self._introduce(now)
-        return handled
+        return concluded
 
     def _failed(self, item: _Pending, exc: Exception) -> None:
         self._count("errors")
@@ -1176,7 +1180,7 @@ class RealtimeMonitor:
                 news.document = news.document or item.document
 
     def _conclude(self, finding: _Finding, author: ProcessInfo | None) -> None:
-        """Put one change on record, scan the file and react to what is found."""
+        """Put one change on record."""
         item, path, extra = finding.item, finding.item.path, finding.extra
         if finding.kind is BehaviorKind.FILE_DELETE:
             copy = self._behavior.encrypted_copy(path) if self._behavior is not None else None
@@ -1209,8 +1213,6 @@ class RealtimeMonitor:
             self._last_handled[path] = (now, finding.stamp, finding.sound)
             if len(self._last_handled) > _MAX_FILE_STATE:
                 self._last_handled.clear()
-
-        self._scan_and_respond(path, finding.size, finding.data)
 
     def _scan_and_respond(self, path: str, size: int, data: bytes | None) -> None:
         if self._scanner is None:
