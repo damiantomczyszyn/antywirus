@@ -344,6 +344,9 @@ class AegisController:
         self.bus: EventBus = bus or EventBus()
 
         self._lock = threading.RLock()
+        #: Protection is switched by the window and by its background tasks, and two of
+        #: them at once would start it twice.
+        self._switching = threading.RLock()
         self._scan_thread: threading.Thread | None = None
         self._update_thread: threading.Thread | None = None
         self._tasks: list[threading.Thread] = []
@@ -1426,30 +1429,39 @@ class AegisController:
     def set_realtime(self, enabled: bool, *, remember: bool = False) -> bool:
         """Turn realtime protection on/off.  Idempotent, never raises.
 
-        *remember* makes it the user's choice for the next start as well.
+        ``True`` means that this is how things are now.  *remember* makes it the user's
+        choice for the next start as well, even if there is nothing to guard yet.
         """
+        with self._switching:
+            if enabled and self._shutdown:
+                return False
+            return self._switch_realtime(enabled, remember)
+
+    def _switch_realtime(self, enabled: bool, remember: bool) -> bool:
         monitor = self.monitor
         procmon = self.procmon
         if enabled:
             if monitor is None:
                 self._warn(self._unavailable("monitor", "włączyć ochrony w czasie rzeczywistym"))
                 return False
+            if remember and not self.config.realtime_enabled:
+                self.config.realtime_enabled = True
+                self._persist()
             try:
                 if not _safe_bool(getattr(monitor, "is_running", False)):
                     monitor.start(list(self.config.realtime_paths or []))
             except Exception as exc:  # noqa: BLE001
                 self._warn(f"Nie można włączyć ochrony w czasie rzeczywistym: {exc}")
                 return False
+            if not self.realtime_running:
+                return False                  # the monitor has said why
             if procmon is not None and self.config.procmon_enabled:
                 try:
                     if not _safe_bool(getattr(procmon, "is_running", False)):
                         procmon.start()
                 except Exception as exc:  # noqa: BLE001
                     self._warn(f"Nie można uruchomić monitora procesów: {exc}")
-            self._mark_running(self.realtime_running)
-            if remember and not self.config.realtime_enabled:
-                self.config.realtime_enabled = True
-                self._persist()
+            self._mark_running(True)
             return True
 
         ok = True
@@ -1738,7 +1750,9 @@ class AegisController:
         self.bus.publish(
             EventType.LOG, f"Dodano katalog do ochrony: {target}", level="info", path=target
         )
-        if self.realtime_running:
+        # Also when it is not running although the user wants it to: it stopped when the
+        # last folder was taken off the list.
+        if self.realtime_running or self.config.realtime_enabled:
             self.set_realtime(False)
             self.set_realtime(True)
         return True

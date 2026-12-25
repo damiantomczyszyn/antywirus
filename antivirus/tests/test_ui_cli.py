@@ -590,6 +590,22 @@ def test_realtime_runs_for_a_bounded_time(run_cli, tmp_path):
     assert "wykryte zagrożenia" in out
 
 
+def test_realtime_waits_for_a_folder_and_says_so(run_cli, tmp_path):
+    later = tmp_path / "dysk"
+    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.3")
+    assert code == cli.EXIT_CLEAN
+    assert f"{later} (jeszcze nie istnieje)" in out and "nie wystartowała" not in out
+    code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.3", "--json")
+    assert json.loads(out)["missing"] == [str(later)]
+
+
+def test_realtime_that_cannot_run_is_an_error(run_cli):
+    """It said "włączona", ran on doing nothing, and returned 0."""
+    code, out, err = run_cli("realtime", "--paths", str(run_cli.data_dir), "--duration", "0.3")
+    assert (code, out) == (cli.EXIT_ERROR, "")
+    assert "Nie udało się włączyć ochrony" in err and "brak katalogów" in err
+
+
 def test_realtime_json_summary(run_cli, tmp_path):
     watched = tmp_path / "pilnowane"
     watched.mkdir()

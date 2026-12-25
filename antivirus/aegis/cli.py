@@ -561,16 +561,25 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
     try:
         if not controller.set_realtime(True):
             _err("Nie udało się włączyć ochrony w czasie rzeczywistym.")
+            while not events.empty():
+                event = events.get()
+                if event.level in ("warning", "error"):
+                    _err(f"  {_shown(event.message)}")
             return EXIT_ERROR
         status = controller.realtime_status()
         if not args.json:
+            missing = status.get("missing") or []
+            folders = [
+                f"{path} (jeszcze nie istnieje)" if path in missing else path
+                for path in status.get("paths", [])
+            ]
             _out("Ochrona w czasie rzeczywistym — włączona")
             _out(
                 _table(
                     ["pozycja", "wartość"],
                     [
                         ["mechanizm", status.get("backend", "?")],
-                        ["pilnowane katalogi", ", ".join(status.get("paths", [])) or "(brak)"],
+                        ["pilnowane katalogi", ", ".join(folders)],
                         ["akcja przy wykryciu", status.get("action_label", "?")],
                         ["analiza behawioralna", "tak" if controller.behavior_status()["available"] else "nie"],
                         ["monitor procesów", controller.procmon_status().get("backend", "?")],
@@ -607,12 +616,14 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         controller.set_realtime(False)
 
     waiting = controller.suspended_rows()
+    missing = controller.realtime_status().get("missing") or []
     summary = {
         "suspended": waiting,
         "threats": threats_seen,
         "behavior_alerts": alerts_seen,
         "backend": status.get("backend", "?"),
         "paths": status.get("paths", []),
+        "missing": missing,
     }
     if args.json:
         _dump_json(summary)
@@ -624,6 +635,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                 [
                     ["wykryte zagrożenia", threats_seen],
                     ["alerty behawioralne", alerts_seen],
+                    *(["nieistniejący katalog", path] for path in missing),
                 ],
             )
         )

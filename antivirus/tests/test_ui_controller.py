@@ -433,6 +433,45 @@ def test_switching_protection_off_for_good(ctrl, config):
     assert Config.load(config.config_path).realtime_enabled is False
 
 
+@pytest.mark.parametrize("folders", [[], ["dane"]], ids=["zadnego", "wlasne-dane"])
+def test_protection_that_cannot_run_does_not_pretend_to(ctrl, config, folders):
+    """It returned True, and the process monitor announced that it had been started."""
+    config.realtime_paths = [str(config.data_dir) for _ in folders]
+    assert ctrl.set_realtime(True, remember=True) is False
+    assert ctrl.realtime_running is False and ctrl.procmon_status()["running"] is False
+    assert not (config.data_dir / "realtime.json").exists()
+    said = [event for event in ctrl.bus.history(limit=None) if "uruchomiony" in event.message
+            or event.type is EventType.REALTIME_STARTED]
+    assert said == []
+    assert ctrl.dashboard()["status"] == "warning"
+
+
+def test_replacing_the_only_folder_leaves_protection_on(ctrl, config, tmp_path, eicar_bytes):
+    """Removing it ends protection, for want of anything to guard.  Nobody asked for that,
+    so with the next folder it has to be back."""
+    config.realtime_debounce_ms = 50
+    other = tmp_path / "inny"
+    other.mkdir()
+    ctrl.set_realtime(True, remember=True)
+    ctrl.remove_realtime_path(config.realtime_paths[0])
+    assert ctrl.realtime_running is False
+    ctrl.add_realtime_path(str(other))
+    assert ctrl.realtime_running is True
+    (other / "zly.com").write_bytes(eicar_bytes)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline and (other / "zly.com").exists():
+        time.sleep(0.05)
+    assert not (other / "zly.com").exists()
+
+
+def test_a_new_folder_does_not_switch_on_what_the_user_has_switched_off(ctrl, tmp_path):
+    ctrl.set_realtime(True, remember=True)
+    ctrl.set_realtime(False, remember=True)
+    (tmp_path / "inny").mkdir()
+    assert ctrl.add_realtime_path(str(tmp_path / "inny"))
+    assert ctrl.realtime_running is False
+
+
 def test_realtime_status_is_renderable_either_way(ctrl):
     status = ctrl.realtime_status()
     for key in ("available", "running", "enabled", "backend", "paths", "action_label"):
@@ -714,6 +753,13 @@ def test_shutdown_is_idempotent_and_stops_everything(ctrl, tmp_path):
     assert ctrl.start_scan([str(tmp_path)]) is False
     assert ctrl.update_database() in (False,)
     assert ctrl.run_background(lambda: None) is False
+
+
+def test_protection_does_not_start_after_the_end(ctrl):
+    """The window starts it in the background, and may be closed at that very moment."""
+    ctrl.shutdown()
+    assert ctrl.set_realtime(True) is False
+    assert ctrl.realtime_running is False
 
 
 def test_controller_works_as_a_context_manager(config, bus):
