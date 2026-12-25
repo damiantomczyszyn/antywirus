@@ -79,7 +79,8 @@ nie zapchała pamięci.
 * **Opis archiwum to tylko twierdzenie.** Wystarczy zmienić w nim kilka bajtów, a
   jeden program zobaczy pusty plik, inny wirusa. Dlatego skompresowane dane są czytane
   do rzeczywistego końca, a gdy dwa nagłówki sobie przeczą, sprawdzane są obie wersje.
-  Uszkodzony fragment nie zasłania tego, co leży za nim.
+  To samo spotyka pliki, o których milczy spis treści. Uszkodzony fragment nie zasłania
+  tego, co leży za nim.
 * **Kto wskazuje miejsce, wie, co robi.** Skan całego systemu omija `/proc`, `/sys`,
   `/dev`, `/run` i `/snap`, a z nich zagląda tylko do `/run/media`, gdzie wiele
   dystrybucji montuje pendrive'y. Folder podany wprost jest sprawdzany i pilnowany

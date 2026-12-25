@@ -201,21 +201,21 @@ LOCAL_PACKED, LOCAL_SIZE = 18, 22             # and in front of the data
 
 
 @pytest.mark.parametrize(
-    "changes, note",
+    "changes, contradiction",
     [
-        ([("directory", SIZE, "<L", 0)], archives.NOTE_BROKEN),
-        ([("directory", SIZE, "<L", 5)], archives.NOTE_BROKEN),
-        ([("directory", SIZE, "<L", 10**6)], archives.NOTE_BROKEN),
-        ([("directory", SIZE, "<L", 0), ("local", LOCAL_SIZE, "<L", 0)], archives.NOTE_BROKEN),
-        ([("directory", PACKED, "<L", 0)], None),
-        ([("directory", PACKED, "<L", 5)], None),
-        ([("directory", PACKED, "<L", 10**6)], None),
-        ([("directory", PACKED, "<LL", 0)], archives.NOTE_BROKEN),
-        ([("directory", 10, "<H", 0)], archives.NOTE_BROKEN),
-        ([("local", 8, "<H", 0)], archives.NOTE_BROKEN),
-        ([("directory", 6, "<H", 99)], None),
-        ([("local", 30, "<H", 0x4141)], None),
-        ([("directory", 8, "<H", 0x800), ("directory", 46, "<H", 0xFFFF)], None),
+        ([("directory", SIZE, "<L", 0)], True),
+        ([("directory", SIZE, "<L", 5)], True),
+        ([("directory", SIZE, "<L", 10**6)], True),
+        ([("directory", SIZE, "<L", 0), ("local", LOCAL_SIZE, "<L", 0)], True),
+        ([("directory", PACKED, "<L", 0)], False),
+        ([("directory", PACKED, "<L", 5)], False),
+        ([("directory", PACKED, "<L", 10**6)], False),
+        ([("directory", PACKED, "<L", 0), ("directory", SIZE, "<L", 0)], True),
+        ([("directory", 10, "<H", 0)], True),
+        ([("local", 8, "<H", 0)], True),
+        ([("directory", 6, "<H", 99)], False),
+        ([("local", 30, "<H", 0x4141)], False),
+        ([("directory", 8, "<H", 0x800), ("directory", 46, "<H", 0xFFFF)], False),
     ],
     ids=[
         "rozmiar-0", "rozmiar-5", "rozmiar-za-duzy", "rozmiar-w-obu", "spakowany-0",
@@ -223,28 +223,29 @@ LOCAL_PACKED, LOCAL_SIZE = 18, 22             # and in front of the data
         "wymagana-wersja", "inna-nazwa", "nazwa-nie-utf8",
     ],
 )
-def test_a_zip_cannot_talk_itself_out_of_it(scanner, changes, note) -> None:
+def test_a_zip_cannot_talk_itself_out_of_it(scanner, changes, contradiction) -> None:
     """unzip takes no notice of these numbers, and used to get more out of it than we."""
-    if changes[0][2] == "<LL":
-        changes = [("directory", PACKED, "<L", 0), ("directory", SIZE, "<L", 0)]
-    data = forge(make_zip({"zly.bin": SECRET}), *changes)
-    found, incomplete = look(scanner, data)
+    found, incomplete = look(scanner, forge(make_zip({"zly.bin": SECRET}), *changes))
     assert found == 1
-    assert incomplete == (archives.NOTE_LIES if note else None)
+    assert (archives.NOTE_LIES in (incomplete or "")) is contradiction
+    assert contradiction or incomplete is None
 
 
-def test_a_stored_member_is_read_with_both_sizes(scanner) -> None:
+def test_a_stored_member_is_read_with_every_size_it_claims_to_have(scanner) -> None:
     """Nothing in the data shows where it ends, and extractors differ in whom they believe."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("zly.bin", SECRET)
     data = buffer.getvalue()
-    short = ("directory", PACKED, "<L", 7)
-    for change in (short, ("local", LOCAL_PACKED, "<L", 7)):
-        assert look(scanner, forge(data, change)) == (1, archives.NOTE_LIES)
+    places = [
+        ("directory", PACKED), ("directory", SIZE), ("local", LOCAL_PACKED), ("local", LOCAL_SIZE)
+    ]
+    for honest in places:
+        lies = [(*place, "<L", 7) for place in places if place != honest]
+        assert look(scanner, forge(data, *lies)) == (1, archives.NOTE_LIES), honest
     # "Too big for this field, see elsewhere", but there is nothing elsewhere.
-    consistent = (short, ("directory", SIZE, "<L", 7))
-    _, incomplete = look(scanner, forge(data, *consistent, ("local", LOCAL_PACKED, "<L", 0xFFFFFFFF)))
+    lies = [(*place, "<L", 0xFFFFFFFF if place == places[2] else 7) for place in places]
+    _, incomplete = look(scanner, forge(data, *lies))
     assert incomplete and archives.NOTE_LIES in incomplete
 
 
@@ -253,6 +254,47 @@ def test_a_directory_that_is_not_where_it_should_be(scanner) -> None:
     data = bytearray(make_zip({"zly.bin": SECRET}))
     struct.pack_into("<L", data, data.rfind(b"PK\x05\x06") + 12, 9)
     assert look(scanner, bytes(data)) == (1, None)
+
+
+def test_a_directory_in_front_of_the_members(scanner) -> None:
+    """Firefox comes with archives like this.  Nothing is wrong with them."""
+    plain = make_zip({f"{n}.txt": b"nic" for n in range(30)} | {"zly.bin": SECRET})
+    offset = plain.find(b"PK\x01\x02")
+    members, directory, last = plain[:offset], bytearray(plain[offset:-22]), bytearray(plain[-22:])
+    at = 0
+    while at < len(directory):
+        (old,) = struct.unpack_from("<L", directory, at + 42)
+        struct.pack_into("<L", directory, at + 42, old + 4 + len(directory))
+        at += 46 + sum(struct.unpack_from("<3H", directory, at + 28))
+    struct.pack_into("<L", last, 16, 4)
+    data = b"\x00\x01\x00\x00" + directory + members + last
+    with zipfile.ZipFile(io.BytesIO(plain)) as archive:
+        assert len(archive.namelist()) == 31
+    assert look(scanner, bytes(data)) == (1, None)
+
+
+def test_a_chain_of_folders_has_an_end(scanner) -> None:
+    """The directory limits how many there are.  Without one, something else has to."""
+    folder = struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, 2, 0) + b"a/"
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0, 0, 0, 0, 0)
+    scanner.config.archive_max_members = 100
+    _, incomplete = look(scanner, folder * 101 + end)
+    assert incomplete and archives.NOTE_MEMBERS in incomplete
+
+
+def test_headers_full_of_nothing_do_not_take_all_day(scanner) -> None:
+    """All entries share one header that says "see the extra field", and that one is long."""
+    extra, name = b"\x01\x02\x00\x00" * 16000, b"a/"
+    big = 0xFFFFFFFF
+    header = struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, big, big, 2, len(extra))
+    entry = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, *[0] * 7, 2, *[0] * 6) + name
+    member, directory = header + name + extra, entry * 1500
+    end = struct.pack(
+        "<4s4H2LH", b"PK\x05\x06", 0, 0, 1500, 1500, len(directory), len(member), 0
+    )
+    started = time.perf_counter()
+    look(scanner, member + directory + end)
+    assert time.perf_counter() - started < 2
 
 
 class _Unseekable(io.BytesIO):
@@ -285,6 +327,56 @@ def test_honest_zips_are_read_completely(scanner, method, how) -> None:
     if how == "doklejony":
         data = b"\x89PNG\r\n\x1a\n" + os.urandom(3000) + data
     assert look(scanner, data) == (1, None)
+
+
+def unlist(data: bytes, name: bytes) -> bytes:
+    """Take a member out of the directory, and leave it in the archive."""
+    end = data.rfind(b"PK\x05\x06")
+    total, _size, offset = struct.unpack_from("<HLL", data, end + 10)
+    kept, at = b"", offset
+    while at < end:
+        length = 46 + sum(struct.unpack_from("<3H", data, at + 28))
+        if data[at + 46 : at + 46 + len(name)] != name:
+            kept += data[at : at + length]
+        at += length
+    last = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, total - 1, total - 1, len(kept), offset, 0)
+    return data[:offset] + kept + last
+
+
+@pytest.mark.parametrize(
+    "method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA]
+)
+@pytest.mark.parametrize("piped", [False, True], ids=["zwykły", "do-potoku"])
+def test_a_member_the_directory_does_not_mention(scanner, method, piped) -> None:
+    """A program that reads from a pipe unpacks it: it gets to the directory last."""
+    # Nobody can tell where this one ends, not even such a program.
+    lost = piped and method == zipfile.ZIP_STORED
+    for names in (("zly", "a", "b"), ("a", "zly", "b"), ("a", "b", "zly")):
+        buffer = _Unseekable() if piped else io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", method) as archive:
+            for name in names:
+                archive.writestr(name, SECRET if name == "zly" else b"nic " * 99)
+        data = unlist(buffer.getvalue(), b"zly")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.namelist() == ["a", "b"]
+        assert look(scanner, data) == (0 if lost else 1, archives.NOTE_LIES), names
+
+
+def test_a_zip_without_its_end(scanner) -> None:
+    """A download that broke off.  The directory is gone, but not what is in front of it."""
+    data = make_zip({"a.txt": b"nic", "zly.bin": SECRET, "b.txt": b"nic"})
+    assert look(scanner, data[: data.find(b"PK\x01\x02")]) == (1, archives.NOTE_BROKEN)
+
+
+def test_a_member_passed_off_as_something_that_cannot_be_read(scanner) -> None:
+    data = make_zip({"zly.bin": SECRET})
+    folder = forge(data, ("directory", 46 + len("zly.bin") - 1, "<B", ord("/")))
+    assert look(scanner, folder) == (1, archives.NOTE_LIES)
+    encrypted = forge(data, ("directory", 8, "<H", 1))
+    assert look(scanner, encrypted) == (1, archives.NOTE_ENCRYPTED)
+    misplaced = make_zip({"a.txt": b"nic", "zly.bin": SECRET})
+    found, incomplete = look(scanner, forge(misplaced, ("directory", 42, "<L", 0)))   # it is a.txt
+    assert found == 1 and archives.NOTE_LIES in incomplete
 
 
 def test_lzma_that_does_not_say_where_it_ends(scanner) -> None:

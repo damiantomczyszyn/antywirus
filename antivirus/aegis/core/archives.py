@@ -401,7 +401,7 @@ def _collect(
 # --------------------------------------------------------------------------
 @dataclass(slots=True)
 class ZipEntry:
-    """What the directory of a zip says about one member."""
+    """What a zip says about one of its members, as a rule in the directory."""
 
     filename: str
     file_size: int
@@ -451,10 +451,8 @@ def _read_directory(fh: BinaryIO, notes: set[str]) -> list[ZipEntry]:
             notes.add(NOTE_BROKEN)
         return []
     position, length, shift = found
-    if length > MAX_ZIP_DIRECTORY:
-        raise _BudgetExceeded
     fh.seek(position)
-    data = fh.read(length)
+    data = fh.read(min(length, MAX_ZIP_DIRECTORY))
     entries: list[ZipEntry] = []
     at = 0
     while data[at : at + 4] == b"PK\x01\x02" and len(data) - at >= 46:
@@ -466,25 +464,30 @@ def _read_directory(fh: BinaryIO, notes: set[str]) -> list[ZipEntry]:
         size, packed, offset = _zip64(extra, size, packed, offset)
         entries.append(
             ZipEntry(
-                filename=name.decode("utf-8" if flags & 0x800 else "cp437", "surrogateescape"),
+                filename=_member_name(name, flags),
                 file_size=size, compress_size=packed, compress_type=method, flag_bits=flags,
                 header_offsets=(offset + shift, offset) if shift else (offset,),
             )
         )
         at += 46 + name_len + extra_len + comment_len
-    if at < len(data) and data[at : at + 4] != b"PK\x05\x05":              # a digital signature
+    if len(data) < length and at + 46 > len(data):
+        raise _BudgetExceeded
+    # A signature may follow, or, if the directory is in front, the members.
+    if at < len(data) and data[at : at + 4] not in (b"PK\x05\x05", b"PK\x05\x06", b"PK\x03\x04"):
         notes.add(NOTE_BROKEN)
     return entries
 
 
 def _zip64(extra: bytes, *values: int) -> tuple[int, ...]:
     """Numbers that did not fit into their field are in an extra one, in the same order."""
-    missing = [value == 0xFFFFFFFF for value in values]
+    missing = values.count(0xFFFFFFFF)
     at = 0
-    while any(missing) and at + 4 <= len(extra):
+    for _ in range(64):                              # there are not that many, but room for 16 000
+        if not missing or at + 4 > len(extra):
+            break
         tag, length = struct.unpack_from("<HH", extra, at)
-        if tag == 1 and length >= 8 * sum(missing):
-            real = iter(struct.unpack_from(f"<{sum(missing)}Q", extra, at + 4))
+        if tag == 1 and length >= 8 * missing:
+            real = iter(struct.unpack_from(f"<{missing}Q", extra, at + 4))
             return tuple(next(real) if value == 0xFFFFFFFF else value for value in values)
         at += 4 + length
     return values
@@ -499,32 +502,35 @@ def zip_directory(source: bytes | Path) -> list[ZipEntry]:
         return []
 
 
-def _zip_versions(fh: BinaryIO, entry: ZipEntry) -> list[tuple[int, int, int]]:
-    """``(start, method, stored size)`` of a member: first as the directory has it, then
-    as the header in front of the data does, should that be something else.
-
-    ``unzip`` goes by the header, others by the directory.
-    """
-    for offset in entry.header_offsets:
-        fh.seek(max(0, offset))
-        head = fh.read(30)
-        if head[:4] == b"PK\x03\x04":
-            break
-    else:
-        raise zipfile.BadZipFile("nothing there")
+def _entry_at(fh: BinaryIO, offset: int) -> ZipEntry | None:
+    """A member according to the header in front of its data.  Leaves *fh* at the data."""
+    fh.seek(max(0, offset))
+    head = fh.read(30)
+    if head[:4] != b"PK\x03\x04" or len(head) < 30:
+        return None
     flags, method = struct.unpack_from("<HH", head, 6)
     packed, size, name_len, extra_len = struct.unpack_from("<LLHH", head, 18)
-    _, packed = _zip64(fh.read(name_len + extra_len)[name_len:], size, packed)
-    start = fh.tell()
-    if flags & 0x8:                                  # not known when this was written
-        packed = entry.compress_size
-    versions = [(start, entry.compress_type, entry.compress_size)]
-    # Everything but stored data shows where it ends.
-    if method != entry.compress_type or (
-        method == zipfile.ZIP_STORED and packed != entry.compress_size
-    ):
-        versions.append((start, method, packed))
-    return versions
+    name = fh.read(name_len)[-1024:]
+    size, packed = _zip64(fh.read(extra_len), size, packed)
+    return ZipEntry(_member_name(name, flags), size, packed, method, flags, (offset,))
+
+
+def _member_name(name: bytes, flags: int) -> str:
+    return name.decode("utf-8" if flags & 0x800 else "cp437", "surrogateescape")
+
+
+def _following(fh: BinaryIO, ends: set[int]) -> list[int]:
+    """Where there is a header right behind a member that ends at one of *ends*.
+
+    In between there may be its checksum and sizes, if they were not known before.
+    """
+    found = []
+    for end in ends:
+        fh.seek(end)
+        gap = fh.read(28).find(b"PK\x03\x04")
+        if gap in (0, 12, 16, 20, 24):
+            found.append(end + gap)
+    return found
 
 
 def _zip_data(
@@ -562,6 +568,7 @@ def _zip_data(
             for piece in _some(fh, unpacker, min(left, _PIECE)):
                 left -= len(piece)
                 yield piece
+        fh.seek(start + size)
     elif method == 93 and ZstdDecompressor is not None:  # pragma: no cover
         yield from _unpack(fh, ZstdDecompressor())
     else:
@@ -571,26 +578,65 @@ def _zip_data(
 def _zip_members(
     fh: BinaryIO, budget: ArchiveBudget, cap: int, cancelled: Callable[[], bool]
 ) -> Iterator[tuple[str, bytes]]:
-    for entry in _read_directory(fh, budget.notes):
-        if _stopped(budget, cancelled):
+    """What is in the directory, and what a program that reads from a pipe finds besides.
+
+    Such a program has never seen the directory.  It goes from one header to the next, as
+    each member is followed by another one, and can be shown what others do not see.
+    """
+    entries = _read_directory(fh, budget.notes)
+    listed = len(entries)
+    known = {offset for entry in entries for offset in entry.header_offsets}
+    ends, at = {0}, 0
+    while True:
+        for offset in _following(fh, ends):
+            if offset not in known and (entry := _entry_at(fh, offset)) is not None:
+                known.add(offset)
+                entries.append(entry)
+                if listed:
+                    budget.notes.add(NOTE_LIES)
+        if at == len(entries) or _stopped(budget, cancelled):
             return
-        if entry.filename.endswith("/"):
+        entry, ends = entries[at], set()
+        at += 1
+        local = next(filter(None, (_entry_at(fh, offset) for offset in entry.header_offsets)), None)
+        if local is None:
+            budget.notes.add(NOTE_BROKEN)
             continue
-        if not budget.take_member():
+        start = fh.tell()
+        ends.add(start + entry.compress_size)
+        folder = entry.filename.endswith("/")
+        if folder != local.filename.endswith("/"):
+            budget.notes.add(NOTE_LIES)
+            folder = False
+        # There is nothing to look at in a folder.  How many are listed is limited by the
+        # size of the directory, but the chain could go on for ever.
+        if (not folder or at > listed) and not budget.take_member():
             return
-        if entry.flag_bits & 0x1:
+        if folder:
+            continue
+        if (entry.flag_bits | local.flag_bits) & 0x1:
             budget.notes.add(NOTE_ENCRYPTED)
-            continue
-        versions: list[tuple[int, int, int]] = []
-        with _noting(budget):
-            versions = _zip_versions(fh, entry)
+            if entry.flag_bits & local.flag_bits & 0x1:                      # not just one says so
+                continue
+        # unzip goes by the header, others by the directory.  The size only matters for
+        # stored data, as the rest shows where it ends: then there are up to four of them,
+        # and somebody to believe each one.
+        if local.flag_bits & 0x8:                       # it was not known when that was written
+            local.compress_size, local.file_size = entry.compress_size, entry.file_size
+        versions = set()
+        for claim in (entry, local):
+            stored = claim.compress_type == zipfile.ZIP_STORED
+            sizes = {claim.compress_size, claim.file_size} if stored else {entry.compress_size}
+            versions |= {(claim.compress_type, size) for size in sizes}
         if len(versions) > 1:
             budget.notes.add(NOTE_LIES)
-        for version in versions:
-            tape = _Tape(_zip_data(fh, entry, *version), budget)
+        for method, size in sorted(versions):
+            tape = _Tape(_zip_data(fh, entry, start, method, size), budget)
             payload, whole = _collect(tape.read, budget, cap)
-            if whole and len(payload) != entry.file_size:
-                budget.notes.add(NOTE_LIES)
+            if whole:
+                ends.add(fh.tell())
+                if len(payload) != entry.file_size:
+                    budget.notes.add(NOTE_LIES)
             yield entry.filename, payload
 
 
