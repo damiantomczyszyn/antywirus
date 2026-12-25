@@ -688,6 +688,8 @@ def _print_suspended(rows: Sequence[dict[str, Any]]) -> None:
         _out()
         _out(f"  Zakończ:  {PROG} suspended end PID")
         _out(f"  Wznów:    {PROG} suspended resume PID")
+        if not all(row["running"] for row in rows):
+            _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
 
 
 def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int:

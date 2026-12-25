@@ -108,6 +108,8 @@ _SEARCH_AGAIN_SEC = 0.3
 _WOKEN_FORGET_SEC = 60.0
 #: Held down for this long after the last attempt to wake it.
 _HOLD_DOWN_SEC = 1.0
+#: Of culprits that have ended before anybody had decided, so many are remembered.
+_MOST_LEFT_BEHIND = 32
 #: How many times to go after a program that is always gone by the time we arrive.
 _CHASES = 40
 
@@ -137,6 +139,7 @@ class SuspendedProcess:
     # Whom it kept waking up, or would, given the chance: the same two of each.
     wakes: list[tuple[int, float]] = field(default_factory=list)
     companion: bool = False          # stopped only along with somebody who is suspected
+    decided: bool = False            # the user wants it ended, and somebody is seeing to that
     # What there is to say about it besides what it has been seen doing to files.
     remarks: list[str] = field(default_factory=list)
     # What is in its file, see programs.fingerprint(), and where else it has been run from.
@@ -209,6 +212,8 @@ class Responder:
         self._searched_at = 0.0                           # for whoever keeps waking them
         self._cleared: set[tuple[int, float]] = set()     # let go by the user
         self._me = (os.getpid(), self._start_time(os.getpid()))
+        self._left_behind: dict[int, SuspendedProcess] = {}
+        self._just_ended: list[SuspendedProcess] = []     # and nobody has been told yet
         self._suspended: dict[int, SuspendedProcess] = {}
         self._decisions_seen: tuple[int, ...] | None = None
         self._read_decisions()
@@ -685,10 +690,19 @@ class Responder:
                 del self._suspended[record.pid]
                 if self._rename(record):
                     self._suspended[record.pid] = record
+                else:
+                    self._has_ended(record)
             if gone:
                 self._save_suspended()
             woken = self._stop_again()
             waiting = sorted(self._suspended.values(), key=lambda r: r.since)
+            ended, self._just_ended = self._just_ended, []
+        for record in ended:
+            self._say(
+                f"Program {record.label} przestał działać, zanim zapadła decyzja, ale jego plik "
+                f"został: {record.program}. Możesz go jeszcze zabrać do kwarantanny.",
+                level="warning",
+            )
         for name in woken:
             self._say(
                 f"Ktoś wznowił wstrzymany program {name} - dzieje się tak na przykład po "
@@ -697,6 +711,35 @@ class Responder:
                 level="warning",
             )
         return waiting
+
+    def _has_ended(self, record: SuspendedProcess) -> None:
+        """By whatever hand: its own, that of the user, or by turning the computer off.
+
+        If it was a culprit, it can be started again for as long as its file is there.
+        """
+        if not record.presumed and not record.decided and self._files_left(record):
+            self._left_behind[record.pid] = record
+            self._just_ended.append(record)
+            while len(self._left_behind) > _MOST_LEFT_BEHIND:
+                del self._left_behind[next(iter(self._left_behind))]
+
+    def _files_left(self, record: SuspendedProcess) -> list[str]:
+        return [
+            path for path in (record.program, *record.copies)
+            if path and os.path.isfile(path) and not is_system_file(path)
+            and not self._config.is_internal(path)
+        ]
+
+    def left_behind(self) -> list[SuspendedProcess]:
+        """Culprits that ended before anybody had decided about them, and left their file."""
+        with self._lock:
+            self._read_decisions()
+            settled = [r for r in self._left_behind.values() if not self._files_left(r)]
+            for record in settled:
+                del self._left_behind[record.pid]
+            if settled:
+                self._save_suspended()
+            return sorted(self._left_behind.values(), key=lambda r: r.since)
 
     @property
     def holding(self) -> bool:
@@ -967,9 +1010,17 @@ class Responder:
         with self._lock:
             record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
             if record is None:
-                return self._refuse(
-                    target, f"proces {pid} nie jest wstrzymany", kind=ActionKind.RESUME_PROCESS
-                )
+                over = next((r for r in self.left_behind() if r.is_known_as(pid)), None)
+                if over is None:
+                    return self._refuse(
+                        target, f"program {pid} nie czeka na decyzję", kind=ActionKind.RESUME_PROCESS
+                    )
+                del self._left_behind[over.pid]
+                self._save_suspended()
+                return self._bump(ActionResult(
+                    kind=ActionKind.RESUME_PROCESS, target=target, ok=True,
+                    detail=f"{over.label} już nie działa, a jego plik zostaje na miejscu",
+                ))
             pid = record.pid
             if trusted:
                 self._cleared |= set(record.tree.items()) | {(pid, record.created)}
@@ -999,27 +1050,56 @@ class Responder:
         """The user confirms the threat: kill the process and put its program away."""
         record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
         if record is None:
-            return [self._refuse(f"pid:{pid}", f"proces {pid} nie jest wstrzymany")]
+            return self._end_what_is_over(pid)
         pid = record.pid
         self._note_copies(record)
+        with self._lock:                     # or the others would wonder where it has gone
+            record.decided = True
+            self._save_suspended()
         # This may take a second, and another Aegis cannot wait that long.
         kill = self._kill_tree(
             pid, dry=self.dry_run, force=True, created=record.created,
             also=[member for member, created in record.tree.items()
                   if self._is_there(member, created)],
         )
-        if kill.ok and not self.dry_run:
-            with self._lock:
-                self._read_decisions()       # others may have been suspended meanwhile
+        with self._lock:
+            self._read_decisions()           # others may have been suspended meanwhile
+            if kill.ok and not self.dry_run:
                 self._suspended.pop(pid, None)
-                self._save_suspended()
                 self._hold_down()
+            elif pid in self._suspended:
+                self._suspended[pid].decided = False
+            self._save_suspended()
         results = [kill]
         if kill.ok:
             results += self._quarantine_program(
                 record.program, record.threat_name, parse_severity(record.severity), record.score,
                 dry=self.dry_run, copies=record.copies, content=record.content,
             )
+        for result in results:
+            self._publish(result, record.threat_name, pid=pid)
+        return results
+
+    def _end_what_is_over(self, pid: int) -> list[ActionResult]:
+        """It has ended by itself, but its file is still there."""
+        with self._lock:
+            record = next((r for r in self.left_behind() if r.is_known_as(pid)), None)
+            if record is None:
+                return [self._refuse(f"pid:{pid}", f"program {pid} nie czeka na decyzję")]
+            if not self.dry_run:
+                del self._left_behind[record.pid]
+                self._save_suspended()
+        results = [
+            self._bump(ActionResult(
+                kind=ActionKind.KILL_PROCESS, target=f"pid:{pid}", ok=True,
+                detail=f"{record.label} przestał działać już wcześniej",
+            )),
+            *self._quarantine_program(
+                record.program or next(iter(record.copies), None), record.threat_name,
+                parse_severity(record.severity), record.score, dry=self.dry_run,
+                copies=record.copies, content=record.content,
+            ),
+        ]
         for result in results:
             self._publish(result, record.threat_name, pid=pid)
         return results
@@ -1041,10 +1121,11 @@ class Responder:
         content = {
             "boot": boot_id(),               # nobody in here has survived a restart
             "suspended": [record.to_dict() for record in self._suspended.values()],
+            "left_behind": [record.to_dict() for record in self._left_behind.values()],
             "cleared": cleared,
         }
         try:
-            if not self._suspended and not cleared:
+            if not self._suspended and not self._left_behind and not cleared:
                 if os.path.exists(self._suspended_file):
                     os.unlink(self._suspended_file)
             else:
@@ -1065,19 +1146,23 @@ class Responder:
         try:
             with open(self._suspended_file, encoding="utf-8") as fh:
                 content = json.load(fh)
-            if content.get("boot") != boot_id():
-                records, cleared = [], set()
-            else:
-                records = [SuspendedProcess.from_dict(row) for row in content["suspended"]]
-                cleared = {(int(pid), float(created)) for pid, created in content["cleared"]}
+            records = [SuspendedProcess.from_dict(row) for row in content["suspended"]]
+            over = [SuspendedProcess.from_dict(row) for row in content.get("left_behind", ())]
+            same_boot = content.get("boot") == boot_id()
+            cleared = {
+                (int(pid), float(created)) for pid, created in content["cleared"] if same_boot
+            }
         except FileNotFoundError:
-            records, cleared = [], set()
+            records, over, same_boot, cleared = [], [], True, set()
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
-        self._suspended = {
-            record.pid: record for record in records
-            if self._is_there(record.pid, record.created) or self._rename(record)
-        }
+        self._left_behind = {record.pid: record for record in over}
+        self._suspended = {}
+        for record in records:
+            if same_boot and (self._is_there(record.pid, record.created) or self._rename(record)):
+                self._suspended[record.pid] = record
+            else:
+                self._has_ended(record)
         self._cleared |= cleared
 
     @staticmethod

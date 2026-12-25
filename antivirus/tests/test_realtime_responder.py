@@ -25,7 +25,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
-from aegis.realtime.attribution import describe_process, is_kernel_thread
+from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
 from conftest import process_state
 
@@ -879,6 +879,88 @@ def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
     assert {process_state(p.pid) for p in crew} <= {"", "Z"}
 
 
+@pytest.fixture()
+def culprit(spawn, tmp_path):
+    """A program with a file of its own, found guilty but not decided about."""
+    program = tmp_path / "zly.py"
+    program.write_text("import time; time.sleep(60)\n")
+    process = spawn((sys.executable, str(program)))
+    verdict = process_threat(process.pid)
+    verdict.program = str(program)
+    return process, program, verdict
+
+
+@needs_proc
+@pytest.mark.parametrize("how", ["sam", "restart", "aegis-nie-dzialal"])
+def test_a_culprit_that_has_ended_may_be_started_again(config, bus, culprit, how):
+    """The user puts the decision off and turns the computer off.  Nobody ever heard of the
+    program again, although its file was still there."""
+    process, program, verdict = culprit
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.handle_process_threat(verdict)
+    assert responder.left_behind() == []
+    process.kill()
+    process.wait(5)
+    if how == "restart":
+        path = config.data_dir / "suspended.json"
+        path.write_text(path.read_text().replace(boot_id(), "poprzednie"))
+    if how != "sam":
+        responder = Responder(config, bus, vault)
+    for _ in range(3):
+        assert responder.suspended() == []
+    said = [e.message for e in bus.history() if "zanim zapadła decyzja" in e.message]
+    assert len(said) == 1 and str(program) in said[0]
+    assert [record.program for record in responder.left_behind()] == [str(program)]
+
+    # Anybody may decide, also in the terminal.
+    results = Responder(config, bus, vault).end_suspended(process.pid)
+    assert [(r.kind, r.ok) for r in results] == [
+        (ActionKind.KILL_PROCESS, True), (ActionKind.QUARANTINE, True)
+    ]
+    assert not program.exists() and responder.left_behind() == []
+    assert not responder.end_suspended(process.pid)[0].ok
+
+
+@needs_proc
+def test_nothing_is_left_behind_that_somebody_has_decided_about(config, bus, culprit):
+    process, program, verdict = culprit
+    window, terminal = (Responder(config, bus, FakeQuarantine(config)) for _ in range(2))
+    window.handle_process_threat(verdict)
+    # The window looks while the terminal is at it: the process has gone, the file not yet.
+    real = terminal._kill_tree                                       # noqa: SLF001
+
+    def looking(*args, **kwargs):
+        result = real(*args, **kwargs)
+        process.wait(5)
+        assert window.suspended() == [] and window.left_behind() == []
+        return result
+
+    terminal._kill_tree = looking                                    # type: ignore[method-assign]
+    assert all(result.ok for result in terminal.end_suspended(process.pid))
+    assert window.left_behind() == []
+    assert not any("zanim zapadła decyzja" in event.message for event in bus.history())
+
+
+@needs_proc
+@pytest.mark.parametrize("why", ["ufa", "plik-usunieto", "tylko-poszlaki"])
+def test_what_is_left_behind_is_not_brought_up_for_ever(config, bus, culprit, why):
+    process, program, verdict = culprit
+    verdict.circumstantial = why == "tylko-poszlaki"
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(verdict)
+    process.kill()
+    process.wait(5)
+    assert responder.suspended() == []
+    assert len(responder.left_behind()) == (why != "tylko-poszlaki")
+    if why == "ufa":
+        assert responder.resume_process(process.pid).ok and program.exists()
+    elif why == "plik-usunieto":
+        program.unlink()
+    assert responder.left_behind() == []
+    assert Responder(config, bus, FakeQuarantine(config)).left_behind() == []
+
+
 @needs_proc
 def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
     """Any of them could simply be started again.  One used to be taken for all."""
@@ -962,7 +1044,6 @@ def test_names_of_files_need_not_be_text(config, bus, spawn):
      '{"suspended": [{"pid": 5, "created": 1.0, "tree": 7}], "cleared": []}'],
 )
 def test_a_damaged_record_does_not_stop_the_protection(config, bus, content):
-    from aegis.realtime.attribution import boot_id
 
     content = content.replace('{"suspended"', f'{{"boot": "{boot_id()}", "suspended"')
     (config.data_dir / "suspended.json").write_text(content)

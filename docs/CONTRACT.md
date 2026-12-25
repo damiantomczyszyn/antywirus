@@ -97,6 +97,7 @@ Responder(config, bus, quarantine)
                                            # action: czego użytkownik chce teraz, mimo ustawień
     .handle_process_threat(verdict) -> list[ActionResult]
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
+    .left_behind() -> list[SuspendedProcess]  # winni, którzy już nie działają; został plik
     .end_suspended(pid) / .resume_process(pid)
 ```
 

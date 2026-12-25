@@ -1667,7 +1667,8 @@ class AegisController:
         return status
 
     def _live_verdicts(self) -> list[Any]:
-        """Current verdicts about programs, without those the user has settled."""
+        """Current verdicts about programs, without those that the user has settled or that
+        have ended."""
         if self.behavior is None:
             return []
         try:
@@ -1678,16 +1679,28 @@ class AegisController:
             return verdicts
         return [
             v for v in verdicts
-            if v.pid is None or not self.responder.is_let_go(v.pid, v.created)
+            if v.pid is None
+            or self._still_runs(v) and not self.responder.is_let_go(v.pid, v.created)
         ]
+
+    @staticmethod
+    def _still_runs(verdict: Any) -> bool:
+        info = describe_process(verdict.pid)
+        return info is not None and (
+            not verdict.created or abs(info.created - verdict.created) < 1.5
+        )
 
     # -- programs waiting for a decision ---------------------------------
     def suspended_rows(self) -> list[dict[str, Any]]:
-        """Suspended programs, oldest first, ready for display."""
+        """Programs waiting for a decision, oldest first, ready for display.
+
+        Also those that have ended before there was one: their files are still there.
+        """
         if self.responder is None:
             return []
         try:
             records = self.responder.suspended()
+            over = self.responder.left_behind()
         except Exception as exc:  # noqa: BLE001
             self._warn(f"Nie można sprawdzić wstrzymanych programów: {exc}")
             return []
@@ -1706,9 +1719,13 @@ class AegisController:
                 "reasons": list(record.reasons),
                 "since": _fmt_timestamp(record.since),
                 "on_trial": record.presumed,
-                "state": "sprawdzany" if record.presumed else "czeka na decyzję",
+                "running": running,
+                "state": (
+                    "już nie działa, został plik" if not running
+                    else "sprawdzany" if record.presumed else "czeka na decyzję"
+                ),
             }
-            for record in records
+            for group, running in ((records, True), (over, False)) for record in group
         ]
 
     @staticmethod
@@ -1718,6 +1735,11 @@ class AegisController:
             return (
                 "Wskazują na niego poszlaki. Jeśli pliki będą niszczone dalej, choć ten program "
                 "stoi, zostanie wznowiony sam."
+            )
+        if not row["running"]:
+            return (
+                "Program już nie działa, ale jego plik nadal jest na dysku i można go uruchomić "
+                "od nowa. Jeśli go nie znasz, zabierz plik do kwarantanny."
             )
         return (
             "Program stoi i nic już nie zrobi. Jeśli go znasz i to Ty zleciłeś tę pracę, "
@@ -2219,10 +2241,14 @@ class AegisController:
                 f"Nieobsłużone zagrożenia: {len(outstanding)}. Przenieś je do kwarantanny lub usuń."
             )
         waiting = [row for row in suspended if not row["on_trial"]]
-        if waiting:
-            status = STATUS_THREAT
-            names = ", ".join(row["name"] for row in waiting)
-            reasons.insert(0, f"Wstrzymano podejrzany program: {names}. Zdecyduj, co z nim zrobić.")
+        for running, what in (
+            (False, "Szkodliwy program już nie działa, ale został jego plik"),
+            (True, "Wstrzymano podejrzany program"),
+        ):
+            names = ", ".join(row["name"] for row in waiting if row["running"] is running)
+            if names:
+                status = STATUS_THREAT
+                reasons.insert(0, f"{what}: {names}. Zdecyduj, co z nim zrobić.")
         held = {row["pid"] for row in suspended}
         for verdict in self._live_verdicts():
             if verdict.severity not in (Severity.HIGH, Severity.CRITICAL) or verdict.pid in held:

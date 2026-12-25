@@ -1061,8 +1061,10 @@ class AegisApp:
         self._guard("question_geometry", self._place, window, 780, 520)
         self._guard("question_top", window.attributes, "-topmost", True)
 
+        name, runs = one_line(row["name"]), row["running"]
         tk.Label(
-            window, text=f"Zatrzymałem program „{one_line(row['name'])}”", font=FONT_H1,
+            window, font=FONT_H1,
+            text=f"Zatrzymałem program „{name}”" if runs else f"Został plik programu „{name}”",
             bg=STATUS_COLORS["threat"], fg="#ffffff", padx=16, pady=12, anchor="w",
         ).pack(fill="x")
         frame = ttk.Frame(window, padding=12)
@@ -1083,11 +1085,12 @@ class AegisApp:
             self._carry_out(label, action, row["pid"])
 
         ttk.Button(
-            buttons, text="Zakończ program", style="Accent.TButton",
+            buttons, text="Zakończ program" if runs else "Zabierz do kwarantanny",
+            style="Accent.TButton",
             command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
         ).pack(side="left", padx=(0, 8))
         ttk.Button(
-            buttons, text="Wznów — znam ten program",
+            buttons, text=f"{'Wznów' if runs else 'Zostaw'} — znam ten program",
             command=lambda: decide(self.controller.resume_suspended, "wznowienie programu"),
         ).pack(side="left")
         ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
@@ -1832,7 +1835,10 @@ class AegisApp:
             # Whether it was one of these only turns out when protection ends.  That has to
             # come before the question, or somebody innocent would be ended as well.
             self.controller.set_realtime(False)
-        waiting = [row for row in self.controller.suspended_rows() if not row["on_trial"]]
+        waiting = [
+            row for row in self.controller.suspended_rows()
+            if row["running"] and not row["on_trial"]
+        ]
         if waiting:
             names = ", ".join(one_line(row["name"]) for row in waiting)
             answer = messagebox.askyesnocancel(

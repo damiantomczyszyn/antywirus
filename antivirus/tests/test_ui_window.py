@@ -540,6 +540,50 @@ def question(window):
     return found[0]
 
 
+@pytest.fixture()
+def left_behind(window, tmp_path, monkeypatch):
+    """A culprit that has ended by itself, and the file it can be started from again."""
+    program = tmp_path / "zly.py"
+    program.write_text("import time; time.sleep(60)\n")
+    process = subprocess.Popen([sys.executable, str(program)])
+    responder = window.controller.responder
+    verdict = ProcessVerdict(
+        pid=process.pid, created=describe_process(process.pid).created, score=90.0,
+        severity=Severity.HIGH, program=str(program),
+        detections=[Detection(DetectionLayer.BEHAVIOR, "encrypt_in_place", "Behav.EncryptInPlace", 90.0)],
+    )
+    # Its evidence outlives it as well.
+    monkeypatch.setattr(window.controller.behavior, "verdicts", lambda now=None: [verdict])
+    assert responder.handle_process_threat(verdict)[0].ok
+    process.kill()
+    process.wait(5)
+    return program
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_the_user_is_asked_about_a_file_that_was_left(window, left_behind, trusted):
+    """The window said that the program was running, and that it was not suspended."""
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    asked = question(window)
+    said = texts(asked)
+    assert "Został plik programu „zly.py”" in said and "już nie działa" in said
+    assert "PID" in said and "Działa niebezpieczny" not in window.var_banner_detail.get()
+    assert "został jego plik: zly.py" in window.var_banner_detail.get()
+    choice = {False: "Zabierz do kwarantanny", True: "Zostaw — znam ten program"}
+    assert set(buttons(asked)) == {*choice.values(), "Zdecyduję później"}
+    buttons(asked)[choice[trusted]].invoke()
+    settle(window, lambda: not window.controller.suspended_rows())
+    settle(window, lambda: left_behind.exists() is trusted)
+    assert window.answers == [], "żadnego błędu"
+
+
+def test_closing_the_window_does_not_ask_about_what_has_ended(window, left_behind):
+    """There is nothing to keep an eye on, and it will be there the next time."""
+    window.on_close()
+    assert window.answers == [] and left_behind.exists()
+
+
 def test_the_user_is_asked_what_to_do(window, suspended):
     window._refresh_dashboard()                                      # noqa: SLF001
     settle(window)

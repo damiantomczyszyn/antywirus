@@ -1053,6 +1053,20 @@ def test_ending_a_program_from_the_terminal(run_cli, suspect):
     assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN
 
 
+def test_what_a_program_has_left_can_be_put_away_from_the_terminal(run_cli, suspect):
+    """It has ended before anybody decided, and could be started again."""
+    suspect.kill()
+    suspect.wait(5)
+    code, out, _err = run_cli("suspended", "list")
+    assert code == cli.EXIT_THREATS
+    assert "już nie działa, został plik" in out and "straci plik (end)" in out
+    code, out, _err = run_cli("suspended", "end", str(suspect.pid))
+    assert code == cli.EXIT_CLEAN, out
+    assert f"Przeniesiono do kwarantanny: {suspect.program}" in out
+    assert not suspect.program.exists()
+    assert run_cli("suspended", "list")[0] == cli.EXIT_CLEAN
+
+
 def test_resuming_a_program_from_the_terminal(run_cli, suspect):
     code, out, _err = run_cli("suspended", "resume", str(suspect.pid))
     assert code == cli.EXIT_CLEAN, out

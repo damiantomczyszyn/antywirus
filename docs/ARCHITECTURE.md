@@ -240,6 +240,8 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
   samej treści: te, z których był uruchamiany, i te, które leżą obok.
+* Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
+  na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
 
 ### Procesy i sieć (`procmon.py`)
 
