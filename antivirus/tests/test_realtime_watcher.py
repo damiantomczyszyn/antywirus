@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -672,6 +673,24 @@ def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
         assert len(actors[os.getppid()].writes) == 1
     finally:
         harness.stop()
+
+
+def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monkeypatch):
+    """Catching up with thousands of changes takes far longer than making them."""
+    config.realtime_queue_size = 6
+    clock = SimpleNamespace(late=0.0, time=lambda: time.time() + clock.late,
+                            monotonic=time.monotonic)
+    monkeypatch.setattr("aegis.realtime.watcher.time", clock)
+    monkeypatch.setattr("aegis.realtime.watcher._MAX_FILE_STATE", 8)      # it forgets, too
+    harness = Harness(config, bus, "polling")
+    names = {f"p{number}.txt" for number in range(40)}
+    for name in sorted(names):
+        harness.monitor.submit(harness.write(name, b"tresc"), BehaviorKind.FILE_CREATE)
+    for _ in range(30):
+        harness.monitor.drain_once()
+        clock.late += 10
+    assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
+    assert harness.monitor.status()["catching_up"] == 0
 
 
 def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):

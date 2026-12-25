@@ -145,6 +145,8 @@ _GUARD_SEC = 0.1
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
+#: Many thousands of them arrive one after another, the last ones that much later.
+_NEWS_LAG = 60.0
 #: The time stamp of a file may be that much older than the moment it was written.
 _CLOCK_LAG = 0.02
 
@@ -365,6 +367,7 @@ class RealtimeMonitor:
         self._began = 0.0                             # when protection was switched on
         self._pending: dict[str, _Pending] = {}
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
+        self._missed: list[str] = []                  # files in such directories, not yet queued
         self._documents = Documents()
         self._snapshot: dict[str, _Stamp] = {}
         self._polled_at = 0.0
@@ -447,7 +450,7 @@ class RealtimeMonitor:
                 "missing": self.missing_paths,
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
-                "catching_up": len(self._overflow),
+                "catching_up": len(self._overflow) + bool(self._missed),
                 "queue_limit": self._max_pending,
                 "debounce_ms": int(self._config.realtime_debounce_ms),
                 "min_severity": self._file_floor().value,
@@ -498,6 +501,7 @@ class RealtimeMonitor:
             self._roots = roots
             self._pending.clear()
             self._overflow.clear()
+            self._missed.clear()
             self._primed = False
             self._snapshot = {}
             self._documents = Documents()
@@ -963,21 +967,30 @@ class RealtimeMonitor:
             return ready
 
     def _recover_overflow(self) -> None:
-        """Look again at directories whose events did not fit in the queue."""
+        """Look again at directories whose events did not fit in the queue.
+
+        That may be more than fits this time, too.  The rest waits for its turn instead of
+        being looked for again, which would lead to the same files, or to none at all: by
+        then it is no longer plain that they belong to what was missed.
+        """
         while True:
             with self._lock:
-                if not self._overflow or len(self._pending) * 2 > self._max_pending:
+                if len(self._pending) * 2 > self._max_pending:
                     return
-                directory = next(iter(self._overflow))
-                since = self._overflow.pop(directory)
+                if not self._missed:
+                    if not self._overflow:
+                        return
+                    directory = next(iter(self._overflow))
+                    since = self._overflow.pop(directory) - _NEWS_LAG
+            if self._missed:
+                self.submit(self._missed.pop(), BehaviorKind.FILE_CREATE)
+                self._count("recovered")
+                continue
             deep = any(root.path == directory for root in self._roots)
             for path, stamp in self._walk([directory], recursive=deep).files.items():
                 known = self._last_handled.get(path)
-                if max(stamp[1:3]) / 1e9 < since - 5.0 or (known and known[1][:3] == stamp[:3]):
-                    continue
-                if not self.submit(path, BehaviorKind.FILE_CREATE):
-                    return                    # full again; the directory is back on the list
-                self._count("recovered")
+                if max(stamp[1:3]) / 1e9 >= since and not (known and known[1][:3] == stamp[:3]):
+                    self._missed.append(path)
 
     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
         """Ask who made these changes.
