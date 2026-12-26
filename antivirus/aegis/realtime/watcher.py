@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from ..config import Config
 from ..core.archives import archive_kind
+from ..core.heuristics import looks_runnable
 from ..engine.verdict import apply_to_process_verdict, count_pl
 from ..events import EventBus, EventType
 from ..models import (
@@ -147,6 +148,8 @@ _MAX_FOLDERS = 65_536
 _MOST_PUT_OFF = 200_000
 #: So many files that have been looked at are remembered until everything has been compared.
 _MOST_TOLD = 200_000
+#: And so many in which nothing was found, in case they are only given another path.
+_MOST_HARMLESS = 30_000
 _PROCESS_ACTION_COOLDOWN = 60.0
 _ROOT_CHECK_SEC = 2.0
 #: Programs come and go, and there may be room for a protected folder that did not get any.
@@ -319,6 +322,20 @@ def _state(path: str, stamp: Sequence[int]) -> int:
     return hash((os.path.basename(path), *stamp[:3]))
 
 
+def _marks(path: str, stat: os.stat_result) -> tuple[int, int]:
+    """Stand for this content under such a name, whichever folder it lies in.
+
+    The first one is only the same if nothing has been done to the file.  The other one is as
+    well if it was renamed - or if somebody has written to it and put the date back, so it is
+    good for nothing unless we know that nobody has.
+    """
+    name = os.path.basename(path)
+    if name.count(".") == 1 and name.isprintable() and not looks_runnable(name, b""):
+        name = name[name.index(".") :].lower()       # nobody asks for the rest of it
+    what = name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    return hash((*what, stat.st_ctime_ns)), hash(what)
+
+
 def _touched(stat: os.stat_result) -> float:
     """When a file was last changed.  Programs can set mtime at will, but on POSIX
     that itself moves ctime."""
@@ -362,7 +379,10 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
                 self._monitor.submit(event.src_path, BehaviorKind.FILE_MODIFY, quiet=True)
 
         def on_moved(self, event: Any) -> None:
-            if not event.is_directory:
+            if getattr(event, "is_synthetic", False):        # its folder was, or one above that
+                if not event.is_directory:
+                    self._monitor.moved_along(event.src_path, event.dest_path)
+            elif not event.is_directory:
                 self._monitor.submit(
                     event.dest_path, BehaviorKind.FILE_RENAME, old_path=event.src_path
                 )
@@ -450,6 +470,16 @@ class RealtimeMonitor:
         #: Documents, and other files, that did not fit: when was that, and were they *found*?
         self._put_off: tuple[dict[str, tuple[float, bool]], ...] = ({}, {})
         self._put_off_since = 0.0                     # when the first of these documents changed
+        #: Changes of files that were not there any more.  They may turn up under another name.
+        self._vanished: dict[str, _Pending] = {}
+        #: Held by whoever has taken files from one of these lists and not put them into the
+        #: next one yet.  If their folder was renamed in the meantime, nobody would tell him.
+        #: (Whoever holds it must not touch the folders that are watched: their news may be
+        #: waiting for him.)
+        self._in_hand = threading.RLock()
+        #: Files in which nothing was found, see _marks(), and by which state of the database:
+        #: the latest ones, and those before.
+        self._harmless: tuple[dict[int, int], dict[int, int]] = ({}, {})
         self._documents = Documents()
         self._rounds = self._new_rounds()
         self._patrol: Patrol | None = None            # next to the notifications
@@ -613,7 +643,7 @@ class RealtimeMonitor:
         with self._lock:
             self._roots = roots
             self._pending.clear()
-            self._put_off = {}, {}
+            self._put_off, self._vanished = ({}, {}), {}
             self._documents = Documents()
             self._mounts.changes()                   # these are there already
             self._rounds, self._touched = self._new_rounds(), {}
@@ -975,7 +1005,47 @@ class RealtimeMonitor:
         """Called by the backend, before it reports every single file in there."""
         old_path, path = os.path.abspath(old_path), os.path.abspath(path)
         self._documents.folder_moved(old_path, path)
-        self._make_sure_of(path)
+        self._follow(old_path, path)
+        # And what if there is something in it that nobody has told us about?
+        if self._patrol is not None and not self._folder_left_out(path):
+            self._patrol.visit(path)
+
+    def _follow(self, old_path: str, path: str) -> None:
+        """A folder has been renamed.
+
+        The files in there are the same as before, so there is nothing to say about them:
+        except for those that are still waiting, and those that somebody has written to not
+        long ago.  Of these more is known than that they are there, and it goes by their path.
+        """
+        inside = os.path.join(old_path, "")
+        with self._in_hand:
+            self._checks.folder_moved(old_path, path)
+            with self._lock:
+                for files in self._put_off:
+                    for old in [old for old in files if old.startswith(inside)]:
+                        files[os.path.join(path, old[len(inside) :])] = files.pop(old)
+                concerned = dict.fromkeys(
+                    old for files in (self._vanished, self._pending, self._file_state)
+                    for old in files if old.startswith(inside)
+                )
+                for item in self._pending.values():
+                    if item.kind is BehaviorKind.FILE_DELETE:
+                        concerned.pop(item.path, None)   # that was before
+            for old in concerned:
+                self.submit(
+                    os.path.join(path, old[len(inside) :]), BehaviorKind.FILE_RENAME,
+                    old_path=old, found=True,
+                )
+
+    def moved_along(self, old_path: str, path: str) -> None:
+        """Called by the backend for every file in a folder that was moved.  Those that nobody
+        has cared about where they were are news."""
+        try:
+            known = not self._left_out(os.path.abspath(old_path))
+        except Exception:  # noqa: BLE001 - see _should_skip()
+            known = False
+        if not known:
+            self.submit(path, BehaviorKind.FILE_RENAME, old_path=old_path)
 
     def directory_deleted(self, path: str) -> None:
         """Called by the backend, also when it was moved to where nobody is watching."""
@@ -1033,13 +1103,14 @@ class RealtimeMonitor:
             earlier = None
             if kind is BehaviorKind.FILE_RENAME and old_path:
                 # What was waiting under the old name now lives under the new one.
-                earlier = self._pending.pop(old_path, None)
+                earlier = self._pending.pop(old_path, None) or self._vanished.pop(old_path, None)
                 self._take_up(old_path)
             if earlier is not None:
                 wrote = wrote or earlier.wrote
                 document = document or earlier.document
                 old_path = earlier.old_path or old_path
 
+            self._vanished.pop(path, None)
             item = self._pending.get(path)
             if item is not None:
                 self._counters["coalesced"] += 1
@@ -1244,23 +1315,32 @@ class RealtimeMonitor:
             debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
         handled, begun, done = 0, time.time(), set()
         started = time.monotonic()
-        while batch := self._take_batch(begun, debounce, force, done):
+        while True:
+            with self._in_hand:
+                batch = self._take_batch(begun, debounce, force, done)
+                findings = self._handle(batch, debounce, time.time(), force) if batch else []
+                on_the_side = self._checks.running
+                checks = [
+                    (one.archive, Check(
+                        one.item.path, one.size, one.data, one.stamp[:3],
+                        program=one.extra.get("is_program", False)
+                        or one.item.path.lower().endswith(_RUNS),
+                    ))
+                    for one in findings
+                    if one.kind is not BehaviorKind.FILE_DELETE and not self._is_checked(one)
+                ]
+                if on_the_side:
+                    for slow, check in checks:
+                        self._checks.put(check, slow=slow)
+            if not batch:
+                break
             done.update(item.path for item in batch)
-            findings = self._handle(batch, debounce, time.time(), force)
             # With hundreds of files waiting, whoever keeps changing them should
             # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
-            for finding in findings:
-                if finding.kind is not BehaviorKind.FILE_DELETE:
-                    check = Check(
-                        finding.item.path, finding.size, finding.data,
-                        program=finding.extra.get("is_program", False)
-                        or finding.item.path.lower().endswith(_RUNS),
-                    )
-                    if self._checks.running:
-                        self._checks.put(check, slow=finding.archive)
-                    else:
-                        self._check(check)
+            if not on_the_side:
+                for _slow, check in checks:
+                    self._check(check)
             handled += len(findings)
             if not force:
                 self._let_the_news_in(time.monotonic() - started)
@@ -1316,6 +1396,8 @@ class RealtimeMonitor:
                 continue
             if finding is not None:
                 findings.append(finding)
+            elif item.kind is not BehaviorKind.FILE_DELETE:
+                self._perhaps_vanished(item.path, item)
         self._remember_looking_at(findings)
         # What is harmless comes first, as it may explain the rest: the file that something
         # is a copy of has only just been made, or its copy is being deleted as well.
@@ -1352,6 +1434,55 @@ class RealtimeMonitor:
                 self._failed(item, exc)
         self._introduce(now)
         return concluded
+
+    def _perhaps_vanished(self, path: str, item: _Pending | None = None) -> None:
+        """If a file is not there any more, it has been renamed, as a rule, and that is about to
+        be reported.  But if it was its folder, nobody will mention the file."""
+        if os.path.lexists(path):
+            return
+        now = time.time()
+        with self._lock:
+            self._vanished[path] = item or _Pending(path, BehaviorKind.FILE_CREATE, now, now)
+            if len(self._vanished) > _MAX_FILE_STATE:
+                del self._vanished[next(iter(self._vanished))]
+
+    def _is_checked(self, finding: _Finding) -> bool:
+        """Has this file been checked already, and only its path is new?"""
+        item = finding.item
+        if item.old_path and item.old_path in self._checks:
+            return False                     # not yet, and there it will not be found any more
+        if item.wrote and os.name != "posix":
+            return False                     # nothing there tells that a date was put back
+        try:
+            stat = os.stat(item.path, follow_symlinks=bool(self._config.follow_symlinks))
+        except (OSError, ValueError):
+            return False
+        same, renamed = _marks(item.path, stat)
+        for harmless in self._harmless:
+            then = harmless.get(same)
+            if then is None and not item.wrote:
+                then = harmless.get(renamed)
+            if then is not None:
+                return then == self._database_state()
+        return False
+
+    def _note_harmless(self, check: Check, database: int) -> None:
+        """Unless something has been done to it while we were looking."""
+        try:
+            stat = os.stat(check.path, follow_symlinks=bool(self._config.follow_symlinks))
+        except (OSError, ValueError):
+            return
+        if _stamp(stat)[:3] == check.stamp:
+            self._harmless[0].update(dict.fromkeys(_marks(check.path, stat), database))
+            if len(self._harmless[0]) > 2 * _MOST_HARMLESS:
+                self._harmless = {}, self._harmless[0]
+
+    def _database_state(self) -> int:
+        """What nobody knew yesterday may be in it today."""
+        try:
+            return self._scanner.db.revision()
+        except Exception:  # noqa: BLE001 - whatever is wrong with it, the scanner will say so
+            return -1
 
     def _remember_looking_at(self, findings: Sequence[_Finding]) -> None:
         """So that nobody takes these files for changed ones, see :meth:`_is_known`."""
@@ -1471,13 +1602,14 @@ class RealtimeMonitor:
     def _catch_up(self) -> None:
         """Queue what did not fit before, as far as there is room by now."""
         while True:
-            with self._lock:
-                waiting = self._put_off[0] or self._put_off[1]
-                if not waiting or len(self._pending) * 2 > self._max_pending:
-                    return
-                path = next(iter(waiting))
-                when, found = waiting.pop(path)
-            self.submit(path, BehaviorKind.FILE_CREATE, changed=when, found=found)
+            with self._in_hand:
+                with self._lock:
+                    waiting = self._put_off[0] or self._put_off[1]
+                    if not waiting or len(self._pending) * 2 > self._max_pending:
+                        return
+                    path = next(iter(waiting))
+                    when, found = waiting.pop(path)
+                self.submit(path, BehaviorKind.FILE_CREATE, changed=when, found=found)
             self._count("recovered")
 
     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
@@ -1740,6 +1872,7 @@ class RealtimeMonitor:
                 f"({most / 1024 / 1024:.0f} MB)."
             )
             return
+        database = self._database_state()
         try:
             verdict = self._scanner.scan_file(path, data=check.data)
         except Exception as exc:  # noqa: BLE001 - a scanner bug must not stop realtime
@@ -1758,6 +1891,10 @@ class RealtimeMonitor:
         if verdict.incomplete:
             self._mention(f"Plik {path} sprawdzono tylko częściowo: {verdict.incomplete}.")
         if not verdict.is_threat:
+            if not verdict.was_checked:
+                self._perhaps_vanished(path)
+            elif not (verdict.incomplete or verdict.trusted or verdict.let_through):
+                self._note_harmless(check, database)
             return
         self._count("threats")
 
@@ -1779,7 +1916,8 @@ class RealtimeMonitor:
             return
         self._note_own(results)
         if not any(r.ok and r.kind in (ActionKind.QUARANTINE, ActionKind.DELETE) for r in results):
-            self._was_us(os.path.abspath(path))       # it is still there
+            self._was_us(os.path.abspath(path))       # it is still there, or somewhere else
+            self._perhaps_vanished(path)
         self._count("actions", len(results))
 
     def _mention(self, what: str) -> None:
@@ -2009,10 +2147,7 @@ class RealtimeMonitor:
         """What has turned out to be different without a word from the kernel."""
         self._notice_drives()
         # Of most that has been moved or deleted it has told us, and the register is ahead.
-        news.folders = [
-            (old, path) for old, path in news.folders
-            if not self._documents.has_folder(path) and not os.path.lexists(old)
-        ]
+        news.folders = [(old, path) for old, path in news.folders if not os.path.lexists(old)]
         news.gone = [path for path in news.gone if path in self._documents]
         self._take_in(news, secret=True)
 
@@ -2027,7 +2162,9 @@ class RealtimeMonitor:
             return changed if changed > news.since - _CLOCK_PUT_BACK_SEC else None
 
         for old, path in news.folders:
-            self.directory_moved(old, path)
+            if not (secret and self._documents.has_folder(path)):
+                self._documents.folder_moved(old, path)
+            self._follow(old, path)
         for path, _stamp_then in news.found:
             self.submit(path, BehaviorKind.FILE_CREATE, found=True, secret=secret)
         for path, stamp in news.new:

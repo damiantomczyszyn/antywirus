@@ -184,6 +184,12 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
   Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
   dokumentów jest w niej osobne miejsce.
+* **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
+  Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
+  programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
+  Pojedynczy przemianowany plik też nie jest sprawdzany drugi raz, chyba że coś się
+  w nim zmieniło, nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie więcej
+  niż wtedy.
 
 ### Zachowanie (`behavior.py`)
 
