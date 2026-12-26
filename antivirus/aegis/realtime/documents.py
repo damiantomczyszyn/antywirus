@@ -111,10 +111,15 @@ class Documents:
     def listed(
         self, folder: str, names: Iterable[str], lengths: Iterable[int] = ()
     ) -> None:
-        """These files are in *folder*.  Not meant are those reported as new meanwhile."""
+        """These files are in *folder*.  Not meant are those reported as new meanwhile.
+
+        A length below zero stands for one that has just been written.  Whether it was there
+        before that is for the report to say, which is still on its way.
+        """
         documents = [
             (os.path.normcase(name), length)
-            for name, length in zip_longest(names, lengths, fillvalue=0) if claims_a_type(name)
+            for name, length in zip_longest(names, lengths, fillvalue=0)
+            if length >= 0 and claims_a_type(name)
         ]
         if documents:
             with self._lock:

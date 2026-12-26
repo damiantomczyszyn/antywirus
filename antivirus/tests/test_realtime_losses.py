@@ -586,6 +586,41 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
         folder.monitor.stop()
 
 
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_the_news_come_later_than_the_list(config, bus, monkeypatch):
+    """Somebody is copying encrypted files while protection starts.  The list of what was
+    there finds some of them before anybody has reported that they are new."""
+    folder = Folder(config, bus, "watchdog")
+    old, *others = folder.fill()
+    listed = threading.Event()
+    folders, submit = folder.monitor._folders, folder.monitor.submit      # noqa: SLF001
+
+    def with_a_download(*args, **kwargs):
+        time.sleep(0.05)                     # the times of files are not that exact
+        for number in range(6):
+            (folder.path / f"kopia{number}.docx").write_bytes(noise(5000, str(number)))
+        old.write_bytes(noise(5000))
+        yield from folders(*args, **kwargs)
+        listed.set()
+
+    def later(*args, **kwargs):
+        listed.wait(10)
+        time.sleep(0.002)
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(folder.monitor, "_folders", with_a_download)
+    monkeypatch.setattr(folder.monitor, "submit", later)
+    config.realtime_debounce_ms = 20
+    try:
+        folder.monitor.start()
+        wait_for(lambda: len(folder.looked_at) >= 7)
+        assert folder.lost == [old.name], "a nie to, co dopiero przybyło"
+        others[0].write_bytes(noise(5000))
+        wait_for(lambda: len(folder.lost) == 2)
+    finally:
+        folder.monitor.stop()
+
+
 def wait_for(condition, timeout: float = 8.0) -> None:
     deadline = time.monotonic() + timeout
     while not condition():

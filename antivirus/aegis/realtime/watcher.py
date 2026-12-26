@@ -602,6 +602,8 @@ class RealtimeMonitor:
                     documents.listed(
                         folder, (entry.name for entry in files), map(self._length_of, files)
                     )
+                if background:
+                    stop.wait(_NOTIFY_DELAY * 4)     # there may be news still on their way
                 documents.all_listed()
             except Exception as exc:  # noqa: BLE001 - what is missing is judged by its name
                 self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
@@ -614,10 +616,18 @@ class RealtimeMonitor:
             look()
 
     def _length_of(self, entry: os.DirEntry[str]) -> int:
+        """Of a file that was there before us.  -1 for one that has been written since.  (If its
+        time lies in the future, the clock is not ours, and there is nothing to be learned.)"""
         try:
-            return entry.stat(follow_symlinks=bool(self._config.follow_symlinks)).st_size
+            stat = entry.stat(follow_symlinks=bool(self._config.follow_symlinks))
         except OSError:                      # vanished meanwhile, or not for us to see
             return 0
+        since = not self._is_from_before(stat.st_ctime) and stat.st_ctime < time.time() + 1.0
+        return -1 if since else stat.st_size
+
+    def _is_from_before(self, when: float) -> bool:
+        """Is that time of a file older than our protection?  In doubt, it is."""
+        return when <= self._began + _CLOCK_LAG
 
     def _start_watchdog(self) -> bool:
         try:
