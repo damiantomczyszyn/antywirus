@@ -10,6 +10,7 @@ import os
 import py_compile
 import re
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from aegis.cli import build_parser
 from aegis.core.heuristics import HEURISTIC_RULES
 from aegis.core.scanner import Scanner
 from aegis.core.signatures import SignatureDB
@@ -349,3 +351,134 @@ def test_what_is_announced_is_noticed_as_it_happens(lab, config, scenario, paylo
         time.sleep(0.1)
     assert expected <= found
     assert lab.ever_suspended == []
+
+
+# --------------------------------------------------------------------------
+# What is printed in the documentation, typed the way it is printed
+# --------------------------------------------------------------------------
+REPOSITORY = SIMULATOR.parent
+
+#: Stands in for python3, git and sudo: takes down where it was called, and with what.
+STAND_IN = """#!/bin/sh
+{ printf '%s\\037' "$(basename "$0")" "$PWD" "$@"; echo; } >> "$DIARY"
+for last; do :; done
+case "$(basename "$0") $1 $2" in
+    "git clone "*) cp -r "$ORIGINAL" "$(basename "$last")" ;;
+    "python3 -m venv") mkdir -p "$3/bin" && : > "$3/bin/activate" ;;
+esac
+"""
+
+
+def in_blocks(document: Path) -> dict[str, list[str]]:
+    """The commands that stand in a block of their own, by the headline they are under."""
+    sections: dict[str, list[str]] = {}
+    for section in document.read_text(encoding="utf-8").split("\n## ")[1:]:
+        blocks = re.findall(r"^```bash\n(.*?)^```$", section, re.M | re.S)
+        sections[section.splitlines()[0]] = [line for block in blocks for line in block.splitlines()]
+    return sections
+
+
+def in_the_text(document: Path, program: str) -> list[list[str]]:
+    """What sentences and tables say one can ask *program* for.  A row of a table goes on
+    with what else there is: "`db stats` … (`import PLIK`)", "`scan ŚCIEŻKA` … (`--json`)"."""
+    asked = []
+    for line in document.read_text(encoding="utf-8").splitlines():
+        spans = [span.split() for span in re.findall(r"`([^`]+)`", line)]
+        found = [span[3:] for span in spans if span[:3] == ["python3", "-m", program] and span[3:]]
+        asked += found
+        if line.startswith("|") and found:
+            asked += [
+                [*(found[0] if span[0].startswith("-") else found[0][:1]), *span]
+                for span in spans[1:]
+            ]
+    return asked
+
+
+def assert_understood(program: str, commands: list[list[str]]) -> None:
+    """The arguments alone.  What *program* does not know it answers with the end."""
+    stand_for = {"PID": "7", "N": "5"}
+    commands = [[stand_for.get(word, word) for word in command] for command in commands]
+    if program == "aegis":
+        for command in commands:
+            build_parser().parse_args(command)
+        return
+    subprocess.run(
+        [sys.executable, "-c", "import json, sys; from simulator.cli import build_parser\n"
+         "for command in json.loads(sys.argv[1]): build_parser().parse_args(command)",
+         json.dumps(commands)], cwd=SIMULATOR, check=True, timeout=30,
+    )
+
+
+def test_every_printed_command_works_where_it_is_typed(terminal, tmp_path):
+    """Each began with ``cd antivirus`` or ``cd malware-sim``, and nothing led back: after
+    the first one a terminal was in the wrong place for all the others."""
+    home, tools, original = tmp_path / "dom", tmp_path / "bin", tmp_path / "oryginal"
+    diary = tmp_path / "dziennik"
+    for path in (*REPOSITORY.glob("[!.]*"), *REPOSITORY.glob("[!.]*/[!.]*")):
+        copy = original / path.relative_to(REPOSITORY)      # of the names; nothing gets to run
+        (copy if path.is_dir() else copy.parent).mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            copy.touch()
+    home.mkdir()
+    tools.mkdir()
+    for name in ("python3", "git", "sudo"):
+        (tools / name).write_text(STAND_IN)
+        (tools / name).chmod(0o755)
+    settings = shlex.join(["export", f"PATH={tools}{os.pathsep}{os.environ['PATH']}",
+                           f"DIARY={diary}", f"ORIGINAL={original}"])
+
+    def type_all(where: Terminal, lines: list[str]) -> None:
+        for line in lines:
+            code, said = where.type(line)
+            assert code == 0, f"{line}\n{said}"
+
+    def new(folder: Path) -> Terminal:
+        opened = terminal(folder)
+        type_all(opened, [settings])
+        return opened
+
+    readme = in_blocks(REPOSITORY / "README.md")
+    show, tests = readme.pop("Pokaz: antywirus kontra atrapa"), readme.pop("Testy")
+    assert len(show) == 7 and len(tests) == 3
+    type_all(new(home), [line for lines in readme.values() for line in lines])
+    first, second, third = (new(home / "antywirus") for _ in range(3))
+    for where, line in zip((first, second, third), show):
+        type_all(where, [line])
+    type_all(first, show[3:])                # in the others protection and the attack are running
+    type_all(new(home / "antywirus"), tests)
+    simulator = [line for lines in in_blocks(SIMULATOR / "README.md").values() for line in lines]
+    type_all(new(home / "antywirus" / "malware-sim"), simulator)
+
+    asked: dict[str, list[list[str]]] = {"aegis": [], "simulator": []}
+    tested = []
+    for call in diary.read_text(encoding="utf-8").splitlines():
+        program, place, *arguments = call.split("\037")[:-1]
+        if program != "python3" or arguments[:2] == ["-m", "venv"]:
+            continue
+        if arguments == ["-m", "pytest"]:
+            tested.append(Path(place).name)
+            continue
+        if arguments[:4] == ["-m", "pip", "install", "-r"]:
+            needed = arguments[4]
+        elif arguments[0] == "-m":
+            needed = arguments[1]
+            asked[needed].append(arguments[2:])
+        else:
+            needed = arguments[0]
+        assert (Path(place) / needed).exists(), f"{shlex.join(arguments)} w {place}"
+    assert tested == ["antivirus", "malware-sim", "malware-sim"]
+    assert len(asked["aegis"]) >= 4 and len(asked["simulator"]) >= 10
+    assert_understood("aegis", asked["aegis"])
+    assert_understood("simulator", asked["simulator"])
+
+
+def test_every_command_and_option_that_is_mentioned_exists():
+    commands = in_the_text(REPOSITORY / "README.md", "aegis")
+    assert len(commands) >= 20 and ["scan", "ŚCIEŻKA", "--json"] in commands
+    assert_understood("aegis", commands)
+    rows = re.findall(r"^\| (`[^|]+`) \|", (SIMULATOR / "README.md").read_text(encoding="utf-8"), re.M)
+    named = [span.split() for row in rows for span in re.findall(r"`([^`]+)`", row)]
+    assert len(named) >= 17                  # the scenarios, and the options of ``run``
+    assert_understood("simulator", [
+        ["run", "benign", *span] if span[0].startswith("-") else ["run", *span] for span in named
+    ])

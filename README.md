@@ -84,8 +84,8 @@ python3 -m pip install -r requirements.txt
 ```
 
 Na Debianie i Ubuntu wymaga to paczki `python3-venv`, a okno nadal `python3-tk`.
-Środowisko włącza się w każdym nowym terminalu od nowa, poleceniem
-`source .venv/bin/activate`.
+Środowisko włącza się w każdym nowym terminalu od nowa: w tym samym katalogu,
+poleceniem `source .venv/bin/activate`.
 
 Kto chce uruchamiać Aegis z dowolnego katalogu, może go w tym środowisku
 zainstalować: `python3 -m pip install .`. Okno otwiera wtedy `aegis-gui`, a zamiast
@@ -101,7 +101,7 @@ Ochrona w czasie rzeczywistym włącza się razem z oknem i pilnuje folderów
 z dokumentami, pulpitu i pobranych plików. Inne foldery dodasz w zakładce
 *Ochrona w czasie rzeczywistym*.
 
-To samo z terminala:
+To samo z terminala, w katalogu `antywirus/antivirus`:
 
 | polecenie | co robi |
 |---|---|
@@ -124,37 +124,40 @@ Z wyniku `--json` odtworzy ją w Pythonie `os.fsencode`.
 
 ## Pokaz: antywirus kontra atrapa
 
-Trzy terminale, wszystkie w katalogu repozytorium.
+Trzy terminale, po jednym na każdy krok, wszystkie w katalogu repozytorium
+(`antywirus`). Polecenia wpisuj razem z nawiasami: dzięki nim terminal w tym
+katalogu zostaje.
 
 **1.** Przygotuj dokumenty, które będą celem ataku (piaskownica powstaje
 w katalogu tymczasowym):
 
 ```bash
-cd malware-sim && python3 -m simulator prepare --sandbox /tmp/aegis-sim-lab
+(cd malware-sim && python3 -m simulator prepare --sandbox /tmp/aegis-sim-lab)
 ```
 
 **2.** Włącz ochronę tego katalogu — w terminalu albo w oknie, dodając folder
 `/tmp/aegis-sim-lab`:
 
 ```bash
-cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab
+(cd antivirus && python3 -m aegis realtime --paths /tmp/aegis-sim-lab)
 ```
 
 **3.** Zaatakuj:
 
 ```bash
-cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm
+(cd malware-sim && python3 -m simulator run ransomware --sandbox /tmp/aegis-sim-lab --confirm)
 ```
 
 Po kilkunastu dokumentach atrapa stoi, a symulator pisze `ANTYWIRUS WSTRZYMAŁ
-ATRAPĘ`. Zdecyduj w oknie albo z terminala (`PID` podaje pierwsze polecenie):
+ATRAPĘ`. Zdecyduj w oknie albo w pierwszym terminalu, bo pozostałe są zajęte (`PID`
+podaje pierwsze polecenie):
 
 ```bash
-cd antivirus && python3 -m aegis suspended list
+(cd antivirus && python3 -m aegis suspended list)
 ```
 
 ```bash
-cd antivirus && python3 -m aegis suspended end PID
+(cd antivirus && python3 -m aegis suspended end PID)
 ```
 
 Część dokumentów zdążyła przepaść, bo antywirus musi najpierw *zobaczyć* atak.
@@ -162,15 +165,15 @@ Które to były, mówi `suspended list`, a wszystkie wymienia dziennik,
 `~/.aegis/aegis.log`. Na koniec odzyskaj je i posprzątaj:
 
 ```bash
-cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab
+(cd malware-sim && python3 -m simulator restore --sandbox /tmp/aegis-sim-lab)
 ```
 
 ```bash
-cd malware-sim && python3 -m simulator clean --sandbox /tmp/aegis-sim-lab --confirm
+(cd malware-sim && python3 -m simulator clean --sandbox /tmp/aegis-sim-lab --confirm)
 ```
 
-Pozostałe scenariusze (`python3 -m simulator list`) i to, czego po każdym się
-spodziewać, opisuje [`malware-sim/README.md`](malware-sim/README.md).
+Pozostałe scenariusze i to, czego po każdym się spodziewać, opisuje
+[`malware-sim/README.md`](malware-sim/README.md).
 
 ## Baza wirusów
 
@@ -261,19 +264,19 @@ antywirus/
 
 ## Testy
 
-Potrzebny jest `pytest`: na Ubuntu z paczki `python3-pytest`, a w środowisku
-wirtualnym razem z resztą:
+Polecenia wpisuj w katalogu repozytorium. Potrzebny jest `pytest`: na Ubuntu
+z paczki `python3-pytest`, a w środowisku wirtualnym razem z resztą:
 
 ```bash
 python3 -m pip install -r antivirus/requirements-dev.txt
 ```
 
 ```bash
-cd antivirus && python3 -m pytest
+(cd antivirus && python3 -m pytest)
 ```
 
 ```bash
-cd malware-sim && python3 -m pytest
+(cd malware-sim && python3 -m pytest)
 ```
 
 Testy nie sięgają do internetu ani do prawdziwego `~/.aegis`. Część z nich
