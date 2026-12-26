@@ -478,6 +478,16 @@ def test_scan_lifecycle_events(scanner: Scanner, samples, bus) -> None:
     assert finished.payload["files_scanned"] == 3
 
 
+@pytest.mark.parametrize("count, said", [(1, "1 plik, "), (3, "3 pliki, "), (5, "5 plików, ")])
+def test_the_log_counts_the_files_in_correct_polish(scanner, bus, tmp_path, count, said) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    for number in range(count):
+        (folder / f"{number}.txt").write_text("notatka", encoding="utf-8")
+    scanner.scan_paths([folder])
+    assert f"Skanowanie zakończone: {said}" in bus.history()[-1].message
+
+
 def test_a_clean_file_has_hints_but_no_threat_name(scanner: Scanner, bus, tmp_path) -> None:
     tool = tmp_path / "narzedzie.sh"
     tool.write_text("#!/bin/sh\ncrontab -l > kopia\n", encoding="utf-8")

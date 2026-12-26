@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
+from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, count_pl, fuse
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -228,7 +228,8 @@ class Scanner:
             self._last_progress = now
         self._publish(
             EventType.SCAN_PROGRESS,
-            f"Przeskanowano {stats.files_scanned} plików, zagrożeń: {stats.threats_found}",
+            f"Przeskanowano {count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
+            f"zagrożeń: {stats.threats_found}",
             current=current,
             files_scanned=stats.files_scanned,
             files_skipped=stats.files_skipped,
@@ -853,14 +854,16 @@ class Scanner:
             if cancelled:
                 self._publish(
                     EventType.SCAN_CANCELLED,
-                    f"Skanowanie przerwane po {stats.files_scanned} plikach.",
+                    "Skanowanie przerwane po "
+                    f"{count_pl(stats.files_scanned, 'pliku', 'plikach', 'plikach')}.",
                     level="warning",
                     **stats.to_dict(),
                 )
             else:
                 self._publish(
                     EventType.SCAN_FINISHED,
-                    f"Skanowanie zakończone: {stats.files_scanned} plików, "
+                    "Skanowanie zakończone: "
+                    f"{count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
                     f"znalezisk: {stats.threats_found}, czas: {stats.duration:.1f} s",
                     level="warning" if stats.threats_found else "success",
                     **stats.to_dict(),
