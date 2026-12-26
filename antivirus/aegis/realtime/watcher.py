@@ -55,6 +55,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from ..config import Config
@@ -72,6 +73,7 @@ from ..models import (
     Severity,
 )
 from .attribution import Change, ProcessInfo, WriterTracker, wall_clock
+from .before import Before, is_elsewhere
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .checks import QUICK_SIZE, Check, Checks
 from .documents import Documents
@@ -600,38 +602,78 @@ class RealtimeMonitor:
         with 100,000 files, and far longer if the disk is slow.  What is changed meanwhile is
         judged by the kind of change, see :class:`~aegis.realtime.documents.Documents`.
         """
-        documents, roots = self._documents, [root.path for root in self._roots if root.identity]
+        documents, before = self._documents, Before()
+        roots = [root.path for root in self._roots if root.identity]
+        polled = list(self._snapshot.items())        # empty, unless that has said it all
 
         def look() -> None:
-            try:
+            if self._backend != "polling":
                 for folder, files in self._folders(_Snapshot(), roots):
                     if stop.is_set():
                         return
-                    documents.listed(
-                        folder, (entry.name for entry in files), map(self._length_of, files)
-                    )
+                    names = [entry.name for entry in files]
+                    known = [self._length_and_time(entry) for entry in files]
+                    documents.listed(folder, names, (length for length, _when in known))
+                    before.note(folder, zip(names, (when for _length, when in known)))
                 if background:
                     stop.wait(_NOTIFY_DELAY * 4)     # there may be news still on their way
                 documents.all_listed()
+            for folder, group in itertools.groupby(polled, lambda one: os.path.dirname(one[0])):
+                before.note(folder, (
+                    (os.path.basename(path), stamp[1] / 1e9) for path, stamp in group
+                ))
+            before.go_through(self._was_fine, stop, gently=background)
+
+        def look_around() -> None:
+            try:
+                look()
             except Exception as exc:  # noqa: BLE001 - what is missing is judged by its name
                 self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
 
-        if self._backend == "polling":
-            return                           # the first snapshot has said it all
         if background:
-            threading.Thread(target=look, name="aegis-documents", daemon=True).start()
+            threading.Thread(target=look_around, name="aegis-documents", daemon=True).start()
         else:
-            look()
+            look_around()
 
-    def _length_of(self, entry: os.DirEntry[str]) -> int:
-        """Of a file that was there before us.  -1 for one that has been written since.  (If its
-        time lies in the future, the clock is not ours, and there is nothing to be learned.)"""
+    def _length_and_time(self, entry: os.DirEntry[str]) -> tuple[int, float]:
+        """Of a file that was there before us.  The length is -1 for one that has been written
+        since.  (If its time lies in the future, the clock is not ours, and there is nothing
+        to be learned.)"""
         try:
             stat = entry.stat(follow_symlinks=bool(self._config.follow_symlinks))
         except OSError:                      # vanished meanwhile, or not for us to see
-            return 0
+            return 0, 0.0
         since = not self._is_from_before(stat.st_ctime) and stat.st_ctime < time.time() + 1.0
-        return -1 if since else stat.st_size
+        return -1 if since else stat.st_size, stat.st_mtime
+
+    def _was_fine(self, path: str) -> bool:
+        """Did this document hold anything when we came?  If not, that cannot be lost."""
+        follow = bool(self._config.follow_symlinks)
+        try:
+            stat = os.stat(path, follow_symlinks=follow)
+            if not S_ISREG(stat.st_mode) or not stat.st_size or is_elsewhere(stat):
+                return True
+            with open(path, "rb", buffering=0) as fh:
+                head = fh.read(HEAD_BYTES)
+                kind, end = content_kind(head, stat.st_size, path), expected_end(head)
+                if end:
+                    fh.seek(max(0, stat.st_size - _END_BYTES))
+                complete = not end or end in fh.read(_END_BYTES)
+            if (
+                complete and kind and not does_not_belong(path, head, kind)
+                and encoded_noise(head) < float(self._config.behavior_entropy_threshold)
+            ):
+                return True                  # most are, and this is all it takes to see that
+            lost = self._ruin_of(path, stat.st_size)
+            if lost is None or not self._is_from_before(
+                _touched(os.stat(path, follow_symlinks=follow))
+            ):
+                return True                  # or it is the work of somebody who has just begun
+        except (OSError, ValueError):
+            return True
+        # What has always been a web page is still a document, whatever its name says.
+        self._documents.seen(path, lost["replaced"], stat.st_size, odd=lost["replaced"])
+        return False
 
     def _is_from_before(self, when: float) -> bool:
         """Is that time of a file older than our protection?  In doubt, it is."""
@@ -1764,7 +1806,7 @@ class RealtimeMonitor:
         # takes a look at the content to tell, though not at all of them in one go.  If most
         # are fine, nobody has ruined the others, either: they were like that before.
         sample = touched[:: len(touched) // _BATCH + 1]
-        ruined = [path for path in sample if self._is_ruined(path, current[path][0])]
+        ruined = [path for path in sample if self._ruin_of(path, current[path][0]) is not None]
         if len(ruined) * 2 > len(sample):
             changes.extend((path, BehaviorKind.FILE_MODIFY) for path in ruined)
             for path in set(touched).difference(sample):
@@ -1798,13 +1840,15 @@ class RealtimeMonitor:
             )
         self._documents.all_listed()
 
-    def _is_ruined(self, path: str, size: int) -> bool:
-        """Is there only noise left of this document?"""
+    def _ruin_of(self, path: str, size: int) -> dict[str, Any] | None:
+        """What has become of this document?  ``None`` if it is still one."""
         item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
         data, _complete = self._read_prefix(path, size)
-        return bool(
-            self._judge(item, data, size, _shannon_entropy(data), lambda: False, {})[0]
+        extra: dict[str, Any] = {}
+        noise, _sound = self._judge(
+            item, data, size, _shannon_entropy(data), lambda: False, extra
         )
+        return extra if noise else None
 
     @staticmethod
     def _is_gone(directory: str, listed: set[str]) -> bool:

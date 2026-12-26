@@ -1015,6 +1015,77 @@ def test_nobody_gets_away_with_leaving_everything_open(slow, monkeypatch):
     wait_for(lambda: slow.monitor.drain_once(force=False) or len(slow.lost) == 8)
 
 
+#: Programs that keep what they have encrypted under names that promise something else.
+LIKE_THAT_ALL_THE_TIME = {
+    "notatki.json": lambda length, seed: (
+        b'{"dane": "' + base64.urlsafe_b64encode(noise(length, seed)) + b'"}'
+    ),
+    "hasla.txt": lambda length, seed: b"VimCrypt~03!" + noise(length, seed),
+    "dziennik.md": noise,
+    "wpis.xml": lambda length, seed: noise(length, seed).hex().encode(),
+}
+
+
+@pytest.mark.parametrize("name", LIKE_THAT_ALL_THE_TIME)
+def test_what_was_noise_all_the_time_is_not_lost(folder, name):
+    make, names = LIKE_THAT_ALL_THE_TIME[name], [f"{number}-{name}" for number in range(6)]
+    paths = folder.fill([*names, "zakupy.txt", "zakupy.json", "zakupy.md", "zakupy.xml"])
+    for path in paths[:6]:
+        path.write_bytes(make(3000, path.name))
+    folder.monitor.start(background=False)
+    for path in paths[:6]:
+        path.write_bytes(make(3100, path.name))
+    folder.look()
+    assert folder.lost == [] and folder.alarm == ""
+
+    for path in paths[6:]:                                     # these are next to them
+        path.write_bytes(make(3000, path.name))
+    folder.look()
+    assert sorted(folder.lost) == ["zakupy.json", "zakupy.md", "zakupy.txt", "zakupy.xml"]
+
+
+def test_an_attack_that_had_begun_before_protection(folder):
+    """Half a folder of noise is not how it has to be: the other half is lost all the same."""
+    paths = folder.fill([f"umowa{number}.docx" for number in range(12)])
+    for path in paths[:6]:
+        path.write_bytes(noise(4000, path.name))
+    folder.monitor.start(background=False)
+    for path in paths[6:]:
+        path.write_bytes(noise(4000, path.name))
+    folder.look()
+    assert sorted(folder.lost) == sorted(path.name for path in paths[6:])
+
+
+def test_what_becomes_of_a_document_before_anybody_has_looked_at_it(config, bus):
+    """It was fine when protection began.  Nobody may take the damage for its usual state."""
+    folder = Folder(config, bus, "polling")
+    paths = folder.fill()
+    folder.monitor.start(background=False)
+    for path in paths:
+        path.write_bytes(noise(4000, path.name))
+        assert folder.monitor._was_fine(str(path))                        # noqa: SLF001
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES)
+    folder.monitor.stop()
+
+
+def test_what_never_was_what_its_name_says_is_a_document_all_the_same(folder):
+    """What a shop calls ``faktura.pdf`` may well be a web page."""
+    paths = folder.fill([f"faktura{number}.pdf" for number in range(6)])
+    page = "<html><table><tr><td>Zażółć gęślą jaźń</td></tr>{}</table></html>"
+    for number, path in enumerate(paths):
+        path.write_text(page.format("<tr></tr>" * (300 + number)), encoding="utf-8")
+    folder.monitor.start(background=False)
+    for number, path in enumerate(paths):
+        path.write_text(page.format("<tr></tr>" * (400 + number)), encoding="utf-8")
+    folder.look()
+    assert folder.lost == []
+    for path in paths:
+        path.write_bytes(noise(4000, path.name))
+    folder.look()
+    assert len(folder.lost) == 6
+
+
 def test_what_was_restored_is_not_lost(folder):
     """And the alarm that was raised over it is taken back."""
     paths = folder.fill()

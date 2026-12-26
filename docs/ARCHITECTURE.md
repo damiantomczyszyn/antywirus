@@ -190,8 +190,8 @@ Nowy plik pełen szumu nikomu nie szkodzi: tak wygląda zaszyfrowana kopia pobie
 z serwera. Ten sam szum w miejscu umowy to umowa stracona. Rejestr pamięta więc,
 które pliki są dokumentami:
 
-* **zastane przy włączeniu ochrony**, jeśli ich rozszerzenie coś obiecuje. Nikt do
-  nich nie zagląda, bo przy stu tysiącach plików trwałoby to za długo;
+* **zastane przy włączeniu ochrony**, jeśli ich rozszerzenie coś obiecuje. Ochrona nie
+  może czekać, aż ktoś zajrzy do stu tysięcy plików, więc na początku liczy się nazwa;
 * **nowsze**, gdy ich treść okazała się w porządku. Pobierany plik staje się
   dokumentem dopiero na końcu.
 
@@ -200,9 +200,19 @@ kopia obok oryginału liczy się dopiero wtedy, gdy oryginał zniknie, a przesta
 liczyć, gdy znika i ona, bo wtedy ktoś po prostu czyści folder. Dokument zabrany
 z folderu i oddany jako szum to także strata.
 
-Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to poniżej
-sekundy i ok. 14 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
+Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to około
+sekundy i 14 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
 uchodzi za nowy, a *zmieniony* za zastany.
+
+Nazwa potrafi jednak zwieść. Niektóre programy trzymają zaszyfrowane notatki w plikach
+`.json`, a `vim -x` zostawia szum w `.txt`, więc każdy zapis wyglądał jak kolejny
+zniszczony dokument. Gdy spis jest gotowy, Aegis przegląda więc bez pośpiechu to, co
+zastał (`before.py`): najwyżej 20 tysięcy plików, zaczynając od najświeższego każdego typu
+w każdym folderze. Co już wtedy było szumem, tego nie można stracić. Każdy plik odpowiada
+tylko za siebie, a zmienionych po włączeniu ochrony to nie dotyczy: gdy połowa folderu
+została właśnie zaszyfrowana, druga połowa nadal jest do stracenia. Kto zapisze co
+najmniej trzy takie pliki w pierwszych sekundach, zanim ktoś do nich zajrzy, wywoła
+fałszywy alarm.
 
 ### Kopia pod inną nazwą (`swaps.py`)
 

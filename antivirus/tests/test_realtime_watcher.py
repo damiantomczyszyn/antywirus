@@ -945,7 +945,7 @@ def backed_up(request, config, bus, monkeypatch):
         lambda path, when, by, *, seen=False: harness.harm.append((os.path.basename(path), when, by)),
     )
     for number in range(8):
-        harness.write(f"umowa{number}.docx", b"PK\x03\x04" + bytes(3000 + 777 * number))
+        harness.write(f"umowa{number}.txt", (b"umowa najmu lokalu " * 500)[: 3004 + 777 * number])
     harness.monitor.start(background=False)
 
     def look(last: str) -> None:
@@ -966,7 +966,7 @@ def test_encrypted_copies_are_no_harm(backed_up):
     been destroyed.  So a backup program was found guilty of having done its job."""
     assert backed_up.harm == []
     for number in range(3):                              # somebody tidies up
-        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.txt"))
     backed_up.look("2.txt")
     assert backed_up.harm == [], "pozostałe pięć nadal ma swoje oryginały"
     assert backed_up.behavior.lost_files(os.getppid()) == []
@@ -975,11 +975,11 @@ def test_encrypted_copies_are_no_harm(backed_up):
 def test_the_trial_hears_of_it_when_only_the_copies_are_left(backed_up):
     before = time.time()
     for number in range(8):
-        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.txt"))
     after = time.time()
     backed_up.look("2.txt")
     assert sorted(name for name, _when, _by in backed_up.harm) == [
-        f"umowa{number}.docx" for number in range(8)
+        f"umowa{number}.txt" for number in range(8)
     ], "każdy raz"
     # Whoever was suspended after that may have done it, so it must not seem any later.
     assert all(before - 5 < when <= after for _name, when, _by in backed_up.harm)
