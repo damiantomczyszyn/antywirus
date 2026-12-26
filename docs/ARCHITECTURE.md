@@ -119,9 +119,11 @@ która jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas —
 adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźnik zostaje,
 dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
 ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
-w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
-strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
-odrzucane, skądkolwiek przyszły.
+w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, publiczne serwery DNS,
+wielkie wspólne hosty, strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót
+pustego pliku są odrzucane, skądkolwiek przyszły. Tak samo końcówki, które należą do
+wszystkich, jak `com.pl` czy `github.io`, bo domena na liście obejmuje wszystkie nazwy pod
+nią. Same te nazwy przechodzą: `zly.github.io` ma swojego właściciela.
 
 Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o coś pyta
 — ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu

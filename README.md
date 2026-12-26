@@ -225,9 +225,12 @@ polecenie `python3 -m aegis db remove malwarebazaar_recent`.
 
 **Własną listę** dodaje `python3 -m aegis db import PLIK`, a cofa
 `python3 -m aegis db remove import`. To plik JSON, taki jak z `db export`, w którym
-wystarczy podać `[{"kind": "sha256", "value": "…", "name": "Moja.Nazwa"}]`.
-Wskaźniki, które wywoływałyby fałszywe alarmy, jak adres domowego routera,
-`github.com` czy skrót pustego pliku, są pomijane.
+wystarczy podać `[{"kind": "sha256", "value": "…", "name": "Moja.Nazwa"}]`. Poza
+skrótami (`sha256`, `sha1`, `md5`) mogą to być adresy (`url`, `domain`, `ipv4`)
+i wzorce (`pattern`): co najmniej cztery bajty zapisane szesnastkowo, gdzie `??` to
+dowolny bajt, więc zamiast `WIRUS` trzeba podać `5749525553`. Wskaźniki, które
+wywoływałyby fałszywe alarmy, jak adres domowego routera, `8.8.8.8`, `github.com` czy
+skrót pustego pliku, są pomijane.
 
 Czego nie udało się sprawdzić: źródeł z kluczem (nie mieliśmy go, adresy są
 z dokumentacji abuse.ch) oraz odczytu prawdziwego pliku ClamAV (tylko plik

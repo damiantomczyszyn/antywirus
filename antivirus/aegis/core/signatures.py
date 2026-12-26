@@ -79,6 +79,7 @@ from .addresses import (
     is_named_everywhere,
     is_number,
     is_shared_host,
+    is_shared_suffix,
     is_somebodys_host,
     normalise_host,
     normalise_url,
@@ -237,12 +238,23 @@ def respelled(indicator: Indicator) -> Indicator:
     return indicator if value == indicator.value else replace(indicator, value=value)
 
 
+def _is_everybodys(indicator: Indicator) -> bool:
+    """An address that so many programs have to do with, and for good reasons, that it says
+    nothing about any of them."""
+    host = indicator.value
+    if indicator.kind is IndicatorKind.DOMAIN:
+        return is_shared_host(host) or is_shared_suffix(host) or is_named_everywhere(host)
+    if indicator.kind is IndicatorKind.URL:
+        host = _host_of(host)
+    return indicator.kind in NETWORK_KINDS and is_named_everywhere(host)
+
+
 def acceptable(indicator: Indicator) -> bool:
     """Leave out what would do more harm than good, whoever publishes it.
 
     Everything from outside has to pass here, downloaded or imported by hand.
     """
-    if indicator.is_too_generic or not indicator.value:
+    if indicator.is_too_generic or not indicator.value or _is_everybodys(indicator):
         return False
     if indicator.kind in HASH_KINDS:
         # Listed by mistake now and then, and half of all source trees would be
@@ -260,17 +272,17 @@ def acceptable(indicator: Indicator) -> bool:
         # A router at 192.168.1.1 or this very computer is nobody's C2 server.
         return address.is_global and not address.is_multicast
     if indicator.kind is IndicatorKind.DOMAIN:
-        host = indicator.value
-        return is_somebodys_host(host) and not (is_shared_host(host) or is_named_everywhere(host))
+        return is_somebodys_host(indicator.value)
     if indicator.kind is IndicatorKind.URL:
         # Without a path it names a site, not something to fetch.  Most sites on these
         # lists have been broken into, and the programs of their owners name them, too.
         netloc, _, path = indicator.value.partition("://")[2].partition("/")
         host = normalise_host(netloc)
-        return (
-            is_somebodys_host(host) and not is_named_everywhere(host)
-            and (bool(path) or is_number(host))
-        )
+        return is_somebodys_host(host) and (bool(path) or is_number(host))
+    try:
+        compile_pattern(indicator.value)
+    except PatternError:                   # it would never be found, and nobody would know why
+        return False
     return True
 
 
@@ -1486,22 +1498,19 @@ class SignatureDB:
     ) -> Indicator | None:
         """Find a blocklisted URL, domain (or any parent domain) or IPv4."""
         self._check_open()
+        places: list[tuple[str, str]] = []
         if url:
-            for candidate in _url_variants(url):
-                found = self._lookup_one("url", candidate)
-                if found:
-                    return found
+            places += [("url", candidate) for candidate in _url_variants(url)]
             host = host or _host_of(url)
         if host:
-            for candidate in _domain_parents(host):
-                found = self._lookup_one("domain", candidate)
-                if found:
-                    return found
+            places += [("domain", candidate) for candidate in _domain_parents(host)]
             if _looks_like_ipv4(host) and not ip:
                 ip = host
         if ip:
-            found = self._lookup_one("ipv4", ip.strip().lower())
-            if found:
+            places.append(("ipv4", ip.strip().lower()))
+        for kind, value in places:
+            found = self._lookup_one(kind, value)
+            if found and not _is_everybodys(found):        # it may be from before that filter
                 return found
         return None
 
@@ -1891,7 +1900,7 @@ class SignatureDB:
 
         shipped = set(self._ask("SELECT kind, value FROM indicators WHERE source=?", _BUILTIN))
         wanted: list[Indicator] = []
-        left_out = 0
+        left_out, misspelt = 0, False
         for item in rows:
             try:
                 indicator = respelled(Indicator.from_dict(item))
@@ -1900,6 +1909,7 @@ class SignatureDB:
                 continue
             if not acceptable(indicator):
                 left_out += 1
+                misspelt = misspelt or indicator.kind is IndicatorKind.PATTERN
             elif indicator.source not in ("", _BUILTIN):
                 wanted.append(indicator)
             elif indicator.key not in shipped:
@@ -1907,6 +1917,8 @@ class SignatureDB:
         if rows and left_out == len(rows):
             raise ValueError(
                 f"w pliku nie ma ani jednego wskaźnika, który można przyjąć (wierszy: {left_out})"
+                + ("; wzorzec to co najmniej cztery bajty zapisane szesnastkowo, na przykład "
+                   "4d5a9000" if misspelt else "")
             )
         return (*self.add_many(wanted), left_out)
 

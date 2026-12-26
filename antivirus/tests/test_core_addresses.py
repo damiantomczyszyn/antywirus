@@ -211,6 +211,18 @@ def test_a_big_program_is_searched_to_the_end(scanner: Scanner, tmp_path: Path, 
         ("domain", "www.google.com", False), ("domain", "bit.ly", False), ("domain", "s3.eu-west-1.amazonaws.com", False),
         ("domain", "files.pythonhosted.org", False), ("domain", "zly.example", True),
         ("domain", "google.com.zly.example", True), ("domain", "nie-w3.org", True),
+        # A browser that encrypts its questions talks to one of these all day long.
+        ("ipv4", "8.8.8.8", False), ("ipv4", "1.1.1.1", False), ("ipv4", "208.67.220.220", False),
+        ("ipv4", "2606:4700:4700::1111", False), ("ipv4", "8.8.8.9", True), ("ipv4", "2606:4700::1111", True),
+        ("url", "https://1.1.1.1/dns-query?dns=AAAB", False), ("url", "https://dns.google/resolve?name=x", False),
+        ("domain", "dns.google", False), ("domain", "mozilla.cloudflare-dns.com", False),
+        # The ending of everybody's names is nobody's.  Any name below it is somebody's.
+        ("domain", "com.pl", False), ("domain", "co.uk", False), ("domain", "waw.pl", False),
+        ("domain", "github.io", False), ("domain", "cloudfront.net", False), ("domain", "duckdns.org", False),
+        ("domain", "zly.com.pl", True), ("domain", "zly.co.uk", True), ("domain", "zly.waw.pl", True),
+        ("domain", "zly.github.io", True), ("domain", "d1a2b3c4.cloudfront.net", True),
+        ("domain", "zly.duckdns.org", True), ("domain", "com.example", True), ("domain", "com.pl.example", True),
+        ("url", "https://zly.github.io/x.sh", True), ("url", "https://zly.com.pl/x.sh", True),
     ],
 )
 def test_no_list_may_condemn_what_everybody_uses(kind: str, value: str, wanted: bool) -> None:
@@ -221,11 +233,16 @@ def test_no_list_may_condemn_what_everybody_uses(kind: str, value: str, wanted: 
 
 def test_rows_from_before_these_rules_do_not_count_either(db: SignatureDB) -> None:
     for kind, value in (("url", "http://www.w3.org/2000/svg"), ("url", "https://www.firma.example/"),
-                        ("domain", "github.com"), ("ipv4", "192.168.1.1")):
+                        ("domain", "github.com"), ("ipv4", "192.168.1.1"),
+                        ("domain", "com.pl"), ("domain", "zly.com.pl"), ("ipv4", "8.8.8.8")):
         db.add(Indicator(kind=IndicatorKind(kind), value=value, source="u"))
     text = "http://www.w3.org/2000/svg https://www.firma.example https://github.com/a/b http://192.168.1.1/x "
     assert listed(db, text) == [] == listed(db, text, hosts=True)
     assert listed(db, text + BAD) == [BAD]
+    # Not for a connection, either: two of them were enough for a program to be suspended.
+    assert not db.lookup_network(ip="8.8.8.8") and not db.lookup_network(host="8.8.8.8")
+    assert not db.lookup_network(host="www.poczta.com.pl") and not db.lookup_network(host="github.com")
+    assert db.lookup_network(host="www.zly.com.pl").value == "zly.com.pl"
 
 
 def test_a_damaged_database_does_not_stop_the_search(tmp_path: Path) -> None:

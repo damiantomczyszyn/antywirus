@@ -1556,6 +1556,17 @@ def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB
     assert imported(db, tmp_path, rows) == (1, 0, 3)
 
 
+@pytest.mark.parametrize("value", ["FAKTURA-2026-ABCDEF-BACKDOOR", "4d5a90000", "4d5a9000 zz 0004"])
+def test_a_pattern_that_can_never_be_found_is_no_success(tmp_path, db: SignatureDB, value: str) -> None:
+    """"1 new", it said about a line of plain text, and a file with that very line was clean."""
+    row = {"kind": "pattern", "value": value}
+    assert imported(db, tmp_path, [GOOD, row]) == (1, 0, 1)
+    with pytest.raises(ValueError, match="szesnastkowo"):
+        imported(db, tmp_path, [row])
+    assert imported(db, tmp_path, [{**row, "value": Indicator.pattern_from_text(value)}]) == (1, 0, 0)
+    assert db.match_bytes(f"to jest {value} w pliku".encode())
+
+
 @pytest.mark.parametrize(
     "kind, value",
     [
