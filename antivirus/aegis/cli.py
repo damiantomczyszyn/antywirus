@@ -1028,6 +1028,9 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
             _dump_json({"removed": removed})
         else:
             _out(f"Usunięto wpisów: {removed}." if sure else "Anulowano.")
+        if sure and (left := len(controller.quarantine_items())):
+            _err(f"Kwarantanna nie jest pusta. Wpisów, które zostały: {left}.")
+            return EXIT_ERROR
         return EXIT_CLEAN
 
     _err(f"Nieznane podpolecenie: {command}")

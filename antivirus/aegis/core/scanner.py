@@ -351,8 +351,13 @@ class Scanner:
         verdict.let_through = bool(let_through)
         return verdict
 
-    def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
-        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""
+    def scan_bytes(
+        self, data: bytes, name: str = "<memory>", *, announce: bool = True
+    ) -> FileVerdict:
+        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests).
+
+        Without *announce* if there is no file to be found under that *name*.
+        """
         started = time.perf_counter()
         payload = bytes(data)
         hashes = hash_bytes(payload)
@@ -361,7 +366,8 @@ class Scanner:
         )
         self._analyse(verdict, data=payload, hashes=hashes)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
-        self._announce(verdict)
+        if announce:
+            self._announce(verdict)
         return verdict
 
     def _vouched_for_since(self, cached: FileVerdict) -> bool:

@@ -32,6 +32,7 @@ import queue
 import signal
 import sys
 import threading
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,7 @@ uruchom program lokalnie.  W środowisku bez grafiki użyj wiersza poleceń:
 POLL_MS = 100            # how often the event queue is drained
 REFRESH_MS = 700         # how often the dashboard labels are refreshed
 UPDATE_CHECK_MS = 600_000  # how often to see whether the database has got old
+STATUS_SEC = 6.0         # how long an answer stays in the bar at the bottom
 MAX_EVENTS_PER_TICK = 300  # bounded batch: a flood must not freeze the UI
 MAX_LOG_LINES = 2000
 MAX_ALERT_ROWS = 300
@@ -206,6 +208,10 @@ class AegisApp:
         self._protection_wanted = True               # by the last click on the switch
         self._failures: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._remarks: queue.SimpleQueue[tuple[str, list[str]]] = queue.SimpleQueue()
+        self._answers: queue.SimpleQueue[Callable[[], Any]] = queue.SimpleQueue()
+        self._status_until = 0.0                     # the bar at the bottom answers the user
+        self._update_asked = False                   # and an answer is due when it is over
+        self._details: list[tuple[Any, str]] = []    # buttons, and the files they put away
         self._choice_values: dict[str, dict[str, str]] = {}
         self._choice_labels: dict[str, dict[str, str]] = {}
         self._setting_widgets: dict[str, tuple[str, Any]] = {}
@@ -279,7 +285,9 @@ class AegisApp:
             return None
 
     def _status(self, text: str) -> None:
+        """Answer the user, and leave it there for long enough to be read."""
         self.var_status.set(one_line(text))
+        self._status_until = time.monotonic() + STATUS_SEC
 
     def _carry_out(
         self, label: str, func: Callable[..., Any], *args: Any, again: bool = False
@@ -288,7 +296,8 @@ class AegisApp:
 
         What has worked shows in the window by itself.  A failed :class:`ActionResult`, a
         sentence that *func* returns, or a remark about something that did work does not; the
-        worker must not touch a widget, so it is left for :meth:`_pump` to announce.
+        worker must not touch a widget, so it is left for :meth:`_pump` to announce.  If
+        there is something to look at, *func* returns a function that shows it.
 
         The same request while the first is under way is a double click, unless *again*
         says that it is meant.
@@ -306,6 +315,7 @@ class AegisApp:
                 raise                                # the controller writes it down
             finally:
                 self._under_way.discard(request)
+            self._answers.put(lambda: self._no_longer_under_way(outcome))
             remarks = []
             for result in outcome if isinstance(outcome, list) else [outcome]:
                 if isinstance(result, ActionResult):
@@ -314,10 +324,23 @@ class AegisApp:
                     result = None if result.ok else result.describe()
                 if isinstance(result, str):
                     self._failures.put((label, result))
+                elif callable(result):
+                    self._answers.put(result)
             if remarks:
                 self._remarks.put((label, remarks))
 
         self.controller.run_background(work, label=label)
+
+    def _no_longer_under_way(self, outcome: Any) -> None:
+        """"Przenoszenie..." was right for as long as it took."""
+        self._status_until = 0.0
+        for result in outcome if isinstance(outcome, list) else [outcome]:
+            if isinstance(result, ActionResult) and result.ok:
+                self._status(result.describe())
+
+    def _announce_answers(self) -> None:
+        while not self._answers.empty():
+            self._answers.get()()
 
     def _announce_remarks(self) -> None:
         while not self._remarks.empty():
@@ -1055,13 +1078,19 @@ class AegisApp:
             self._guard("update_progress_stop", self.update_progress.stop)
             self._guard("update_progress", self.update_progress.configure, {"mode": "determinate"})
 
-        self._status(
-            f"Stan: {data['status_label']} · baza {data['db_version']} "
-            f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')})"
-            " · ochrona w czasie rzeczywistym: "
-            f"{realtime['state']} · "
-            f"przeskanowano {counts.get('scanned', 0)}"
-        )
+        if self._update_asked and not data["update_running"]:
+            self._update_asked = False
+            self._tell_about_update()
+
+        if time.monotonic() >= self._status_until and not self._under_way:
+            self.var_status.set(one_line(
+                f"Stan: {data['status_label']} · baza {data['db_version']} "
+                f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')})"
+                f"{', trwa aktualizacja' if data['update_running'] else ''}"
+                " · ochrona w czasie rzeczywistym: "
+                f"{realtime['state']} · "
+                f"przeskanowano {counts.get('scanned', 0)}"
+            ))
 
     def _refresh_suspended(
         self, rows: Sequence[dict[str, Any]], files: Sequence[dict[str, Any]]
@@ -1463,6 +1492,7 @@ class AegisApp:
         stale, self._stale = self._stale, {}
         for refresh in stale:
             self._guard(refresh.__name__, refresh)
+        self._guard("answers", self._announce_answers)
         self._guard("failures", self._announce_failures)
         self._guard("remarks", self._announce_remarks)
         self._schedule(POLL_MS, self._pump)
@@ -1518,6 +1548,7 @@ class AegisApp:
         elif etype is EventType.ACTION_TAKEN:
             # A program may be waiting for an answer.
             self._stale[self._refresh_dashboard] = None
+            self._stale[self._refresh_details] = None
 
     def _append_log(self, events: Sequence[Event]) -> None:
         wanted = dict(LEVEL_FILTERS).get(self.var_log_filter.get(), "")
@@ -1742,7 +1773,12 @@ class AegisApp:
     # Commands - a file in which something has been found
     # ==================================================================
     def _already_gone(self, path: str) -> bool:
-        """Has this file been put away or deleted before?  Then say so, and that is all."""
+        """Has this file been put away or deleted before?  Then say so, and that is all.
+
+        Asked in this order, because what is under way may be done a moment later.
+        """
+        if any(path in request for request in list(self._under_way)):
+            return True
         where = self.controller.whereabouts(path)
         if where:
             self._status(f"{path}: {where}")
@@ -1760,9 +1796,11 @@ class AegisApp:
             self._carry_out("kwarantanna", self.controller.quarantine_path, path)
 
     def _delete(self, path: str) -> None:
-        if not self._already_gone(path) and messagebox.askyesno(
+        if self._already_gone(path) or not messagebox.askyesno(
             "Usuwanie", f"Usunąć trwale plik?\n\n{one_line(path)}"
         ):
+            return
+        if not self._already_gone(path):             # the question may have waited for long
             self._status(f"Usuwanie pliku: {path}")
             self._carry_out("usunięcie pliku", self.controller.delete_path, path)
 
@@ -1800,15 +1838,21 @@ class AegisApp:
         box.configure(state="disabled")
 
         if path is not None and not self.controller.whereabouts(path):
-            ttk.Button(
-                buttons,
-                text="Kwarantanna",
-                command=lambda: self._carry_out(
-                    "kwarantanna", self.controller.quarantine_path, path
-                ),
-            ).pack(side="left", padx=(0, 8))
+            button = ttk.Button(
+                buttons, text="Kwarantanna", command=lambda: self._put_away(path)
+            )
+            button.pack(side="left", padx=(0, 8))
+            self._details.append((button, path))
         ttk.Button(buttons, text="Zamknij", command=window.destroy).pack(side="right")
         return window
+
+    def _refresh_details(self) -> None:
+        """What is shown in detail may have been put away, from there or from elsewhere."""
+        self._details = [(button, path) for button, path in self._details if button.winfo_exists()]
+        for button, path in self._details:
+            where = self.controller.whereabouts(path)
+            if where:
+                button.configure(text=where.capitalize(), state="disabled")
 
     # ==================================================================
     # Commands - quarantine
@@ -1846,8 +1890,15 @@ class AegisApp:
             messagebox.showinfo("Kwarantanna", "Zaznacz wpis w tabeli.")
             return
         self._status("Ponowna analiza próbki z kwarantanny...")
-        self._carry_out(
-            "ponowna analiza", self.controller.rescan_quarantine_entry, entry_id
+        self._carry_out("ponowna analiza", self._look_again, entry_id)
+
+    def _look_again(self, entry_id: str) -> str | Callable[[], Any]:
+        verdict = self.controller.rescan_quarantine_entry(entry_id)
+        if verdict is None:
+            return self._last_warning()
+        return lambda: self.show_details(
+            f"Ponowna analiza: {os.path.basename(verdict.path)}", None,
+            self.controller.explain_verdict(verdict),
         )
 
     def on_quarantine_details(self, event: Any = None) -> None:
@@ -1866,7 +1917,13 @@ class AegisApp:
         ):
             return
         self._status("Czyszczenie kwarantanny...")
-        self._carry_out("czyszczenie kwarantanny", self.controller.purge_quarantine)
+        self._carry_out("czyszczenie kwarantanny", self._empty_quarantine)
+
+    def _empty_quarantine(self) -> str | None:
+        there = len(self.controller.quarantine_items())
+        removed = self.controller.purge_quarantine()
+        notice = self.controller.quarantine_notice()             # there may be more than is shown
+        return notice or (self._last_warning() if removed < there else None)
 
     # ==================================================================
     # Commands - realtime paths
@@ -1927,20 +1984,50 @@ class AegisApp:
         if feed_id is None:
             messagebox.showinfo("Baza wirusów", "Zaznacz źródło w tabeli.")
             return
-        if not self.controller.update_database([feed_id]):
-            messagebox.showwarning(
-                "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
-            )
-            return
-        self._status(f"Aktualizacja źródła {feed_id}...")
+        self._update([feed_id], f"Aktualizacja źródła {feed_id}...")
 
     def on_update_all(self) -> None:
-        if not self.controller.update_database():
+        self._update(None, "Aktualizacja bazy wirusów...")
+
+    def _update(self, feed_ids: list[str] | None, saying: str) -> None:
+        if self.controller.update_running:           # one that has started by itself, perhaps
+            messagebox.showinfo("Baza wirusów", "Aktualizacja już trwa.")
+        elif self.controller.update_database(feed_ids):
+            self._status(saying)
+        else:
             messagebox.showwarning(
                 "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
             )
             return
-        self._status("Aktualizacja bazy wirusów...")
+        self._update_asked = True
+
+    def _tell_about_update(self) -> None:
+        """What came of the update that the user has asked for.  One that has started by
+        itself interrupts nobody."""
+        results = self.controller.last_update_results()
+        added, updated, removed = numbers = [
+            sum(getattr(result, what) for result in results)
+            for what in ("added", "updated", "removed")
+        ]
+        news = f"nowych wskaźników: {added}, zmienionych: {updated}, wycofanych: {removed}."
+        failed = {result.feed_id for result in results if not result.ok}
+        if results and not failed:
+            self._status(
+                f"Baza wirusów zaktualizowana, {news}" if any(numbers)
+                else "Baza wirusów jest aktualna, w źródłach nie ma nic nowego."
+            )
+            return
+        feeds = self.controller.feeds()
+        if failed:
+            names = ", ".join(feed["name"] for feed in feeds if feed["id"] in failed)
+            text = f"Nie pobrano: {names}. Powód podaje Dziennik."
+            if any(numbers):
+                text += f" Z pozostałych źródeł: {news}"
+        elif any(feed["enabled"] for feed in feeds if feed["id"] != "builtin"):
+            text = self._last_warning()
+        else:
+            text = "Żadne źródło nie jest włączone. Włączysz je w zakładce „Baza wirusów”."
+        self._failures.put(("aktualizacja bazy", text))
 
     def on_export_db(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1950,7 +2037,8 @@ class AegisApp:
         )
         if path:
             self._carry_out(
-                "eksport bazy", self._copy_database, self.controller.export_database, path
+                "eksport bazy", self._copy_database, self.controller.export_database, path,
+                "Zapisano kopię bazy",
             )
 
     def on_import_db(self) -> None:
@@ -1960,12 +2048,17 @@ class AegisApp:
         )
         if path:
             self._carry_out(
-                "import bazy", self._copy_database, self.controller.import_database, path
+                "import bazy", self._copy_database, self.controller.import_database, path,
+                "Zaimportowano wskaźniki",
             )
 
-    def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
+    def _copy_database(
+        self, copy: Callable[[str], Any], path: str, done: str
+    ) -> str | Callable[[], Any]:
         """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
-        return self._last_warning() if copy(path) is None else None
+        if copy(path) is None:
+            return self._last_warning()
+        return lambda: self._status(f"{done}: {path}")
 
     # ==================================================================
     # Commands - log / settings

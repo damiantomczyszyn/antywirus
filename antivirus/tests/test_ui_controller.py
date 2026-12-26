@@ -546,6 +546,23 @@ def test_quarantine_round_trip(ctrl, samples):
     assert ctrl.quarantine_items() == []
 
 
+def test_another_look_into_quarantine_finds_nothing_new(ctrl, samples):
+    """The sample is known by the path it had.  There may be another file there by now, and
+    the window turned red because of it."""
+    _needs_quarantine(ctrl)
+    _needs_scanner(ctrl)
+    virus = samples / "eicar.com"
+    assert ctrl.quarantine_path(str(virus)).ok
+    virus.write_text("nowy plik o tej samej nazwie")
+    before = ctrl.dashboard()["counts"]
+    [entry] = ctrl.quarantine_items()
+    assert ctrl.rescan_quarantine_entry(entry.entry_id).is_threat
+    after = ctrl.dashboard()
+    assert after["counts"] == before and after["unhandled"] == []
+    assert "Ponowna analiza" in ctrl.log_history()[-1].message
+    assert not any("Zagrożenie (" in event.message for event in ctrl.log_history())
+
+
 def test_purge_quarantine_empties_the_vault(ctrl, samples):
     _needs_quarantine(ctrl)
     ctrl.quarantine_path(str(samples / "eicar.com"))

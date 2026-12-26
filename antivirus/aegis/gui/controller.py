@@ -1036,6 +1036,9 @@ class AegisController:
                 "Brak szczegółów dla tego obiektu — nie zachowano wykryć.\n"
                 "Uruchom skanowanie ponownie, aby odświeżyć analizę."
             )
+        return self.explain_verdict(verdict)
+
+    def explain_verdict(self, verdict: FileVerdict) -> str:
         header = [
             f"Plik: {one_line(verdict.path)}",
             f"Rozmiar: {_fmt_size(verdict.size)}",
@@ -1559,16 +1562,19 @@ class AegisController:
             return 0
         with self._lock:
             self._quarantine_cache = None
-        left = {entry.original_path for entry in self.quarantine_items()}
+        items = self.quarantine_items()
+        left = {entry.original_path for entry in items}
         with self._lock:
             for path, index in self._row_index.items():
                 put_away = self._rows[index]["result"] == SETTLED_PL[ActionKind.QUARANTINE.value]
                 if put_away and path not in left:
                     self._settle(path, ActionKind.DELETE.value)
-        self.bus.publish(
-            EventType.QUARANTINE_CHANGED,
-            f"Kwarantanna wyczyszczona — usunięto {count_pl(removed, 'wpis', 'wpisy', 'wpisów')}.",
-            level="success",
+        message = f"usunięto {count_pl(removed, 'wpis', 'wpisy', 'wpisów')}"
+        self.bus.publish(                            # for the log; the vault tells the window
+            EventType.LOG,
+            f"Kwarantanna nie jest pusta: {message}, a nadal tam jest {len(items)}." if items
+            else f"Kwarantanna wyczyszczona — {message}.",
+            level="warning" if items else "success",
             removed=removed,
         )
         return removed
@@ -1584,13 +1590,11 @@ class AegisController:
             return None
         try:
             payload = self.quarantine.read_payload(entry_id)
-            verdict = self.scanner.scan_bytes(payload, entry.original_path)
+            verdict = self.scanner.scan_bytes(payload, entry.original_path, announce=False)
         except Exception as exc:  # noqa: BLE001
             self._warn(f"Nie można przeskanować wpisu {entry_id}: {exc}")
             return None
         if isinstance(verdict, FileVerdict):
-            with self._lock:
-                self._verdicts[verdict.path] = verdict
             self.bus.publish(
                 EventType.LOG,
                 f"Ponowna analiza: {entry.original_path} -> "

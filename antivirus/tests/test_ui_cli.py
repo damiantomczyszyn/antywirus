@@ -8,6 +8,7 @@ network either (the intel updater is monkeypatched).
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import json
@@ -664,6 +665,18 @@ def test_quarantine_restore_of_unknown_id_fails(run_cli):
     code, _out, err = run_cli("quarantine", "restore", "brak-takiego-id")
     assert code == cli.EXIT_ERROR
     assert "Nie udało się" in err
+
+
+@requires_scanner
+def test_what_could_not_be_deleted_from_quarantine_is_no_success(run_cli, eicar_dir, monkeypatch):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+
+    def refused(self, entry_id):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr("aegis.core.quarantine.Quarantine._destroy", refused)
+    code, _out, err = run_cli("quarantine", "purge", "--yes")
+    assert code == cli.EXIT_ERROR and "Kwarantanna nie jest pusta" in err
 
 
 @requires_scanner

@@ -7,6 +7,7 @@ Skipped on a machine without Tk or without a screen.  To run it there anyway::
 
 from __future__ import annotations
 
+import errno
 import gc
 import os
 import subprocess
@@ -25,6 +26,7 @@ from aegis.models import (
     ActionKind,
     Detection,
     DetectionLayer,
+    FeedResult,
     FileVerdict,
     ProcessVerdict,
     QuarantineEntry,
@@ -32,6 +34,7 @@ from aegis.models import (
 )
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.responder import Responder, SuspendedProcess
+from conftest import EICAR
 from test_ui_controller import BILLS, destroy, look_around
 
 tk = pytest.importorskip("tkinter")
@@ -393,6 +396,7 @@ def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
 
     del told[:]
     monkeypatch.setattr(controller, "resume_suspended", lambda pid: 1 / 0)
+    monkeypatch.setattr(window, "_chosen_unhandled", lambda: None)   # 2.com is in the list, too
     monkeypatch.setattr(window, "_chosen_suspended", lambda: {"pid": 1, "name": "x"})
     window.on_suspended_resume()
     settle(window, lambda: any("ZeroDivisionError" in text for text in told))
@@ -419,9 +423,31 @@ def test_the_user_is_told_why_the_database_could_not_be_copied(
     del window.answers[:]
     monkeypatch.setattr(controller, method, lambda path: 0)          # an empty one is none
     buttons(window.tab_database)[button].invoke()
+    settle(window, lambda: "/dom/baza.json" in window.var_status.get())
+    refresh(window)
+    assert "/dom/baza.json" in window.var_status.get() and window.answers == []
+
+
+def test_the_user_is_told_what_is_left_in_quarantine(window, tmp_path, monkeypatch):
+    """"Kwarantanna wyczyszczona — usunięto 0 wpisów", and the virus was still there."""
+    (tmp_path / "wirus.com").write_bytes(EICAR)
+    vault = window.controller.quarantine
+    assert vault.quarantine(tmp_path / "wirus.com").ok
+    monkeypatch.setattr(window.controller, "_quarantine_cache", None)
+    clear, delete = buttons(window.tab_quarantine)["Wyczyść wszystko"], vault._destroy  # noqa: SLF001
+
+    def refused(entry_id):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(vault, "_destroy", refused)
+    clear.invoke()
+    settle(window, lambda: any("nadal tam jest 1" in text for text in window.answers))
+    monkeypatch.setattr(vault, "_destroy", delete)
+    del window.answers[:]
+    clear.invoke()
+    settle(window, lambda: "usunięto 1 wpis." in window.log_text.get("1.0", "end"))
     settle(window, lambda: not window._under_way)                    # noqa: SLF001
-    settle(window)
-    assert window.answers == []
+    assert len(window.answers) == 1, "tylko pytanie, czy na pewno"
 
 
 def test_a_file_that_has_another_name_is_not_gone(window, tmp_path, eicar_bytes):
@@ -461,6 +487,150 @@ def test_a_double_click_is_no_failure(window, scanned, suspended):
     quiet_since = time.monotonic()
     settle(window, lambda: time.monotonic() > quiet_since + 0.1)
     assert window.answers == [], "żadnego okienka"
+
+
+@pytest.mark.parametrize("button", ["Kwarantanna", "Usuń"])
+def test_a_second_click_just_when_the_work_is_done(window, scanned, monkeypatch, button):
+    """The file was still in its place, and a moment later nothing was under way any more."""
+    controller, go_on = window.controller, threading.Event()
+    put_away, look = controller.quarantine_path, controller.whereabouts
+
+    def look_and_wait(path):
+        where = look(path)
+        go_on.set()
+        settle(window, lambda: not window._under_way)                # noqa: SLF001
+        return where
+
+    monkeypatch.setattr(
+        controller, "quarantine_path", lambda path: go_on.wait(10) and put_away(path)
+    )
+    scanned("Kwarantanna", "0.com")
+    monkeypatch.setattr(controller, "whereabouts", look_and_wait)
+    scanned(button, "0.com")
+    go_on.set()
+    settle(window, lambda: not window._under_way)                    # noqa: SLF001
+    settle(window, lambda: results(window)["0.com"] == "w kwarantannie")
+    quiet_since = time.monotonic()
+    settle(window, lambda: time.monotonic() > quiet_since + 0.1)
+    assert window.answers == []
+
+
+def test_a_file_is_put_away_once_from_its_details(window, scanned):
+    """The button stayed as it was.  Whoever pressed it again was told that it had failed,
+    and the file was in quarantine."""
+    opened = {
+        name: buttons(window.show_details("Analiza", str(scanned.folder / name), ""))["Kwarantanna"]
+        for name in ("0.com", "1.com", "2.com")
+    }
+    for _ in range(2):
+        opened["0.com"].invoke()
+    settle(window, lambda: "disabled" in str(opened["0.com"].cget("state")))
+    assert opened["0.com"].cget("text") == "W kwarantannie"
+    assert "disabled" not in str(opened["1.com"].cget("state"))
+    scanned("Usuń", "1.com")                                         # from the table behind it
+    settle(window, lambda: opened["1.com"].cget("text") == "Usunięty")
+    # Something else has got there first.
+    (scanned.folder / "2.com").unlink()
+    opened["2.com"].invoke()
+    settle(window, lambda: any("2.com" in text for text in window.answers))
+    assert len(window.answers) == 2, "pytanie o usunięcie 1.com i jedna wiadomość o 2.com"
+    assert "disabled" not in str(opened["2.com"].cget("state")), "może się jeszcze udać"
+
+
+def test_an_answer_stays_long_enough_to_be_read(window):
+    """The line about the state of things took its place after half a second."""
+    window._leave_alone("/dom/plik.exe")                             # noqa: SLF001
+    refresh(window)
+    assert "/dom/plik.exe" in window.var_status.get()
+    window._status_until = 0.0                                       # noqa: SLF001
+    refresh(window)
+    assert window.var_status.get().startswith("Stan: ")
+
+
+@pytest.fixture()
+def sources(window, monkeypatch):
+    """What becomes of an update, without a network."""
+    results = [
+        FeedResult("github_curated", ok=False, error="Błąd sieci"),
+        FeedResult("feodo_ipblocklist", ok=True, added=5, updated=1),
+    ]
+    monkeypatch.setattr(window.controller.updater, "update", lambda *a, **more: list(results))
+    window.feeds_tree.selection_set("github_curated")
+    return results
+
+
+@pytest.mark.parametrize("button", ["Aktualizuj wszystkie", "Aktualizuj wybrane"])
+def test_whoever_asks_for_an_update_hears_what_came_of_it(window, sources, button):
+    """Without a network a bar moved for a moment, and that was all."""
+    ask = buttons(window.tab_database)[button]
+    ask.invoke()
+    settle(window, lambda: refresh(window) or window.answers)
+    [said] = window.answers
+    assert "Aegis - kurowana baza (GitHub)" in said and "Feodo" not in said
+    assert "nowych wskaźników: 5" in said, "to się udało"
+    del window.answers[:]
+    sources[0].ok = True
+    ask.invoke()
+    settle(window, lambda: refresh(window) or "zaktualizowana" in window.var_status.get())
+    assert "nowych wskaźników: 5" in window.var_status.get()
+    sources[1].added = sources[1].updated = 0
+    ask.invoke()
+    settle(window, lambda: refresh(window) or "nic nowego" in window.var_status.get())
+    assert window.answers == []
+
+
+def test_an_update_without_a_source_says_so(window, sources):
+    del sources[:]
+    window.controller.config.feeds_enabled = []
+    window.on_update_all()
+    settle(window, lambda: refresh(window) or window.answers)
+    assert "Żadne źródło nie jest włączone" in window.answers[0]
+
+
+def test_whoever_asks_while_an_update_is_running_is_told_about_that_one(
+    window, sources, monkeypatch
+):
+    going = threading.Event()
+    monkeypatch.setattr(
+        window.controller.updater, "update", lambda *a, **more: going.wait(10) and list(sources)
+    )
+    window.controller.update_database()                              # by itself
+    window._status_until = 0.0                                       # noqa: SLF001
+    refresh(window)
+    assert "trwa aktualizacja" in window.var_status.get()
+    window.on_update_all()
+    assert window.answers == ["Aktualizacja już trwa."]
+    going.set()
+    settle(window, lambda: refresh(window) or len(window.answers) == 2)
+    assert "Nie pobrano" in window.answers[1]
+
+
+def test_an_update_by_itself_interrupts_nobody(window, sources):
+    window.controller.update_database()
+    settle(window, lambda: not window.controller.update_running)
+    refresh(window)
+    assert window.answers == [], "nikt o nic nie pytał"
+
+
+@pytest.mark.parametrize(
+    "content, outcome", [(EICAR, "krytyczny"), (b"nic takiego", "czysty")], ids=["zły", "czysty"]
+)
+def test_the_result_of_another_look_is_shown(window, tmp_path, content, outcome):
+    """Only the log had it."""
+    sample = tmp_path / "próbka.com"
+    sample.write_bytes(content)
+    assert window.controller.quarantine_path(str(sample)).ok
+    sample.write_text("nowy plik o tej samej nazwie")
+    window._refresh_quarantine()                                     # noqa: SLF001
+    window.quarantine_tree.selection_set(window.quarantine_tree.get_children())
+    buttons(window.tab_quarantine)["Przeskanuj ponownie"].invoke()
+    found: list = []
+    settle(window, lambda: found.extend(
+        w for w in window.root.winfo_children() if w.winfo_class() == "Toplevel") or found)
+    said = texts(found[0])
+    assert "Ponowna analiza: próbka.com" in said and f"Poziom: {outcome}" in said
+    # It was about the one in quarantine.
+    assert window.controller.verdict_for_path(str(sample)) is None
 
 
 @pytest.mark.parametrize("clicks", [[True, False, True], [True, False, True, False]])
