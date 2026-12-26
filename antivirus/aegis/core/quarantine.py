@@ -92,6 +92,9 @@ _CHUNK = 1 << 20               # obfuscate 1 MiB at a time
 _PATIENCE = 1.0
 _PAUSE = 0.05
 
+#: Stands for the name of a threat where the user has put a file away without there being one.
+_BY_HAND = "przeniesiony ręcznie"
+
 #: Nobody has touched it for this many seconds, so whoever was at it has been killed.
 _ABANDONED = 3600.0
 
@@ -145,6 +148,15 @@ def _xor_at(key: bytes, offset: int, data: bytes) -> bytes:
     start_block, skip = divmod(offset, _KEYSTREAM_BLOCK)
     stream = _keystream(key, skip + len(data), start_block)[skip:]
     return _xor(data, stream)
+
+
+def _revealed(payload: Path, key: bytes) -> Iterator[bytes]:
+    """What a file in the vault holds, piece by piece."""
+    offset = 0
+    with open(payload, "rb") as fh:
+        while chunk := fh.read(_CHUNK):
+            yield _xor_at(key, offset, chunk)
+            offset += len(chunk)
 
 
 # --------------------------------------------------------------------------
@@ -476,13 +488,13 @@ def _open_to_read(path: str | os.PathLike[str], at: int | None) -> IO[bytes]:
 
 
 def _place_new(
-    src: str, dst: str, at: int | None, content: bytes, finish: Callable[[int], None]
+    src: str, dst: str, at: int | None, write: Callable[[IO[bytes]], None]
 ) -> None:
     """Move *src* to *dst* without ever replacing an existing file.
 
     Raises :class:`FileExistsError` if *dst* exists - including when it appeared
     a moment ago, which a separate ``exists()`` check could never rule out.  Where only a
-    second file can be made, it gets the same *content* and all the rest from *finish*.
+    second file can be made, *write* does the same with it as with the first.
     """
     if os.name == "nt":  # pragma: no cover - rename refuses to overwrite there
         os.rename(src, dst)
@@ -501,9 +513,7 @@ def _place_new(
         # leftover: create exclusively.
         with _open(dst, "xb", at) as out:
             try:
-                out.write(content)
-                out.flush()
-                finish(out.fileno())
+                write(out)
             except OSError:
                 _remove(dst, at)
                 raise
@@ -796,7 +806,7 @@ class Quarantine:
         the result is a mere report.
         """
         source = Path(path)
-        name = threat_name or (verdict.threat_name if verdict else "") or "Nieznane.Zagrozenie"
+        name = threat_name or (verdict.threat_name if verdict else "") or _BY_HAND
         with self._taking:
             try:
                 with _saying("Nie można odczytać pliku: {}"):
@@ -897,7 +907,11 @@ class Quarantine:
                         # since it was scanned, and restore() relies on this.
                         sha256=digest,
                         threat_name=suspect.threat_name,
-                        severity=verdict.severity if verdict else Severity.HIGH,
+                        severity=(
+                            verdict.severity if verdict
+                            else Severity.CLEAN if suspect.threat_name == _BY_HAND
+                            else Severity.HIGH
+                        ),
                         quarantined_at=time.time(),
                         detections=[d.to_dict() for d in verdict.detections] if verdict else [],
                         original_mode=stat.S_IMODE(info.st_mode),
@@ -948,7 +962,7 @@ class Quarantine:
             raise _Refused(f"{stays}, i jest teraz za duży, żeby zrobić to ponownie.")
         old = suspect.verdict
         try:
-            new = self.scanner.scan_file(old.path, data=self._read(payload, key))
+            new = self.scanner.scan_file(old.path, data=b"".join(_revealed(payload, key)))
         except Exception as exc:  # noqa: BLE001 - then nothing is known about it
             raise _Refused(f"{stays}, a teraz to się nie udało: {_reason(exc)}.") from exc
         if not new.is_threat:
@@ -994,11 +1008,13 @@ class Quarantine:
             destination = Path(entry.original_path)
             if not destination.is_absolute() or self.config.is_internal(destination):
                 return failed("Zapisana ścieżka docelowa jest nieprawidłowa.")
+            digest = hashlib.sha256()
             try:
-                payload = self.read_payload(entry_id)
-            except (OSError, KeyError) as exc:
+                for chunk in self._content(record):
+                    digest.update(chunk)
+            except OSError as exc:
                 return failed(f"Nie można odczytać pliku ze skarbca: {_reason(exc)}")
-            if hashlib.sha256(payload).hexdigest() != entry.sha256:
+            if digest.hexdigest() != entry.sha256:
                 return failed(
                     "Zawartość w skarbcu nie zgadza się z zapisaną sumą kontrolną - "
                     "kopia pozostaje w kwarantannie."
@@ -1013,7 +1029,7 @@ class Quarantine:
                         f"Folder, z którego pochodzi ten plik, zastąpiono dowiązaniem do {folder}. "
                         "Plik pozostaje w kwarantannie - usuń dowiązanie i spróbuj ponownie."
                     )
-                note = self._put_back(folder, destination.name, payload, record)
+                note = self._put_back(folder, destination.name, record)
             except FileExistsError:
                 return failed(exists)
             except OSError as exc:
@@ -1031,7 +1047,7 @@ class Quarantine:
             note=note,
         )
 
-    def _put_back(self, folder: str, name: str, payload: bytes, record: _Record) -> str:
+    def _put_back(self, folder: str, name: str, record: _Record) -> str:
         """Returns what is not as it was, in words meant for the user."""
         own = f".restore-{record.entry.entry_id}-"
         tmp = os.path.join(folder, own + secrets.token_hex(4))
@@ -1043,20 +1059,23 @@ class Quarantine:
             if record.mtime_ns is not None:
                 os.utime(file, ns=(record.mtime_ns, record.mtime_ns))
 
+        def write(handle: IO[bytes]) -> None:
+            handle.writelines(self._content(record))
+            handle.flush()
+            os.fsync(handle.fileno())
+            if os.utime in os.supports_fd:
+                finish(handle.fileno())
+
         former = record.folders if folder == record.folder else ()
         with _held(folder, create=former, notes=of_folders) as at:
             with suppress(OSError):
                 _clear_away(folder, filter(_COMING_BACK.fullmatch, os.listdir(folder)), at, own)
             try:
                 with _open(tmp, "xb", at) as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                    if os.utime in os.supports_fd:
-                        finish(fh.fileno())
+                    write(fh)
                 if os.utime not in os.supports_fd:  # pragma: no cover - Windows
                     finish(tmp)
-                _place_new(tmp, os.path.join(folder, name), at, payload, finish)
+                _place_new(tmp, os.path.join(folder, name), at, write)
             finally:
                 _remove(tmp, at)              # never leave the sample lying around
         return " ".join(filter(None, [of_file, *of_folders]))
@@ -1136,15 +1155,11 @@ class Quarantine:
             record = self._refresh().get(entry_id)
             if record is None:
                 raise KeyError(entry_id)
-            return self._read(self._payload_path(entry_id), record.key)
+            return b"".join(self._content(record))
 
-    @staticmethod
-    def _read(payload: Path, key: bytes) -> bytes:
-        out = bytearray()
-        with open(payload, "rb") as fh:
-            while chunk := fh.read(_CHUNK):
-                out += _xor_at(key, len(out), chunk)
-        return bytes(out)
+    def _content(self, record: _Record) -> Iterator[bytes]:
+        """What has been put away, piece by piece: all at once it may not fit into memory."""
+        return _revealed(self._payload_path(record.entry.entry_id), record.key)
 
     def stats(self) -> dict[str, Any]:
         """Summary for the dashboard."""

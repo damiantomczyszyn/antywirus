@@ -17,6 +17,7 @@ import sys
 import tarfile
 import threading
 import time
+import tracemalloc
 
 import pytest
 
@@ -122,6 +123,38 @@ def test_read_payload_roundtrip_across_keystream_blocks(
     target.write_bytes(payload)
     entry_id = quarantine_one(vault, target)
     assert vault.read_payload(entry_id) == payload
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["dowiązanie", "druga-kopia"])
+def test_a_file_that_would_not_fit_into_memory_comes_back(vault, tmp_path, monkeypatch, linked) -> None:
+    """It used to take twice its size, so a big one could be put away but not be restored."""
+    target, part = tmp_path / "obraz.iso", os.urandom(1 << 20)
+    with open(target, "wb") as fh:
+        fh.writelines(part[at:] + part[:at] for at in range(24))
+    before = hashlib.sha256(target.read_bytes()).hexdigest()
+    if not linked:
+        monkeypatch.setattr(module.os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError("FAT")))
+    tracemalloc.start()
+    try:
+        entry_id = quarantine_one(vault, target)
+        assert not target.exists() and vault.restore(entry_id).ok
+        assert tracemalloc.get_traced_memory()[1] < 8 << 20
+    finally:
+        tracemalloc.stop()
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == before
+    assert os.listdir(tmp_path) and not list(tmp_path.glob(".restore-*"))
+
+
+def test_what_the_user_puts_away_unasked_is_not_called_a_threat(vault, tmp_path) -> None:
+    """It was listed as "Nieznane.Zagrozenie", level high, although nobody had found anything."""
+    target = tmp_path / "notatka.txt"
+    for verdict in (None, FileVerdict(path=str(target))):
+        target.write_text("zwykła notatka")
+        entry = vault.get(vault.quarantine(target, verdict=verdict).detail)
+        assert (entry.threat_name, entry.severity) == ("przeniesiony ręcznie", Severity.CLEAN)
+    target.write_text("ktoś inny już go ocenił")
+    entry = vault.get(vault.quarantine(target, threat_name="Behav.EncryptInPlace").detail)
+    assert entry.severity is Severity.HIGH
 
 
 def test_identical_files_get_different_vault_bytes(vault: Quarantine, tmp_path) -> None:
@@ -401,16 +434,15 @@ def test_restore_never_replaces_a_file_that_just_appeared(
 ) -> None:
     """Checking first and writing later left a gap in which work could be lost."""
     entry_id = quarantine_one(vault, victim)
-    genuine = vault.read_payload
+    genuine = vault._content
 
-    def user_saves_meanwhile(wanted):
-        data = genuine(wanted)
+    def user_saves_meanwhile(record):
+        yield from genuine(record)
         monkeypatch.setattr(module.os.path, "lexists", lambda _path: False)
         with open(victim, "wb") as fh:
             fh.write(b"nowa praca")
-        return data
 
-    monkeypatch.setattr(vault, "read_payload", user_saves_meanwhile)
+    monkeypatch.setattr(vault, "_content", user_saves_meanwhile)
     if not hard_links:
         monkeypatch.setattr(
             module.os, "link", lambda *_, **__: (_ for _ in ()).throw(OSError(errno.EPERM, "nie"))
