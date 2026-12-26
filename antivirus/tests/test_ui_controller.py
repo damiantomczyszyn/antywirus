@@ -1792,10 +1792,14 @@ def program(tmp_path):
         if command is None and not script.exists():
             script.write_text(f"# {name}\nimport time\nprint(flush=True)\ntime.sleep(60)\n")
         process = subprocess.Popen(command or [sys.executable, str(script)], stdout=subprocess.PIPE)
-        if command is None:
-            process.stdout.readline()                  # it is Python by now, and not our copy
         process.script = script
         started.append(process)
+        if command is None:
+            process.stdout.readline()                  # it is Python by now, and not our copy
+        for _ in range(2000):                          # a name comes first, and then the arguments
+            if getattr(describe_process(process.pid), "argv", True):
+                break
+            time.sleep(0.001)
         return process
 
     yield start
