@@ -250,7 +250,8 @@ Tak nie da się zauważyć:
 * szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi albo Aegis jej nie
   sprawdza: w filmach, muzyce i bazach danych, w obrazach GIF, TIFF i WebP oraz w zdjęciach
   HEIC i RAW. W dawnych plikach Office'a (`.doc`, `.xls`, `.ppt`) sprawdzany jest tylko
-  szkielet;
+  szkielet, a plik PDF wcale, jeśli jego spis części od początku był błędny. Niejeden program
+  taki zapisuje, a przeglądarki to znoszą, więc nic z niego nie wynika;
 * małego zniszczonego kawałka długiego dokumentu, jeśli leży między sprawdzanymi miejscami,
   oraz szumu w środku pliku, który i tak jest zaszyfrowany, bo chroni go hasło;
 * kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały

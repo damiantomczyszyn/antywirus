@@ -118,7 +118,7 @@ def old_document(sectors: int = 500) -> bytes:
 
 def pdf(
     *, packed_list: bool = False, displaced: int = 0, about: bytes = b"", images: int = 4,
-    list_displaced: int | None = None,
+    list_displaced: int | None = None, length: int = 40_000,
     text: Callable[[bytes], bytes] = zlib.compress, packing: bytes = b"/FlateDecode",
 ) -> bytes:
     """Objects one after the other, and at the end a list of where each of them begins."""
@@ -128,7 +128,7 @@ def pdf(
         page = b"0 0 Td (Strona) Tj " * 50 + noise(20_000, f"strona{number}").hex().encode()
         contents += [
             (b"<< /Filter " + packing + b" >>", text(page)),
-            (b"<< /Subtype /Image /Filter /DCTDecode >>", photo(40_000, f"pdf{number}")),
+            (b"<< /Subtype /Image /Filter /DCTDecode >>", photo(length, f"pdf{number}")),
         ]
     data, places = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", []
     for number, (head, stream) in enumerate(contents, 1):
@@ -277,6 +277,9 @@ def lists_written_by_careless_programs() -> Iterable[tuple[str, bytes]]:
     yield "bez-listy", pdf()[:-600] + b"\n%%EOF\n"
     yield "lista-donikad", pdf().replace(b"startxref\n", b"startxref\n9999")
     yield "poprzednia-lista-donikad", pdf(about=b"/Prev 77777777")
+    yield "przesuniete-i-poprzednia-donikad", pdf(
+        displaced=-9000, list_displaced=0, about=b"/Prev 77777777"
+    )
     yield "nieznana-lista", pdf(packed_list=True).replace(b"/W [1 3 1]", b"/W [0 0 0]")
     yield "inny-sposob", pdf(packed_list=True).replace(b"/Predictor 12", b"/Predictor 15")
 
@@ -289,6 +292,63 @@ def test_a_pdf_whose_list_has_never_been_right(data):
     assert not is_broken(data)
 
 
+def added_to(old: bytes, number: int, more: bytes = b"") -> bytes:
+    """A signature, for example: the old list stays, and a short one is added."""
+    before = int(old[old.rindex(b"startxref\n") + 10 :].split()[0])
+    new = old + b"%d 0 obj\n<< /Sig 1 >>\nstream\n" % number + more + b"\nendstream\nendobj\n"
+    return new + (
+        b"xref\n%d 1\n%010d 00000 n \ntrailer\n<< /Prev %d >>\nstartxref\n%d\n%%%%EOF\n"
+        % (number, len(old), before, len(new))
+    )
+
+
+def put_in(data: bytes, before: int, what: bytes) -> bytes:
+    """Something new in front of one object, and all that was corrected is where the list is."""
+    at, where = data.index(b"\n%d 0 obj" % before) + 1, data.rindex(b"startxref\n") + 10
+    begin = int(data[where:].split()[0])
+    return data[:at] + what + data[at:where] + b"%d\n%%%%EOF\n" % (begin + len(what))
+
+
+@pytest.mark.parametrize("length", [300, 9000])
+@pytest.mark.parametrize("before", [3, 6, 9])
+@pytest.mark.parametrize("data", [
+    pytest.param(pdf(), id="spis"), pytest.param(pdf(packed_list=True), id="spakowany-spis"),
+])
+def test_a_pdf_that_was_changed_without_its_list(data, before, length):
+    """From there on nothing is where the list says, and in between is what has been packed."""
+    assert not is_broken(put_in(data, before, b"% " + b"x" * (length - 3) + b"\n"))
+
+
+def test_a_pdf_with_long_photos_that_was_changed_without_its_list():
+    """There, no other object may begin for a long way."""
+    assert not is_broken(put_in(pdf(length=150_000), 5, b"/" * 300 + b"\n"))
+
+
+def test_a_pdf_that_has_lost_its_beginning_and_was_added_to_since():
+    """What came in front of it was taken away.  Whoever added the photo put its place on
+    the list, and only at the beginning is there anything that shows how old the rest is."""
+    old = pdf(images=1, displaced=30_000, list_displaced=0)
+    assert not is_broken(added_to(old, 5, photo(150_000)))
+
+
+def test_a_list_may_point_to_the_space_in_front_of_an_object():
+    data = pdf(displaced=-1, list_displaced=0)
+    assert not is_broken(data)
+    assert is_broken(data[:90_000] + noise(60_000) + data[150_000:])
+
+
+def test_a_pdf_with_a_long_list_that_is_not_quite_where_it_should_be():
+    """The word it begins with is further away from the end than is read of that."""
+    data = pdf()
+    begin = data.index(b"xref\n")
+    entries = b"0000000099 00000 n \n" * 4000
+    data = data[: begin + 7] + b"4011\n" + entries + data[data.index(b"trailer") :]
+    assert not is_broken(data)
+    closer = data.replace(b"startxref\n%d" % begin, b"startxref\n%d" % (begin - 900))
+    assert closer != data and not is_broken(closer)
+    assert is_broken(data[: begin - 9000] + noise(18_000) + data[begin + 9000 :])
+
+
 def test_a_pdf_with_a_password():
     """Everything in it is noise, and says so."""
     sound = pdf(about=b"/Encrypt 9 0 R", text=lambda page: b"x\x9c" + noise(20_000))
@@ -299,16 +359,19 @@ def test_a_pdf_with_a_password():
 
 
 def test_a_pdf_that_was_added_to():
-    """A signature, for example: the old list stays, and a short one is added."""
-    old = pdf()
-    before = old.rindex(b"xref\n0")
-    where = len(old) + len(b"3 0 obj\n<< /Sig 1 >>\nendobj\n")
-    new = old + (
-        b"3 0 obj\n<< /Sig 1 >>\nendobj\nxref\n3 1\n%010d 00000 n \n"
-        b"trailer\n<< /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (len(old), before, where)
-    )
+    new = added_to(pdf(), 3)
     assert not is_broken(new)
     assert is_broken(new[:90_000] + noise(60_000) + new[150_000:])
+
+
+def test_a_pdf_that_was_added_to_again_and_again():
+    """The first lists are not even read then, so there are more objects than we know of."""
+    new = pdf(images=1)
+    for number in range(7):
+        new = added_to(new, 20 + number, photo(40_000, f"wersja{number}"))
+    assert not is_broken(new)
+    begin = new.index(b"25 0 obj") - 9000
+    assert is_broken(new[:begin] + noise(18_000) + new[begin + 18_000 :])
 
 
 def rebased(data: bytes, by: int) -> bytes:

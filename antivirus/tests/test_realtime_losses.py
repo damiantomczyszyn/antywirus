@@ -810,6 +810,24 @@ def photos_from_a_phone(folder: Folder) -> None:
         path.with_name(name + "_exiftool_tmp").replace(path)
 
 
+def invoices_put_back_from_a_backup(folder: Folder) -> None:
+    """Whatever made them adds a line in front of an object, and does not correct the list of
+    where each begins.  Nobody notices, as programs that show a PDF do without it if need be."""
+    invoices = {}
+    for number in range(9):
+        sound = long_document(f"faktura{number}.pdf")
+        at, end = sound.index(b"3 0 obj"), sound.rindex(b"startxref\n") + 10
+        line = b"% Program do faktur\n" * 30
+        invoices[folder.path / f"faktura_2024{number}.pdf"] = (
+            sound[:at] + line + sound[at:end]
+            + b"%d\n%%%%EOF\n" % (int(sound[end:].split()[0]) + len(line))
+        )
+    for _time in range(2):
+        for path, content in invoices.items():
+            path.write_bytes(content)
+        folder.look()
+
+
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
@@ -823,6 +841,7 @@ INTACT = {
     "z-szablonu": from_a_template, "inne-nazwy": only_other_names,
     "strona-jako-arkusz": never_what_the_name_says,
     "nowe-wersje-dlugich": new_editions_of_long_documents, "zdjecia-z-telefonu": photos_from_a_phone,
+    "faktury-z-kopii": invoices_put_back_from_a_backup,
 }
 
 
