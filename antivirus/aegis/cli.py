@@ -507,6 +507,7 @@ def _print_scan_summary(
     ):
         if reasons:
             _out(f"{heading}: {len(reasons)}")
+            reasons.sort()                       # they come in the order they were done
             if len(reasons) > 20:
                 reasons[20:] = [["...", f"i jeszcze {len(reasons) - 20}"]]
             _out(_table(["ścieżka", "powód"], reasons))

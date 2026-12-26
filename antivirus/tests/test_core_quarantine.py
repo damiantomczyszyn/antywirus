@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import io
@@ -371,7 +372,7 @@ def test_restore_reports_a_missing_vault_file(vault: Quarantine, victim) -> None
 
 def test_restore_works_without_hard_links(vault, victim, eicar_bytes, monkeypatch) -> None:
     """FAT drives and some network shares do not support them."""
-    if getattr(os, "geteuid", lambda: 1)() == 0:
+    with contextlib.suppress(AttributeError, OSError):          # only root may give files away
         os.chown(victim, 54321, 54321)
     owner = os.stat(victim).st_uid
     entry_id = quarantine_one(vault, victim)
@@ -763,10 +764,13 @@ def link_by_somebody_else(monkeypatch):
     """Makes a link that belongs neither to us nor to the system."""
     def make(link, target) -> None:
         link.symlink_to(target)
-        if os.geteuid() == 0:
-            os.lchown(link, 54321, 54321)
-        else:
+        if os.geteuid() != 0:
             monkeypatch.setattr(module.os, "geteuid", lambda: 54321)
+            return
+        try:
+            os.lchown(link, 54321, 54321)
+        except OSError as exc:            # "root" in a container that an ordinary user has started
+            pytest.skip(f"nie ma tu nikogo innego: {exc}")
 
     if not hasattr(os, "geteuid"):
         pytest.skip("wymaga właścicieli plików")
@@ -875,7 +879,8 @@ def test_a_file_in_another_container_is_not_mistaken_for_one_here(
     vault, victim, monkeypatch
 ) -> None:
     """``/proc/PID/root/home/ja/x`` says that it leads to /home/ja/x."""
-    theirs, known_as, genuine = victim.with_name("ich.com"), f"/proc/self/root{victim}", os.stat
+    known_as, genuine = f"/proc/{os.getpid()}/root{victim}", os.stat
+    theirs = victim.with_name("ich.com")
     theirs.write_bytes(b"co innego pod ta sama nazwa")
     monkeypatch.setattr(
         module.os, "stat",
