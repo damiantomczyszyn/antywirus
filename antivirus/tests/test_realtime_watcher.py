@@ -924,6 +924,61 @@ def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
         harness.stop()
 
 
+@pytest.fixture(params=BACKENDS)
+def backed_up(request, config, bus, monkeypatch):
+    """Eight documents, a program that makes encrypted copies of them, and what the trial
+    has been told: which document was lost, and when."""
+    tracker = FakeTracker()
+    tracker.busy = ProcessInfo(os.getppid(), "kopia", created=1.0)
+    harness = Harness(config, bus, request.param, tracker=tracker)
+    harness.harm = []
+    monkeypatch.setattr(
+        harness.monitor._trial, "harm",                              # noqa: SLF001
+        lambda path, when, by, *, seen=False: harness.harm.append((os.path.basename(path), when, by)),
+    )
+    for number in range(8):
+        harness.write(f"umowa{number}.docx", b"PK\x03\x04" + bytes(3000 + 777 * number))
+    harness.monitor.start(background=False)
+
+    def look(last: str) -> None:
+        """Until the news that comes last has been dealt with."""
+        path = harness.write(last, b"tekst")
+        drain_until(harness.monitor, lambda: path in harness.scanner.scanned)
+
+    harness.look = look
+    for number in range(8):
+        harness.write(f"{number:016x}", os.urandom(3004 + 777 * number + 28))
+    look("1.txt")
+    yield harness
+    harness.stop()
+
+
+def test_encrypted_copies_are_no_harm(backed_up):
+    """Each new file of noise was held against whoever was on trial, as if a document had
+    been destroyed.  So a backup program was found guilty of having done its job."""
+    assert backed_up.harm == []
+    for number in range(3):                              # somebody tidies up
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+    backed_up.look("2.txt")
+    assert backed_up.harm == [], "pozostałe pięć nadal ma swoje oryginały"
+    assert backed_up.behavior.lost_files(os.getppid()) == []
+
+
+def test_the_trial_hears_of_it_when_only_the_copies_are_left(backed_up):
+    before = time.time()
+    for number in range(8):
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+    after = time.time()
+    backed_up.look("2.txt")
+    assert sorted(name for name, _when, _by in backed_up.harm) == [
+        f"umowa{number}.docx" for number in range(8)
+    ], "każdy raz"
+    # Whoever was suspended after that may have done it, so it must not seem any later.
+    assert all(before - 5 < when <= after for _name, when, _by in backed_up.harm)
+    backed_up.look("3.txt")
+    assert len(backed_up.harm) == 8
+
+
 def test_protection_goes_on_whatever_goes_wrong(config, bus, monkeypatch):
     """One exception while keeping an eye on a suspended program used to end it for good."""
     harness = Harness(config, bus, "polling")

@@ -181,6 +181,9 @@ ATTACKS = {
         "f.write_bytes(scramble(data)); "
         "f.rename(f.with_name(os.urandom(5).hex() + '.' + os.urandom(2).hex()))"
     ),
+    "kopia-pod-losowa-nazwa": (
+        "f.with_name(os.urandom(6).hex()).write_bytes(scramble(data) + os.urandom(28)); f.unlink()"
+    ),
     "tylko-poczatek": "h = open(f, 'r+b'); h.write(scramble(data[:4096])); h.close()",
     # As base64, as zeros, from outside the protected folder, and all but the beginning.
     "kazdy-inaczej": (
@@ -638,6 +641,14 @@ for build in range(2):
 """
 
 
+#: Backup programs keep what they have encrypted under names nobody can read.
+BACKUP = """
+import os, pathlib, sys, time
+for n in range(80):
+    (pathlib.Path(sys.argv[1]) / os.urandom(16).hex()).write_bytes(os.urandom(30000)); time.sleep(0.02)
+"""
+
+
 def _home(folder: Path) -> None:
     """The backup of somebody who writes programs."""
     folder.mkdir()
@@ -692,6 +703,13 @@ EVERYDAY = {
     "pobieranie-kopii-z-serwera": (
         lambda folder, outside: None,
         lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "porzadki-w-trakcie-kopii-zapasowej": (
+        lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare", 12)),
+        lambda folder, outside: [
+            "sh", "-c", '"$1" -c "$2" "$0" & sleep 0.8; rm "$0"/stare/*; wait',
+            str(folder), sys.executable, BACKUP,
+        ],
     ),
     "budowanie-strony-od-nowa": (
         lambda folder, outside: None,

@@ -208,6 +208,57 @@ def test_a_document_is_missed_however_it_was_destroyed(folder, how):
     )
 
 
+def encrypted(path: Path) -> bytes:
+    """What a cipher makes of it: noise, and a few bytes more."""
+    return noise(path.stat().st_size + 28, path.name)
+
+
+def secret(path: Path) -> str:
+    return hashlib.sha256(path.name.encode()).hexdigest()[:16]
+
+
+def one_by_one(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        path.with_name(secret(path)).write_bytes(encrypted(path))
+        path.unlink()
+
+
+def elsewhere_and_as_text(paths: list[Path], folder: Folder) -> None:
+    (folder.path / "x").mkdir()
+    for path in paths:
+        (folder.path / "x" / secret(path)).write_bytes(base64.b64encode(encrypted(path)))
+        path.unlink()
+
+
+def everything_first(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        (folder.path / f"{secret(path)}.dat").write_bytes(encrypted(path))
+    folder.look()
+    assert folder.lost == [], "na razie wszystko jest na swoim miejscu"
+    for path in paths:
+        path.unlink()
+
+
+def deleted_before_the_copy(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        content = encrypted(path)
+        path.unlink()
+        path.with_name(secret(path)).write_bytes(content)
+
+
+@pytest.mark.parametrize("attack", [
+    one_by_one, elsewhere_and_as_text, everything_first, deleted_before_the_copy,
+], ids=["obok", "gdzie-indziej-w-base64", "najpierw-wszystkie-kopie", "najpierw-kasuje"])
+def test_only_a_copy_under_a_random_name_is_left(folder, attack):
+    paths = folder.fill()
+    folder.fill(["zostaje.docx"], below="inne")
+    folder.monitor.start(background=False)
+    attack(paths, folder)
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES)
+    assert folder.alarm.startswith("10 dokumentów zamienionych w szum")
+
+
 def test_types_that_are_not_so_common(folder):
     names = ["hasla.kdbx", "scena.blend", "plakat.xcf", "wykres.ipynb"]
     folder.fill(names)
@@ -370,6 +421,35 @@ def a_folder_emptied_and_filled(folder: Folder) -> None:
     backups_from_a_server(folder)
 
 
+def copies_from_a_stick(folder: Folder) -> None:
+    """Somebody brings encrypted backups, and then tidies up."""
+    for number in range(12):
+        (folder.path / f"kopia{number}.tar.gpg").write_bytes(noise(20_000 + 977 * number))
+    folder.look()
+    for path in sorted((folder.path / "rok").iterdir())[:12]:
+        path.unlink()
+
+
+def a_backup_of_everything(folder: Folder) -> None:
+    """The programs for that store what they have encrypted under names nobody can read."""
+    (folder.path / "kopia").mkdir()
+    documents = sorted((folder.path / "rok").iterdir())
+    for path in documents:
+        (folder.path / "kopia" / secret(path)).write_bytes(encrypted(path))
+        if path.name.startswith("wakacje"):
+            folder.look()
+    for path in documents[:5]:               # of eighteen: those are not needed any more
+        path.unlink()
+
+
+def tidying_up_during_a_backup(folder: Folder) -> None:
+    """It takes everything in pieces of its own, so nothing is as long as it was."""
+    (folder.path / "kopia").mkdir()
+    for number, path in enumerate(sorted((folder.path / "rok").iterdir())):
+        (folder.path / "kopia" / f"{number:08x}").write_bytes(noise(30_000 + 1231 * number))
+        path.unlink()
+
+
 def exiftool(folder: Folder) -> None:
     for path in sorted((folder.path / "rok").glob("*.jpg")):
         changed = path.with_name(path.name + "_exiftool_tmp")
@@ -422,6 +502,8 @@ INTACT = {
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
     "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
     "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
+    "kopie-z-pendrivea": copies_from_a_stick, "kopia-wszystkiego": a_backup_of_everything,
+    "porzadki-w-trakcie-kopii": tidying_up_during_a_backup,
     "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
     "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
 }

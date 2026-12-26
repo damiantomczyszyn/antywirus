@@ -137,6 +137,52 @@ def test_a_folder_reported_as_if_it_were_a_file(register):
     assert at("faktury", "maj.pdf") not in register and register.had(at("faktury", "maj.pdf"))
 
 
+def test_how_long_it_was_is_known_when_it_is_gone(register):
+    """An encrypted copy is told by that, and then it is too late to find out."""
+    register.listed(at("listy"), ["a.odt", "b.odt", "c.odt"], [4100, 5200])
+    assert register.length(at("listy", "a.odt")) == 4100
+    assert register.length(at("listy", "c.odt")) == 0 == register.length(at("nie", "ma.odt"))
+    register.deleted(at("listy", "a.odt"))
+    assert register.length(at("listy", "a.odt")) == 4100
+    register.folder_deleted(at("listy"))
+    assert register.length(at("listy", "b.odt")) == 5200
+    assert at("listy", "b.odt") not in register
+
+
+def test_the_length_goes_along_with_the_document(register):
+    path, other = at("listy", "a.odt"), at("listy", "b.odt.bak")
+    register.listed(at("listy"), ["a.odt"], [4100])
+    register.changed(path)
+    assert register.length(path) == 4100, "co jest w nim teraz, okaże się dopiero po sprawdzeniu"
+    register.seen(path, True, 4700)
+    register.moved(path, other)
+    assert register.length(other) == 4700
+    # A new file in its place is not that document, and has not been looked at yet.
+    register.created(path)
+    register.seen(path, True, 100)
+    assert (register.length(path), register.length(other)) == (100, 4700)
+    register.created(at("x.tmp"))
+    register.moved(at("x.tmp"), other)
+    assert register.length(other) == 4700, "to, co właśnie zastąpiono"
+
+
+def test_a_list_made_late_only_fills_in_what_is_missing():
+    documents = Documents()
+    documents.changed(at("umowa.docx"))
+    documents.changed(at("notatka.txt"))
+    documents.seen(at("notatka.txt"), True, 77)
+    documents.created(at("nowy.docx"))
+    documents.listed(at(), ["umowa.docx", "notatka.txt", "nowy.docx"], [4100, 9999, 9999])
+    assert documents.length(at("umowa.docx")) == 4100
+    assert documents.length(at("notatka.txt")) == 77
+    assert documents.is_new(at("nowy.docx")) and documents.length(at("nowy.docx")) == 0
+
+
+def test_an_empty_document_is_a_document(register):
+    register.listed(at("listy"), ["pusty.odt"], [0])
+    assert at("listy", "pusty.odt") in register and register.changed(at("listy", "pusty.odt"))
+
+
 def test_before_everything_has_been_listed():
     """Protection does not wait for that, so the kind of report has to do."""
     documents = Documents()
@@ -155,9 +201,10 @@ def test_before_everything_has_been_listed():
 def test_a_hundred_thousand_files():
     documents = Documents()
     names = [f"dokument roboczy {number}.docx" for number in range(100)]
+    lengths = [10_000 + number for number in range(100)]
     started = time.perf_counter()
     for number in range(1000):
-        documents.listed(at(f"rok{number % 30}", f"projekt{number}"), names)
+        documents.listed(at(f"rok{number % 30}", f"projekt{number}"), names, lengths)
     documents.folder_moved(at("rok7"), at("rok1007"))
     assert time.perf_counter() - started < 1.5
     assert len(documents) == 100_000

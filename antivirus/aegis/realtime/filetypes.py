@@ -23,7 +23,8 @@ import re
 from collections import Counter
 
 __all__ = [
-    "claims_a_type", "content_fits_name", "encoded_noise", "expected_end", "falls_apart",
+    "claims_a_type", "content_fits_name", "decoded_length", "encoded_noise", "expected_end",
+    "falls_apart",
     "is_program", "is_recognised", "is_text", "is_wiped", "known_extension", "noise_level",
 ]
 
@@ -230,20 +231,37 @@ def encoded_noise(data: bytes) -> float:
     0.0 for anything else, and also for a picture, an archive or a text that somebody
     has encoded: the question is whether anything meaningful is left.
     """
-    if data[len(data) // 4 : len(data) * 3 // 4].translate(None, _CODE):
-        return 0.0                           # not one endless word that is most of the file
-    word = max(data.translate(_ONLY_CODE).split(b" "), key=len)
-    if len(word) < max(_SHORTEST_CODE, len(data) * 3 // 4):
-        return 0.0
-    if data.startswith(_STARTS) or _KNOWN_WRAPPING.match(data):
+    word = _code_word(data)
+    if not word or data.startswith(_STARTS) or _KNOWN_WRAPPING.match(data):
         return 0.0                           # PostScript spells out its pictures, too
-    word = word.translate(bytes.maketrans(b"-_", b"+/"), b"\r\n")
-    if word.translate(None, b"0123456789abcdefABCDEF"):
-        symbols, content = 64, base64.b64decode(word[: len(word) // 4 * 4])
+    if _bits(word) == 6:
+        content = base64.b64decode(word[: len(word) // 4 * 4])
     else:
         word = word.lower()
-        symbols, content = 16, binascii.unhexlify(word[: len(word) // 2 * 2])
-    return 0.0 if is_recognised(content) else _compared_to_noise(word, symbols)
+        content = binascii.unhexlify(word[: len(word) // 2 * 2])
+    return 0.0 if is_recognised(content) else _compared_to_noise(word, 1 << _bits(word))
+
+
+def decoded_length(data: bytes, size: int) -> int:
+    """How long is what a file of that *size* holds in base64 or hex, if it goes on like *data*?"""
+    word = _code_word(data)
+    # At the end of what has been read there may be one letter more or less of a line.
+    return len(word) * _bits(word) * size // (8 * len(data)) + (size - len(data)) // len(data)
+
+
+def _code_word(data: bytes) -> bytes:
+    """The one endless word that is most of the file, without line breaks, or nothing."""
+    if data[len(data) // 4 : len(data) * 3 // 4].translate(None, _CODE):
+        return b""
+    word = max(data.translate(_ONLY_CODE).split(b" "), key=len)
+    if len(word) < max(_SHORTEST_CODE, len(data) * 3 // 4):
+        return b""
+    return word.translate(bytes.maketrans(b"-_", b"+/"), b"\r\n")
+
+
+def _bits(word: bytes) -> int:
+    """How much one letter of it stands for."""
+    return 6 if word.translate(None, b"0123456789abcdefABCDEF") else 4
 
 
 # --------------------------------------------------------------------------

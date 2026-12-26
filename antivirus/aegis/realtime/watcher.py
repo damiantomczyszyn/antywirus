@@ -55,7 +55,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from ..config import Config
 from ..core.archives import archive_kind
@@ -77,6 +77,7 @@ from .checks import QUICK_SIZE, Check, Checks
 from .documents import Documents
 from .filetypes import (
     content_fits_name,
+    decoded_length,
     encoded_noise,
     expected_end,
     falls_apart,
@@ -403,6 +404,7 @@ class RealtimeMonitor:
         self._documents = Documents()
         self._snapshot: dict[str, _Stamp] = {}
         self._polled_at = 0.0
+        self._polled_before = 0.0                     # the time before that
         self._clock = (time.time(), time.monotonic())
         self._poll_cost = 0.0                         # seconds one round takes
         self._alarm_until = 0.0
@@ -597,7 +599,9 @@ class RealtimeMonitor:
                 for folder, files in self._folders(_Snapshot(), roots):
                     if stop.is_set():
                         return
-                    documents.listed(folder, [entry.name for entry in files])
+                    documents.listed(
+                        folder, (entry.name for entry in files), map(self._length_of, files)
+                    )
                 documents.all_listed()
             except Exception as exc:  # noqa: BLE001 - what is missing is judged by its name
                 self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
@@ -608,6 +612,12 @@ class RealtimeMonitor:
             threading.Thread(target=look, name="aegis-documents", daemon=True).start()
         else:
             look()
+
+    def _length_of(self, entry: os.DirEntry[str]) -> int:
+        try:
+            return entry.stat(follow_symlinks=bool(self._config.follow_symlinks)).st_size
+        except OSError:                      # vanished meanwhile, or not for us to see
+            return 0
 
     def _start_watchdog(self) -> bool:
         try:
@@ -968,6 +978,7 @@ class RealtimeMonitor:
             self._roots_checked = now
             self._check_roots()
         if self._backend == "polling":
+            self._polled_before = self._polled_at
             self._poll_filesystem()
 
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
@@ -1060,6 +1071,9 @@ class RealtimeMonitor:
             except Exception as exc:  # noqa: BLE001
                 self._failed(item, exc)
         self._introduce(now)
+        if self._behavior is not None:
+            for loss in self._behavior.losses():
+                self._harm_done(*loss)
         return concluded
 
     def _join_accounts(self) -> None:
@@ -1186,7 +1200,9 @@ class RealtimeMonitor:
             # any more has usually been renamed, which arrives as its own event.
             if item.kind is not BehaviorKind.FILE_DELETE or self._was_us(path):
                 return None
-            return _Finding(item, BehaviorKind.FILE_DELETE, extra=extra)
+            return _Finding(
+                item, BehaviorKind.FILE_DELETE, size=self._documents.length(path), extra=extra
+            )
 
         if not os.path.isfile(path):
             return None
@@ -1197,7 +1213,7 @@ class RealtimeMonitor:
             # The editor wrote the same bytes again: nothing new to look at.
             self._count("debounced")
             if sound is not None:
-                self._documents.seen(path, sound)
+                self._documents.seen(path, sound, size)
             return None
         # (A beginning that lies in the future means that the clock has been put back.)
         if item.quiet and _touched(stat) < self._began <= item.first_ts:
@@ -1213,6 +1229,8 @@ class RealtimeMonitor:
         prev_size, prev_entropy = known if known is not None else (None, None)
 
         extra["hits"] = item.hits
+        if prev_size is None and item.document:
+            prev_size = self._documents.length(path) or None
         if prev_size is not None:
             extra["prev_size"] = prev_size
         if prev_entropy is not None:
@@ -1271,7 +1289,9 @@ class RealtimeMonitor:
         )
         wiped, emptied = is_wiped(data), item.document and not size
         spoiled = encoded_noise(data) >= enough
-        if item.document and not spoiled:
+        if spoiled:
+            extra["content"] = decoded_length(data, size)
+        elif item.document:
             spoiled = (
                 falls_apart(data) or self._goes_wrong_later(path, data, size)
                 or (fits is False and self._noisiest(data) >= enough)   # a part, or a short one
@@ -1336,7 +1356,12 @@ class RealtimeMonitor:
         if finding.kind is BehaviorKind.FILE_DELETE:
             copy = self._behavior.encrypted_copy(path) if self._behavior is not None else None
             extra["copy_gone"] = copy is not None and not os.path.lexists(copy)
-            self._observe(item, author, finding.kind, extra=extra)
+            # No later than this, for who did it may have been stopped in the meantime.
+            extra["touched"] = (
+                self._polled_before if self._backend == "polling"
+                else item.last_ts - _NOTIFY_DELAY
+            )
+            self._observe(item, author, finding.kind, size=finding.size, extra=extra)
             self._count("deleted")
             return
 
@@ -1345,27 +1370,32 @@ class RealtimeMonitor:
             # Next to a document, and named after it?
             extra["copy"] = self._documents.had(os.path.splitext(path)[0])
             extra["since"] = item.first_ts
-        extra["touched"] = finding.touched
+        extra["touched"], extra["seen"] = finding.touched, item.seen
         now = time.time()
         self._observe(
             item, author, finding.kind, timestamp=now, size=finding.size,
             entropy=finding.entropy, extra=extra,
         )
         if finding.sound is not None:
-            self._documents.seen(path, finding.sound)
+            self._documents.seen(path, finding.sound, finding.size)
         if item.old_path:
             self._forget(item.old_path)
-        if self._trial is not None:
+        if self._trial is not None and finding.noise:
             pid = author.pid if author is not None else None
             # Not when good content is put back in its place.
-            if finding.noise and self._behavior.spoiled(path, pid):
-                self._alarm_until = time.monotonic() + _ALARM_SEC
-                self._trial.harm(path, finding.touched, pid, seen=item.seen)
+            if self._behavior.spoiled(path, pid):
+                self._harm_done(path, finding.touched, pid, item.seen)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:
             self._last_handled[path] = (now, finding.stamp, finding.sound)
             if len(self._last_handled) > _MAX_FILE_STATE:
                 self._last_handled.clear()
+
+    def _harm_done(self, path: str, when: float, by: int | None, seen: bool) -> None:
+        """A document has been lost: turned into noise, or replaced by a copy."""
+        if self._trial is not None:
+            self._alarm_until = time.monotonic() + _ALARM_SEC
+            self._trial.harm(path, when, by, seen=seen)
 
     def _scan_apart(self, running: bool) -> None:
         """The scanner may have processes of its own to do the work, see Helpers."""
@@ -1665,10 +1695,13 @@ class RealtimeMonitor:
             queued += int(self.submit(path, kind, changed=changed))
         return queued
 
-    def _take_down(self, files: Iterable[str]) -> None:
+    def _take_down(self, files: Mapping[str, _Stamp]) -> None:
         """Enter the documents among *files*, which come folder by folder."""
-        for folder, paths in itertools.groupby(files, key=os.path.dirname):
-            self._documents.listed(folder, map(os.path.basename, paths))
+        for folder, group in itertools.groupby(files, key=os.path.dirname):
+            paths = list(group)
+            self._documents.listed(
+                folder, map(os.path.basename, paths), (files[path][0] for path in paths)
+            )
         self._documents.all_listed()
 
     def _is_ruined(self, path: str, size: int) -> bool:

@@ -76,6 +76,7 @@ from ..models import (
 )
 from .attribution import ProcessInfo, wall_clock
 from .filetypes import known_extension
+from .swaps import JUST_MADE, Swaps
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
     from ..core.signatures import SignatureDB
@@ -326,8 +327,8 @@ BEACON_MIN_SAMPLES = 5
 BEACON_MIN_INTERVAL = 1.0       # seconds; faster than this is a burst, not a beacon
 BEACON_MAX_CV = 0.25            # coefficient of variation of inter-arrival times
 BLANK_ENTROPY = 1.0             # below this a file holds next to nothing
-JUST_MADE = 1.0                 # seconds; encrypted so soon, it was made for that
 CLEARING_AWAY = 1.0             # seconds between the files of a folder being deleted
+CLOCKS_DIFFER = 60.0            # seconds between a change and the time stamp of the file
 SIZE_STABLE_LOW = 0.75
 SIZE_STABLE_HIGH = 1.35
 SIZE_STABLE_SLACK = 512
@@ -724,8 +725,7 @@ class _ActorState:
     copies: dict[str, tuple[float, str]] = field(default_factory=dict)    # with encrypted copies
     replaced: dict[str, tuple[float, str]] = field(default_factory=dict)  # ... and nothing else
     renames: dict[str, tuple[float, str]] = field(default_factory=dict)   # with unknown extensions
-    noise: dict[str, float] = field(default_factory=dict)           # new files of unrecognisable noise
-    removed: dict[str, float] = field(default_factory=dict)         # deleted documents
+    swaps: Swaps = field(default_factory=Swaps)                     # deleted, with other new files
     notes: deque[tuple[float, str, float]] = field(default_factory=lambda: deque(maxlen=256))
 
     touched_paths: dict[str, None] = field(default_factory=dict)
@@ -742,29 +742,8 @@ class _ActorState:
         return len(self.lost())
 
     def lost(self) -> list[str]:
-        everything = [*self.sealed, *self.wiped, *self.replaced, *self._swapped()]
+        everything = [*self.sealed, *self.wiped, *self.replaced, *self.swaps.lost()]
         return list(dict.fromkeys(everything))              # copied, wiped and deleted: still one
-
-    def _swapped(self) -> list[str]:
-        """Deleted documents that a new file of noise may be all that is left of.
-
-        A new file full of noise harms nobody: that is what encrypting a copy looks like,
-        and people do it on purpose.  It counts for one document that disappears later on.
-        Not for an earlier one: nobody deletes a file before it has been encrypted, but
-        clearing a folder and then filling it again is quite common.
-        """
-        out: list[str] = []
-        if not self.noise or not self.removed:
-            return out
-        made = iter(self.noise.values())
-        earliest = next(made, None)
-        for path, when in self.removed.items():
-            if earliest is None:
-                break
-            if earliest <= when:
-                out.append(path)
-                earliest = next(made, None)
-        return out
 
     def touch(self, path: str | None) -> None:
         if not path:
@@ -777,7 +756,7 @@ class _ActorState:
 
 
 #: What an actor has done to files, by path.
-_TABLES = ("sealed", "wiped", "copies", "replaced", "renames", "noise", "removed")
+_TABLES = ("sealed", "wiped", "copies", "replaced", "renames")
 
 
 @dataclass(slots=True)
@@ -786,6 +765,7 @@ class _Made:
 
     by: int | None
     changed: float                  # when it was last written to
+    seen: bool = False              # was that one seen with it?
     used_up: bool = False           # an encrypted or compressed copy was made of it at once
 
     def is_by(self, pid: int | None) -> bool:
@@ -819,6 +799,7 @@ class BehaviorEngine:
         self._made: dict[str, _Made] = {}
         self._copy_of: dict[str, str] = {}                      # encrypted copy -> original
         self._cleared = 0.0           # when an encrypted copy was last seen being deleted
+        self._losses: list[tuple[str, float, int | None, bool]] = []         # see losses()
         self._observed = 0
         self._fired = 0
         self._since_gc = 0
@@ -845,6 +826,7 @@ class BehaviorEngine:
             self._made.clear()
             self._copy_of.clear()
             self._cleared = 0.0
+            self._losses.clear()
             self._proc_names.clear()
             self._path_info.clear()
             self._path_order.clear()
@@ -888,6 +870,7 @@ class BehaviorEngine:
                     self._fired += len(news)
                     self._rescore(actor)
                 results.append((actor, news))
+                self._note_losses(actor)
             self._since_gc += 1
             if self._since_gc >= _GC_EVERY:
                 self._since_gc = 0
@@ -954,6 +937,7 @@ class BehaviorEngine:
                 )
             )
             self._hand_over(nobody, state, since)
+            self._note_losses(state)
 
     def disown(self, pid: int) -> None:
         """Take back what was only presumed to be the work of *pid*."""
@@ -993,6 +977,8 @@ class BehaviorEngine:
                 merged = dict(sorted({**moved, **theirs}.items(), key=when))
                 theirs.clear()
                 theirs.update(merged)
+        for path in target.swaps.take_over(source.swaps, since):
+            target.touch(path)
         exempt = _ALLOWLISTABLE if self._allowlisted(target) else frozenset()
         for key, detection in list(source.evidence.items()):
             if key[0] in _FILE_RULES - exempt and detection.timestamp >= since:
@@ -1031,18 +1017,29 @@ class BehaviorEngine:
             )
 
     def spoiled(self, path: str, pid: int | None) -> bool:
-        """Has *path* been recorded as a document turned into noise?"""
+        """Has *path* been recorded as a document turned into noise where it was?"""
         with self._lock:
             state = self._actors.get(pid)
-            return state is not None and self._lost_in(state, path)
+            return state is not None and (
+                path in state.sealed or path in state.wiped
+                or _without_extension(path) in state.sealed             # renamed since then
+            )
 
-    def _lost_in(self, state: _ActorState, path: str) -> bool:
-        if path in state.sealed or path in state.wiped or path in state.noise:
-            return True
-        original = self._copy_of.get(path, "")
-        if original in state.copies or original in state.replaced:
-            return True
-        return _without_extension(path) in state.sealed     # renamed since then
+    def losses(self) -> list[tuple[str, float, int | None, bool]]:
+        """Documents found to have been replaced by a copy since this was last asked: which
+        one, when, by whom, and was that one seen with the copy?
+
+        A copy by itself harms nobody, so this is not known before the original is gone.
+        """
+        with self._lock:
+            found, self._losses = self._losses, []
+            return found
+
+    def _note_losses(self, state: _ActorState) -> None:
+        self._losses += (
+            (path, when, state.pid, seen) for path, when, seen in state.swaps.news()
+        )
+        del self._losses[:-_MAX_TRACKED]      # if nobody wants to know
 
     def is_circumstantial(self, verdict: ProcessVerdict) -> bool:
         """Does acting on *verdict* rest on an inference about who did it?
@@ -1146,6 +1143,7 @@ class BehaviorEngine:
                 if when >= cutoff and len(table) <= _MAX_TRACKED:
                     break
                 del table[oldest]
+        state.swaps.expire(cutoff, _MAX_TRACKED)
 
         # Beaconing needs a longer memory than the file-churn window.
         beacon_cutoff = now - self._beacon_window()
@@ -1238,8 +1236,7 @@ class BehaviorEngine:
         if original not in (None, path):
             self._copy_of[path] = original
         for actor in self._actors.values():
-            if old_path in actor.noise:
-                actor.noise[path] = actor.noise.pop(old_path)
+            actor.swaps.renamed(old_path, path)
             for table in (actor.copies, actor.replaced):
                 if original in table:
                     since, _copy = table.pop(original)
@@ -1258,9 +1255,17 @@ class BehaviorEngine:
         if made is None and not event.extra.get("new", event.kind is BehaviorKind.FILE_CREATE):
             return
         maker = made.by if made is not None and made.by is not None else state.pid
-        self._made[path] = _Made(maker, float(event.extra.get("touched") or now))
+        self._made[path] = _Made(
+            maker, self._time_of(event, now), bool(event.extra.get("seen")),
+        )
         if len(self._made) > _MAX_PATH_CACHE:
             del self._made[next(iter(self._made))]
+
+    @staticmethod
+    def _time_of(event: BehaviorEvent, now: float) -> float:
+        """When it happened, by the time stamp of the file - unless its clock is not ours."""
+        touched = float(event.extra.get("touched") or now)
+        return touched if now - CLOCKS_DIFFER < touched <= now else now
 
     def _check_sealed(self, state: _ActorState, event: BehaviorEvent, now: float) -> None:
         """Record a document whose content has just turned into noise."""
@@ -1282,7 +1287,7 @@ class BehaviorEngine:
             if not BLANK_ENTROPY <= float(before) < threshold - 0.8:
                 return
         for actor in self._actors.values():
-            actor.removed.pop(path, None)     # it had been moved away in between
+            actor.swaps.back(path)            # it had been moved away in between
         for table in (state.sealed, state.wiped):
             table.pop(path, None)
         (state.wiped if wiped else state.sealed)[path] = now
@@ -1303,15 +1308,19 @@ class BehaviorEngine:
         if path in self._copy_of or any(path in actor.sealed for actor in self._actors.values()):
             return []                        # it is on record already
         # Whoever wrote it counts, not who gave it another name.
-        author = next((a for a in self._actors.values() if path in a.noise), state)
-        author.noise.pop(path, None)
-        original = _without_extension(path)
+        author = next((a for a in self._actors.values() if path in a.swaps), state)
+        original, since = _without_extension(path), float(event.extra.get("since") or now)
         if not event.extra.get(
             "copy", _extension(original) and _extension(path) not in _COMMON_EXTENSIONS
         ):
-            author.noise[path] = now
+            author.swaps.written(
+                path, now, since, self._time_of(event, now),
+                int(event.extra.get("content") or event.size),
+                seen=bool(event.extra.get("seen")),
+            )
             return [author]
-        made, since = self._made.get(original), float(event.extra.get("since") or now)
+        author.swaps.forget(path)
+        made = self._made.get(original)
         if made is not None and (
             made.is_by(author.pid) or abs(since - made.changed) < JUST_MADE
         ):
@@ -1319,13 +1328,13 @@ class BehaviorEngine:
             # the dump of a database, which nobody needs any more afterwards.
             made.used_up = True
             return []
-        gone = [actor for actor in self._actors.values() if original in actor.removed]
-        for actor in gone:
-            # Whoever deleted it: that writes nothing, so often nobody can tell.
-            del actor.removed[original]
-        table = author.replaced if gone else author.copies
+        # Whoever deleted it: that writes nothing, so often nobody can tell.
+        gone = [actor.swaps.back(original) for actor in self._actors.values()]
+        table = author.replaced if any(gone) else author.copies
         table.pop(original, None)
         table[original] = (now, path)
+        if any(gone):
+            self._note_loss(author, original, path, 0.0)
         self._copy_of[path] = original
         if len(self._copy_of) > _MAX_PATH_CACHE:
             del self._copy_of[next(iter(self._copy_of))]
@@ -1355,13 +1364,25 @@ class BehaviorEngine:
             else:
                 actor.replaced.pop(path, None)
                 actor.replaced[path] = (now, copy)
+                self._note_loss(actor, path, copy, self._time_of(event, now))
         if copied and not clearing:
             return copied
         own = made is not None and (made.used_up or made.is_by(state.pid))
         if event.extra.get("document", True) and known_extension(path) and not own:
-            state.removed.pop(path, None)
-            state.removed[path] = now
+            state.swaps.deleted(
+                path, now, self._time_of(event, now),
+                int(event.size or event.extra.get("prev_size") or 0),
+                written=made.changed if made is not None else 0.0,
+            )
         return []
+
+    def _note_loss(self, author: _ActorState, original: str, copy: str, since: float) -> None:
+        """Only the *copy* is left of it, which came about after *since*."""
+        made = self._made.get(copy)
+        self._losses.append((
+            original, max(since, made.changed if made is not None else 0.0) or self._latest,
+            author.pid, made is not None and made.seen,
+        ))
 
     def _was_a_copy(self, path: str, now: float) -> bool:
         """The file that is gone: was it one of those taken for an encrypted copy?"""
@@ -1372,7 +1393,7 @@ class BehaviorEngine:
         for actor in self._actors.values():
             tables = (actor.copies, actor.replaced)
             gone = [table.pop(original, None) for table in tables] if original is not None else []
-            if any([*gone, actor.noise.pop(path, None)]):
+            if any([*gone, actor.swaps.forget(path)]):
                 found = True
                 self._reconsider(actor)
         return found
@@ -1385,10 +1406,11 @@ class BehaviorEngine:
         given an odd name, it was the old version being put aside, and no damage at all.
         """
         for actor in self._actors.values():
-            tables = [actor.renames]
+            tables, swapped = [actor.renames], False
             if actor is state or actor.pid is None:
-                tables += [actor.sealed, actor.wiped, actor.replaced, actor.noise, actor.removed]
-            if any([table.pop(path, None) is not None for table in tables]):
+                tables += [actor.sealed, actor.wiped, actor.replaced]
+                swapped = any([actor.swaps.back(path), actor.swaps.forget(path)])
+            if any([table.pop(path, None) is not None for table in tables]) or swapped:
                 self._reconsider(actor)
 
     def _reconsider(self, state: _ActorState) -> None:
@@ -1449,6 +1471,8 @@ class BehaviorEngine:
         # --- fire with corroboration already on the record.
         lost = state.lost()
         hits = len(lost)
+        if state.swaps.doubtful and hits < self._min_encrypt_hits():
+            self._reconsider(state)
         if hits >= self._min_encrypt_hits():
             det = self._fire(
                 state,

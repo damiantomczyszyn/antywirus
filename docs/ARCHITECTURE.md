@@ -182,8 +182,23 @@ liczyć, gdy znika i ona, bo wtedy ktoś po prostu czyści folder. Dokument zabr
 z folderu i oddany jako szum to także strata.
 
 Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to poniżej
-sekundy i ok. 10 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
+sekundy i ok. 14 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
 uchodzi za nowy, a *zmieniony* za zastany.
+
+### Kopia pod inną nazwą (`swaps.py`)
+
+Wiele programów szyfrujących nie rusza oryginału, tylko zapisuje zaszyfrowaną kopię
+i dopiero potem go kasuje. `umowa.docx.locked` widać od razu, ale kopia pod losową
+nazwą wygląda tak samo jak kopia zapasowa pobrana z serwera. Dokumenty też kasuje się
+co dzień, więc jedno po drugim nadal niczego nie dowodzi.
+
+Zdradza ją długość. Szyfrowanie niczego nie pomija, a do każdego pliku dodaje tyle samo.
+Rejestr pamięta więc, ile bajtów miał każdy dokument. Jeśli co najmniej trzem usuniętym
+odpowiadają nowe pliki pełne szumu, wszystkie dłuższe dokładnie o tyle samo, i trudno
+uznać to za przypadek, to są ich zaszyfrowane kopie. Kopia zapasowa ma natomiast nadal
+swoje oryginały: dopóki większość z nich jest na miejscu, nic nie zginęło. Program, który
+najpierw kopiuje wszystko, a potem kasuje, zdradza się dlatego dopiero po mniej więcej
+dwóch piątych plików.
 
 Tak nie da się zauważyć:
 
@@ -191,6 +206,8 @@ Tak nie da się zauważyć:
   odkąd włączono ochronę — nie wiadomo, co w nim było;
 * szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi, na przykład
   w filmach, muzyce i obrazach GIF;
+* kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
+  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim;
 * samego kasowania, bo niczym nie różni się od porządków.
 
 ### Kto to robi? (`attribution.py`)
