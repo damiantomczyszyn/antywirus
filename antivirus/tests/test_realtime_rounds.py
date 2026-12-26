@@ -47,13 +47,15 @@ class Tree:
     def __init__(self, top: Path, clock: Clock, follow: bool = False, **settings) -> None:
         self.top, self.clock, self.follow = top, clock, follow
         self.read: list[str] = []            # folders that were read,
-        self.slowness = 0.0                  # each of them this slowly
+        self.slowness = 0.0                  # each of them this slowly,
+        self.slow: dict[str, float] = {}     # unless it is one of these
         self.left_out: set[str] = set()
         self.rounds = Rounds(self._read, follow=follow, **settings)
 
     def _read(self, folder: str) -> tuple[list, list]:
-        self.read.append(os.path.relpath(folder, self.top))
-        self.clock.go_on(self.slowness)
+        name = os.path.relpath(folder, self.top)
+        self.read.append(name)
+        self.clock.go_on(self.slow.get(name, self.slowness))
         entries = [entry for entry in os.scandir(folder) if entry.name not in self.left_out]
         return (
             [entry for entry in entries if entry.is_file(follow_symlinks=self.follow)],
@@ -369,14 +371,7 @@ def test_one_huge_folder_does_not_hold_up_the_others(tree):
     tree.fill("wielki/a.txt")
     tree.slowness = 0.001
     tree.look()
-    real = tree.rounds._read                                         # noqa: SLF001
-
-    def read(folder: str):
-        if folder.endswith("wielki"):
-            tree.clock.go_on(0.25)
-        return real(folder)
-
-    tree.rounds._read = read                                         # noqa: SLF001
+    tree.slow["wielki"] = 0.25
     looks, waited = 0, []
     began = tree.clock.steady
     for step in range(100):
@@ -470,3 +465,146 @@ def test_odd_dates_and_numbers_do_no_harm(tree, monkeypatch):
     )
     tree.look()
     assert tree.look() == {}
+
+
+# --------------------------------------------------------------------------
+# Next to the news from the kernel
+# --------------------------------------------------------------------------
+class Notified(Tree):
+    """Somebody is told of most changes, and looks at these files himself."""
+
+    def __init__(self, top: Path, clock: Clock) -> None:
+        super().__init__(top, clock, known=self._is_known)
+        self.looked_at: set[str] = set()
+        self.is_going_to: set[str] = set()
+
+    def _is_known(self, path: str, stamp) -> bool | None:
+        name = os.path.relpath(path, self.top)
+        return None if name in self.is_going_to else name in self.looked_at
+
+    def go_on(self, rounds: int = 1) -> list[dict[str, list]]:
+        """What there is to say until everything has been compared so many times."""
+        said, ends = [], self.rounds.known_until
+        while rounds:
+            self.clock.go_on(self.rounds.pause)
+            if news := self.look(0.02):
+                said.append(news)
+            if self.rounds.known_until != ends:
+                rounds, ends = rounds - 1, self.rounds.known_until
+        return said
+
+
+@pytest.fixture()
+def notified(tmp_path, clock) -> Notified:
+    top = tmp_path / "pilnowany"
+    top.mkdir()
+    tree = Notified(top, clock)
+    tree.fill("a.txt", "b.txt", "x/c.txt", "x/d.txt")
+    tree.rounds.add(str(top))
+    tree.rounds.pace = 10.0
+    assert tree.go_on() == []
+    clock.go_on(100)
+    return tree
+
+
+def test_what_has_been_looked_at_already_is_no_news(notified):
+    notified.fill("a.txt", "nowy.txt", "y/nowy.txt", content="zapisane przez kogoś")
+    notified.looked_at |= {"a.txt", "nowy.txt", "y/nowy.txt"}
+    notified.clock.go_on(5)
+    assert notified.go_on() == []
+    notified.looked_at.clear()
+    assert notified.go_on() == [], "teraz tak ma być"
+    notified.fill("a.txt", content="a tego nikt nie widział")
+    notified.clock.go_on(5)
+    assert notified.go_on() == [{"changed": ["a.txt"]}]
+
+
+def test_what_somebody_is_about_to_look_at_is_left_to_him(notified):
+    """There may be thousands of files waiting.  He may still not get to look at this one."""
+    notified.rounds.pace = 60.0
+    notified.fill("a.txt", "nowy.txt", "y/nowy.txt", content="zapisane przez kogoś")
+    notified.is_going_to |= {"a.txt", "nowy.txt", "y/nowy.txt"}
+    notified.clock.go_on(5)
+    assert notified.go_on(3) == []
+    notified.is_going_to.clear()
+    started, news = notified.clock.steady, {}
+    while sum(map(len, news.values())) < 3:
+        notified.clock.go_on(notified.rounds.pause)
+        for kind, names in notified.look(0.02).items():
+            news.setdefault(kind, []).extend(names)
+    assert news == {"changed": ["a.txt"], "new": ["nowy.txt", "y/nowy.txt"]}
+    assert notified.clock.steady - started <= 21, "a nie dopiero, gdy znów przyjdzie kolej na całość"
+
+
+def test_news_that_may_still_be_on_their_way_are_waited_for(notified):
+    notified.fill("a.txt", "x/nowy.txt", content="przed chwilą")
+    (notified.top / "b.txt").unlink()
+    assert notified.look(0.02) == {}
+    started = notified.clock.steady
+    notified.clock.go_on(notified.rounds.pause)
+    news = notified.look(0.02)
+    assert (news.pop("changed"), news.pop("new")) == (["a.txt"], ["x/nowy.txt"])
+    assert notified.clock.steady - started < 5, "a nie dopiero, gdy znów przyjdzie kolej na całość"
+    assert [news, *notified.go_on()].count({"gone": ["b.txt"]}) == 1
+
+
+def test_what_is_settled_in_a_small_folder_does_not_wait_for_a_huge_one(notified):
+    """Twenty thousand files have just been unpacked, and most of them have yet to be checked."""
+    notified.rounds.pace = 60.0
+    notified.slow["wielki"] = 0.25
+    names = [f"wielki/{number:03d}.txt" for number in range(20)]
+    for name in ("a.txt", "b.txt", "x/c.txt", "x/d.txt"):
+        notified.fill(name, *names, content=f"zapisane przez kogoś z {name}")
+        notified.is_going_to |= {name, *names}
+        notified.clock.go_on(5)
+        for folder in ("wielki", os.path.dirname(name)):
+            notified.rounds.visit(str(notified.top / folder))
+        notified.look(0.02)
+        notified.is_going_to.remove(name)
+        started, looks, news = notified.clock.steady, 0, {}
+        while not news:
+            notified.clock.go_on(notified.rounds.pause)
+            news = notified.look(0.02)
+            looks += "wielki" in notified.read
+        assert news == {"changed": [name]}
+        assert notified.clock.steady - started < 6
+        assert looks <= 1
+
+
+def test_a_file_written_to_all_the_time_gets_its_turn(notified):
+    """Or whoever ruins a document only had to touch it every now and then."""
+    started, news = notified.clock.steady, {}
+    while not news:
+        notified.fill("a.txt", content="x" * int(notified.clock.steady))
+        news = notified.look(0.02)
+        notified.clock.go_on(min(1.0, notified.rounds.pause))
+    assert news == {"changed": ["a.txt"]}
+    assert notified.clock.steady - started < 60
+
+
+def test_a_folder_is_visited_out_of_turn(notified):
+    notified.look(0.02)
+    notified.fill("x/c.txt", content="inaczej")
+    notified.clock.go_on(5)
+    assert notified.look(0.02) == {}, "na całość jeszcze nie pora"
+    notified.rounds.visit(str(notified.top / "x"))
+    assert notified.rounds.pause == 0
+    assert notified.look(0.02) == {"changed": ["x/c.txt"]}
+    assert notified.read == ["x"]
+
+
+def test_comparing_everything_takes_its_time(notified):
+    """It must not be in the way of those who look at what has been reported."""
+    notified.many(500, files=1)
+    notified.slowness = 0.001
+    notified.looked_at |= {f"f{number:03d}/d0.txt" for number in range(500)}
+    notified.go_on(2)
+    began, at_once, spent = notified.clock.steady, 0.0, 0.0
+    for _ in range(300):
+        notified.clock.go_on(notified.rounds.pause)
+        started = notified.clock.steady
+        notified.look(0.02)
+        at_once = max(at_once, notified.clock.steady - started)
+        spent += notified.clock.steady - started
+    assert at_once < 0.03
+    assert spent / (notified.clock.steady - began) < 0.09

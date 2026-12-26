@@ -17,7 +17,8 @@ process has been doing, and the combined evidence decides (see
 Backends
 --------
 ``watchdog``
-    Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).
+    Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).  What they leave out is
+    noticed a little later, see :mod:`aegis.realtime.patrol`.
 ``polling``
     Going through the watched folders over and over, and comparing sizes and dates
     (:mod:`aegis.realtime.rounds`).  Slower, but it needs nothing but the standard
@@ -53,7 +54,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from ..config import Config
 from ..core.archives import archive_kind
@@ -84,6 +85,7 @@ from .filetypes import (
     is_wiped,
     noise_level,
 )
+from .patrol import Patrol
 from .programs import program_of
 from .responder import Responder
 from .rounds import FOUND, MOST_FILES, THERE_BEFORE, News, Rounds, Stamp
@@ -138,6 +140,8 @@ _MAX_FOLDERS = 65_536
 #: So many new files can wait for a place in the queue.  More than anybody has, and what is
 #: beyond that is counted, and mentioned.
 _MOST_PUT_OFF = 200_000
+#: So many files that have been looked at are remembered until everything has been compared.
+_MOST_TOLD = 200_000
 _PROCESS_ACTION_COOLDOWN = 60.0
 _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
@@ -176,6 +180,9 @@ _CLOCK_PUT_BACK_SEC = 1.0
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
+#: With tens of thousands of them at once they can be far behind.  But as soon as there have
+#: been none for so long, nothing is under way any more.
+_SILENCE_SEC = 1.0
 #: The time stamp of a file may be that much older than the moment it was written.
 _CLOCK_LAG = 0.02
 
@@ -202,6 +209,7 @@ class _Pending:
     hits: int = 1
     wrote: bool = False              # content was written, not just moved around
     document: bool = False           # there was one before, under this name or the old one
+    secret: bool = False             # nobody has told us, see Patrol
     quiet: bool = False              # it was closed; nobody has said that it was changed
     vague: bool = False              # it was changed, or perhaps only its rights were
     asked: _Stamp | None = None      # what it was like when we asked who had changed it
@@ -288,6 +296,11 @@ def _stamp(stat: os.stat_result) -> _Stamp:
     return int(stat.st_size), int(stat.st_mtime_ns), int(stat.st_ctime_ns), others
 
 
+def _state(path: str, stamp: Sequence[int]) -> int:
+    """Stands for this file with this size and these dates, in whichever folder it lies."""
+    return hash((os.path.basename(path), *stamp[:3]))
+
+
 def _touched(stat: os.stat_result) -> float:
     """When a file was last changed.  Programs can set mtime at will, but on POSIX
     that itself moves ctime."""
@@ -341,6 +354,9 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
                 self._monitor.submit(event.src_path, BehaviorKind.FILE_DELETE)
             else:
                 self._monitor.directory_deleted(event.src_path)
+
+        def on_events_lost(self, event: Any) -> None:    # older versions do not mention it
+            self._monitor.news_lost()
 
 else:  # pragma: no cover
     _WatchdogHandler = None  # type: ignore[assignment,misc]
@@ -406,11 +422,17 @@ class RealtimeMonitor:
         self._looked_at = 0.0                         # at who has written how much
         self._news = (0, 0.0)                         # how many changes there had been, and when
         self._pending: dict[str, _Pending] = {}
-        #: Documents, and other files, that did not fit: were they just *found*?
-        self._put_off: tuple[dict[str, bool], dict[str, bool]] = ({}, {})
+        #: Documents, and other files, that did not fit: when was that, and were they *found*?
+        self._put_off: tuple[dict[str, tuple[float, bool]], ...] = ({}, {})
         self._put_off_since = 0.0                     # when the first of these documents changed
         self._documents = Documents()
         self._rounds = self._new_rounds()
+        self._patrol: Patrol | None = None            # next to the notifications
+        #: Files that have been looked at, each in one state: since everything has been
+        #: compared for the last time, and since the time before that.
+        self._told: tuple[set[int], set[int]] = (set(), set())
+        self._heard = 0.0                             # when the kernel had anything to say
+        self._lag = 0.0                               # and how old that was by then
         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
         self._clock = (time.time(), time.monotonic())
         self._alarm_until = 0.0
@@ -563,8 +585,7 @@ class RealtimeMonitor:
             self._put_off = {}, {}
             self._documents = Documents()
             self._rounds, self._touched = self._new_rounds(), {}
-            for root in roots:
-                self._rounds.add(root.path, THERE_BEFORE if root.identity else FOUND)
+            self._patrol, self._told, self._heard, self._lag = None, (set(), set()), 0.0, 0.0
             self._rules, self._rules_until = None, 0.0
             self._stop = stop
         self._roots_checked = time.time()
@@ -574,8 +595,22 @@ class RealtimeMonitor:
 
         if self._backend == "watchdog" and not self._start_watchdog():
             self._backend = "polling"
-        if self._backend == "polling":           # existing files are not "changes"
+        # What is there already is no news, but it has to be known: only so a lost document
+        # can be told from a new file.
+        rounds = self._rounds if self._backend == "polling" else self._new_rounds(self._is_known)
+        for root in roots:
+            rounds.add(root.path, THERE_BEFORE if root.identity else FOUND)
+        if self._backend == "polling":
             self._poll_filesystem(_FIRST_ROUND_SEC if background else math.inf)
+        else:
+            # Watching has begun already and does not wait for this, which takes a second with
+            # 100,000 files, and far longer if the disk is slow.  What is changed meanwhile is
+            # judged by the kind of change, see Documents.
+            self._patrol = Patrol(rounds, self._take_in_secrets, self._survive)
+            if background:
+                self._patrol.start()
+            else:
+                self._patrol.step(math.inf)
 
         if background:
             self._tracker.start()
@@ -586,7 +621,6 @@ class RealtimeMonitor:
             )
             self._thread = thread
             thread.start()
-        self._list_documents(stop, background)
 
         missing = sum(root.identity is None for root in roots)
         self._publish(
@@ -598,32 +632,6 @@ class RealtimeMonitor:
             backend=self._backend,
             paths=[root.path for root in roots],
         )
-
-    def _list_documents(self, stop: threading.Event, background: bool) -> None:
-        """Take down what was there before us, to tell a lost document from a new file.
-
-        Watching has begun already and does not wait for this, which takes most of a second
-        with 100,000 files, and far longer if the disk is slow.  What is changed meanwhile is
-        judged by the kind of change, see :class:`~aegis.realtime.documents.Documents`.
-        """
-        documents, roots = self._documents, [root.path for root in self._roots if root.identity]
-
-        def look() -> None:
-            try:
-                for folder, files in self._folders(roots):
-                    if stop.is_set():
-                        return
-                    documents.listed(folder, [entry.name for entry in files])
-                documents.all_listed()
-            except Exception as exc:  # noqa: BLE001 - what is missing is judged by its name
-                self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
-
-        if self._backend == "polling":
-            return                           # the first round says it all
-        if background:
-            threading.Thread(target=look, name="aegis-documents", daemon=True).start()
-        else:
-            look()
 
     def _start_watchdog(self) -> bool:
         try:
@@ -664,10 +672,13 @@ class RealtimeMonitor:
                 observer.join(timeout=timeout)
             except Exception:  # noqa: BLE001 - never let shutdown raise
                 pass
+        if self._patrol is not None:
+            self._patrol.stop(timeout)
         self._tracker.stop()
         thread, self._thread = self._thread, None
         if thread and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+        self._rounds, self._patrol = self._new_rounds(), None        # they remember a lot
         left = self._checks.stop()
         self._scan_apart(False)
         self._checks.join()
@@ -753,6 +764,8 @@ class RealtimeMonitor:
             self._own_actions.clear()
             self._roots_checked = self._looked_at = 0.0
             self._rounds.clock_put_back(back)
+            if self._patrol is not None:
+                self._patrol.clock_put_back(back)
         if self._behavior is not None:
             self._behavior.reset()
         if self._responder is not None:
@@ -785,7 +798,10 @@ class RealtimeMonitor:
             root.identity = now
             self._folders_left_out = {}
             self._documents.folder_deleted(root.path)
-            self._rounds.drop(root.path)
+            if self._patrol is None:
+                self._rounds.drop(root.path)
+            else:
+                self._patrol.drop(root.path)
             if now is None:
                 self._log(
                     f"Pilnowany katalog zniknął: {root.path}. Wznowię ochronę, gdy wróci.",
@@ -800,9 +816,9 @@ class RealtimeMonitor:
                     self._log(f"Nie udało się wznowić ochrony {root.path}: {exc}", level="error")
                     continue
                 # Whatever arrived before the new watch was set has not been seen.
-                rounds = self._new_rounds()
-                rounds.add(root.path, FOUND)
-                self._take_in(rounds.look())
+                self._patrol.look_now()
+                if self._thread is None:
+                    self._patrol.step(math.inf)
             self._tracker.watch(item.path for item in self._roots)
             self._log(f"Katalog jest na miejscu, więc go pilnuję: {root.path}", level="success")
 
@@ -828,19 +844,25 @@ class RealtimeMonitor:
                     root.identity = None
                     self._roots_checked = 0.0     # look again right away
 
+    def news_lost(self) -> None:
+        """Called by the backend: too much was going on for the kernel to report all of it."""
+        if self._patrol is not None:
+            self._patrol.look_now()
+
     # ------------------------------------------------------------------
     # Event intake
     # ------------------------------------------------------------------
     def submit(
         self, path: str, kind: BehaviorKind, *, old_path: str | None = None,
         changed: float | None = None, quiet: bool = False, vague: bool = False,
-        found: bool = False,
+        found: bool = False, secret: bool = False,
     ) -> bool:
         """Queue one filesystem change.  Thread-safe; called by both backends.
 
         *changed* says when it happened, if that was not just now.  A *quiet* or a *vague*
         one may turn out to be none.  A file that was *found* need not have been changed
-        lately: it is on a drive that has just been plugged in, say.
+        lately: it is on a drive that has just been plugged in, say.  A *secret* change is
+        one that the kernel has not reported.
         """
         if not path:
             return False
@@ -858,8 +880,10 @@ class RealtimeMonitor:
         self._tracker.poke()
 
         now = time.time()
-        if changed is not None and now - _MAX_WAIT_FIRST < changed < now:
-            now = changed         # otherwise a clock that is not ours, or a date somebody set
+        if changed is None and not (found or secret):
+            self._heard = now
+        if changed is not None and changed < now:
+            now = changed         # otherwise it is a date that somebody has set
         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
         with self._lock:
             self._counters["events"] += 1
@@ -883,6 +907,7 @@ class RealtimeMonitor:
                 item.hits += 1
                 item.quiet, item.vague = item.quiet and quiet, item.vague and vague
                 item.document = item.document or document
+                item.secret = item.secret or secret
                 item.wrote = item.wrote or wrote
                 item.kind = self._merge_kind(item.kind, kind)
                 if old_path and not item.old_path:
@@ -906,6 +931,7 @@ class RealtimeMonitor:
                 hits=1 + (earlier.hits if earlier else 0),
                 wrote=wrote,
                 document=document,
+                secret=secret,
                 quiet=quiet,
                 vague=vague,
             )
@@ -920,11 +946,10 @@ class RealtimeMonitor:
         does not take much, and its turn will come."""
         documents, others = self._put_off
         if document:
-            if not documents:
-                self._put_off_since = now
-            documents[path] = found
+            self._put_off_since = min(now, self._put_off_since) if documents else now
+            documents[path] = now, found
         elif len(others) < _MOST_PUT_OFF:
-            others[path] = found
+            others[path] = now, found
         else:
             self._checks.given_up += 1
         return False
@@ -1117,9 +1142,11 @@ class RealtimeMonitor:
 
     def _known_until(self) -> float:
         """Every change before this moment has been looked at."""
-        latest = time.time() - _NOTIFY_DELAY
+        latest, patrol = time.time() - _NOTIFY_DELAY, self._patrol
         if self._backend == "polling":
             latest = self._rounds.known_until
+        elif patrol is not None and patrol.in_a_hurry:
+            latest = min(latest, patrol.known_until)     # not everything is reported
         with self._lock:
             if self._put_off[0]:
                 latest = min(latest, self._put_off_since)
@@ -1143,6 +1170,7 @@ class RealtimeMonitor:
                 continue
             if finding is not None:
                 findings.append(finding)
+        self._remember_looking_at(findings)
         # What is harmless comes first, as it may explain the rest: the file that something
         # is a copy of has only just been made, or its copy is being deleted as well.
         findings.sort(
@@ -1178,6 +1206,36 @@ class RealtimeMonitor:
                 self._failed(item, exc)
         self._introduce(now)
         return concluded
+
+    def _remember_looking_at(self, findings: Sequence[_Finding]) -> None:
+        """So that nobody takes these files for changed ones, see :meth:`_is_known`."""
+        if self._patrol is None:
+            return
+        looked_at, late = self._told[0], 0.0
+        for finding in findings:
+            if finding.kind is not BehaviorKind.FILE_DELETE:
+                looked_at.add(_state(finding.item.path, finding.stamp))
+                if not finding.item.secret:
+                    late = max(late, finding.item.first_ts - finding.touched)
+        self._lag = late
+        if len(looked_at) > _MOST_TOLD:
+            self._told = set(), looked_at
+
+    def _is_known(self, path: str, stamp: Stamp) -> bool | None:
+        """Has somebody looked at the file in this very state?  ``None``: he is about to."""
+        state = _state(path, stamp)
+        if any(state in told for told in self._told):
+            return True
+        with self._lock:
+            if path in self._pending or any(path in files for files in self._put_off):
+                return None
+        # In the middle of a big unzip the news can be a long way behind, but they do not stop.
+        now = time.time()
+        if abs(now - self._heard) < _SILENCE_SEC and any(
+            0 <= now - date / 1e9 < 2 * self._lag for date in stamp[1:3]
+        ):
+            return None
+        return False
 
     def _join_accounts(self) -> None:
         """Processes that turned out to be one program are held to account together."""
@@ -1268,8 +1326,8 @@ class RealtimeMonitor:
                 if not waiting or len(self._pending) * 2 > self._max_pending:
                     return
                 path = next(iter(waiting))
-                found = waiting.pop(path)
-            self.submit(path, BehaviorKind.FILE_CREATE, found=found)
+                when, found = waiting.pop(path)
+            self.submit(path, BehaviorKind.FILE_CREATE, changed=when, found=found)
             self._count("recovered")
 
     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
@@ -1505,6 +1563,8 @@ class RealtimeMonitor:
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
                 self._alarm_until = time.monotonic() + _ALARM_SEC
+                if item.secret and self._patrol is not None:
+                    self._patrol.hurry()
                 self._trial.harm(path, finding.touched, pid, seen=item.seen)
         self._remember(path, finding.size, finding.entropy)
         with self._lock:
@@ -1746,52 +1806,76 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     # Polling backend
     # ------------------------------------------------------------------
-    def _new_rounds(self) -> Rounds:
+    def _new_rounds(
+        self, known: Callable[[str, Stamp], bool | None] | None = None
+    ) -> Rounds:
         return Rounds(
             self._read_folder, since=time.time(), follow=bool(self._config.follow_symlinks),
-            limit=MOST_FILES,
+            known=known, limit=MOST_FILES,
         )
 
     def _poll_filesystem(self, seconds: float = math.inf) -> None:
         """Go through the folders, as far as it is time for that and as it can be done in so
         many *seconds* - or through all of them."""
         self._take_in(self._rounds.look(seconds))
+        self._note_the_end_of_the_list(self._rounds)
         for folder in self._rounds.uncovered:
             self._mention(
                 f"W katalogu {folder} jest za dużo plików, żeby pilnować wszystkich. "
                 "Wskaż w ustawieniach tylko te foldery w nim, które są ważne."
             )
 
-    def _take_in(self, news: News) -> None:
+    def _note_the_end_of_the_list(self, rounds: Rounds) -> None:
+        """Have all documents been found by now?  With more than can be kept track of, those
+        that are missing still have to be told by their names."""
+        if rounds.known_until and not rounds.uncovered:
+            self._documents.all_listed()
+
+    def _take_in_secrets(self, news: News, rounds: Rounds) -> None:
+        """What has turned out to be different without a word from the kernel."""
+        # Of most that has been moved or deleted it has told us, and the register is ahead.
+        news.folders = [
+            (old, path) for old, path in news.folders
+            if not self._documents.has_folder(path) and not os.path.lexists(old)
+        ]
+        news.gone = [path for path in news.gone if path in self._documents]
+        self._take_in(news, secret=True)
+        self._note_the_end_of_the_list(rounds)
+        if rounds.known_until > news.since:
+            self._told = set(), self._told[0]            # everything has been compared
+
+    def _take_in(self, news: News, *, secret: bool = False) -> None:
         """Queue what has turned out to be different."""
 
-        def when(stamp: Stamp) -> float:
+        def when(stamp: Stamp) -> float | None:
             # Most have been left alone since long before we came by again, so there is no
-            # point in waiting until next time to look at them.
-            return max(stamp[1:3]) / 1e9
+            # point in waiting until next time to look at them.  And who has written so much
+            # is a question about that moment, not about this one.
+            changed = max(stamp[1:3]) / 1e9
+            return changed if changed > news.since - _CLOCK_PUT_BACK_SEC else None
 
         for old, path in news.folders:
             self.directory_moved(old, path)
         for path, _stamp_then in news.found:
-            self.submit(path, BehaviorKind.FILE_CREATE, found=True)
+            self.submit(path, BehaviorKind.FILE_CREATE, found=True, secret=secret)
         for path, stamp in news.new:
-            self.submit(path, BehaviorKind.FILE_CREATE, changed=when(stamp))
+            self.submit(path, BehaviorKind.FILE_CREATE, changed=when(stamp), secret=secret)
         for folder, names in news.listed:    # except for those that are new
             self._documents.listed(folder, names)
-        if self._backend == "polling" and self._rounds.known_until:
-            self._documents.all_listed()
         for old, path, stamp in news.moved:
-            self.submit(path, BehaviorKind.FILE_RENAME, old_path=old, changed=when(stamp))
+            self.submit(
+                path, BehaviorKind.FILE_RENAME, old_path=old, changed=when(stamp), secret=secret
+            )
         for path, stamp in news.changed:
-            self.submit(path, BehaviorKind.FILE_MODIFY, changed=when(stamp))
+            self.submit(path, BehaviorKind.FILE_MODIFY, changed=when(stamp), secret=secret)
         self._touched.update(
             (path, stamp[0]) for path, stamp in news.touched if path in self._documents
         )
         if self._touched:
             for path in self._ruined_secretly():
-                self.submit(path, BehaviorKind.FILE_MODIFY)
+                self.submit(path, BehaviorKind.FILE_MODIFY, secret=secret)
         for path in news.gone:
-            self.submit(path, BehaviorKind.FILE_DELETE)
+            self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
 
     def _ruined_secretly(self) -> list[str]:
         """Something was done to these documents, but their size and date are what they were.
@@ -1814,21 +1898,6 @@ class RealtimeMonitor:
         item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
         data, _complete = self._read_prefix(path, size)
         return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
-
-    def _folders(self, roots: Sequence[str]) -> Iterator[tuple[str, list[os.DirEntry[str]]]]:
-        """Every folder below *roots* that can be read, with the files in it."""
-        todo, seen = [os.path.abspath(root) for root in roots], set()
-        while todo:
-            folder = todo.pop()
-            if folder in seen:
-                continue                     # one of the roots lies within another
-            seen.add(folder)
-            try:
-                files, folders = self._read_folder(folder)
-            except (OSError, ValueError):
-                continue
-            todo += [os.path.join(folder, name) for name in folders]
-            yield folder, files
 
     def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
         """The files in it, and the folders to go on with - which may be more than one step

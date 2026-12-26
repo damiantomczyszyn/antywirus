@@ -16,6 +16,10 @@ Besides
   ones next to them: whoever has changed one document will go on with the next;
 * protected folders with few files in them do not have to wait for those with many.
 
+Next to the news from the kernel there is no hurry, but another difficulty: whatever they have
+reported is different, too.  So the question is whether somebody has looked at the file in that
+very state, or is about to.
+
 What is remembered of a file is its name, its size and its dates, closely packed: there may be
 a million of them.
 """
@@ -68,6 +72,14 @@ _GRAIN_SEC, _COARSE_GRAIN_SEC = 0.02, 2.0
 #: Listing a folder takes about as long as asking for so many files.
 _AS_MANY_FILES = 8
 
+#: The news from the kernel take their time, and so does looking into what they are about.
+_TOLD_SEC = 2.0
+#: Where something is fresher than that, or somebody is about to look at it, we come by again
+#: soon.  If there still is no telling, it takes twice as long each time - but a file cannot
+#: be too fresh for ever.
+_SOON_SEC, _SOON_LONGEST = 2.5, 20.0
+_MOST_SOON = 256
+
 #: Which folders in this one to go on with: those that are new, those as well that nobody has
 #: been able to look at so far, or all of them.
 _NEW_ONES, _UNSEEN_ONES, _ALL_OF_THEM = range(3)
@@ -90,8 +102,9 @@ def stamp_of(info: os.stat_result) -> Stamp:
 
 @dataclass(slots=True)
 class News:
-    """What is different now."""
+    """What is different now, and has not been before that moment."""
 
+    since: float = 0.0
     #: Folders that were there before us or are on a new drive, with the names of their files.
     listed: list[tuple[str, list[str]]] = field(default_factory=list)
     #: Folders that have been moved with everything in them: from where, to where.
@@ -167,8 +180,11 @@ class Rounds:
 
     *read* lists a folder: the files in it, and the names of the folders to go on with.  It
     leaves out what is not to be looked at.  Files that were there from the start are no news,
-    unless they have been changed after *since*.  If it need not be *quick*, everything is
-    gone through every now and then, and that is all.
+    unless they have been changed after *since*.
+
+    Next to the news from the kernel, *known* tells whether somebody has looked at a file in
+    this very state already, or (``None``) is about to.  Everything is gone through every now
+    and then in this case, and that is all.
     """
 
     def __init__(
@@ -177,13 +193,13 @@ class Rounds:
         *,
         since: float = math.inf,
         follow: bool = False,
-        quick: bool = True,
+        known: Callable[[str, Stamp], bool | None] | None = None,
         limit: int = MOST_FILES,
     ) -> None:
         self._read = read
         self._since = since * 1e9
         self._follow = follow
-        self._quick = quick
+        self._known = known
         self._limit = limit
         #: Every so many seconds, unless that would take too much.
         self.pace = 0.5
@@ -201,31 +217,42 @@ class Rounds:
         self._busy: dict[str, float] = {}    # and when the last change was made in them
         self._resting: dict[str, float] = {}             # and until when, because of their size
         self._small: list[str] = []          # roots that take next to no time
-        # Not where they were.  They may turn up in a folder that has yet to be asked.
-        self._gone: dict[str, Stamp] = {}
-        self._gone_folders: dict[str, None] = {}
+        # Where there was no telling yet: when to come back, and how long that is.
+        self._soon: dict[str, tuple[float, float]] = {}
+        self._undecided = False              # is there anything like that in this folder?
+        # Not where they were, and since when they are missing.  They may turn up in a folder
+        # that has yet to be asked.
+        self._gone: dict[str, tuple[Stamp, float]] = {}
+        self._gone_folders: dict[str, float] = {}
 
         self._news = News()
         self._been_everywhere = False        # at least once
         self._under_way: Iterator[None] | None = None    # going through everything
-        self._took = self._took_so_far = 0.0             # the last time, and this time
+        #: How long it took to go through everything the last time.
+        self.took = 0.0
+        self._took_so_far = 0.0              # and this time
         self._took_for_news = self._took_for_big = 0.0
         self._everything = _Duty(1 / _SHARE - 1)
         self._asking = _Duty(_ASKING_REST)
         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
+        self._looking_again = _Duty(_BUSY_REST)
 
     # ------------------------------------------------------------------
     # what to go through
     # ------------------------------------------------------------------
     def add(self, root: str, kind: int = THERE_BEFORE) -> None:
         self._roots[root] = kind
-        self._begin_again()
+        self.begin_again()
 
     def drop(self, root: str) -> None:
         """It is out of reach, which does not say anything about the files in it."""
         self._forget(root)
         self._roots[root] = FOUND
-        self._begin_again()
+        self.begin_again()
+
+    def visit(self, folder: str) -> None:
+        """Something may have been going on there, so have a look before its turn comes."""
+        self._soon[folder] = -math.inf, _SOON_SEC / 2
 
     def clock_put_back(self, seconds: float) -> None:
         self.known_until -= seconds
@@ -239,7 +266,7 @@ class Rounds:
     @property
     def in_parts(self) -> bool:
         """Does it take too long to look at everything each time?"""
-        return self._quick and self._took > _NEXT_TO_NOTHING
+        return self._known is None and self.took > _NEXT_TO_NOTHING
 
     @property
     def pause(self) -> float:
@@ -247,6 +274,8 @@ class Rounds:
         due = [self._next]
         if self.in_parts:
             due += [duty.due(self.pace) for duty in self._parts]
+        if self._soon:
+            due.append(max(self._looking_again.due(0.0), min(self._soon.values())[0]))
         return max(0.0, min(due) - time.monotonic())
 
     @property
@@ -258,11 +287,12 @@ class Rounds:
         """When to go on with going through everything, or to begin again."""
         if not self._been_everywhere:
             return -math.inf                 # until then we do not know our way around
-        if self._under_way is not None and not self._quick:
+        if self._under_way is not None and self._known is not None:
             return self._everything.due(0.0)
         return self._everything.due(self.pace)
 
-    def _begin_again(self) -> None:
+    def begin_again(self) -> None:
+        """Go through everything, starting now."""
         self._under_way, self._everything.ended = None, -math.inf
 
     def look(self, seconds: float = math.inf) -> News:
@@ -270,10 +300,10 @@ class Rounds:
 
         Without a limit: go through everything right now.
         """
-        news, began = News(), time.time()
+        news, began = News(self.known_until), time.time()
         self._news, at_once, all_asked = news, seconds == math.inf, False
         if at_once:
-            self._begin_again()
+            self.begin_again()
         elif self.in_parts:
             self._do(self._visiting_busy, self._look_at_the_busy)
             self._do(self._visiting_small, self._look_at_the_small)
@@ -281,6 +311,8 @@ class Rounds:
             left = _SHARE - sum(duty.share(self.pace) for duty in self._parts)
             self._everything.rest = 1 / left - 1
             seconds = max(_SHORTEST_SEC, self.pace / self._everything.rest)
+        elif self._soon:
+            self._look_again()
         if time.monotonic() >= self._next and self._go_on(seconds):
             all_asked = all_asked or at_once or not self.in_parts
 
@@ -289,11 +321,14 @@ class Rounds:
             self._empty_gone_folders()
         self._recognise_moved()
         if all_asked:
-            news.gone.extend(self._gone)
-            self._gone.clear()
+            wait = _TOLD_SEC if self._known is not None else 0.0
+            for path, (_stamp_then, since) in list(self._gone.items()):
+                if since <= time.monotonic() - wait:
+                    news.gone.append(path)
+                    del self._gone[path]
             self.known_until = min(
                 [began, *(listing.when for listing in self._seen.values())]
-            )
+            ) - wait
         self._news = News()                  # that one can be big
         return news
 
@@ -312,7 +347,7 @@ class Rounds:
         self._everything.done(took if self._been_everywhere else 0.0)
         if complete:
             self._under_way, self._been_everywhere = None, True
-            self._took = self._took_so_far
+            self.took = self._took_so_far
             self._sum_up()
         return complete
 
@@ -328,6 +363,24 @@ class Rounds:
         # But one that is huge is at the expense of going through everything.
         self._everything.ended += self._took_for_big * (1 + self._everything.rest)
         return complete
+
+    def _look_again(self) -> None:
+        """Where there was no telling, or we have been asked to look."""
+        now, spent = time.monotonic(), 0.0
+        due = [folder for folder, (when, _wait) in self._soon.items() if when <= now]
+        if not due or now < self._looking_again.due(0.0):
+            return
+        for folder in due:
+            started = time.monotonic()
+            for _folder in self._work_off([(folder, NEW)]):
+                pass
+            took = time.monotonic() - started
+            when, wait = self._soon.pop(folder, (now, 0.0))
+            if when > now:                   # or else it is settled, or not there any more
+                big = took > _BIG_FOLDER_SEC
+                self._soon[folder] = when + took * _BIG_FOLDER_REST * big, wait
+                spent += 0.0 if big else took
+        self._looking_again.done(spent)
 
     def _sum_up(self) -> None:
         """What do we know, now that we have been everywhere?"""
@@ -346,7 +399,7 @@ class Rounds:
         whole = self._files + _AS_MANY_FILES * len(self._seen)
         self._small, together = [], 0.0
         for root in sorted(size, key=size.__getitem__):
-            together += self._took * size[root] / max(whole, 1)
+            together += self.took * size[root] / max(whole, 1)
             if together <= _NEXT_TO_NOTHING:
                 self._small.append(root)
         self._everything.rest = 1 / _SHARE - 1
@@ -509,7 +562,7 @@ class Rounds:
                 if stamp is not None:        # nobody can tell what has become of it
                     stamps += stamp
                     names.append(entry.name)
-        now = _Listing(names, stamps, folders, itself, began)
+        now, self._undecided = _Listing(names, stamps, folders, itself, began), False
         if before is None and kind == NEW:
             above = self._seen.get(os.path.dirname(folder))
             if above is not None and above.itself[0] != itself[0]:
@@ -523,11 +576,16 @@ class Rounds:
 
         inside = os.path.join(folder, "")
         if before is None:
-            self._report_all(folder, inside, names, now, kind)
+            self._report_all(folder, inside, now, kind)
+        elif now.stamps != before.stamps or now.names != before.names:
+            self._compare(folder, inside, before, now)
+        if self._undecided:
+            self._come_back_soon(folder)
+        elif self._soon:
+            self._soon.pop(folder, None)
+        if before is None:
             todo += [(inside + name, kind) for name in reversed(folders)]
             return len(names)
-        if now.stamps != before.stamps or now.names != before.names:
-            self._compare(folder, inside, before, now)
         if which != _NEW_ONES or now.folders != before.folders:
             had = set(before.below())
             for name in reversed(folders):
@@ -544,47 +602,98 @@ class Rounds:
                 if os.path.lexists(path):
                     self._forget(path)       # from now on it is none of our business
                 else:
-                    self._gone_folders[path] = None
+                    self._gone_folders.setdefault(path, time.monotonic())
         return len(names)
 
-    def _report_all(
-        self, folder: str, inside: str, names: list[str], now: _Listing, kind: int
-    ) -> None:
+    def _report_all(self, folder: str, inside: str, now: _Listing, kind: int) -> None:
         """Of a folder that nobody has seen before."""
-        if not names:
+        if not now.stamps:
             return
-        files = ((inside + name, stamp) for name, stamp in now.files().items())
-        if kind == NEW:
-            self._news.new.extend(files)
-            self._note_busy(folder, time.time())
-            return
-        self._news.listed.append((folder, names))
+        news, files = self._news, now.files()
         if kind == FOUND:
-            self._news.found.extend(files)
-        else:
-            self._news.new.extend(
-                (path, stamp) for path, stamp in files if max(stamp[1:3]) > self._since
+            news.found.extend(
+                (inside + name, stamp) for name, stamp in files.items()
+                if self._known is None or not self._known(inside + name, stamp)
             )
+        else:
+            since = self._since if kind == THERE_BEFORE else -math.inf
+            wait = []
+            for name, stamp in files.items():
+                if max(stamp[1:3]) > since:
+                    different = self._is_news(inside + name, stamp)
+                    if different:
+                        news.new.append((inside + name, stamp))
+                    elif different is None:
+                        wait.append(name)
+            for name in wait:                # as if we had not seen it yet
+                del files[name]
+            if wait:
+                self._keep(now, files)
+        if kind == NEW:
+            self._note_busy(folder, time.time())
+        else:
+            news.listed.append((folder, list(files)))
 
     def _compare(self, folder: str, inside: str, before: _Listing, now: _Listing) -> None:
-        news, old, latest = self._news, before.files(), 0
-        for name, stamp in now.files().items():
+        news, old, files, latest, waiting = self._news, before.files(), now.files(), 0, False
+        for name, stamp in list(files.items()):
             was = old.pop(name, None)
             if was == stamp:
                 continue
             if was is None:
-                news.new.append((inside + name, stamp))
+                kind = news.new
+                self._gone.pop(inside + name, None)      # it is back
             elif was[:2] != stamp[:2]:
-                news.changed.append((inside + name, stamp))
+                kind = news.changed
             elif was[3] == stamp[3]:
-                news.touched.append((inside + name, stamp))
+                kind = news.touched
             else:
                 continue                     # only its rights
+            different = self._is_news(inside + name, stamp)
+            if different is None:            # next time, compared with what it was like before
+                waiting = True
+                if was is None:
+                    del files[name]
+                else:
+                    files[name] = was
+                continue
+            if different:
+                kind.append((inside + name, stamp))
             latest = max(latest, *stamp[1:3])
+        if waiting:
+            self._keep(now, files)
         for name, stamp in old.items():
-            self._gone[inside + name] = stamp
+            self._gone.setdefault(inside + name, (stamp, time.monotonic()))
         if latest or old:
             self._note_busy(folder, min(latest / 1e9 if latest else math.inf, time.time()))
+
+    def _keep(self, listing: _Listing, files: dict[str, Stamp]) -> None:
+        """Remember these files instead of those that are there now."""
+        self._files += len(files) - len(listing)
+        listing.names = "\0".join(files)
+        listing.stamps = array("q", (part for stamp in files.values() for part in stamp))
+
+    def _is_news(self, path: str, stamp: Stamp) -> bool | None:
+        """Is there anything to say about it?  ``None`` if that remains to be seen."""
+        if self._known is None:
+            return True
+        known = self._known(path, stamp)
+        if known:
+            return False
+        now, limit = time.time() * 1e9, _TOLD_SEC * 1e9
+        if known is None or (
+            self._soon.get(os.path.dirname(path), (0.0, 0.0))[1] < _SOON_LONGEST
+            and any(0 <= now - date < limit for date in stamp[1:3])
+        ):
+            self._undecided = True
+            return None
+        return True
+
+    def _come_back_soon(self, folder: str) -> None:
+        _when, wait = self._soon.get(folder, (0.0, _SOON_SEC / 2))
+        if folder in self._soon or len(self._soon) < _MOST_SOON:
+            wait = min(wait * 2, _SOON_LONGEST)
+            self._soon[folder] = time.monotonic() + wait, wait
 
     def _note_busy(self, folder: str, when: float) -> None:
         self._busy[folder] = when
@@ -631,7 +740,7 @@ class Rounds:
         if not news.new or not self._gone:
             return
         places = {
-            (stamp[4], *stamp[:2]): path for path, stamp in self._gone.items() if stamp[4]
+            (stamp[4], *stamp[:2]): path for path, (stamp, _s) in self._gone.items() if stamp[4]
         }
         new, news.new = news.new, []
         for path, stamp in new:
@@ -643,12 +752,12 @@ class Rounds:
                 del self._gone[old]
 
     def _empty_gone_folders(self) -> None:
-        for gone in self._gone_folders:
+        for gone, since in self._gone_folders.items():
             if gone in self._seen and not os.path.lexists(gone):
                 for folder in self._below(gone):
                     inside = os.path.join(folder, "")
                     for name, stamp in self._seen[folder].files().items():
-                        self._gone[inside + name] = stamp
+                        self._gone[inside + name] = stamp, since
                 self._forget(gone)
         self._gone_folders.clear()
 

@@ -64,8 +64,8 @@ cd antywirus/antivirus
 ```
 
 Więcej nie trzeba, ale warto dodać dwie paczki. Z `watchdog` jądro samo zawiadamia
-o każdej zmianie; bez niej Aegis przegląda foldery w kółko i przy stu tysiącach plików
-zauważa niektóre zmiany dopiero po kilkunastu sekundach. `psutil` daje dokładniejsze
+o zmianach, i to od razu; bez niej Aegis przegląda foldery w kółko i przy stu tysiącach
+plików zauważa niektóre dopiero po kilkunastu sekundach. `psutil` daje dokładniejsze
 dane o procesach. Okno potrzebuje Tkintera, który na Debianie i Ubuntu też jest osobną
 paczką. Na Ubuntu 24.04 wystarczą paczki z systemu:
 

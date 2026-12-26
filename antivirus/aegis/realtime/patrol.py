@@ -1,0 +1,122 @@
+"""What the news from the kernel leave out.
+
+As long as they come, there is no need to go through the folders over and over: they are
+there at once, and cost next to nothing.  But they do not tell of everything, and nobody says
+so.  A file can be written to through another name that it has somewhere else (a hard link).
+And when too much is going on at once, some of the news get lost.
+
+So next to them everything is compared with what it was before, slowly and every now and then:
+the fewer files there are, the more often.  Whatever is different, and has not been looked at
+yet, goes the same way as any other change.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections.abc import Callable
+
+from .rounds import News, Rounds
+
+__all__ = ["Patrol"]
+
+#: Everything is compared this often, as long as that takes no more than a hundredth of one
+#: core, and once a minute if it takes more.
+_PACE_SEC, _PACE_LONGEST = 5.0, 60.0
+_REST = 100
+#: Documents are being destroyed, and the kernel does not say a word.  Until that has not
+#: happened for so long, there is nothing more important.
+_HURRY_SEC, _PACE_IN_A_HURRY = 60.0, 2.0
+#: At one go.  Everybody else has to queue for the interpreter meanwhile.
+_SLICE_SEC = 0.02
+#: Whatever has gone wrong may well go wrong again.
+_AFTER_A_FAILURE = 5.0
+
+
+class Patrol:
+    """Goes through the folders on the side, and has the monitor *take in* what is different.
+
+    *survive* calls a function and tells whether that went well.
+    """
+
+    def __init__(
+        self,
+        rounds: Rounds,
+        take_in: Callable[[News, Rounds], None],
+        survive: Callable[..., bool],
+    ) -> None:
+        self._rounds = rounds
+        self._take_in = take_in
+        self._survive = survive
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._orders: list[Callable[[], None]] = []      # Rounds are for one thread only
+        self._hurry_until = -math.inf
+
+    # ------------------------------------------------------------------
+    # asked by others
+    # ------------------------------------------------------------------
+    @property
+    def known_until(self) -> float:
+        """Whatever happened before this moment has been noticed, announced or not."""
+        return self._rounds.known_until
+
+    @property
+    def in_a_hurry(self) -> bool:
+        return time.monotonic() < self._hurry_until
+
+    def hurry(self) -> None:
+        """Somebody destroys documents, and only we have noticed."""
+        self._hurry_until = time.monotonic() + _HURRY_SEC
+        self._wake.set()
+
+    def look_now(self) -> None:
+        """Some news may have been lost, so do not wait until it is time again."""
+        self._order(self._rounds.begin_again)
+
+    def drop(self, root: str) -> None:
+        """This folder is gone, or another one is in its place."""
+        self._order(lambda: self._rounds.drop(root))
+
+    def clock_put_back(self, seconds: float) -> None:
+        self._order(lambda: self._rounds.clock_put_back(seconds))
+
+    def _order(self, what: Callable[[], None]) -> None:
+        with self._lock:
+            self._orders.append(what)
+        self._wake.set()
+
+    # ------------------------------------------------------------------
+    # doing it
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="aegis-patrol", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            pause = self._rounds.pause if self._survive(self.step) else _AFTER_A_FAILURE
+            self._wake.wait(pause)
+            self._wake.clear()
+
+    def step(self, seconds: float = _SLICE_SEC) -> None:
+        """Do what is due, for about so many *seconds*."""
+        with self._lock:
+            orders, self._orders = self._orders, []
+        for order in orders:
+            order()
+        rounds = self._rounds
+        rounds.pace = _PACE_IN_A_HURRY if self.in_a_hurry else min(
+            max(_PACE_SEC, rounds.took * _REST), _PACE_LONGEST
+        )
+        self._take_in(rounds.look(seconds), rounds)

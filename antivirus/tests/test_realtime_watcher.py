@@ -11,6 +11,7 @@ That is a bounded wait on a predicate, not a sleep-and-hope.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import random
 import threading
@@ -788,6 +789,89 @@ class FakeTracker:
     def info(self, pid): return None
     def joined(self): return []
     def members(self, pid): return [pid]
+
+
+class Listening(FakeTracker):
+    """Only takes down what it is asked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list = []
+
+    def authors(self, changes, topic=""):
+        self.asked += changes
+        return {}
+
+
+def test_who_wrote_a_file_is_a_question_about_the_moment_it_was_written(config, bus):
+    """With many files it can take half a minute until a change is found.  Whoever writes
+    a lot by then may not even have been running when it was made."""
+    tracker = Listening()
+    harness, asked = Harness(config, bus, "polling", tracker=tracker), tracker.asked
+    try:
+        path = harness.write("umowa.docx", os.urandom(3000))
+        harness.monitor.start(background=False)
+        now = time.time()
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY, changed=now - 30)
+        assert harness.monitor.drain_once() == 1
+        assert [round(now - change.end) for change in asked] == [30]
+        # Not if somebody has given it a date from the future.
+        asked.clear()
+        harness.write("umowa.docx", os.urandom(4000))
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY, changed=now + 3000)
+        assert drain_until(harness.monitor, lambda: asked) == 1
+        assert abs(asked[0].end - now) < 5
+    finally:
+        harness.stop()
+
+
+def test_and_not_about_the_moment_there_was_room_for_it(config, bus, monkeypatch):
+    """The same goes for what did not fit into the queue."""
+    config.realtime_queue_size = 6
+    tracker = Listening()
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    real = time.time
+    began = real()
+    for number in range(30):
+        path = harness.write(f"p{number}.txt", TEXT)
+        harness.monitor.submit(path, BehaviorKind.FILE_CREATE)
+    monkeypatch.setattr(time, "time", lambda: real() + 60)
+    assert harness.monitor.status()["catching_up"] == 24
+    for _ in range(30):
+        harness.monitor.drain_once()
+    assert len(tracker.asked) == 30
+    assert all(began - 1 < change.end < real() + 1 for change in tracker.asked)
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_quiet_means_little_while_the_kernel_leaves_something_out(config, bus, monkeypatch):
+    """Whoever is suspended when documents stop being destroyed is held to be the culprit.
+    So if we only hear of that by comparing everything, it takes as long to know."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
+    harness = Harness(config, bus, "watchdog")
+    monitor = harness.monitor
+    try:
+        paths = [harness.write(f"umowa{number}.txt", b"czynsz " * 500) for number in range(6)]
+        elsewhere = os.path.dirname(harness.watched)
+        links = [os.path.join(elsewhere, os.path.basename(path)) for path in paths]
+        for path, link in zip(paths, links):
+            os.link(path, link)
+        monitor.start(background=False)
+        assert time.time() - monitor._known_until() < 5                   # noqa: SLF001
+        for link in links:
+            with open(link, "wb") as fh:
+                fh.write(random.Random(link).randbytes(3000))
+        monitor._patrol.step(math.inf)                                    # noqa: SLF001
+        compared = time.time()
+        assert monitor.drain_once() == 6
+        assert len(harness.behavior.lost_files(None)) == 6
+        time.sleep(0.1)
+        assert monitor._known_until() <= compared                         # noqa: SLF001
+        monitor._patrol.step(math.inf)                                    # noqa: SLF001
+        assert monitor._known_until() > compared                          # noqa: SLF001
+    finally:
+        harness.stop()
 
 
 def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
