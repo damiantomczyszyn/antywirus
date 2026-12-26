@@ -26,6 +26,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -286,6 +287,36 @@ def _lines(raw: Any) -> list[str]:
     """The entries of a list field, which is edited as text with one on each line."""
     items = raw if isinstance(raw, (list, tuple)) else str(raw).splitlines()
     return [item for item in (str(item).strip() for item in items) if item]
+
+
+def _checked(key: str, lines: list[str], known: Sequence[str]) -> tuple[list[str], str]:
+    """The entries of list field *key* as they are to be stored, and what is wrong with them.
+
+    What is *known* has been on the list before, and nothing is demanded of it: "Ignoruj" puts
+    any file there, even one with a line break in its name.
+    """
+    if key == "trusted_files":
+        lines = [line.lower() if _SHA256.fullmatch(line) else line for line in lines]
+        wrong = [line for line in lines if line not in known and not _SHA256.fullmatch(line)]
+        problem = "skrót SHA-256 to 64 cyfry szesnastkowe, a nie {}."
+    else:
+        # A part of a path would mean another place to every process.
+        wrong = [line for line in lines if line not in known and not _is_complete(line)]
+        problem = "podaj pełną ścieżkę, na przykład {example}, zamiast {}."
+    if not wrong:
+        return list(dict.fromkeys(lines)), ""
+    return lines, problem.format(
+        _the_first([f"„{one_line(line)}”" for line in wrong]),
+        example=one_line(os.path.join(os.path.expanduser("~"), wrong[0])),
+    )
+
+
+_SHA256 = re.compile("[0-9a-fA-F]{64}")
+
+
+def _is_complete(path: str) -> bool:
+    path = os.path.expanduser(path)
+    return os.path.isabs(path) or path.startswith("/")   # for Windows, a place on this drive
 
 
 def _safe_bool(value: Any) -> bool:
@@ -2796,7 +2827,10 @@ class AegisController:
                 elif kind == "secret":
                     staged[key] = str(raw).strip()
                 elif kind == "list":
-                    staged[key] = _lines(raw)
+                    before = _lines(shown.get(key, "")) if shown is not None else ()
+                    staged[key], wrong = _checked(key, _lines(raw), before)
+                    if wrong:
+                        errors.append(f"{label.partition(' (')[0]}: {wrong}")
                 elif kind == "int":
                     scale = int(field.get("scale", 1) or 1)
                     number = int(float(str(raw).strip().replace(",", ".")))

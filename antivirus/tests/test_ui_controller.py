@@ -1088,6 +1088,56 @@ def test_what_only_looks_like_a_number_is_refused(ctrl, key, typed):
     assert getattr(ctrl.config, key) == before
 
 
+@pytest.mark.parametrize("whole_form", [True, False], ids=["formularz", "pole"])
+@pytest.mark.parametrize(
+    "key, typed, reason",
+    [
+        ("trusted_files", "sekret.exe", "Zaufane pliki: skrót SHA-256 to 64 cyfry"),
+        ("trusted_files", "g" * 64, "„" + "g" * 64 + "”"),
+        ("trusted_files", "a" * 63, "„" + "a" * 63 + "”"),
+        ("excluded_paths", "Pobrane", "Wykluczone ścieżki: podaj pełną ścieżkę"),
+        ("excluded_paths", "./gry\nraz dwa\na\nb\nc", "„./gry”, „raz dwa”, „a”, „b” i jeszcze 1"),
+    ],
+)
+def test_nonsense_in_a_list_is_not_said_to_be_saved(ctrl, config, key, typed, reason, whole_form):
+    """"Zapisano.", and nothing was trusted or excluded.  A path that is not complete means
+    another place to every process."""
+    good = {"trusted_files": "b" * 64, "excluded_paths": "/dom/gry"}[key]
+    shown = ctrl.form_values() if whole_form else None
+    ok, errors = ctrl.apply_settings({**(shown or {}), key: f"{good}\n{typed}"}, shown=shown)
+    assert ok is False and len(errors) == 1 and reason in errors[0]
+    assert good not in errors[0] and getattr(config, key) == []
+
+
+@pytest.mark.parametrize("path", ["~", "~/Pobrane", "/dom/raz dwa"])
+def test_a_complete_path_can_be_excluded(ctrl, config, path):
+    assert ctrl.apply_settings({"excluded_paths": path}) == (True, [])
+    assert config.excluded_paths == [path]
+
+
+def test_a_checksum_counts_however_it_is_written(ctrl, config):
+    """Some programs print it in capital letters.  It was accepted, and had no effect."""
+    shown = ctrl.form_values()
+    typed = f"{'AB' * 32}\n{'ab' * 32}\n{'CD' * 32}"
+    assert ctrl.apply_settings({**shown, "trusted_files": typed}, shown=shown) == (True, [])
+    assert config.trusted_files == ["ab" * 32, "cd" * 32] and config.is_trusted("cd" * 32)
+
+
+def test_what_has_been_on_the_list_before_does_not_stand_in_the_way(ctrl, config):
+    """A file that "Ignoruj" has put there may be called anything, even with a line break.  And
+    an older version has let everything through."""
+    config.excluded_paths = ["/dom/dwa\nwiersze"]
+    config.trusted_files = ["bzdura", "EF" * 32]
+    shown = ctrl.form_values()
+    form = {
+        **shown, "excluded_paths": shown["excluded_paths"] + "\n/dom/nowe",
+        "trusted_files": shown["trusted_files"] + "\n" + "a" * 64,
+    }
+    assert ctrl.apply_settings(form, shown=shown) == (True, [])
+    assert config.excluded_paths == ["/dom/dwa\nwiersze", "/dom/nowe"]
+    assert set(config.trusted_files) == {"bzdura", "ef" * 32, "a" * 64}
+
+
 def test_only_what_was_edited_in_the_form_is_applied(ctrl, config):
     """The rest may have changed since the form was filled in: restoring a file adds to the
     trusted ones, "Ignoruj" to the exclusions.  Saving a new colour undid both."""
