@@ -76,17 +76,21 @@ from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .checks import QUICK_SIZE, Check, Checks
 from .documents import Documents
 from .filetypes import (
-    content_fits_name,
+    claims_a_type,
+    content_kind,
     decoded_length,
+    does_not_belong,
     encoded_noise,
     expected_end,
     falls_apart,
     is_program,
-    is_recognised,
     is_text,
     is_wiped,
+    known_extension,
+    locked_in,
     noise_level,
 )
+from .formats import is_only_begun
 from .programs import program_of
 from .responder import Responder
 from .trial import RUINED, Trial
@@ -1198,12 +1202,18 @@ class RealtimeMonitor:
             self._count("skipped_internal")
             return None
 
+        extra: dict[str, Any] = {"backend": self._backend, "document": item.document}
         try:
             stat = os.stat(path, follow_symlinks=bool(self._config.follow_symlinks))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             stat = None
+            if isinstance(exc, PermissionError) and item.document and self._is_shut_in(item):
+                extra.update(noise=True, locked=True, fits_name=False)
+                return _Finding(
+                    item, item.kind, self._documents.length(path), touched=item.last_ts,
+                    noise=True, sound=False, extra=extra,
+                )
 
-        extra: dict[str, Any] = {"backend": self._backend, "document": item.document}
         if stat is None:
             self._forget(path)
             # Only a reported deletion is one.  A file that is simply not there
@@ -1232,6 +1242,12 @@ class RealtimeMonitor:
             return None                      # only the rights, or it would be closed by now
 
         data, complete = self._read_prefix(path, size)
+        if not data and size and item.document and self._is_out_of_reach(item, stat):
+            extra.update(noise=True, locked=True, fits_name=False)
+            return _Finding(
+                item, item.kind, size, stamp, touched=_touched(stat), noise=True, sound=False,
+                extra=extra,
+            )
         entropy = _shannon_entropy(data) if data else None
         known = self._file_state.get(path)
         if known is None and item.old_path:
@@ -1239,20 +1255,28 @@ class RealtimeMonitor:
         prev_size, prev_entropy = known if known is not None else (None, None)
 
         extra["hits"] = item.hits
-        if prev_size is None and item.document:
-            prev_size = self._documents.length(path) or None
+        if item.document:
+            extra["length_before"] = self._documents.length(path)
+            prev_size = prev_size if prev_size is not None else extra["length_before"] or None
         if prev_size is not None:
             extra["prev_size"] = prev_size
         if prev_entropy is not None:
             extra["prev_entropy"] = prev_entropy
-        if complete and data:
-            extra["content_hash"] = hashlib.sha256(data).hexdigest()
+        if data and (complete or item.document):
+            extra["begins"] = hashlib.sha256(data).hexdigest()
+            if complete:
+                extra["content_hash"] = extra["begins"]
         still_written = not force and 0 <= time.time() - _touched(stat) < _SETTLED_SEC
         noise, sound = self._judge(item, data, size, entropy or 0.0, still_written, extra)
         if noise is None:
             return _Finding(
                 item, item.kind, size, stamp, touched=_touched(stat), noise=True, unsure=True
             )
+        if (
+            noise and item.kind is BehaviorKind.FILE_RENAME and not item.wrote
+            and self._is_from_before(stat.st_mtime) and item.old_path not in self._last_handled
+        ):
+            noise = extra["noise"] = False   # it has another name, and has been like that before
         extra["is_program"] = is_program(data)
         sample = self._sample_text(data)
         if sample:
@@ -1276,6 +1300,37 @@ class RealtimeMonitor:
             extra=extra,
         )
 
+    @staticmethod
+    def _is_shut_in(item: _Pending) -> bool:
+        """Has somebody rewritten this file, and then shut the folder it is in, which is ours?"""
+        if os.name != "posix" or not item.wrote or item.quiet or item.vague:
+            return False
+        folder = os.path.dirname(item.path)
+        while folder != os.path.dirname(folder):
+            try:
+                stat = os.stat(folder)
+            except OSError:                  # an even larger one is shut
+                folder = os.path.dirname(folder)
+                continue
+            return stat.st_uid == os.geteuid() and not stat.st_mode & 0o100
+        return False
+
+    def _is_out_of_reach(self, item: _Pending, stat: os.stat_result) -> bool:
+        """Has somebody rewritten this file of ours, and then forbidden us to read it?
+
+        Nobody does that to a document that is still one.  Only locking it away leaves the
+        content alone.  Windows refuses to open files as well, but there somebody is
+        merely using them.
+        """
+        if os.name != "posix" or stat.st_uid != os.geteuid() or stat.st_mode & 0o400:
+            return False
+        length = self._documents.length(item.path)
+        return (
+            stat.st_mtime >= item.first_ts - _MAX_WAIT_FIRST
+            or bool(length) and length != stat.st_size
+            or self._backend != "polling" and not (item.quiet or item.vague)
+        )
+
     def _judge(
         self, item: _Pending, data: bytes, size: int, entropy: float, still_written: bool,
         extra: dict[str, Any],
@@ -1288,37 +1343,48 @@ class RealtimeMonitor:
         same content in a new file does not mean that anything was lost.
         """
         path, enough = item.path, float(self._config.behavior_entropy_threshold)
-        fits = content_fits_name(path, data)
-        if fits is None and item.old_path:
-            fits = content_fits_name(item.old_path, data)
-        recognised = is_recognised(data) if data else True
+        kind = content_kind(data, size, path) if data else ""
+        recognised = bool(kind) or not data
+        fits = None
+        if data and (known_extension(path) or known_extension(item.old_path or "")):
+            fits = recognised
         end = expected_end(data)
-        unfinished = (
+        unfinished = is_only_begun(data) or (
             bool(end) and end not in self._read_from(path, -_END_BYTES)
             and self._noisiest(data) >= enough
         )
         wiped, emptied = is_wiped(data), item.document and not size
-        spoiled = encoded_noise(data) >= enough
+        # The old name counts as well: what has merely been given another is still the same.
+        names = [name for name in (path, item.old_path) if name and claims_a_type(name)]
+        odd = bool(names) and all(does_not_belong(name, data, kind) for name in names)
+        gone = item.document and odd and not wiped and not self._documents.is_odd(path)
+        spoiled, locked_up = encoded_noise(data) >= enough, locked_in(data)
+        if locked_up is not None:
+            extra["locked_up"] = locked_up
         if spoiled:
             extra["content"] = decoded_length(data, size)
         elif item.document:
             spoiled = (
                 falls_apart(data) or self._goes_wrong_later(path, data, size)
+                or (locked_up is not None and any(name[-4:].lower() != ".zip" for name in names))
                 or (fits is False and self._noisiest(data) >= enough)   # a part, or a short one
             )
-            if still_written and not spoiled and (unfinished or wiped or emptied):
+            if still_written and not spoiled and (unfinished or wiped or emptied or gone):
                 return None, None
             spoiled = spoiled or unfinished
         if spoiled:
             fits, recognised = None if fits is None else False, False
 
-        odd = fits is False or (fits is None and not recognised)
+        unknown = fits is False or (fits is None and not recognised)
         noise = (
-            spoiled or (item.document and wiped)
-            or (odd and max(entropy, _shannon_entropy(data[:HEAD_BYTES])) >= enough)
+            spoiled or gone or (item.document and wiped)
+            or (unknown and max(entropy, _shannon_entropy(data[:HEAD_BYTES])) >= enough)
         )
+        if gone:
+            fits = False
         extra.update(
-            fits_name=fits, recognised=recognised, noise=noise, wiped=wiped, emptied=emptied
+            fits_name=fits, recognised=recognised, noise=noise, wiped=wiped, emptied=emptied,
+            kind=kind, odd=odd, replaced=gone and not spoiled,
         )
         if noise:
             return True, False
@@ -1376,9 +1442,12 @@ class RealtimeMonitor:
             return
 
         extra["new"], extra["sound"] = self._documents.is_new(path), finding.sound
-        if finding.noise and extra["new"]:
-            # Next to a document, and named after it?
-            extra["copy"] = self._documents.had(os.path.splitext(path)[0])
+        if extra["new"] and (finding.noise or "locked_up" in extra):
+            # Next to a document, and named after it?  Or is that one in there?
+            original, inside = os.path.splitext(path)[0], extra.get("locked_up")
+            if inside and not self._documents.had(original):
+                original = os.path.join(os.path.dirname(path), os.path.basename(inside))
+            extra["copy"], extra["original"] = self._documents.had(original), original
             extra["since"] = item.first_ts
         extra["touched"], extra["seen"] = finding.touched, item.seen
         now = time.time()
@@ -1387,7 +1456,9 @@ class RealtimeMonitor:
             entropy=finding.entropy, extra=extra,
         )
         if finding.sound is not None:
-            self._documents.seen(path, finding.sound, finding.size)
+            self._documents.seen(
+                path, finding.sound, finding.size, odd=bool(extra.get("odd"))
+            )
         if item.old_path:
             self._forget(item.old_path)
         if self._trial is not None and finding.noise:
