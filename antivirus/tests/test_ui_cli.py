@@ -26,10 +26,11 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
-from aegis.events import EventBus
+from aegis.events import EventBus, EventType
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
+from aegis.realtime.attribution import boot_id, describe_process
 from aegis.realtime.trial import Trial
 from conftest import EICAR
 
@@ -300,6 +301,59 @@ def test_status_knows_what_running_protection_has_found(run_cli, tmp_path, eicar
         protection.kill()
         protection.wait(5)
         protection.stdout.close()
+
+
+@pytest.fixture()
+def left_alone(tmp_path, eicar_bytes):
+    """A file with a virus in it, and what has been found out about it."""
+    virus = tmp_path / "wirus.com"
+    virus.write_bytes(eicar_bytes)
+    controller = AegisController(Config(data_dir=tmp_path / "gdzie-indziej"))
+    try:
+        return controller.scanner.scan_file(str(virus))
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+def test_status_names_the_files_nobody_has_dealt_with(run_cli, left_alone):
+    """It counted them - "wykryte zagrożenia: 1" - and said that all was well."""
+    run_cli("status")
+    parent = describe_process(os.getppid())
+    mark = run_cli.data_dir / f"realtime-{parent.pid}.json"
+    mark.write_text(json.dumps({
+        "pid": parent.pid, "created": parent.created, "boot": boot_id(), "threats": 1,
+        "unhandled": [{"found_at": time.time(), "verdict": left_alone.to_dict()}],
+    }))
+    code, out, _err = run_cli("status")
+    assert code == cli.EXIT_THREATS and "Nieobsłużone zagrożenia (1): wirus.com." in out
+    [row] = [row for row in out.splitlines() if left_alone.path in row]
+    assert left_alone.threat_name in row and "krytyczny" in row
+    # What it says is to be done about it does work.
+    [hint] = [row.split(cli.PROG)[1] for row in out.splitlines() if "--quarantine" in row]
+    code, out, _err = run_cli(*hint.replace("PLIK", left_alone.path).split())
+    assert "ok" in out and not os.path.exists(left_alone.path)
+    code, out, _err = run_cli("status")
+    assert code == cli.EXIT_CLEAN and "wirus.com" not in out
+
+
+def test_protection_ends_with_the_files_it_has_left_alone(run_cli, monkeypatch, left_alone):
+    """After some days the line in which they were reported is far away, if it is there."""
+    def look(controller: AegisController) -> None:
+        for event, more in (EventType.THREAT_FOUND, {"verdict": left_alone}), (
+            EventType.ACTION_TAKEN, {"kind": "report", "target": left_alone.path, "ok": True},
+        ):
+            controller.bus.publish(event, "", **more)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(AegisController, "keep_mark", look)
+    folder = str(run_cli.tmp)
+    code, out, _err = run_cli("realtime", "--paths", folder)
+    assert code == cli.EXIT_THREATS
+    summary = out.split("Zatrzymywanie ochrony...")[1]
+    assert "Pliki czekające na decyzję: 1" in summary and left_alone.path in summary
+    said = json.loads(run_cli("realtime", "--paths", folder, "--json")[1])
+    assert [row["path"] for row in said["unhandled"]] == [left_alone.path]
 
 
 def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):

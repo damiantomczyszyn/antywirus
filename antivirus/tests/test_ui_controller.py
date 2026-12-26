@@ -1551,6 +1551,59 @@ def test_a_folder_that_somebody_else_waits_for_is_named(ctrl, config, guard):
 
 
 @needs_proc
+def test_what_protection_elsewhere_has_left_alone_is_shown_here(
+    ctrl, config, keep_watch, eicar_bytes
+):
+    """The terminal reported it, as it had been told to.  The window stayed green, and
+    `aegis status` knew that there was a threat, but not where."""
+    _needs_quarantine(ctrl)
+    virus = Path(config.realtime_paths[0]) / "moje.com"
+    config.realtime_action = ActionKind.REPORT
+    config.save()
+    keep_watch()
+    virus.write_bytes(eicar_bytes)
+    end = time.monotonic() + 10
+    while not (rows := ctrl.dashboard()["unhandled"]):
+        assert time.monotonic() < end, news(ctrl)
+        time.sleep(0.05)
+    assert [(row["path"], row["name"]) for row in rows] == [(str(virus), "moje.com")]
+    assert news(ctrl).startswith("ZAGROŻENIE: Nieobsłużone zagrożenia (1): moje.com.")
+    assert ctrl.is_unhandled(str(virus)) and not ctrl.is_unhandled(str(virus) + "x")
+    # Here as well it is known why, and what it is called when it is put away.
+    assert "sygnatura" in ctrl.explain_path(str(virus)).lower()
+    assert ctrl.quarantine_path(str(virus)).ok
+    assert "EICAR" in ctrl.quarantine_items()[0].threat_name.upper()
+    assert ctrl.dashboard()["unhandled"] == [] and "Nieobsłużone" not in news(ctrl)
+    assert ctrl.whereabouts(str(virus)) == "w kwarantannie"
+
+
+@needs_proc
+def test_the_word_of_another_process_is_not_the_last(ctrl, config, guard, samples, eicar_bytes):
+    """What has been decided or found out here since then counts, even if it does not know."""
+    _needs_scanner(ctrl)
+    folder = Path(config.realtime_paths[0])
+    names = ("zostaje", "zniknal", "wykluczony", "naprawiony", "znany-tutaj")
+    for name in names:
+        (folder / name).write_bytes(eicar_bytes)
+    found = [
+        ctrl.scanner.scan_bytes(eicar_bytes, str(folder / name), announce=False) for name in names
+    ]
+    told = [{"found_at": 5.0, "verdict": verdict.to_dict()} for verdict in found]
+    guard([str(folder)], unhandled=[*told, told[0], {"found_at": 1.0}, "nie wiadomo co", None])
+    assert len(ctrl.dashboard()["unhandled"]) == len(names)
+
+    (folder / "zniknal").unlink()
+    ctrl.ignore_path(str(folder / "wykluczony"))
+    (folder / "naprawiony").write_text("nic")
+    for name in "naprawiony", "znany-tutaj":
+        assert ctrl.start_scan([str(folder / name)]) and ctrl.wait_for_scan(30)
+    left = [row["name"] for row in ctrl.dashboard()["unhandled"]]
+    assert sorted(left) == ["znany-tutaj", "zostaje"], "każdy raz, i tylko te"
+    guard([str(folder)])                               # an older version says nothing about it
+    assert [row["name"] for row in ctrl.dashboard()["unhandled"]] == ["znany-tutaj"]
+
+
+@needs_proc
 def test_the_mark_of_protection_is_never_half_written(ctrl, config):
     """Whoever reads it at that moment would say that nobody is keeping watch."""
     assert ctrl.set_realtime(True)

@@ -353,10 +353,11 @@ wisi na ekranie, przestaje pytać i mówi, co się stało, ktokolwiek zdecydowa�
 ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian (`locking.py`), żeby
 nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
 
-W znaczniku stoi, których folderów proces pilnuje i co dotąd znalazł. Ochrona jednego
-folderu w terminalu nie uchodzi więc za ochronę wszystkich: foldery z ustawień, których
-nie pilnuje nikt, okno i `aegis status` wymieniają po nazwie. Liczby w `aegis status` też
-są stamtąd, bo samo polecenie niczego nie skanuje.
+W znaczniku stoi, których folderów proces pilnuje, co dotąd znalazł i które pliki
+zostawił do decyzji. Ochrona jednego folderu w terminalu nie uchodzi więc za ochronę
+wszystkich: foldery z ustawień, których nie pilnuje nikt, okno i `aegis status`
+wymieniają po nazwie. Liczby i pliki w `aegis status` też są stamtąd, bo samo polecenie
+niczego nie skanuje.
 
 To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
@@ -372,9 +373,10 @@ odbiera je z kolejki.
 
 Plik, w którym coś znaleziono, a nikt nic z nim nie zrobił, czeka na pulpicie pod
 nagłówkiem *Potrzebna Twoja decyzja*, obok wstrzymanych programów. Nieważne, czy
-znalazło go skanowanie, czy ochrona. Znika stamtąd po decyzji, a także wtedy, gdy
-zniknie z dysku, zostanie wykluczony albo następne skanowanie sprawdzi go w całości i
-uzna za czysty. Okno pamięta o nim do zamknięcia.
+znalazło go skanowanie, czy ochrona, także ta w terminalu. Znika stamtąd po decyzji,
+a także wtedy, gdy zniknie z dysku, zostanie wykluczony albo następne skanowanie sprawdzi
+go w całości i uzna za czysty. Każdy proces pamięta o swoich plikach do końca pracy,
+a `aegis realtime` wymienia je na pożegnanie.
 
 ## Fałszywe alarmy
 

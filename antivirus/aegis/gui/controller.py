@@ -447,6 +447,8 @@ class AegisController:
         #: Files that something has been found in and nothing has been done about.
         self._outstanding: dict[str, dict[str, Any]] = {}
         self._examined = 0                           # how far we are with looking after them
+        #: Those that protection in other processes mentions, and when we found them harmless.
+        self._told_of: dict[str, float] = {}
         self._counts: dict[str, int] = {
             "scanned": 0,
             "threats": 0,
@@ -736,6 +738,8 @@ class AegisController:
                     if row and row["tag"] in ("clean", Severity.LOW.value):
                         self._outstanding.pop(row["path"], None)      # fixed meanwhile
                         self._verdicts.pop(row["path"], None)
+                        if row["path"] in self._told_of:
+                            self._told_of[row["path"]] = event.timestamp
                 if row and job:
                     self._progress["current"] = row.get("path", self._progress["current"])
                     if etype is EventType.SCAN_FILE_DONE:
@@ -835,7 +839,17 @@ class AegisController:
         }
 
     def _unhandled(self) -> list[dict[str, Any]]:
-        """Files somebody has to decide about, the worst first.
+        """Files somebody has to decide about, the worst first, whoever has found them."""
+        return self._worst_first([*self._unhandled_here(), *self._unhandled_elsewhere()])
+
+    @staticmethod
+    def _worst_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
+            rows, key=lambda row: (-SEVERITY_ORDER[Severity(row["severity"])], row["found_at"])
+        )
+
+    def _unhandled_here(self) -> list[dict[str, Any]]:
+        """Those that this process has found.
 
         What the user has taken away by hand, or excluded in the settings, is none of them any
         more.  There may be thousands, so only some are looked at each time.
@@ -849,13 +863,33 @@ class AegisController:
                     del self._outstanding[path]
             now = time.time()
             rows = [row for row in self._outstanding.values() if row["counts_from"] <= now]
-        return sorted(
-            rows, key=lambda row: (-SEVERITY_ORDER[Severity(row["severity"])], row["found_at"])
-        )
+        return self._worst_first(rows)
+
+    def _unhandled_elsewhere(self) -> list[dict[str, Any]]:
+        """Those that protection in other processes has left alone, as their marks say."""
+        told: dict[str, tuple[float, FileVerdict]] = {}
+        for item in (item for guard in self.guards() for item in guard.get("unhandled", ())):
+            try:
+                found_at, verdict = float(item["found_at"]), FileVerdict.from_dict(item["verdict"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            if os.path.lexists(verdict.path) and not self.config.is_excluded(verdict.path):
+                told[verdict.path] = found_at, verdict
+        rows = []
+        with self._lock:
+            self._told_of = {path: self._told_of.get(path, 0.0) for path in told}
+            for path, (found_at, verdict) in told.items():
+                # What we have found out ourselves since then counts for more.
+                if path not in self._outstanding and self._told_of[path] < verdict.scanned_at:
+                    self._verdicts[path] = verdict     # to say why, and to put it away
+                    rows.append({**self.row_from_verdict(verdict), "found_at": found_at})
+        return rows
 
     def is_unhandled(self, path: str) -> bool:
         with self._lock:
-            return path in self._outstanding
+            if path in self._outstanding:
+                return True
+        return any(row["path"] == path for row in self._unhandled_elsewhere())
 
     def _settle(self, path: str, kind: str) -> None:
         """Something has been done about *path*: no open threat any more, and the results
@@ -1028,7 +1062,7 @@ class AegisController:
             verdict = self._verdicts.get(path)
         if result in gone:
             return result
-        # What protection has found has no row among the results.
+        # What protection has found has no row among the results, here or elsewhere.
         if verdict is not None and not os.path.lexists(path) and any(
             (entry.original_path, entry.sha256) == (path, verdict.sha256)
             for entry in self.quarantine_items()
@@ -1705,11 +1739,9 @@ class AegisController:
         fresh = mark.with_suffix(".tmp")
         try:
             if running and me is not None:
-                says = self._monitor_says()
                 self._mark = {
                     "pid": me.pid, "created": me.created, "boot": boot_id(),
-                    "paths": says.get("paths", []), "missing": says.get("missing", []),
-                    "unchecked": says.get("unchecked", 0), **self._found_so_far(),
+                    **self._news_for_others(),
                 }
                 # Whoever reads it at this moment must find all of it, or he would say that
                 # nobody is keeping watch.
@@ -1731,13 +1763,24 @@ class AegisController:
             return                            # it is being switched on or off right now
         try:
             self._marked_at = time.monotonic()
-            says = {**self._monitor_says(), **self._found_so_far()}
-            if self.realtime_running and any(
-                says.get(key, value) != value for key, value in self._mark.items()
-            ):
+            if self.realtime_running and {**self._mark, **self._news_for_others()} != self._mark:
                 self._mark_running(True)
         finally:
             self._switching.release()
+
+    def _news_for_others(self) -> dict[str, Any]:
+        """What we guard, what has been found, and what is left for the user to decide."""
+        says, left = self._monitor_says(), self._unhandled_here()[:MAX_UNHANDLED]
+        with self._lock:
+            known = [(row["found_at"], self._verdicts.get(row["path"])) for row in left]
+        return {
+            "paths": says.get("paths", []), "missing": says.get("missing", []),
+            "unchecked": says.get("unchecked", 0), **self._found_so_far(),
+            "unhandled": [
+                {"found_at": found_at, "verdict": verdict.to_dict()}
+                for found_at, verdict in known if verdict is not None
+            ],
+        }
 
     def _found_so_far(self) -> dict[str, int]:
         """Since this process was started, by protection as well as by scans."""
@@ -1752,7 +1795,7 @@ class AegisController:
         """Other Aegis processes that have realtime protection running, by their marks.
 
         *paths* are the folders one of them guards, or None: older versions do not say.
-        Nor do they say what they have found so far.
+        Nor do they say what they have found so far, and what they have left alone.
         """
         others: list[dict[str, Any]] = []
         for mark in sorted(Path(self.config.data_dir).glob("realtime-*.json")):
@@ -1767,10 +1810,12 @@ class AegisController:
             info = describe_process(pid)
             if same_boot and info is not None and abs(info.created - created) < 1.5:
                 folders, missing = said.get("paths"), said.get("missing")
+                left = said.get("unhandled")
                 others.append({
                     "pid": pid,
                     "paths": [*map(str, folders)] if isinstance(folders, list) else None,
                     "missing": [*map(str, missing)] if isinstance(missing, list) else [],
+                    "unhandled": left if isinstance(left, list) else [],
                     **{
                         key: said[key] for key in ("unchecked", *self._found_so_far())
                         if isinstance(said.get(key), int)

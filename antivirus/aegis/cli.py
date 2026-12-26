@@ -761,9 +761,11 @@ def _keep_guard(
     waiting = controller.suspended_rows()
     missing = controller.realtime_status().get("missing") or []
     # Programs as well as files, like in the window.
-    counts = controller.dashboard()["counts"]
+    data = controller.dashboard()
+    counts = data["counts"]
     summary = {
         "suspended": waiting,
+        "unhandled": data["unhandled"],
         "threats": counts["threats"],
         "behavior_alerts": counts["behavior_alerts"],
         "backend": status.get("backend", "?"),
@@ -790,6 +792,7 @@ def _keep_guard(
             if any(row["running"] for row in waiting):
                 _out()
                 _out("  Od teraz nikt nie pilnuje, żeby się nie obudziły - zdecyduj od razu.")
+        _print_unhandled(data)
     return EXIT_THREATS if counts["threats"] or waiting else EXIT_CLEAN
 
 
@@ -835,6 +838,23 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _out("  Pod numerem 0 jest sprawca, którego nie udało się ustalić. Może dalej działać, więc")
         _out("  przeskanuj komputer. Gdy już o tym wiesz, zdejmij ten wpis z listy:")
         _out(f"    {PROG} suspended resume 0")
+
+
+def _print_unhandled(data: dict[str, Any]) -> None:
+    """Files that something has been found in and nothing has been done about."""
+    rows, number = data["unhandled"][:20], data["counts"]["outstanding"]
+    if not rows:
+        return
+    _out()
+    _out(f"Pliki czekające na decyzję: {number}")
+    listed = [
+        [row["path"], row["threat"], _severity_label(row["severity"]), row["since"]] for row in rows
+    ]
+    if number > len(rows):
+        listed.append(["...", f"i jeszcze {number - len(rows)}", "", ""])
+    _out(_table(["plik", "zagrożenie", "poziom", "od"], listed))
+    _out()
+    _out(f"  Zabierz do kwarantanny:  {PROG} scan PLIK --quarantine")
 
 
 def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int:
@@ -1096,7 +1116,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     )
     # This command has scanned nothing itself, and its zeros looked like an answer.  Whoever
     # has protection running knows more.
-    data["counts"] = {"quarantined": data["counts"]["quarantined"]}
+    data["counts"] = {key: data["counts"][key] for key in ("quarantined", "outstanding")}
     if args.json:
         _dump_json(data)
         return code
@@ -1127,6 +1147,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
             ],
         )
     )
+    _print_unhandled(data)
     if data["degraded"]:
         _out()
         _out("Tryb ograniczony — niedostępne moduły:")
