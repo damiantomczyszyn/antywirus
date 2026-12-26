@@ -857,6 +857,28 @@ def test_the_user_is_told_about_a_program_that_got_away(window, tmp_path, left):
     settle(window, lambda: not program.exists())
 
 
+@pytest.mark.parametrize("where", ["pytanie", "lista"])
+def test_the_user_is_told_about_documents_nobody_knows_who_destroyed(window, where):
+    destroy(window.controller, None, BILLS[:12])
+    look_around(window.controller)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    said, answers = texts(question(window)), buttons(question(window))
+    assert "Nie wiadomo, kto zniszczył pliki" in said and "pełne skanowanie" in said
+    assert BILLS[0] in said and set(answers) == {"Rozumiem"}
+    [row] = rows(window.suspended_tree)
+    assert row[0] == "nieznany program" and "nie wiadomo, kto to był" in row
+    assert window.btn_end.instate(["disabled"]) and window.btn_keep.cget("text") == "Rozumiem"
+    (answers["Rozumiem"] if where == "pytanie" else window.btn_keep).invoke()
+    settle(window, lambda: "przyjęto do wiadomości" in window.var_status.get())
+    assert "Nieznany program: " in window.var_status.get() and "PID" not in window.var_status.get()
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+    assert rows(window.suspended_tree) == [] and window.answers == []
+    assert "dokument" not in window.var_banner_detail.get()
+    assert not [w for w in window.root.winfo_children() if w.winfo_class() == "Toplevel"]
+
+
 def test_closing_the_window_does_not_ask_about_what_has_ended(window, left_behind):
     """There is nothing to keep an eye on, and it will be there the next time."""
     window.on_close()

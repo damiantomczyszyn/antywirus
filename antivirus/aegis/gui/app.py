@@ -1729,7 +1729,8 @@ class AegisApp:
         row = self._chosen_suspended()
         if row is None:
             return
-        self._status(f"Wznawianie programu {row['name']}...")
+        if row["pid"]:
+            self._status(f"Wznawianie programu {row['name']}...")
         self._decided_here.add(_identity(row))
         self._carry_out("wznowienie programu", self.controller.resume_suspended, row["pid"])
 

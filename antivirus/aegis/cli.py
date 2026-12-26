@@ -802,7 +802,10 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _table(
             ["PID", "program", "rozpoznanie", "od", "stan"],
             [
-                [r["pid"], r["program"] or r["cmdline"][:60], r["threat"], r["since"], r["state"]]
+                [
+                    r["pid"], r["program"] or r["cmdline"][:60] or r["name"], r["threat"],
+                    r["since"], r["state"],
+                ]
                 for r in rows
             ],
         )
@@ -817,16 +820,21 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
             for line in [*lost, rest]:
                 if line:
                     _out(f"      {_shown(line)}")
-    if rows:
+    if known := [row for row in rows if row["pid"]]:
         _out()
         _out(f"  Zakończ:  {PROG} suspended end PID")
         _out(f"  Wznów:    {PROG} suspended resume PID")
-        if not all(row["running"] for row in rows):
+        if not all(row["running"] for row in known):
             _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
-        if any(row["ends"] for row in rows):
+        if any(row["ends"] for row in known):
             _out("  Przy kim stoi godzina, tego Aegis wtedy sam zakończy, chyba że go wznowisz.")
-        if not all(row["certain"] for row in rows):
+        if not all(row["certain"] for row in known):
             _out("  Kto skończył się, zanim dało się go sprawdzić, jest tylko podejrzany.")
+    if len(known) < len(rows):
+        _out()
+        _out("  Pod numerem 0 jest sprawca, którego nie udało się ustalić. Może dalej działać, więc")
+        _out("  przeskanuj komputer. Gdy już o tym wiesz, zdejmij ten wpis z listy:")
+        _out(f"    {PROG} suspended resume 0")
 
 
 def _cmd_suspended(controller: AegisController, args: argparse.Namespace) -> int:

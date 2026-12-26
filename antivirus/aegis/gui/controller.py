@@ -1935,10 +1935,11 @@ class AegisController:
     @staticmethod
     def _describe_away(row: dict[str, Any]) -> str:
         """News of somebody who was over before he could be stopped, or has come back."""
-        number = row["lost_in_all"]
+        number = count_pl(row["lost_in_all"], "dokument", "dokumenty", "dokumentów")
+        if not row["pid"]:
+            return f"Nie udało się ustalić, który program zniszczył {number}."
         said = f"Program {row['name']} " + ("" if row["certain"] else "prawdopodobnie ") + (
-            f"zniszczył {count_pl(number, 'dokument', 'dokumenty', 'dokumentów')}" if number
-            else f"szkodził ({row['threat']})"
+            f"zniszczył {number}" if row["lost_in_all"] else f"szkodził ({row['threat']})"
         )
         if row["again"]:
             said += f", a teraz znowu działa (PID {', '.join(map(str, row['again']))})"
@@ -1960,13 +1961,16 @@ class AegisController:
         """Programs waiting for a decision, oldest first, ready for display.
 
         Also those that have ended before there was one.  Their files may still be there, and
-        *again* lists the processes of whoever has been started once more.
+        *again* lists the processes of whoever has been started once more.  If nobody knows who
+        has destroyed some documents, *pid* is 0, and it is for the user to take note of that.
         """
         if self.responder is None:
             return []
         try:
             records = [(record, True, []) for record in self.responder.suspended()]
             records += [(record, False, again) for record, again in self.responder.ended()]
+            if (unsolved := self.responder.unsolved()) is not None:
+                records.append((unsolved, False, []))
         except Exception as exc:  # noqa: BLE001
             self._warn(f"Nie można sprawdzić wstrzymanych programów: {_reason(exc)}")
             return []
@@ -1995,7 +1999,8 @@ class AegisController:
                 "ends": (ends := _fmt_clock(self.responder.will_end_at(record))),
                 "file_left": bool(left := self.responder.files_left(record)),
                 "state": (
-                    "znowu działa" if again
+                    "nie wiadomo, kto to był" if not record.pid
+                    else "znowu działa" if again
                     else "już nie działa, został plik" if not running and left
                     else "już nie działa" if not running
                     else "sprawdzany" if record.presumed
@@ -2015,7 +2020,8 @@ class AegisController:
         name, over = one_line(row["name"]), not row["running"]
         if over and not row["again"] and not row["file_left"]:
             return {
-                "title": f"Program „{name}” już nie działa", "end": "", "keep": "Rozumiem",
+                "title": f"Program „{name}” już nie działa" if row["pid"]
+                else "Nie wiadomo, kto zniszczył pliki", "end": "", "keep": "Rozumiem",
                 "later": "",
             }
         if over and not row["again"]:
@@ -2037,6 +2043,11 @@ class AegisController:
         *how* it ended is "" if nobody knows.  For some minutes somebody does.
         """
         name, outcome = one_line(row["name"]), None
+        if not row["pid"]:
+            return {
+                "title": "Tej wiadomości nie ma już na liście", "how": "",
+                "text": "Sprawca się znalazł albo ktoś już przyjął ją do wiadomości.",
+            }
         if self.responder is not None:
             outcome = self.responder.what_became_of(row["pid"], row["created"])
         if outcome is None:
@@ -2064,6 +2075,11 @@ class AegisController:
     @staticmethod
     def advise_suspended(row: dict[str, Any]) -> str:
         """What there is to decide about a stopped program."""
+        if not row["pid"]:
+            return (
+                "Nie udało się ustalić, który program to zrobił, więc może dalej działać. Uruchom "
+                "pełne skanowanie, a zniszczone pliki odtwórz z kopii zapasowej."
+            )
         if row["on_trial"]:
             return (
                 "Wskazują na niego poszlaki. Jeśli pliki będą niszczone dalej, choć ten program "
@@ -2109,9 +2125,11 @@ class AegisController:
                 f"zauważony o {row['since']}, gdy już się skończył" if row["got_away"]
                 else f"wstrzymany o {row['since']}"
             ),
+        ] if row["pid"] else [f"Zauważono: {row['since']}"]
+        lines += [
             f"Rozpoznanie: {row['threat']} (poziom: {row['severity_label']}, {row['score']:.0f}/100)",
             "",
-            "Po czym go rozpoznano:",
+            "Po czym go rozpoznano:" if row["pid"] else "Po czym to rozpoznano:",
             *(f"  • {one_line(reason)}" for reason in row["reasons"]),
             "",
         ]
@@ -2129,7 +2147,7 @@ class AegisController:
     def lost_to(self, row: dict[str, Any], show: int = 8) -> tuple[list[str], int, str]:
         """Some of the documents a stopped program has destroyed, how many there are in all,
         and where to find those that are not among the first ones."""
-        known = sorted({*row["lost"], *self.lost_files(row["pid"])})
+        known = sorted({*row["lost"], *self.lost_files(row["pid"] or None)})
         number = max(len(known), row["lost_in_all"])
         rest = ""
         if number > show:
@@ -2138,8 +2156,9 @@ class AegisController:
             rest = f"...i jeszcze {number - show}; wszystkie {where}: {self.config.log_path}"
         return known[:show], number, rest
 
-    def lost_files(self, pid: int) -> list[str]:
-        """Documents this program has destroyed, as far as this process has been watching."""
+    def lost_files(self, pid: int | None) -> list[str]:
+        """Documents this program (or somebody unknown) has destroyed, as far as this process
+        has been watching."""
         if self.behavior is None:
             return []
         try:
@@ -2171,13 +2190,19 @@ class AegisController:
                 self.responder.postpone(record.pid)
 
     def resume_suspended(self, pid: int) -> ActionResult:
-        """The user vouches for the program."""
+        """The user vouches for the program, or knows by now that somebody unknown has
+        destroyed documents (0)."""
         if self.responder is None:
             detail = self._unavailable("responder", "wznowić programu")
             self._warn(detail)
             return ActionResult(
                 kind=ActionKind.RESUME_PROCESS, target=f"pid:{pid}", ok=False, detail=detail
             )
+        if not pid:
+            result = self.responder.take_note()
+            if result.ok and self.behavior is not None:
+                self.behavior.forget(None)
+            return result
         return self.responder.resume_process(int(pid))
 
     def release_suspects(self) -> None:
@@ -2641,9 +2666,12 @@ class AegisController:
         for verdict in self._serious_verdicts():
             threat = describe_threat(verdict.threat_name)
             if verdict.pid is None:
-                reasons.append(
-                    f"Ktoś niszczy pliki ({threat}), ale nie udało się ustalić, który to program."
-                )
+                recorded = next((row["lost_in_all"] for row in waiting if not row["pid"]), -1)
+                if len(self.lost_files(None)) > recorded:      # and it goes on, as it seems
+                    reasons.append(
+                        f"Ktoś niszczy pliki ({threat}), ale nie udało się ustalić, "
+                        "który to program."
+                    )
                 continue
             name = self.responder.name_of(verdict) if self.responder else verdict.process or "?"
             if self._still_runs(verdict):
@@ -2652,7 +2680,8 @@ class AegisController:
                 )
             else:                            # in a moment there will be a record of that
                 reasons.append(self._describe_away({
-                    "name": name, "certain": False, "again": [], "file_left": False,
+                    "pid": verdict.pid, "name": name, "certain": False, "again": [],
+                    "file_left": False,
                     "lost_in_all": len(self.lost_files(verdict.pid)), "threat": threat,
                 }))
         if reasons:

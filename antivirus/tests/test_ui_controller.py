@@ -2034,8 +2034,9 @@ def test_a_browser_is_not_blamed_after_the_event(ctrl, got_away):
     have been put to the test, and there is no testing it any more."""
     installed = got_away(command=["/usr/bin/env", "sleep", "60"], leaves=lambda p: time.sleep(0.05))
     look_around(ctrl)
-    assert ctrl.suspended_rows() == [] and "sleep" not in news(ctrl)
-    assert "nie udało się ustalić, który to program" in news(ctrl)
+    [row] = ctrl.suspended_rows()
+    assert row["pid"] == 0 and "sleep" not in str(row) + news(ctrl)
+    assert "Nie udało się ustalić, który program zniszczył 12 dokumentów." in news(ctrl)
     assert "sprawca nieznany" in told(ctrl) and str(installed.pid) not in news(ctrl)
 
 
@@ -2099,6 +2100,96 @@ def test_whoever_was_ended_by_another_aegis_has_not_got_away(ctrl, config, progr
         culprit.wait(5)
         look_around(window)
         assert window.suspended_rows() == [] and "zly.py" not in news(window)
+
+
+# If nobody knows who it was, there is nobody to be stopped, but something to be known.
+@pytest.mark.parametrize("told_by", ["okno", "terminal", "polecenie"])
+def test_documents_destroyed_by_somebody_unknown_are_news_until_the_user_knows(
+    ctrl, config, monkeypatch, capsys, told_by
+):
+    """Ten minutes later the evidence did not count any more, and all was well again.  Whoever
+    had been away, or had started the window anew, never learned what had happened."""
+    from aegis import cli
+
+    said = "Nie udało się ustalić, który program zniszczył 23 dokumenty."
+    destroy(ctrl, None, BILLS)
+    assert "Ktoś niszczy pliki" in news(ctrl)
+    look_around(ctrl)
+    assert said in news(ctrl) and "Ktoś niszczy" not in news(ctrl), "to już przeszłość"
+    monkeypatch.setattr("aegis.realtime.behavior.EVIDENCE_TTL", 0.0)
+    look_around(ctrl)
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        for one in (ctrl, later):
+            assert news(one).startswith("ZAGROŻENIE") and said in news(one)
+            [row] = one.suspended_rows()
+            assert one.choices(row)["keep"] == "Rozumiem" and not one.choices(row)["end"]
+            text = one.explain_suspended(row)
+            assert "Zniszczone pliki (23)" in text and len(names_in(text)) == 8
+            assert "PID" not in text and "Polecenie" not in text and "pełne skanowanie" in text
+        if told_by == "polecenie":
+            command = ["--data-dir", str(config.data_dir), "suspended"]
+            assert cli.main([*command, "list"]) == cli.EXIT_THREATS
+            assert "suspended resume 0" in (listed := capsys.readouterr().out)
+            assert "nieznany program" in listed and "Zniszczone pliki (23)" in listed
+            assert "suspended end PID" not in listed, "nie ma kogo"
+            assert cli.main([*command, "end", "0"]) == cli.EXIT_ERROR
+            assert "nie udało się ustalić" in capsys.readouterr().err
+            assert cli.main([*command, "resume", "0"]) == cli.EXIT_CLEAN
+        else:
+            assert (ctrl if told_by == "okno" else later).resume_suspended(0).ok
+        look_around(ctrl)
+        for one in (ctrl, later):
+            assert one.suspended_rows() == [] and "dokument" not in news(one)
+
+
+def test_whoever_knows_about_it_only_hears_what_is_new(ctrl, config):
+    """All that within the ten minutes in which the evidence counts."""
+    destroy(ctrl, None, BILLS)
+    look_around(ctrl)
+    with AegisController(Config(data_dir=config.data_dir)) as elsewhere:
+        assert elsewhere.resume_suspended(0).ok
+        assert not elsewhere.resume_suspended(0).ok, "już o tym wiadomo"
+    look_around(ctrl)
+    assert "pliki" not in news(ctrl) and "dokument" not in news(ctrl)
+    destroy(ctrl, None, [f"umowa{number}.pdf" for number in range(12)])
+    assert "Ktoś niszczy pliki" in news(ctrl)
+    look_around(ctrl)
+    assert "który program zniszczył 12 dokumentów." in news(ctrl)
+
+
+@pytest.mark.parametrize("number", [23, 1200])
+def test_two_of_us_do_not_count_the_same_documents_twice(ctrl, config, number):
+    many = [f"plik{place:04}.pdf" for place in range(number)]
+    with AegisController(Config(data_dir=config.data_dir)) as terminal:
+        for one in (ctrl, terminal):
+            destroy(one, None, many)
+            look_around(one)
+        log = config.log_path.read_text(encoding="utf-8")
+        assert sum(line.count(".pdf") for line in log.splitlines()) == number
+        for one in (ctrl, terminal):
+            [row] = one.suspended_rows()
+            assert (row["lost_in_all"], len(row["lost"])) == (number, min(number, 500))
+
+
+@needs_proc
+@pytest.mark.parametrize("reaction", ["suspend_process", "kill_process"])
+def test_what_has_been_solved_is_no_riddle_any_more(ctrl, config, program, reaction):
+    """With long pauses between the documents it takes a while until the culprit is found."""
+    config.behavior_action = ActionKind(reaction)
+    destroy(ctrl, None, BILLS[:12])
+    look_around(ctrl)
+    assert "Nie udało się ustalić" in news(ctrl)
+    culprit = program()
+    destroy(ctrl, culprit, BILLS[12:])
+    ctrl.behavior.adopt(ctrl.monitor._tracker.info(culprit.pid))       # noqa: SLF001
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program = str(culprit.script)
+    ctrl.monitor._note_results(ctrl.responder.handle_process_threat(verdict))  # noqa: SLF001
+    look_around(ctrl)
+    assert "Nie udało się ustalić" not in news(ctrl)
+    assert [row["lost_in_all"] for row in ctrl.suspended_rows()] == (
+        [23] if reaction == "suspend_process" else []
+    )
 
 
 @needs_proc

@@ -581,7 +581,9 @@ class ActionResult:
         """One sentence for the log, in the user's language."""
         subject = self.target
         if subject.startswith("pid:"):
-            subject = "Program" if subject == "pid:?" else f"PID {subject[4:]}"
+            subject = {"pid:?": "Program", "pid:0": "Nieznany program"}.get(
+                subject, f"PID {subject[4:]}"
+            )
         name = f" ({threat_name})" if threat_name else ""
         done = {
             ActionKind.QUARANTINE: f"Przeniesiono do kwarantanny: {subject}{name}",

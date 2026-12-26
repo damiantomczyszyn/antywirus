@@ -314,6 +314,10 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   o stracie trzeba się dowiedzieć. Nie ma tam programów zainstalowanych, które nie mają
   powodu niszczyć plików (sprawca jest wtedy nieznany), ani tych, za które użytkownik
   ręczył. Program uruchamiany wiele razy to jeden wpis, a gdy działa znowu, wpis to mówi.
+* **Gdy sprawcy nie udało się ustalić**, na liście zostaje „nieznany program” z numerem 0
+  i spisem zniszczonych dokumentów, aż użytkownik przyjmie to do wiadomości. Poszlaki
+  ważne są 10 minut, a strata nie mija. Jeśli winny znajdzie się później, jego dokumenty
+  znikają z tego wpisu.
 * **Zniszczone dokumenty są spisane.** Plik zaszyfrowany w miejscu zachowuje nazwę, więc
   bez listy nikt by nie wiedział, co odtworzyć z kopii. Wszystkie wymienia dziennik
   (`aegis.log`), gdy tylko zapadnie wyrok albo okaże się, że sprawcy nie widać. Pierwsze
