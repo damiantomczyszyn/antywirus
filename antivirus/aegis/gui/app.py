@@ -1096,9 +1096,7 @@ class AegisApp:
                 f"Stan: {data['status_label']} · baza {data['db_version']} "
                 f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')})"
                 f"{', trwa aktualizacja' if data['update_running'] else ''}"
-                " · ochrona w czasie rzeczywistym: "
-                f"{realtime['state']} · "
-                f"przeskanowano {counts.get('scanned', 0)}"
+                f" · ochrona: {realtime['state']} · przeskanowano {counts.get('scanned', 0)}"
             ))
 
     def _refresh_suspended(

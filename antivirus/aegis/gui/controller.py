@@ -1097,14 +1097,6 @@ class AegisController:
             return gone[0]
         return ""
 
-    def clear_rows(self) -> None:
-        with self._lock:
-            self._rows.clear()
-            self._row_index.clear()
-            self._verdicts.clear()
-            self._row_cursor = 0
-            self._rows_changed.clear()
-
     def verdict_for_path(self, path: str) -> FileVerdict | None:
         with self._lock:
             return self._verdicts.get(path)
