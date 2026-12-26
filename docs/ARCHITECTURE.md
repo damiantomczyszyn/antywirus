@@ -249,7 +249,9 @@ niczego by nie rozstrzygnęła, bo razem z nim staje każdy, kto z tego dysku ko
 sprawca, a cisza świadczyłaby przeciw niewłaściwemu, i stanąłby sam Aegis, czekając na kogoś,
 kogo sam zatrzymał. Podejrzani są więc ci, którzy z dysku korzystają. Jeśli nikogo takiego
 nie widać, a dokumenty giną dalej, Aegis wskazuje program obsługujący dysk i mówi, jak go
-zakończyć.
+zakończyć. Taki, który nie pozwala do siebie zajrzeć, zdradza się w krótkiej próbie: Aegis
+zatrzymuje go na ułamek sekundy i sprawdza, czy dysk wtedy milknie. Gdyby przy tym stanął
+też cały Aegis, program wznowi osobny proces.
 
 ### Czy to na pewno on? (`trial.py`)
 

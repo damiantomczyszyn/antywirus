@@ -896,6 +896,8 @@ class Trial:
         results: list[ActionResult] = []
         charges: ProcessVerdict | None = None
         for suspect in suspects:
+            if self._responder.serves_a_drive(suspect.pid):
+                continue                      # only found out now, see _point_out_the_go_between()
             if charges is None:
                 self._behavior.adopt(suspect)
                 seen = self._behavior.verdict_for(suspect.pid)

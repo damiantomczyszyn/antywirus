@@ -5,16 +5,26 @@ writes what others have it write, as much as they do and at the same moment, and
 like the culprit.  But it cannot be put to the test.  When it stands still, so does everybody
 who uses the drive: the culprit, which would speak against the wrong one, and Aegis itself,
 waiting for somebody it has stopped and could not let go any more.
+
+A few let nobody look into them.  Those are found out by stopping them for a moment, while
+somebody else is ready to let them go on.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import signal
+import subprocess
+import threading
+import time
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
-__all__ = ["DEVICE", "drives_of", "in_the_way", "serves_a_drive"]
+__all__ = [
+    "DEVICE", "drives_of", "found_out", "in_the_way", "served_unseen", "serves_a_drive",
+    "stands_still_with",
+]
 
 #: Requests are fetched from here, and answered.  Everybody may open it, but only whoever
 #: has mounted something with it has anything to serve.
@@ -24,6 +34,14 @@ _TABLE = "/proc/self/mountinfo"
 
 #: Since then the kernel certainly tells which drive an open device belongs to.
 _TELLS_SINCE = (6, 18)
+
+#: A drive that takes longer than that to answer does not tell anything by being silent.
+_SLOWEST = 1.0
+#: It has to stay silent for this long at least, and this many times longer than usual.
+_SILENT_SEC = 0.2
+_SILENT_TIMES = 4
+#: Who was found out to serve which drive: by number and start time.
+_found_out: dict[tuple[int, bytes], str] = {}
 
 
 class _Mount(NamedTuple):
@@ -40,8 +58,10 @@ def serves_a_drive(pid: int) -> bool:
 def drives_of(pid: int) -> list[str] | None:
     """Where the drives that this process serves are mounted, as far as that can be seen.
 
-    ``None`` if it serves none, or lets nobody look into it.
+    ``None`` if it serves none, or lets nobody look into it and has not been found out.
     """
+    if _found_out and (drive := _found_out.get((pid, _started(pid)))) is not None:
+        return [drive]
     numbers = _connections(pid)
     if not numbers:
         return None
@@ -67,6 +87,86 @@ def in_the_way(drives: Sequence[str], folders: Iterable[str]) -> bool:
         for there in (os.path.join(os.path.realpath(folder), "") for folder in folders)
         for drive in ends
     )
+
+
+def served_unseen(folders: Iterable[str]) -> list[str]:
+    """Drives of ours on the way through these folders that nobody is seen to serve."""
+    folders = list(folders)
+    mounts = [
+        mount for mount in _mounts()
+        if mount.user == os.getuid() and in_the_way([mount.where], folders)
+    ]
+    if not mounts:
+        return []
+    known = {
+        number for entry in os.listdir("/proc") if entry.isdigit()
+        for number in _connections(int(entry))
+    }
+    if None in known and _kernel() < _TELLS_SINCE:
+        return []                            # somebody does serve one, and it may be any of these
+    return [mount.where for mount in mounts if mount.number not in known]
+
+
+def stands_still_with(pid: int, drive: str) -> bool:
+    """Does nobody answer for the *drive* any more when that process stands still?
+
+    Then it is the one who serves it, which is remembered.  It takes a fraction of a second
+    to find out.  Should all of Aegis come to wait for the drive meanwhile, there is a shell
+    that lets the process go on.
+    """
+    who, usually = (pid, _started(pid)), _answers_after(drive, _SLOWEST)
+    if usually is None or not who[1]:
+        return False                         # there is no telling
+    patience = max(_SILENT_SEC, usually * _SILENT_TIMES)
+    rescue = subprocess.Popen(
+        ["/bin/sh", "-c", f"sleep {patience + 1}; kill -CONT {pid}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.02)                     # each of its threads has to get its turn first
+        silent = _answers_after(drive, patience) is None and _started(pid) == who[1]
+        os.kill(pid, signal.SIGCONT)
+    except OSError:
+        return False                         # it has ended
+    finally:
+        rescue.kill()
+        rescue.wait()
+    # It may have been silent for reasons of its own.  Then it still is.
+    if not silent or _answers_after(drive, _SLOWEST) is None:
+        return False
+    _found_out[who] = drive
+    return True
+
+
+def found_out() -> set[int]:
+    """Those who let nobody look into them, but serve a drive all the same."""
+    return {pid for pid, started in list(_found_out) if _started(pid) == started}
+
+
+def _answers_after(drive: str, patience: float) -> float | None:
+    """How long it takes until the drive answers, ``None`` if it is not that soon."""
+
+    def ask() -> None:
+        try:
+            os.statvfs(drive)                # nobody but whoever serves it knows
+        except OSError:
+            pass
+
+    began = time.monotonic()
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    asking.join(patience)
+    return None if asking.is_alive() else time.monotonic() - began
+
+
+def _started(pid: int) -> bytes:
+    """When the process was started, in the words of the kernel; empty if it has ended."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return b""
 
 
 def _connections(pid: int) -> set[int | None]:

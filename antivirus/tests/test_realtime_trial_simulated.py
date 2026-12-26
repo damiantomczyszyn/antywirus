@@ -231,6 +231,9 @@ class World:
     def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
         return False
 
+    def serves_a_drive(self, pid: int) -> bool:
+        return False
+
     def handle_process_threat(self, verdict: ProcessVerdict) -> list[ActionResult]:
         if verdict.pid in self.records:
             assert self.records[verdict.pid].companion, "dwa razy ten sam"

@@ -1155,6 +1155,25 @@ def test_whoever_serves_a_drive_writes_for_others(machine, both):
     assert machine.tracker.go_between("ruined") is None                 # long over
 
 
+def test_nor_is_he_suspected_if_he_had_to_be_found_out(machine, monkeypatch):
+    """Nobody may look into him, but somebody has seen the drive fall silent with him."""
+    found_out = set()
+    monkeypatch.setattr(drives, "found_out", lambda: found_out)
+    machine.start_closed(60, "sejf")
+    machine.look()
+
+    def attack() -> list[str]:
+        machine.run(60, 50)
+        machine.look()
+        lost = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+        assert machine.tracker.authors(lost, "ruined") == {}
+        return [who.name for who in machine.tracker.suspects(topic="ruined")]
+
+    assert attack() == ["sejf"] and machine.tracker.go_between("ruined") is None
+    found_out.add(60)
+    assert attack() == [] and machine.tracker.go_between("ruined").name == "sejf"
+
+
 def test_seen_with_the_file_he_writes_for_somebody_else(machine):
     """What lies on the drive may be kept in another guarded folder, as `bindfs` does."""
     drive = machine.start(50, PYTHON, "lustro.py")

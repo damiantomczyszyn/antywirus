@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -85,18 +87,139 @@ def test_does_the_way_lead_through_it(folder, there):
     assert not drives.in_the_way([], [folder]) and not drives.in_the_way(found, [])
 
 
+@pytest.mark.parametrize("kernel, serving, unseen", [
+    ((6, 18), {7: {42}, 8: {43}}, []),                           # everybody is known
+    ((6, 18), {8: {43}, 9: {None}}, ["/home/ala/Moja chmura", "/home/ala/Praca"]),
+    ((6, 8), {9: {None}}, []),                                   # that may be the one
+    ((6, 8), {}, ["/home/ala/Moja chmura", "/home/ala/Praca", "/run/user/1000/doc"]),
+])
+def test_a_drive_may_be_served_by_one_who_lets_nobody_look(
+    device, monkeypatch, kernel, serving, unseen
+):
+    monkeypatch.setattr(drives.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(drives.os, "listdir", lambda path: ["self", *map(str, serving), "10"])
+    monkeypatch.setattr(drives, "_connections", lambda pid: serving.get(pid, set()))
+    monkeypatch.setattr(drives, "_kernel", lambda: kernel)
+    assert drives.served_unseen(iter(["/"])) == unseen
+    # It does not matter who serves one that nobody has to go through, or that of others.
+    assert drives.served_unseen(["/home/ala/Praca/umowy"]) == unseen[1:2]
+    assert drives.served_unseen(["/srv"]) == drives.served_unseen(["/media/ola/pendrive"]) == []
+
+
+@pytest.fixture()
+def programs():
+    """Three that do nothing at all."""
+    started = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
+    yield started
+    for program in started:
+        program.kill()
+        program.wait(5)
+
+
+def stands(program: subprocess.Popen) -> bool:
+    with open(f"/proc/{program.pid}/stat", encoding="ascii") as fh:
+        return fh.read().rsplit(") ", 1)[1][0] == "T"
+
+
+def test_stopping_it_for_a_moment_tells(programs, monkeypatch):
+    """The drive has nothing to say as long as the first of them stands still."""
+    server, other, ended = programs
+    ended.kill()
+    ended.wait(5)
+    monkeypatch.setattr(drives, "_found_out", {})
+    asked = []
+
+    def statvfs(where: str) -> None:
+        asked.append(where)
+        while stands(server):
+            time.sleep(0.005)
+
+    monkeypatch.setattr(drives.os, "statvfs", statvfs)
+    assert not drives.stands_still_with(other.pid, "/sejf") and drives._found_out == {}
+    assert not drives.stands_still_with(ended.pid, "/sejf")
+    assert drives.stands_still_with(server.pid, "/sejf") and set(asked) == {"/sejf"}
+    assert not stands(server) and not stands(other)
+    assert drives.drives_of(server.pid) == ["/sejf"] and drives.drives_of(other.pid) is None
+    assert drives.found_out() == {server.pid}
+    # Somebody else may get the same number one day.
+    monkeypatch.setattr(drives, "_started", lambda pid: b"12345")
+    assert drives.drives_of(server.pid) is None and drives.found_out() == set()
+
+
+@pytest.mark.parametrize("answers", [
+    [],                                      # never: one cannot tell anything by that
+    [True],                                  # it falls silent just then, all by itself
+])
+def test_a_drive_may_be_silent_for_reasons_of_its_own(programs, monkeypatch, answers):
+    monkeypatch.setattr(drives, "_found_out", {})
+    monkeypatch.setattr(drives, "_SLOWEST", 0.1)
+    over = threading.Event()
+    monkeypatch.setattr(
+        drives.os, "statvfs", lambda where: answers.pop() if answers else over.wait(10)
+    )
+    try:
+        assert not drives.stands_still_with(programs[0].pid, "/sejf")
+        assert drives._found_out == {} and not stands(programs[0])
+    finally:
+        over.set()
+
+
+def test_nobody_is_left_standing_if_aegis_has_to_wait_for_him(programs, monkeypatch):
+    """Some calls make all of Python wait.  Then nobody else could let him go on, either."""
+    server, *_ = programs
+    monkeypatch.setattr(drives, "_found_out", {})
+    calls = []
+
+    def answers_after(where: str, patience: float) -> float | None:
+        calls.append(stands(server))
+        if not calls[-1]:
+            return 0.0
+        while stands(server):
+            time.sleep(0.005)
+        return None
+
+    monkeypatch.setattr(drives, "_answers_after", answers_after)
+    began = time.monotonic()
+    assert drives.stands_still_with(server.pid, "/sejf") and calls == [False, True, False]
+    assert 1.0 < time.monotonic() - began < 8.0
+
+
 MOUNT = """
-import ctypes, os, sys
+import ctypes, os, struct, subprocess, sys
 from aegis.realtime import drives
+where, server = sys.argv[1:]
 try:
     device = os.open("/dev/fuse", os.O_RDWR)
 except OSError:
     sys.exit(77)
 libc = ctypes.CDLL(None, use_errno=True)
 options = f"fd={device},rootmode=40000,user_id={os.getuid()},group_id={os.getgid()}"
-if libc.mount(b"dysk", os.fsencode(sys.argv[1]), b"fuse.dysk", 6, options.encode()):
+if libc.mount(b"dysk", os.fsencode(where), b"fuse.dysk", 6, options.encode()):
     sys.exit(77)
-print(drives.drives_of(os.getpid()) == [sys.argv[1]])
+print(drives.drives_of(os.getpid()) == [where])
+# Now somebody else does it, and does not let anybody look.
+serving = subprocess.Popen([sys.executable, "-c", server, str(device)], pass_fds=[device])
+other = subprocess.Popen(["sleep", "30"])
+os.close(device)
+drives._connections = lambda pid: set()
+print(drives.served_unseen([where]) == [where])
+print([drives.stands_still_with(one.pid, where) for one in (other, serving)] == [False, True])
+print([drives.drives_of(one.pid) for one in (other, serving)] == [None, [where]])
+os.statvfs(where)
+for one in (other, serving):
+    one.kill()
+"""
+
+#: Answers what it is asked first, and how much room there is, and nothing else.
+SERVER = """
+import os, struct, sys
+device = int(sys.argv[1])
+while True:
+    size, what, number = struct.unpack_from("<IIQ", os.read(device, 1 << 17))
+    answer = struct.pack("<IIII48x", 7, 31, 1 << 17, 0) if what == 26 else bytes(80)
+    known = what in (17, 26)
+    answer = answer if known else b""
+    os.write(device, struct.pack("<IiQ", 16 + len(answer), 0 if known else -38, number) + answer)
 """
 
 
@@ -106,10 +229,10 @@ def test_a_real_one(tmp_path):
     where = tmp_path / "Moja chmura"
     where.mkdir()
     said = subprocess.run(
-        ["unshare", "-Urm", sys.executable, "-c", MOUNT, str(where)],
+        ["unshare", "-Urm", sys.executable, "-c", MOUNT, str(where), SERVER],
         capture_output=True, text=True, timeout=30,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     if said.returncode == 77 or said.stderr.startswith("unshare:"):
         pytest.skip("tu nie wolno podłączyć dysku")
-    assert said.stdout.strip() == "True", said.stderr
+    assert said.stdout.split() == ["True"] * 4, said.stderr

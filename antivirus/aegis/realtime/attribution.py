@@ -1377,7 +1377,7 @@ class WriterTracker:
         return {
             self._leader_of(pid) for pid, created in list(self._serving.items())
             if pid in self._totals and self._totals[pid].created == created
-        }
+        } | {self._leader_of(pid) for pid in drives.found_out()}
 
     # ------------------------------------------------------------------
     # answering
@@ -1459,8 +1459,8 @@ class WriterTracker:
 
         Only as many as the numbers cannot tell apart from the likeliest one.
         """
-        ruled_out = set(exclude)
         with self._lock:
+            ruled_out = {*exclude, *self._servants()}
             when, ranking = self._rankings.get(topic, (0.0, {}))
             if self._last_look is None or self._last_look - when > _RECENT_TTL:
                 return []                    # about something long gone
@@ -1719,14 +1719,18 @@ class WriterTracker:
             seconds = sum(looks[index].end - looks[index].start for index in indices)
             return sum(looks[index].busy.get(pid, 0) for index in indices) / 1e9 / (seconds or 1.0)
 
-        out = {}
+        out: dict[int, float] = {}
         for pid in {pid for index in meanwhile for pid in looks[index].busy} - innocent:
             then, before = busy(pid, meanwhile), busy(pid, earlier)
             there = sum(1 for span in spans if any(pid in looks[index].busy for index in span))
             out[pid] = min(
                 1.0 + _PLAUSIBLE * before / then + _MISS * (1 - there / len(spans)), _MISS
             ) if then else _MISS
-        return out
+        with self._lock:
+            servants = out.keys() & self._servants()
+            if servants:
+                self._go_betweens[topic] = now, min(servants, key=lambda pid: out[pid])
+        return {pid: fit for pid, fit in out.items() if pid not in servants}
 
     def _averaged(
         self, suspects: dict[int, float], unmeasured: dict[int, float], weight: int, now: float,

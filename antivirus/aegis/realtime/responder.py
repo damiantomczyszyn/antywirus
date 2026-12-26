@@ -752,10 +752,8 @@ class Responder:
         can it stand still until the user has decided if Aegis has to go through that drive.
         Otherwise somebody proven guilty is stopped all the same.
         """
-        found = drives.drives_of(pid)
-        if found is None or not on_trial and not drives.in_the_way(
-            found, [*map(os.path.expanduser, self._config.realtime_paths), self._config.data_dir]
-        ):
+        found = drives.drives_of(pid) if self.serves_a_drive(pid) else None
+        if found is None or not on_trial and not drives.in_the_way(found, self._ways()):
             return None
         info = describe_process(pid)
         where = f"dysk {found[0]}" if found else "dysk"
@@ -765,6 +763,17 @@ class Responder:
             "razem z nim stanęłoby wszystko, co z tego dysku korzysta. Jeśli nie znasz tego "
             f"programu, zakończ go: kill {pid}"
         )
+
+    def _ways(self) -> list[str]:
+        """The folders that Aegis has to go through."""
+        return [*map(os.path.expanduser, self._config.realtime_paths), self._config.data_dir]
+
+    def serves_a_drive(self, pid: int) -> bool:
+        """See :mod:`aegis.realtime.drives`.  Should nobody be allowed to look into it,
+        stopping it for a moment tells."""
+        if is_closed(pid) and not drives.serves_a_drive(pid):
+            any(drives.stands_still_with(pid, drive) for drive in drives.served_unseen(self._ways()))
+        return drives.serves_a_drive(pid)
 
     @staticmethod
     def _name(verdict: ProcessVerdict, info: ProcessInfo | None) -> str:
@@ -928,7 +937,7 @@ class Responder:
                 p for p in reversed(self._collect_tree(pid, forbidden=spared))
                 if p not in frozen
             ]
-            serving = [p for p in pending if drives.serves_a_drive(p)]
+            serving = [p for p in pending if self.serves_a_drive(p)]
             if serving:
                 spared |= {*serving, *self._descendants(serving)}
                 pending = [p for p in pending if p not in spared]

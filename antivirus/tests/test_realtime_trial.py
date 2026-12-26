@@ -83,7 +83,7 @@ def court(config, bus, programs):
     class Court:
         def __init__(self) -> None:
             self.engine, self.responder, self.trial, self.tracker = engine, responder, trial, tracker
-            self.lost = 0
+            self.bus, self.lost = bus, 0
 
         def documents_lost(
             self, count: int, when: float | None = None, by=None, seen: bool = False
@@ -1030,6 +1030,19 @@ def test_the_one_who_cannot_be_tried_is_pointed_out_at_last(court, programs, mon
     ahead += module.STILL_NOBODY / 2
     assert not court.trial.accuse_next(time.time())
     assert court.engine.suspected_of_ruin() == [server.pid] and court.stopped() == [False] * 3
+
+
+def test_nor_is_he_tried_if_it_is_found_out_only_now(court, programs, monkeypatch):
+    """He lets nobody look into him.  So he is among the suspects until he is to be stopped."""
+    server, culprit, _ = programs
+    monkeypatch.setattr(court.responder, "serves_a_drive", lambda pid: pid == server.pid)
+    said = []
+    court.bus.subscribe(said.append)
+    court.tracker.alike = 2                  # as likely as the culprit
+    court.attack()
+    assert court.trial.accuse_next(time.time())
+    assert court.stopped() == [False, True, False] and court.waiting() == {culprit.pid: True}
+    assert not any("obsługuje" in event.message for event in said), "są jeszcze inni"
 
 
 # --------------------------------------------------------------------------

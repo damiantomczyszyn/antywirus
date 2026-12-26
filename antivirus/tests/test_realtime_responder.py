@@ -1459,6 +1459,53 @@ def test_can_he_be_stopped_himself(config, bus, spawn, monkeypatch, where, prove
 
 
 @needs_proc
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie")
+@pytest.mark.parametrize("unseen, serving, proven, stopped", [
+    (["/zdjecia", "{watched}"], "{watched}", False, False),
+    (["/zdjecia", "{watched}"], "{watched}", True, False),       # Aegis has to go there
+    (["/zdjecia", "{watched}"], None, False, True),              # it is somebody else
+    ([], "{watched}", False, True),                              # nobody else is wanted
+])
+def test_he_may_be_serving_a_drive_in_secret(
+    config, bus, monkeypatch, unseen, serving, proven, stopped
+):
+    watched = config.realtime_paths[0]
+    serving = serving and serving.format(watched=watched)
+    ways, tried, found, said = [], [], [], []
+    monkeypatch.setattr(drives, "served_unseen", lambda folders: (
+        ways.append(folders) or [drive.format(watched=watched) for drive in unseen]
+    ))
+
+    def stands_still_with(pid: int, drive: str) -> bool:
+        tried.append((pid, drive))
+        found.extend([drive] if drive == serving else [])
+        return drive == serving
+
+    monkeypatch.setattr(drives, "stands_still_with", stands_still_with)
+    monkeypatch.setattr(drives, "drives_of", lambda pid: found or None)
+    bus.subscribe(said.append)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = subprocess.Popen(
+        ["tajny", "-c", IN_DISGUISE, "tajny"], executable=sys.executable, stdout=subprocess.PIPE
+    )
+    try:
+        process.stdout.readline()
+        verdict = process_threat(process.pid)
+        verdict.circumstantial = not proven
+        result = responder.handle_process_threat(verdict)[0]
+        assert result.ok is stopped is responder._is_stopped(process.pid)          # noqa: SLF001
+        assert ways[0] == [watched, config.data_dir]
+        assert tried == [(process.pid, drive.format(watched=watched)) for drive in unseen]
+        if not stopped:
+            assert f"obsługuje dysk {serving}," in said[-1].message
+            assert f"kill {process.pid}" in said[-1].message and said[-1].payload["culprit"]
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
+@needs_proc
 def test_protected_descendants_are_spared(config, bus, spawn, monkeypatch):
     proc = spawn(("sh", "-c", "sleep 30 & sleep 31"))
     deadline = time.monotonic() + 5
