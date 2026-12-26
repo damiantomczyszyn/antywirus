@@ -77,6 +77,7 @@ _EXEC_EXTENSIONS = frozenset(
         "exe", "dll", "sys", "scr", "com", "pif", "cpl", "ocx", "drv", "msi",
         "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
         "hta", "jar", "lnk", "apk", "sh", "elf", "so", "run", "bin", "app",
+        "desktop", "service",
     }
 )
 

@@ -59,13 +59,14 @@ _SHARED_HOSTS = frozenset(
     }
 )
 
-#: What programs name for reasons of their own: standards, certificates, the tools they
-#: were made with, and services that tell them their own address.  Malware names them as
+#: What programs name for reasons of their own: standards, licences, certificates, the tools
+#: they were made with, and services that tell them their own address.  Malware names them as
 #: well, so now and then one gets into a report, and from there onto a list.
 _NAMED_EVERYWHERE = frozenset(
     {
         "w3.org", "xmlsoap.org", "openxmlformats.org", "json-schema.org", "schema.org", "purl.org",
         "ietf.org", "rfc-editor.org", "whatwg.org", "unicode.org", "iana.org", "oasis-open.org",
+        "xml.org", "opensource.org", "creativecommons.org", "spdx.org", "stackoverflow.com",
         "digicert.com", "verisign.com", "symantec.com", "symcb.com", "globalsign.com",
         "globalsign.net", "sectigo.com", "comodoca.com", "usertrust.com", "entrust.net",
         "godaddy.com", "thawte.com", "certum.pl", "letsencrypt.org", "lencr.org",

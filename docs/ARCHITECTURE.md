@@ -72,7 +72,9 @@ otwierane z limitami głębokości, liczby plików i rozmiaru, żeby bomba dekom
 nie zapchała pamięci.
 
 * **Adresy z listy zagrożeń** są szukane tylko w tym, co da się uruchomić: w skryptach
-  i programach, także w archiwach. Liczy się dokładnie ten adres, a nie jego serwer,
+  i programach, także w archiwach. Zdradza to nazwa albo pierwsze bajty. Tekst bez
+  rozszerzenia i bez `#!` uchodzi za notatkę, bo tak wyglądają też skrzynka pocztowa
+  i historia przeglądarki. Liczy się dokładnie ten adres, a nie jego serwer,
   bo ten może należeć do szkoły, na której stronę ktoś się kiedyś włamał. Plik, który
   wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo

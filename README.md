@@ -210,7 +210,8 @@ więc krótsze polecenie też może mu umknąć.
 
 Sama wzmianka nie wywołuje alarmu: lista adresów, historia przeglądarki, poczta
 i dokumentacja mogą je wymieniać. W skrypcie i w programie liczy się natomiast każdy
-adres URL z listy, nawet w komentarzu.
+adres URL z listy, nawet w komentarzu. Skrypt Aegis poznaje po nazwie (`.sh`, `.py`,
+`.js`, `.desktop`, `Makefile`…) albo po `#!` na początku.
 
 **Wyłączenie źródła** w zakładce *Baza wirusów* usuwa z bazy to, co podawało tylko
 ono. Wyjątkiem są skróty zebrane z MalwareBazaar i ClamAV. Nie da się ich pobrać

@@ -73,7 +73,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 5
+CACHE_REVISION = 6
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -1043,13 +1043,17 @@ class Scanner:
 
 #: First bytes of programs for Windows, Linux and macOS, and of scripts.
 _PROGRAM_BEGINS = (
-    b"MZ", b"#!", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
+    b"MZ", b"#!", b"<?php", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
 )
 
-#: Names under which a text is run as it is.
+#: Names under which a file is run although its first bytes do not say so: by a double click,
+#: by its interpreter, while a package is being installed, or by every terminal that opens.
 _SCRIPT_NAMES = (
-    ".bat", ".cmd", ".hta", ".js", ".jse", ".lnk", ".msi", ".ps1", ".psm1", ".sh", ".vbe",
-    ".vbs", ".wsf", ".wsh",
+    ".bat", ".cmd", ".hta", ".lnk", ".msi", ".ps1", ".psm1", ".vbe", ".vbs", ".wsf", ".wsh",
+    ".js", ".jse", ".cjs", ".mjs", ".php", ".phtml", ".pl", ".pm", ".rb", "rakefile",
+    ".py", ".pyc", ".pyw", ".pth", ".sh", ".bash", ".zsh", ".command", ".desktop", ".service",
+    ".mk", "makefile", "pkgbuild",
+    ".bashrc", ".bash_profile", ".profile", ".xprofile", ".zshenv", ".zprofile", ".zshrc",
 )
 
 
