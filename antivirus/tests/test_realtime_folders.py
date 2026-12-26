@@ -42,9 +42,10 @@ def guard(config, bus):
     ) -> RealtimeMonitor:
         for name, value in settings.items():
             setattr(config, name, value)
-        quarantine = Quarantine(config, bus)
+        scanner = Scanner(db, config, bus)
+        quarantine = Quarantine(config, bus, scanner=scanner)
         monitor = RealtimeMonitor(
-            Scanner(db, config, bus), config, bus, quarantine, BehaviorEngine(config, bus, db),
+            scanner, config, bus, quarantine, BehaviorEngine(config, bus, db),
             Responder(config, bus, quarantine), backend=backend,
         )
         built.append(monitor)

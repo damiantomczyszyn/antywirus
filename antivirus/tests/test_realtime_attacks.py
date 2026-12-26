@@ -55,12 +55,12 @@ class Stack:
         self.started: list[subprocess.Popen] = []
         self.db = SignatureDB(config.db_path)
         ensure_baseline(self.db)
-        self.quarantine = Quarantine(config, bus)
+        scanner = Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3))
+        self.quarantine = Quarantine(config, bus, scanner=scanner)
         self.behavior = BehaviorEngine(config, bus, self.db)
         self.responder = Responder(config, bus, self.quarantine)
         self.monitor = RealtimeMonitor(
-            Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3)), config, bus,
-            self.quarantine, self.behavior, self.responder,
+            scanner, config, bus, self.quarantine, self.behavior, self.responder,
         )
 
     def watch(self, command: list[str], *, limit: float = 15.0, settle: float = 0.9):

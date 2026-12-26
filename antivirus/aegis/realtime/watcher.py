@@ -1558,16 +1558,16 @@ class RealtimeMonitor:
         verdict.created = info.created
         verdict.process = verdict.process or info.name
         verdict.cmdline = verdict.cmdline or info.cmdline
-        key = (info.pid, info.created)
-        if key not in self._programs:
+        key, program = (info.pid, info.created), file_of(info)
+        if key not in self._programs or program not in (None, self._programs[key][0]):
             if len(self._programs) > 256:
                 self._programs.clear()
-            program = file_of(info)
             self._programs[key] = (program, [])
             if program is not None and self._scanner is not None:
 
                 def then(result: Any) -> None:
-                    self._programs[key] = (program, list(result.detections))
+                    if self._programs.get(key, (None, []))[0] == program:
+                        self._programs[key] = (program, list(result.detections))
 
                 check = Check(program, then=then)
                 if self._checks.running:

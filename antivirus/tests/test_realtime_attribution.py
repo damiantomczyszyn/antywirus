@@ -33,8 +33,8 @@ from aegis.realtime.attribution import (
     wall_clock,
 )
 from aegis.realtime.programs import (
-    could_ruin_files, identity_of, is_installed, is_interpreter, is_system_file, name_of,
-    program_of, script_not_found,
+    could_ruin_files, identity_of, is_installed, is_interpreter, is_system_file, is_terminal,
+    name_of, program_of, script_not_found,
 )
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
@@ -383,7 +383,7 @@ class Machine:
         monkeypatch.setattr(self.tracker, "_files_written_by", lambda pid: [])
         monkeypatch.setattr(self.tracker, "_notice_changes", lambda: None)
         monkeypatch.setattr(self.tracker, "_ended_just_now", lambda pid: False)
-        monkeypatch.setattr(module, "describe_process", self.running.get)
+        monkeypatch.setattr(module, "describe_process", lambda pid, **_: self.running.get(pid))
         monkeypatch.setattr(module, "_their_clock", lambda: self.now)
         self.look()
 
@@ -643,6 +643,47 @@ def test_a_process_is_somebody_else_once_it_runs_its_own_program(machine):
     machine.look()
     assert machine.tracker.info(31).argv == (PYTHON, "zly.py")
     assert machine.tracker.members(31) == [31]
+
+
+@needs_proc
+def test_a_program_is_known_from_its_first_moment():
+    """The kernel shows it before it has got its command line.  One process in seven looked like
+    a terminal in which Python is waiting for somebody to type, and there was no script."""
+    command = (sys.executable, "-c", "import time; time.sleep(60)")
+    for _ in range(60):
+        with running(*command) as process:
+            info = describe_process(process.pid)
+            assert info.argv == command and not is_terminal(info)
+
+
+@pytest.mark.parametrize("before", ["wczytywany", "inny"])
+def test_whoever_was_seen_too_early_is_looked_at_again(machine, before):
+    """While it was being loaded, or as another script that has had itself replaced by this one.
+    Neither the name nor the number of the process gives that away."""
+    machine.start(40, PYTHON, *(["start.py"] if before == "inny" else []))
+    if before == "wczytywany":
+        machine.running[40] = replace(machine.running[40], argv=())
+        machine.image[40] = 0
+    machine.write(40)
+    machine.look()
+    created = machine.running[40].created
+    machine.start(40, PYTHON, "zly.py")
+    machine.running[40] = replace(machine.running[40], created=created)
+    machine.image[40] = 41
+    machine.write(40, size=10_000)
+    assert machine.look() == {40: 5000} and machine.account(40) == 10_000
+    assert machine.tracker.info(40).argv == (PYTHON, "zly.py")
+
+
+def test_nobody_relies_on_a_command_line_that_was_not_there_yet(machine):
+    machine.start(40, PYTHON, "zly.py")
+    whole = machine.running[40]
+    machine.running[40] = replace(whole, argv=())
+    machine.look()
+    machine.running[40] = whole
+    assert machine.tracker.info(40) == whole
+    del machine.running[40]
+    assert machine.tracker.info(40).name == "python3", "to jedyne, co o nim wiadomo"
 
 
 @pytest.mark.parametrize("topic, closely", [("", False), ("ruined", True)])
@@ -1233,7 +1274,7 @@ def test_one_that_has_the_device_open_is_noticed(tmp_path, monkeypatch):
     tracker = WriterTracker()
     tracker.watch([str(tmp_path / "pilnowany")])
     with running(sys.executable, "-c", busy, str(device), str(tmp_path / "1")) as one, \
-            running(sys.executable, "-c", busy, "", str(tmp_path / "2")) as other:
+            running(sys.executable, "-c", busy + "  # inny", "", str(tmp_path / "2")) as other:
         tracker.look()
 
         def found() -> bool:

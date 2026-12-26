@@ -14,6 +14,7 @@ import hashlib
 import os
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -981,6 +982,24 @@ def test_nobody_is_judged_by_what_happened_before_he_was_there(config, bus):
         verdict = ProcessVerdict(pid=me.pid, first_seen=wall_clock(me.created) + since_start)
         harness.monitor._add_static_evidence(verdict)                # noqa: SLF001
         assert (verdict.created == me.created) is counts
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="wymaga /proc")
+def test_a_program_is_judged_by_the_file_it_runs_now(config, bus):
+    """The first look may have come before it was loaded, or before it had itself replaced by
+    another one.  Once its file has been deleted, the last one that is known still counts."""
+    me = describe_process(os.getpid())
+    tracker, scanner = FakeTracker(), FakeScanner()
+    harness = Harness(config, bus, "polling", tracker=tracker, scanner=scanner)
+    start, evil = (harness.write(name, b"import this") for name in ("start.py", "zly.py"))
+    seen = []
+    for words in ((), (start,), (evil,), (evil + "-nie ma go",), (evil,)):
+        info = replace(me, argv=("python3", *words) if words else ())
+        tracker.info = lambda pid, info=info: info                   # type: ignore[method-assign]
+        verdict = ProcessVerdict(pid=me.pid, first_seen=time.time())
+        harness.monitor._add_static_evidence(verdict)                # noqa: SLF001
+        seen.append(verdict.program)
+    assert seen == [None, start, evil, evil, evil] and scanner.scanned == [start, evil]
 
 
 def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):

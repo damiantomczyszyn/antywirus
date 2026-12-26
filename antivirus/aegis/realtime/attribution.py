@@ -137,6 +137,8 @@ _SHAPES = 2
 _MOST_PROGRAMS = 1024
 #: More threads than this are not worth adding up.
 _MAX_THREADS = 64
+#: Loading a program takes less than a thousandth of a second, unless the computer is busy.
+_LOADING_SEC = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,15 +447,35 @@ def _beginnings(pid: int, argv: Sequence[str]) -> tuple[str, str]:
     return began if began[:1] == "/" else "", script
 
 
-def describe_process(pid: int) -> ProcessInfo | None:
+def _command_line(pid: int, patience: float) -> tuple[str, list[bytes], bytes]:
+    """Name, fields of ``/proc/<pid>/stat`` and command line of a process.
+
+    While a program is being loaded, its command line is not there yet, and it would look
+    like an interpreter that somebody has started without any script.
+    """
+    until, before = time.monotonic() + patience, None
+    while True:
+        name, fields = _stat(pid)
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            words = fh.read()
+        image = _image(fields)
+        if (
+            words or time.monotonic() >= until or _is_kernel(fields) or _has_ended(fields)
+            or image and image == before     # there is one, and it is empty
+        ):
+            return name, fields, words
+        before = image
+        time.sleep(0.001)
+
+
+def describe_process(pid: int, *, patience: float = _LOADING_SEC) -> ProcessInfo | None:
     """Who is *pid*?  ``None`` when it is gone or not ours to look at."""
     if _HAVE_PROC:
         try:
-            name, fields = _stat(pid)
+            name, fields, words = _command_line(pid, patience)
             created = _created_procfs(fields)
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                # Names of files are bytes, and have to be found again as they are.
-                argv = tuple(os.fsdecode(part) for part in fh.read().split(b"\x00") if part)
+            # Names of files are bytes, and have to be found again as they are.
+            argv = tuple(os.fsdecode(part) for part in words.split(b"\x00") if part)
         except (OSError, ValueError, IndexError):
             return None
         links = {}
@@ -594,8 +616,8 @@ class WriterTracker:
         self._files: dict[str, set[str]] = {}               # identity -> where it was run from
         self._tools: dict[int, set[str]] = {}               # leader -> files it runs all the time
         self._shapes: dict[int, _Shape | None] = {}
-        self._unborn: dict[int, int] = {}                   # still the same image as its parent's
-        self._newborn: set[int] = set()                     # those since the last look
+        self._images: dict[int, int] = {}                   # what it ran when it was described
+        self._unborn: set[int] = set()                      # still a copy of its parent, or less
         self._adopters = {1}                                # who gets the children of the dead
         self._above_suspicion: dict[int, float] = {}        # pid -> created
         self._serving: dict[int, float] = {}                # the same: whoever serves a drive
@@ -699,7 +721,7 @@ class WriterTracker:
             before_theirs, self._last_look_theirs = self._last_look_theirs, theirs
             self._totals, self._last_look = totals, now
             self._ended.clear()
-            self._newborn.clear()
+            self._unborn.clear()
             if last is not None:
                 self._gone.update({
                     pid: last for pid, total in previous.items()
@@ -784,7 +806,7 @@ class WriterTracker:
             keep = self._totals.keys() | self._gone.keys()
             for known in (
                 self._people, self._leaders, self._above_suspicion, self._heirs, self._renewed,
-                self._tools, self._serving, self._shapes, self._unborn,
+                self._tools, self._serving, self._shapes, self._images,
             ):
                 for pid in known.keys() - keep:
                     del known[pid]
@@ -801,18 +823,20 @@ class WriterTracker:
             # a different program: a shell does that with its last command.
             and (
                 known.created != total.created or (total.name and known.name != total.name)
-                or total.image != self._unborn.get(pid, total.image)
+                or total.image != self._images.get(pid, total.image)
             )
         ):
             self._leaders.pop(pid, None)
             self._heirs.pop(pid, None)
             self._shapes.pop(pid, None)
-            self._unborn.pop(pid, None)
-            boss = self._totals.get(total.parent) if total is not None else None
-            if boss is not None and total is not None and total.image == boss.image:
-                self._unborn[pid] = total.image
-                self._newborn.add(pid)
-            known = describe_process(pid)
+            self._images.pop(pid, None)
+            if total is not None:
+                self._images[pid] = total.image
+                boss = self._totals.get(total.parent)
+                if not total.image or boss is not None and total.image == boss.image:
+                    self._unborn.add(pid)
+            # Nobody waits here for a program that is still being loaded: the next look will do.
+            known = describe_process(pid, patience=0)
             if known is not None:
                 self._people[pid] = known
                 if _could_ruin_files(known):
@@ -1088,14 +1112,14 @@ class WriterTracker:
         us = ours() | {self._own}
         here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()} - us
         self._ended = self._totals.keys() - here
-        for pid in self._newborn & here:
+        for pid in self._unborn & here:
             try:
                 name, fields = _stat(pid)
                 image = _image(fields)
             except (OSError, ValueError, IndexError):
                 continue
             if image != self._totals[pid].image and not _has_ended(fields):
-                self._newborn.discard(pid)
+                self._unborn.discard(pid)
                 self._totals[pid] = replace(self._totals[pid], name=name, image=image)
                 self._leader_of(pid)
         new = sorted(here - self._totals.keys() - self._not_ours)
@@ -1831,4 +1855,5 @@ class WriterTracker:
     def info(self, pid: int) -> ProcessInfo | None:
         """What is known about a process, even if it is gone by now."""
         with self._lock:
-            return self._people.get(pid) or describe_process(pid)
+            known = self._people.get(pid)
+        return known if known is not None and known.argv else describe_process(pid) or known
