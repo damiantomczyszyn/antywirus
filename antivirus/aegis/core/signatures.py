@@ -256,6 +256,12 @@ def acceptable(indicator: Indicator) -> bool:
     """
     if indicator.is_too_generic or not indicator.value or _is_everybodys(indicator):
         return False
+    try:
+        "".join(
+            (indicator.value, indicator.name, indicator.description, *indicator.tags)
+        ).encode("utf-8")
+    except UnicodeEncodeError:             # half a character: the whole list would not be stored
+        return False
     if indicator.kind in HASH_KINDS:
         # Listed by mistake now and then, and half of all source trees would be
         # infected: __init__.py, .gitkeep and every other empty file.
