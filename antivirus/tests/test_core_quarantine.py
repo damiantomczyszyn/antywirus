@@ -1236,7 +1236,8 @@ def test_links_that_were_there_all_along_are_no_obstacle(
     link_by_somebody_else(tmp_path / "home", tmp_path / "dysk")
     known_as = tmp_path / "home" / "ja" / "Pobrane" / "e.com"
     known_as.write_bytes(eicar_bytes)
-    os.lchown(real / "Pobrane" / "e.com", *os.lstat(tmp_path / "home")[4:6])
+    if (owner := os.lstat(tmp_path / "home")[4:6]) != os.lstat(known_as)[4:6]:
+        os.lchown(real / "Pobrane" / "e.com", *owner)
     entry_id = quarantine_one(vault, known_as)
     assert vault.get(entry_id).original_path == str(known_as)
     (real / "Pobrane").rmdir()
