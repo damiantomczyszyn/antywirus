@@ -1961,6 +1961,8 @@ def got_away(ctrl, program):
 def look_around(*controllers: AegisController) -> None:
     """What the thread of realtime protection does all the time."""
     for controller in controllers:
+        if controller.monitor._backend == "polling":                   # noqa: SLF001
+            controller.monitor._poll_filesystem()                      # noqa: SLF001
         controller.monitor._check_process_threats()                    # noqa: SLF001
 
 
