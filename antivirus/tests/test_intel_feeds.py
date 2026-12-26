@@ -11,6 +11,7 @@ upstream shows up as a failing test rather than as silently empty updates.
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import hashlib
 import io
@@ -1547,6 +1548,7 @@ def test_the_key_is_only_blamed_where_one_is_needed(
         (urllib.error.URLError(ssl.SSLCertVerificationError(1, "expired")), "certyfikat"),
         (urllib.error.URLError(TimeoutError("timed out")), "nie odpowiada"),
         (ConnectionResetError(104, "reset"), "brak połączenia"),
+        (feeds._CutOff(), "zanim przyszła cała lista"),
         (ValueError("nieczytelny strumień gzip"), "nieczytelna odpowiedź"),
     ],
 )
@@ -1561,6 +1563,49 @@ def test_the_reason_for_a_failure_fits_into_a_few_words(
     assert not updater.update_feed("github_curated").ok
     why = next(row["why"] for row in updater.available() if row["id"] == "github_curated")
     assert said in why and len(why) < 60 and "http" not in why
+
+
+@pytest.mark.parametrize(
+    "trouble, said",
+    [
+        (urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable")),
+         "brak połączenia z serwerem (sieć jest nieosiągalna)"),
+        (urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")),
+         "brak połączenia z serwerem (odrzuca połączenie)"),
+        (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+         "brak połączenia z serwerem (nie udało się znaleźć jego adresu)"),
+        (urllib.error.URLError(TimeoutError("timed out")), "serwer nie odpowiada"),
+        (urllib.error.HTTPError("u", 404, "Not Found", None, None),  # type: ignore[arg-type]
+         "nie ma listy pod tym adresem, HTTP 404"),
+        (feeds._CutOff(), "połączenie zostało przerwane, zanim przyszła cała lista"),
+        # What only an expert has to do with stays as it is, so that he can look it up.
+        (urllib.error.URLError(OSError("Tunnel connection failed: 403 Forbidden")),
+         "brak połączenia z serwerem (Tunnel connection failed: 403 Forbidden)"),
+    ],
+)
+def test_the_log_says_what_exactly_went_wrong(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, trouble: Exception, said: str
+) -> None:
+    """In the language of everything around it, that is: "<urlopen error [Errno 101] Network
+    is unreachable>" stood in the middle of a Polish table."""
+    def failing(url: str, **kwargs: Any) -> Any:
+        raise trouble
+
+    monkeypatch.setattr(feeds, "fetch", failing)
+    error = IntelUpdater(db, config).update_feed("github_curated").error
+    address = feeds.AVAILABLE_FEEDS["github_curated"].url
+    assert error == f"Nie udało się pobrać {address}: {said}"
+
+
+def test_a_list_that_cannot_be_read_is_described_in_a_few_words(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    broken = b"ClamAV-VDB:" + b" " * 501 + b"to nie jest archiwum"
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kwargs: (broken, {"status": "200"}))
+    updater = IntelUpdater(db, config)
+    assert "nieczytelny plik CVD: " in updater.update_feed("clamav_daily").error
+    why = next(row["why"] for row in updater.available() if row["id"] == "clamav_daily")
+    assert why == "nieczytelny plik CVD"
 
 
 def test_switching_every_source_off_is_respected(db: FakeDB, config: Any) -> None:

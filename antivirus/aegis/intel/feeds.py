@@ -27,6 +27,7 @@ are skipped - not attempted - for as long as there is no key.
 from __future__ import annotations
 
 import csv
+import errno
 import gzip
 import http.client
 import io
@@ -1043,14 +1044,18 @@ def _open(request: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.build_opener(_HttpsRedirects).open(request, timeout=timeout)
 
 
-_CUT_OFF = "połączenie zostało przerwane, zanim przyszła cała lista"
-
-
 class _OutOfTime(TimeoutError):
     """Everything a download may take is used up, so there is no point in trying again."""
 
     def __init__(self) -> None:
         super().__init__("pobieranie trwa zbyt długo")
+
+
+class _CutOff(ConnectionError):
+    """There should be more of this list."""
+
+    def __init__(self) -> None:
+        super().__init__("połączenie zostało przerwane, zanim przyszła cała lista")
 
 
 def _read_capped(handle: Any, max_bytes: int, deadline: float | None = None) -> tuple[bytes, bool]:
@@ -1076,16 +1081,16 @@ def _read_capped(handle: Any, max_bytes: int, deadline: float | None = None) -> 
         try:
             chunk = handle.read1(min(chunk_size, max_bytes - len(data) + 1))
         except http.client.IncompleteRead as exc:
-            raise ConnectionError(_CUT_OFF) from exc
+            raise _CutOff from exc
         if not chunk:
             break
         data += chunk
     if len(data) > max_bytes:
         return bytes(data[:max_bytes]), True
     if len(data) < (promised or 0):
-        raise ConnectionError(_CUT_OFF)
+        raise _CutOff
     if not data and promised is None and not getattr(handle, "chunked", False):
-        raise ConnectionError(_CUT_OFF)            # nothing, not even a word that it is empty
+        raise _CutOff                              # nothing, not even a word that it is empty
     return bytes(data), False
 
 
@@ -1142,7 +1147,7 @@ def _gunzip(data: bytes, limit: int, whole: bool) -> bytes:
         piece = data[at:at + 65536]               # zlib copies whatever it leaves over
         if not piece:
             if whole:
-                raise ConnectionError(_CUT_OFF)
+                raise _CutOff
             break
         try:
             out += stream.decompress(piece, limit - len(out))
@@ -1306,13 +1311,47 @@ def _in_short(trouble: BaseException, needs_key: bool) -> str:
         return f"{what}, HTTP {code}"
     if isinstance(trouble, urllib.error.URLError) and isinstance(trouble.reason, BaseException):
         trouble = trouble.reason
-    if isinstance(trouble, _OutOfTime):
+    if isinstance(trouble, (_OutOfTime, _CutOff)):
         return str(trouble)
     if isinstance(trouble, ssl.SSLCertVerificationError):
         return "certyfikat serwera się nie zgadza"
     if isinstance(trouble, TimeoutError):
         return "serwer nie odpowiada"
     return "brak połączenia z serwerem" if isinstance(trouble, OSError) else "nieczytelna odpowiedź"
+
+
+#: What the system says if there is no connection, in its own language.
+_NO_CONNECTION_PL = {
+    getattr(errno, name): what
+    for name, what in {
+        "ENETDOWN": "sieć jest wyłączona",
+        "ENETUNREACH": "sieć jest nieosiągalna",
+        "EHOSTUNREACH": "nie prowadzi do niego żadna droga",
+        "ECONNREFUSED": "odrzuca połączenie",
+        "ECONNRESET": "zerwał połączenie",
+        "ECONNABORTED": "połączenie zostało zerwane",
+    }.items()
+    if hasattr(errno, name)
+}
+
+
+def _in_full(trouble: BaseException, needs_key: bool) -> str:
+    """The same for the log, where somebody may look for what exactly it was."""
+    short = _in_short(trouble, needs_key)
+    if isinstance(trouble, urllib.error.HTTPError):
+        return short
+    if isinstance(trouble, urllib.error.URLError):
+        reason = trouble.reason
+        trouble = reason if isinstance(reason, BaseException) else OSError(reason)
+    if isinstance(trouble, TimeoutError):
+        return short
+    if isinstance(trouble, socket.gaierror):
+        detail = "nie udało się znaleźć jego adresu"
+    elif isinstance(trouble, ssl.SSLCertVerificationError):
+        detail = getattr(trouble, "verify_message", "") or str(trouble)
+    else:
+        detail = _NO_CONNECTION_PL.get(getattr(trouble, "errno", None)) or str(trouble)
+    return short if detail in ("", short) else f"{short} ({detail})"
 
 
 # ==========================================================================
@@ -1632,9 +1671,9 @@ class IntelUpdater:
             entry = {}
         max_bytes = CLAMAV_MAX_BYTES if spec.id == "clamav_daily" else 64 * 1024 * 1024
 
-        def explain(exc: BaseException) -> str:
-            """Error text for the log.  The address contains the user's key."""
-            return str(exc).replace(key, "***") if key else str(exc)
+        def without_key(reason: str) -> str:
+            """The address contains it, and that may be part of the reason."""
+            return reason.replace(key, "***") if key else reason
 
         try:
             body, meta = fetch(
@@ -1652,7 +1691,7 @@ class IntelUpdater:
                     feed_id=spec.id,
                     ok=False,
                     error=(
-                        f"HTTP {exc.code} {exc.reason} przy pobieraniu {spec.url}"
+                        f"Nie udało się pobrać {spec.url}: {_in_full(exc, spec.requires_key)}"
                         + (" - sprawdź klucz API" if refused else "")
                     ),
                     duration_ms=(time.time() - started) * 1000.0,
@@ -1665,7 +1704,9 @@ class IntelUpdater:
                 FeedResult(
                     feed_id=spec.id,
                     ok=False,
-                    error=f"Błąd sieci przy pobieraniu {spec.url}: {explain(exc)}",
+                    error=without_key(
+                        f"Nie udało się pobrać {spec.url}: {_in_full(exc, spec.requires_key)}"
+                    ),
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
                 why=_in_short(exc, spec.requires_key),
@@ -1696,10 +1737,10 @@ class IntelUpdater:
                 FeedResult(
                     feed_id=spec.id,
                     ok=False,
-                    error=f"Nieczytelne dane: {explain(exc)}",
+                    error=without_key(f"Nieczytelne dane: {exc}"),
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
-                why=explain(exc),
+                why=without_key(str(exc).partition(": ")[0]),
             )
 
         complete = meta.get("truncated") != "1" and len(entries) <= limit
