@@ -232,22 +232,28 @@ def test_another_folder_with_the_same_number_is_another_one(tree, monkeypatch):
     assert tree.look() == {"new": ["inny/b.txt"], "gone": ["x/a.txt"]}
 
 
-def test_what_is_on_a_drive_need_not_be_new(tree, monkeypatch):
-    """It may have been there for years.  The folder it is plugged in at was empty."""
-    tree.fill("a.txt")
-    (tree.top / "dysk").mkdir()
-    tree.look()
-    real = os.stat
+def plug_in(monkeypatch, top: Path) -> int:
+    """From now on everything in there that is called "dysk" is on another device.  Which?"""
+    real, home = os.stat, top.stat().st_dev
 
     def on_a_drive(path, *args, **kwargs):
         info = real(path, *args, **kwargs)
         if "dysk" not in str(path):
             return info
-        return os.stat_result((*info[:2], info.st_dev + 1, *info[3:]), {
+        return os.stat_result((*info[:2], home + 1, *info[3:]), {
             "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
         })
 
     monkeypatch.setattr(module.os, "stat", on_a_drive)
+    return home + 1
+
+
+def test_what_is_on_a_drive_need_not_be_new(tree, monkeypatch):
+    """It may have been there for years.  The folder it is plugged in at was empty."""
+    tree.fill("a.txt")
+    (tree.top / "dysk").mkdir()
+    tree.look()
+    plug_in(monkeypatch, tree.top)
     tree.fill("dysk/b.gpg", "dysk/x/c.gpg", "nowy.txt")
     news = tree.rounds.look()
     assert tree.plain(news) == {"found": ["dysk/b.gpg", "dysk/x/c.gpg"], "new": ["nowy.txt"]}
@@ -259,11 +265,46 @@ def test_what_is_on_a_drive_need_not_be_new(tree, monkeypatch):
     assert tree.look() == {}, "wyjęty, a nie skasowany"
 
 
+def test_what_is_on_a_network_drive_is_not_fetched(tree, monkeypatch):
+    """It is not news just because the drive is.  A document that is lost there is a loss."""
+    tree.fill("a.txt")
+    (tree.top / "dysk").mkdir()
+    tree.look()
+    far = plug_in(monkeypatch, tree.top)
+    monkeypatch.setattr(tree.rounds, "_far", lambda device: device == far)
+    tree.fill("dysk/b.odt", "dysk/x/c.odt")
+    news = tree.rounds.look()
+    assert tree.plain(news) == {}
+    assert sorted(list(files) for _folder, files in news.listed) == [["b.odt"], ["c.odt"]]
+    tree.fill("dysk/x/c.odt", content="a to już tak")
+    (tree.top / "dysk" / "b.odt").unlink()
+    assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}
+
+
 def test_a_folder_that_was_out_of_reach_is_found_again(tree):
-    tree.fill("a.txt", "x/b.txt")
+    tree.fill("a.txt", "x/b.txt", "y/c.txt")
     tree.look()
     tree.rounds.drop(str(tree.top))
-    assert tree.look() == {"found": ["a.txt", "x/b.txt"]}
+    assert tree.look() == {"found": ["a.txt", "x/b.txt", "y/c.txt"]}
+    (tree.top / "x" / "b.txt").unlink()
+    tree.rounds.drop(str(tree.top / "x"))
+    tree.rounds.drop(str(tree.top / "y"), look=False)
+    tree.fill("x/z/inny.txt")
+    assert tree.look(0.02) == {"found": ["x/z/inny.txt"]}, "tylko tam coś się podziało"
+
+
+def test_a_folder_may_be_none_of_our_business_any_more(tree, tmp_path):
+    """The kernel has got room for it."""
+    other = Tree(tmp_path / "inny", tree.clock)
+    other.fill("b.txt", "x/c.txt")
+    tree.fill("a.txt")
+    tree.rounds.add(str(other.top))
+    tree.look()
+    tree.rounds.remove(str(other.top))
+    assert tree.rounds.roots == [str(tree.top)]
+    shutil.rmtree(other.top)
+    tree.fill("a.txt", content="zmieniony")
+    assert tree.look() == {"changed": ["a.txt"]}
 
 
 def test_changed_while_nobody_had_looked_yet(tmp_path, clock):
@@ -329,6 +370,30 @@ def test_whoever_goes_through_the_folders_is_followed(big):
             big.clock.go_on(big.rounds.pause + 0.01)
         waited = max(waited, big.clock.steady - started)
     assert waited < 5, "a całość jest przeglądana co szesnaście"
+
+
+def test_a_big_drive_does_not_hold_up_the_rest(big, monkeypatch):
+    """To go through a stick full of photos takes a while.  The documents cannot wait."""
+    (big.top / "dysk").mkdir()
+    while not big.read:
+        big.clock.go_on(big.rounds.pause)
+        big.look(0.1)
+    plug_in(monkeypatch, big.top)
+    names = [f"dysk/{number:03d}/x.jpg" for number in range(700)]
+    big.fill(*names)
+    found, before = [], None
+    while len(found) < len(names):
+        big.clock.go_on(big.rounds.pause)
+        started = big.clock.steady
+        news = big.look(0.1)
+        assert big.clock.steady - started < 0.3
+        if not found:
+            big.fill("f500/nowy.txt")
+        elif "new" in news:
+            before = len(found)
+        found += news.get("found", [])
+    assert sorted(found) == names
+    assert before is not None and before < 500
 
 
 def test_a_small_folder_does_not_wait_for_a_big_one(big, tmp_path):
@@ -593,6 +658,22 @@ def test_a_folder_is_visited_out_of_turn(notified):
     assert notified.rounds.pause == 0
     assert notified.look(0.02) == {"changed": ["x/c.txt"]}
     assert notified.read == ["x"]
+
+
+def test_network_drives_are_left_to_the_kernel(notified, monkeypatch):
+    """To ask about every file there, over and over, is a lot of work for somebody else."""
+    (notified.top / "dysk").mkdir()
+    far = plug_in(monkeypatch, notified.top)
+    monkeypatch.setattr(notified.rounds, "_far", lambda device: device == far)
+    notified.fill("dysk/a.odt", "dysk/x/b.odt")
+    notified.rounds.drop(str(notified.top / "dysk"))
+    notified.go_on()
+    notified.fill("dysk/x/b.odt", content="zmieniony")
+    notified.clock.go_on(100)
+    assert notified.look(0.02) == {} and "x" in notified.read and "dysk/x" not in notified.read
+    assert notified.clock.time() - notified.rounds.known_until < 5, "a nikt na to nie czeka"
+    notified.rounds.visit(str(notified.top / "dysk" / "x"))
+    assert notified.look(0.02) == {"changed": ["dysk/x/b.odt"]}
 
 
 def test_comparing_everything_takes_its_time(notified):

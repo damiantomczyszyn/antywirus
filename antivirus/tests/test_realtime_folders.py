@@ -6,12 +6,18 @@ scanner recognises the file and the real quarantine takes it away.
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -38,7 +44,8 @@ def guard(config, bus):
     built: list[RealtimeMonitor] = []
 
     def build(
-        backend: str, *, background: bool = True, path: Path = folder, **settings
+        backend: str, *, background: bool = True, path: Path = folder,
+        also: Sequence[Path] = (), **settings,
     ) -> RealtimeMonitor:
         for name, value in settings.items():
             setattr(config, name, value)
@@ -49,7 +56,7 @@ def guard(config, bus):
             Responder(config, bus, quarantine), backend=backend,
         )
         built.append(monitor)
-        monitor.start([str(path)], background=background)
+        monitor.start([str(path), *map(str, also)], background=background)
         return monitor
 
     build.folder = folder
@@ -180,6 +187,367 @@ def test_starting_and_stopping_leaves_no_threads_behind(guard):
         for _ in range(3):
             guard(backend).stop()
     assert wait(lambda: threading.active_count() <= before)
+
+
+# --------------------------------------------------------------------------
+# What the kernel has an eye on
+# --------------------------------------------------------------------------
+class Kernel:
+    """The real one, except that it has only so much *room*, and that something can happen
+    right before it begins to watch a folder."""
+
+    def __init__(self, monkeypatch) -> None:
+        from watchdog.observers import inotify_c
+
+        self.room = math.inf
+        self.watched: set[str] = set()
+        self.before: dict[str, Callable[[], None]] = {}
+        self._watch = inotify_c.inotify_add_watch
+        monkeypatch.setattr(inotify_c, "inotify_add_watch", self._add)
+
+    def _add(self, instance: int, path: bytes, what: int) -> int:
+        folder = os.path.normpath(os.fsdecode(path))
+        self.before.pop(os.path.basename(folder), lambda: None)()
+        if folder not in self.watched and len(self.watched) >= self.room:
+            ctypes.set_errno(errno.ENOSPC)
+            return -1
+        self.watched.add(folder)
+        return self._watch(instance, path, what)
+
+
+@pytest.fixture()
+def kernel(monkeypatch) -> Kernel:
+    if not (HAVE_WATCHDOG and sys.platform.startswith("linux")):
+        pytest.skip("tylko inotify, przez pakiet watchdog")
+    # Everything is compared once, and then not again: what is noticed after that has been
+    # reported, or we have looked there because we know that it will not be.
+    monkeypatch.setattr("aegis.realtime.patrol._PACE_SEC", 60.0)
+    return Kernel(monkeypatch)
+
+
+def said(bus, words: str) -> int:
+    return sum(words in event.message for event in bus.history())
+
+
+def test_folders_without_room_are_gone_through(guard, eicar_bytes, kernel, bus):
+    """There are only so many watches for all the programs of a user, 8192 on older systems.
+    If they were not enough at the start, protection did without the kernel altogether."""
+    for name in ("a", "b", "c"):
+        (guard.folder / name).mkdir()
+    kernel.room = 2                          # for the protected folder, and one of these
+    monitor = guard("watchdog")
+    assert monitor.backend == "watchdog"
+    assert wait(lambda: len(monitor.status()["unwatched"]) == 2)
+    for name in ("a", "b", "c"):
+        (guard.folder / name / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(guard.folder.rglob("w.com")))
+    assert said(bus, "fs.inotify.max_user_watches") == 1
+
+
+def test_so_are_new_ones(guard, eicar_bytes, kernel, bus):
+    """If there was not enough room later on, nobody said anything, or looked in there."""
+    kernel.room = 2
+    monitor = guard("watchdog")
+    folders = [guard.folder / "pierwszy", guard.folder / "drugi", guard.folder / "drugi" / "w-nim"]
+    for folder in folders:
+        folder.mkdir()
+        time.sleep(0.1)
+    for folder in folders:
+        (folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(guard.folder.rglob("w.com")), 4)
+    assert monitor.status()["unwatched"] == [str(folders[1])]
+    assert said(bus, "fs.inotify.max_user_watches") == 1
+
+
+def test_with_too_many_of_them_all_of_the_protected_folder_is_gone_through(
+    guard, eicar_bytes, kernel
+):
+    """Nobody would read a list of a thousand folders."""
+    for number in range(80):
+        (guard.folder / f"{number}").mkdir()
+    kernel.room = 1
+    monitor = guard("watchdog")
+    assert wait(lambda: monitor.status()["unwatched"] == [str(guard.folder)])
+    (guard.folder / "79" / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "79" / "w.com").exists())
+
+
+def test_there_may_be_as_many_protected_folders(guard, eicar_bytes, kernel, tmp_path, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.watcher._MOST_UNWATCHED", 2)
+    others = [tmp_path / f"{number}" for number in range(4)]
+    for folder in others:
+        folder.mkdir()
+    kernel.room = 1
+    monitor = guard("watchdog", also=others)
+    assert monitor.status()["unwatched"] == [str(folder) for folder in others]
+    for folder in others:
+        (folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(tmp_path.rglob("w.com")))
+
+
+def test_a_protected_folder_without_room_gets_it_later_on(
+    guard, eicar_bytes, kernel, tmp_path, monkeypatch
+):
+    """Programs come and go, and some of them watch a lot."""
+    monkeypatch.setattr("aegis.realtime.watcher._ROOT_CHECK_SEC", 0.1)
+    monkeypatch.setattr("aegis.realtime.watcher._TRY_AGAIN_SEC", 0.3, raising=False)
+    other = tmp_path / "drugi"
+    (other / "w-srodku").mkdir(parents=True)
+    kernel.room = 1
+    monitor = guard("watchdog", also=[other])
+    assert monitor.backend == "watchdog" and monitor.status()["unwatched"] == [str(other)]
+    (other / "w-srodku" / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(other.rglob("w.com")))
+    kernel.room = math.inf
+    assert wait(lambda: monitor.status()["unwatched"] == [])
+    assert str(other / "w-srodku") in kernel.watched
+
+
+def test_without_any_room_all_folders_are_gone_through(guard, eicar_bytes, kernel, bus):
+    kernel.room = 0
+    monitor = guard("watchdog")
+    assert monitor.is_running and monitor.backend == "polling"
+    (guard.folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "w.com").exists())
+    assert said(bus, "fs.inotify.max_user_watches") == 1
+
+
+def test_a_folder_that_vanishes_during_the_start_does_not_matter(guard, eicar_bytes, kernel):
+    """Under "/" there is always one that does.  "No such file or directory" was reason enough
+    to do without the kernel until the next start."""
+    vanishing = guard.folder / "chwilowy"
+    for folder in (vanishing, guard.folder / "staly"):
+        folder.mkdir()
+    kernel.before["chwilowy"] = vanishing.rmdir
+    monitor = guard("watchdog")
+    assert monitor.backend == "watchdog" and not vanishing.exists()
+    (guard.folder / "staly" / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "staly" / "w.com").exists())
+
+
+def test_what_is_left_out_is_not_watched_either(guard, kernel):
+    """Whoever protects "/" had tens of thousands of watches in /proc and /sys, and it took
+    half a minute until protection was on."""
+    (guard.folder / "pomijany" / "glebiej").mkdir(parents=True)
+    (guard.folder / "zwykly").mkdir()
+    guard("watchdog", excluded_names=["pomijany"])
+    assert kernel.watched == {str(guard.folder), str(guard.folder / "zwykly")}
+
+
+def test_a_folder_moved_in_is_watched_from_then_on(guard, eicar_bytes, kernel, tmp_path):
+    """watchdog reports what is in there, but does not watch it before version 7."""
+    outside = tmp_path / "zewnatrz"
+    (outside / "a" / "b").mkdir(parents=True)
+    (outside / "a" / "b" / "od-razu.com").write_bytes(eicar_bytes)
+    guard("watchdog")
+    inside = Path(shutil.move(outside, guard.folder / "wniesiony"))
+    assert wait(lambda: not (inside / "a" / "b" / "od-razu.com").exists())
+    for folder in (inside, inside / "a", inside / "a" / "b"):
+        assert wait(lambda: str(folder) in kernel.watched)                       # noqa: B023
+        (folder / "pozniej.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(inside.rglob("*.com")))
+
+
+def test_one_folder_that_cannot_be_watched_is_no_reason_to_stop_listening(
+    guard, eicar_bytes, kernel
+):
+    """watchdog did not know what to make of it, and from then on nobody heard of anything."""
+    new = guard.folder / "nowy"
+
+    def quickly() -> None:                   # there is no room for this one any more
+        (new / "zaraz").mkdir()
+        (new / "zaraz" / "plik.txt").write_text("treść")
+        kernel.room = len(kernel.watched) + 1
+
+    guard("watchdog")
+    kernel.before["nowy"] = quickly
+    new.mkdir()
+    assert wait(lambda: str(new) in kernel.watched)
+    (guard.folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "w.com").exists(), 3)
+
+
+def test_if_nobody_listens_any_more_somebody_else_does(guard, eicar_bytes, kernel, monkeypatch):
+    """Whatever may have gone wrong in there."""
+    monkeypatch.setattr("aegis.realtime.watcher._ROOT_CHECK_SEC", 0.1)
+    (guard.folder / "w-srodku").mkdir()
+    guard("watchdog")
+    for thread in threading.enumerate():
+        if type(thread).__name__ in ("InotifyBuffer", "InotifyFD"):
+            thread.stop()
+            thread.join(5)
+    time.sleep(0.3)
+    for folder in (guard.folder, guard.folder / "w-srodku"):
+        (folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not list(guard.folder.rglob("w.com")), 3)
+
+
+def test_links_are_watched_if_they_are_to_be_followed(guard, eicar_bytes, kernel, tmp_path):
+    outside = tmp_path / "zewnatrz" / "glebiej"
+    outside.mkdir(parents=True)
+    (guard.folder / "skrot").symlink_to(outside.parent)
+    guard("watchdog", follow_symlinks=True)
+    assert wait(lambda: str(guard.folder / "skrot" / "glebiej") in kernel.watched)
+    (outside / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (outside / "w.com").exists())
+
+
+# --------------------------------------------------------------------------
+# Drives
+# --------------------------------------------------------------------------
+IN_A_NAMESPACE = ("unshare", "--user", "--map-current-user", "--keep-caps", "--mount")
+
+
+def may_mount() -> bool:
+    try:
+        return subprocess.run([*IN_A_NAMESPACE, "true"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+#: Protects a folder called ``media``, in a process of its own that may mount things.
+GUARD = """
+    import shutil, subprocess, sys, time
+    from pathlib import Path
+    from aegis.config import Config
+    from aegis.core.quarantine import Quarantine
+    from aegis.core.scanner import Scanner
+    from aegis.core.signatures import SignatureDB
+    from aegis.events import EventBus
+    from aegis.intel.baseline import ensure_baseline
+    from aegis.realtime import mounts, patrol, watcher
+    from aegis.realtime.responder import Responder
+
+    def mount(*what):
+        subprocess.run(["mount", *map(str, what)], check=True)
+
+    def wait(condition):
+        end = time.monotonic() + 6
+        while time.monotonic() < end and not condition():
+            time.sleep(0.02)
+        return condition()
+
+    def infect(name):
+        shutil.copy(base / "e.com", place / name)
+        return place / name
+
+    base = Path(sys.argv[1])
+    media, drive = base / "media", base / "nosnik"
+    place = media / "PENDRIVE"
+    for folder in (place, drive):
+        folder.mkdir(parents=True)
+    patrol._PACE_SEC, watcher._ROOT_CHECK_SEC = 60.0, 0.1
+    config, bus, db = Config(data_dir=base / "dane"), EventBus(), SignatureDB(None)
+    config.realtime_debounce_ms = 20
+    ensure_baseline(db)
+    scanner = Scanner(db, config, bus)
+    quarantine = Quarantine(config, bus, scanner=scanner)
+    monitor = watcher.RealtimeMonitor(
+        scanner, config, bus, quarantine, responder=Responder(config, bus, quarantine),
+        backend=sys.argv[2],
+    )
+    mount("-t", "tmpfs", "aegis-test", drive)
+    (drive / "folder").mkdir()
+    shutil.copy(base / "e.com", drive / "folder" / "stary.com")
+"""
+
+
+def in_a_namespace(program: str, folder: Path, backend: str) -> None:
+    done = subprocess.run(
+        [*IN_A_NAMESPACE, sys.executable, "-c", textwrap.dedent(GUARD) + textwrap.dedent(program),
+         folder, backend],
+        cwd=Path(__file__).parent.parent, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "HOME": str(folder), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(not may_mount(), reason="tu nie wolno niczego montować")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_drive_mounted_in_a_protected_folder_is_watched(tmp_path, eicar_bytes, backend):
+    """The kernel does not tell of that.  So /media could be protected, but no stick that was
+    plugged in was ever looked at."""
+    (tmp_path / "e.com").write_bytes(eicar_bytes)
+    in_a_namespace("""
+        monitor.start([str(media)])
+        mount("--bind", drive, place)
+        assert wait(lambda: not (place / "folder" / "stary.com").exists()), "co na nim jest"
+        new = infect("folder/nowy.com")
+        assert wait(lambda: not new.exists()), "co się na nim zmienia"
+        for number in range(30):
+            (place / f"{number}.txt").write_text("treść")
+        assert wait(lambda: monitor.status()["scanned"] >= 32)
+        subprocess.run(["umount", str(place)], check=True)
+        place.rmdir()
+        time.sleep(0.5)
+        assert monitor.status()["deleted"] == 0, "odłączyć to nie skasować"
+        monitor.stop()
+        assert [e.message for e in bus.history() if "ysk" in e.message] == [
+            f"W pilnowanym folderze pojawił się dysk: {place}. Pilnuję go i sprawdzam, co na "
+            "nim jest.", f"Dysk {place} został odłączony.",
+        ]
+    """, tmp_path, backend)
+
+
+@pytest.mark.skipif(not may_mount(), reason="tu nie wolno niczego montować")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_network_drive_is_not_downloaded(tmp_path, eicar_bytes, backend):
+    """To look into every file on it means just that.  What changes there is looked at."""
+    (tmp_path / "e.com").write_bytes(eicar_bytes)
+    in_a_namespace("""
+        table = Path(mounts._TABLE)
+        mounts._TABLE = str(base / "mountinfo")
+
+        def look():
+            text = table.read_text().replace("- tmpfs aegis-test", "- nfs4 nas:/dom")
+            Path(mounts._TABLE + "~").write_text(text)
+            Path(mounts._TABLE + "~").replace(mounts._TABLE)
+
+        look()
+        monitor.start([str(media)])
+        look_now = mounts.Mounts._read
+        mounts.Mounts._read = lambda self: (look(), look_now(self))[1]
+        mount("--bind", drive, place)
+        assert wait(lambda: any("pojawił się dysk" in e.message for e in bus.history()))
+        time.sleep(0.3)
+        for name in ("nowy.com", "folder/nowy.com"):
+            new = infect(name)
+            assert wait(lambda: not new.exists()), name
+        assert (place / "folder" / "stary.com").exists()
+        assert monitor.status()["scanned"] == 2
+        monitor.stop()
+        assert "wygląda na dysk sieciowy" in next(
+            e.message for e in bus.history() if "pojawił się dysk" in e.message
+        )
+    """, tmp_path, backend)
+
+
+def test_protection_starts_without_a_network_drive_that_does_not_answer(
+    guard, eicar_bytes, tmp_path, kernel, monkeypatch
+):
+    """The server is switched off, and nobody comes back from there for minutes."""
+    for name in ("NAS", "praca/faktury"):
+        (guard.folder / name).mkdir(parents=True)
+    table, answer, real = tmp_path / "mountinfo", threading.Event(), os.scandir
+    table.write_text(f"91 28 0:55 / {guard.folder / 'NAS'} rw - cifs //nas/dom rw\n")
+    monkeypatch.setattr("aegis.realtime.mounts._TABLE", str(table), raising=False)
+    monkeypatch.setattr("aegis.realtime.watcher._FIRST_ROUND_SEC", 0.3)
+
+    def scandir(path="."):
+        if os.path.basename(os.fsdecode(path)) == "NAS":
+            answer.wait(6)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    try:
+        started = time.monotonic()
+        guard("watchdog")
+        assert time.monotonic() - started < 3
+        infected = guard.folder / "praca" / "faktury" / "w.com"
+        infected.write_bytes(eicar_bytes)
+        assert wait(lambda: not infected.exists(), 2)
+    finally:
+        answer.set()
 
 
 # --------------------------------------------------------------------------

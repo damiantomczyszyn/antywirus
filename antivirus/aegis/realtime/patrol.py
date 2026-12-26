@@ -15,9 +15,9 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
-from .rounds import News, Rounds
+from .rounds import NEW, News, Rounds
 
 __all__ = ["Patrol"]
 
@@ -37,7 +37,8 @@ _AFTER_A_FAILURE = 5.0
 class Patrol:
     """Goes through the folders on the side, and has the monitor *take in* what is different.
 
-    *survive* calls a function and tells whether that went well.
+    *survive* calls a function and tells whether that went well.  Whatever has to be done
+    *first* is done one step after the other.
     """
 
     def __init__(
@@ -45,10 +46,13 @@ class Patrol:
         rounds: Rounds,
         take_in: Callable[[News, Rounds], None],
         survive: Callable[..., bool],
+        first: Iterable[None] = (),
     ) -> None:
         self._rounds = rounds
         self._take_in = take_in
         self._survive = survive
+        self._first = iter(first)
+        self._ready = threading.Event()                  # that much is done
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -73,13 +77,17 @@ class Patrol:
         self._hurry_until = time.monotonic() + _HURRY_SEC
         self._wake.set()
 
+    def visit(self, folder: str, kind: int = NEW) -> None:
+        """Something has been going on in there that nobody tells us about."""
+        self._order(lambda: self._rounds.visit(folder, kind))
+
     def look_now(self) -> None:
         """Some news may have been lost, so do not wait until it is time again."""
         self._order(self._rounds.begin_again)
 
-    def drop(self, root: str) -> None:
+    def drop(self, folder: str, *, look: bool = True) -> None:
         """This folder is gone, or another one is in its place."""
-        self._order(lambda: self._rounds.drop(root))
+        self._order(lambda: self._rounds.drop(folder, look=look))
 
     def clock_put_back(self, seconds: float) -> None:
         self._order(lambda: self._rounds.clock_put_back(seconds))
@@ -92,9 +100,12 @@ class Patrol:
     # ------------------------------------------------------------------
     # doing it
     # ------------------------------------------------------------------
-    def start(self) -> None:
+    def start(self, wait: float = 0.0) -> None:
+        """What has to be done first is worth waiting for, but no longer than so many seconds:
+        there may be a network drive that does not answer."""
         self._thread = threading.Thread(target=self._loop, name="aegis-patrol", daemon=True)
         self._thread.start()
+        self._ready.wait(wait)
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
@@ -111,6 +122,11 @@ class Patrol:
 
     def step(self, seconds: float = _SLICE_SEC) -> None:
         """Do what is due, for about so many *seconds*."""
+        started = time.monotonic()
+        for _done in self._first:
+            if time.monotonic() - started >= seconds:
+                return
+        self._ready.set()
         with self._lock:
             orders, self._orders = self._orders, []
         for order in orders:

@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from aegis.models import Severity
-from aegis.realtime import unfinished
+from aegis.realtime import rounds, unfinished
 from aegis.realtime import watcher as module
 from aegis.realtime.attribution import WriterTracker
 from aegis.realtime.behavior import BehaviorEngine
@@ -846,13 +846,13 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
     folder = Folder(config, bus, "watchdog")
     paths = folder.fill()
     may_go_on = threading.Event()
-    real = folder.monitor._read_folder                                    # noqa: SLF001
+    real = rounds.stamp_of
 
-    def slow(path):
+    def slow(info):
         may_go_on.wait(10)
-        return real(path)
+        return real(info)
 
-    monkeypatch.setattr(folder.monitor, "_read_folder", slow)
+    monkeypatch.setattr(rounds, "stamp_of", slow)
     config.realtime_debounce_ms = 20
     try:
         started = time.monotonic()
@@ -911,7 +911,8 @@ def test_the_news_come_later_than_the_list(config, bus, monkeypatch):
     read, take_in, submit = monitor._read_folder, monitor._take_in_secrets, monitor.submit  # noqa: SLF001
 
     def with_a_download(where):
-        if not (folder.path / "kopia0.docx").exists():
+        everywhere = monitor._watches.covers(str(old.parent))                 # noqa: SLF001
+        if everywhere and not (folder.path / "kopia0.docx").exists():
             time.sleep(0.05)                 # the times of files are not that exact
             for number in range(6):
                 (folder.path / f"kopia{number}.docx").write_bytes(noise(5000, str(number)))
