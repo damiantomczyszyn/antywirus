@@ -34,7 +34,7 @@ import json
 import os
 import signal
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Sequence
 
 from ..config import Config
@@ -664,6 +664,9 @@ class Responder:
             return self._report(target, why, threat=verdict.threat_name, ok=False)
         info = describe_process(pid)
         created = created or (info.created if info else 0.0)
+        if formerly and info is not None and not os.path.isfile(verdict.program or ""):
+            # It goes on as another program, and has got rid of the one before.
+            verdict = replace(verdict, program=program_of(info), cmdline=info.cmdline)
         record = SuspendedProcess(
             pid=pid,
             created=created,
@@ -1145,6 +1148,11 @@ class Responder:
             min(left, key=lambda pid: (left[pid], pid)),
         )
         record.created, record.tree = left[record.pid], left
+        info = describe_process(record.pid)
+        path = program_of(info) if info is not None else None
+        if path is not None and not os.path.isfile(record.program or "") and not is_system_file(path):
+            record.program, record.content = path, fingerprint(path)
+            record.name, record.cmdline = name_of(info), info.cmdline
         return True
 
     def _stop_again(self) -> list[str]:

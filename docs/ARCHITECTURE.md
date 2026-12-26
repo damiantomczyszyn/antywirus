@@ -212,7 +212,10 @@ procesów. Za jeden program uchodzą:
   różnie;
 * skrypt i narzędzie, którego używa raz za razem, jak `openssl` osobno dla każdego
   pliku. Za `find`, `xargs` i inne narzędzia systemowe skrypt odpowiada od pierwszego
-  razu, bo robią dokładnie to, co w nim napisano.
+  razu, bo robią dokładnie to, co w nim napisano;
+* ktoś, kto co kilka plików pisze sobie następcę i od razu go uruchamia. Dwa takie
+  programy mogą nie mieć ze sobą nic wspólnego poza tym, że jeden zrobił drugiego. Gdy
+  zdarza się to drugi raz z rzędu, to już nie przypadek.
 
 Kto natomiast uruchomił coś *raz*, nie odpowiada za to, co ten program zrobił — choć
 system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.

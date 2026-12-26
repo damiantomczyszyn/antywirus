@@ -21,7 +21,9 @@ spread the work over many processes.  One program are:
 * copies of the same program, related or not, whatever their files are called;
 * a script and the tool it uses again and again, ``openssl`` once per file for
   instance.  A script that ran something *once* is another matter: that it is still
-  there while the culprit has ended is no reason to blame it.
+  there while the culprit has ended is no reason to blame it;
+* one that makes up another program and starts it right away, if that one does the same.
+  No two of them need have anything in common, but nobody else has written them.
 
 Numbers never speak against installed software that has no business ruining
 files - see :func:`aegis.realtime.programs.could_ruin_files`.
@@ -128,6 +130,8 @@ _FALLEN_SILENT = 5
 #: Changes too small to say anything are put together with earlier ones this recent.
 _TOGETHER_SEC = 10.0
 _MOST_TOGETHER = 512
+#: Whoever has gone on as another program this many times in a row is still the same.
+_SHAPES = 2
 #: Of so many programs it is remembered where they have been run from.
 _MOST_PROGRAMS = 1024
 #: More threads than this are not worth adding up.
@@ -191,9 +195,21 @@ class _Total:
     inherited: tuple[int, int] = (0, 0)
     # For how long one has been running that nobody may look into, see _has_run().
     ran: tuple[int, int] | None = None
+    # Where its command line is kept.  That changes when it becomes another program.
+    image: int = 0
 
 
 _ANYWHERE, _TO_DISK = 0, 1
+
+
+@dataclass(frozen=True, slots=True)
+class _Shape:
+    """A process that goes on with what another one has begun, as a program made for that."""
+
+    created: float
+    former: int                  # whose place it has taken
+    began: float                 # when the first of them was started
+    number: int                  # how many there were before it
 
 
 @dataclass(slots=True)
@@ -271,6 +287,10 @@ def is_kernel_thread(pid: int) -> bool:
 
 def _created_procfs(fields: list[bytes]) -> float:
     return int(fields[19]) / _TICKS
+
+
+def _image(fields: list[bytes]) -> int:
+    return int(fields[45])
 
 
 def _counters(path: str) -> tuple[int, int]:
@@ -477,6 +497,14 @@ def _identity_of(info: ProcessInfo) -> str | None:
     return identity_of(info)
 
 
+def _own_program(info: ProcessInfo) -> str | None:
+    """The file it runs, unless that has been installed."""
+    from .programs import is_system_file, program_of
+
+    path = program_of(info)
+    return path if path is not None and not is_system_file(path) else None
+
+
 def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
     """Is *worker* a helper process of the program that *boss* is running?
 
@@ -491,6 +519,17 @@ def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
         return False
     program = program_of(boss)
     return program is not None and program_of(worker) in (program, None)
+
+
+def _was_made_for_it(info: ProcessInfo, since: float) -> bool:
+    """Has nobody had that program before then?  Code on the command line is made on the spot."""
+    from .programs import program_of
+
+    path = program_of(info)
+    try:
+        return path is None or os.stat(path).st_ctime >= wall_clock(since)
+    except OSError:
+        return True                          # gone already
 
 
 def _does_as_told(tool: ProcessInfo, boss: ProcessInfo) -> bool:
@@ -553,6 +592,10 @@ class WriterTracker:
         self._renewed: dict[int, list[float]] = {}          # when it went on under another number
         self._files: dict[str, set[str]] = {}               # identity -> where it was run from
         self._tools: dict[int, set[str]] = {}               # leader -> files it runs all the time
+        self._shapes: dict[int, _Shape | None] = {}
+        self._unborn: dict[int, int] = {}                   # still the same image as its parent's
+        self._newborn: set[int] = set()                     # those since the last look
+        self._adopters = {1}                                # who gets the children of the dead
         self._above_suspicion: dict[int, float] = {}        # pid -> created
         self._serving: dict[int, float] = {}                # the same: whoever serves a drive
         # topic -> when, and who has written it all, but maybe on behalf of others
@@ -655,11 +698,19 @@ class WriterTracker:
             before_theirs, self._last_look_theirs = self._last_look_theirs, theirs
             self._totals, self._last_look = totals, now
             self._ended.clear()
+            self._newborn.clear()
             if last is not None:
                 self._gone.update({
                     pid: last for pid, total in previous.items()
                     if not total.ended and (pid not in totals or totals[pid].ended)
                 })
+                self._adopters.update(
+                    total.parent for pid, total in totals.items()
+                    if (before := previous.get(pid)) is not None
+                    and before.created == total.created and before.parent != total.parent
+                )
+                for pid in sorted(totals.keys() - previous.keys()):
+                    self._leader_of(pid)     # some are gone the next time
             written: dict[int, tuple[int, int]] = {}
             by_children: dict[int, int] = {}
             busy: dict[int, int] = {}
@@ -732,7 +783,7 @@ class WriterTracker:
             keep = self._totals.keys() | self._gone.keys()
             for known in (
                 self._people, self._leaders, self._above_suspicion, self._heirs, self._renewed,
-                self._tools, self._serving,
+                self._tools, self._serving, self._shapes, self._unborn,
             ):
                 for pid in known.keys() - keep:
                     del known[pid]
@@ -747,10 +798,19 @@ class WriterTracker:
             total is not None
             # Another process with the same number, or one that has since become
             # a different program: a shell does that with its last command.
-            and (known.created != total.created or (total.name and known.name != total.name))
+            and (
+                known.created != total.created or (total.name and known.name != total.name)
+                or total.image != self._unborn.get(pid, total.image)
+            )
         ):
             self._leaders.pop(pid, None)
             self._heirs.pop(pid, None)
+            self._shapes.pop(pid, None)
+            self._unborn.pop(pid, None)
+            boss = self._totals.get(total.parent) if total is not None else None
+            if boss is not None and total is not None and total.image == boss.image:
+                self._unborn[pid] = total.image
+                self._newborn.add(pid)
             known = describe_process(pid)
             if known is not None:
                 self._people[pid] = known
@@ -803,7 +863,69 @@ class WriterTracker:
             ):
                 break
             leader = boss.pid
-        return self._first_copy(leader)
+        return self._first_copy(self._first_shape(leader))
+
+    def _first_shape(self, pid: int) -> int:
+        """Whoever stands for a program that keeps going on as another one.
+
+        That is the first of them that is still there.
+        """
+        shape = self._shape_of(pid)
+        if shape is None or shape.number < _SHAPES:
+            return pid
+        line = [shape.former]
+        while len(line) < _SHAPES and (before := self._shapes.get(line[-1])) is not None:
+            line.append(before.former)
+        first = next((one for one in reversed(line) if self._is_alive(one)), pid)
+        leader = self._leader_of(first) if first != pid else pid
+        for one in reversed(line):
+            self._join(one, leader)
+        if leader == pid and self._last_look is not None:
+            news = len(line) if shape.number == _SHAPES else 1
+            self._renewed.setdefault(pid, []).extend([self._last_look] * news)
+        self._tools.setdefault(leader, set()).update(
+            path for one in (pid, *line)
+            if (person := self._people.get(one)) is not None
+            and (path := _own_program(person)) is not None
+        )
+        return leader
+
+    def _shape_of(self, pid: int) -> _Shape | None:
+        """Is this one the work of somebody who has made it up to go on in his place?"""
+        person, total = self._person(pid), self._totals.get(pid)
+        if person is None or total is None or self._backend != "procfs":
+            return None
+        if pid not in self._shapes:
+            self._shapes[pid] = None
+            for former in self._could_have_started(total) if _identity_of(person) else ():
+                line = self._shapes.get(former.pid)
+                began = line.began if line is not None else former.created
+                orphan = total.parent != former.pid
+                if (
+                    former.exe == person.exe and orphan or _was_made_for_it(person, began)
+                ) and _identity_of(former):
+                    number = line.number + 1 if line is not None else 1
+                    self._shapes[pid] = _Shape(person.created, former.pid, began, number)
+                    break
+        return self._shapes[pid]
+
+    def _could_have_started(self, total: _Total) -> list[ProcessInfo]:
+        """The parent of a process, or whoever may have been that until he ended.
+
+        Nobody who had been there for long: those who change all the time are in a hurry.
+        """
+        boss = self._totals.get(total.parent)
+        if boss is not None and total.parent not in self._adopters and boss.name != "systemd":
+            pids = {total.parent}
+        elif boss is None and total.parent in self._not_ours - {1}:
+            pids = set()
+        else:
+            pids = {pid for pid in self._gone if self._was_there_lately(pid)} | self._ended
+        found = [
+            person for pid in pids if (person := self._people.get(pid)) is not None
+            and 0.0 <= total.created - person.created <= _RIGHT_AFTER
+        ]
+        return sorted(found, key=lambda person: (person.created, person.pid), reverse=True)
 
     def _first_copy(self, pid: int) -> int:
         """The leader of all copies of the program *pid* is running."""
@@ -957,12 +1079,23 @@ class WriterTracker:
         """Processes that have ended since the last look, or been started.
 
         What the new ones have written counts at the next one.  But who they are is asked
-        right away, beginning with the latest: some are gone in a moment.
+        right away, beginning with the latest: some are gone in a moment.  And again if one
+        was still a copy of its parent, about to become somebody else.
         """
         if self._backend != "procfs":
             return
         here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
         self._ended = self._totals.keys() - here
+        for pid in self._newborn & here:
+            try:
+                name, fields = _stat(pid)
+                image = _image(fields)
+            except (OSError, ValueError, IndexError):
+                continue
+            if image != self._totals[pid].image and not _has_ended(fields):
+                self._newborn.discard(pid)
+                self._totals[pid] = replace(self._totals[pid], name=name, image=image)
+                self._leader_of(pid)
         new = sorted(here - self._totals.keys() - self._not_ours - {self._own})
         for pid in reversed(new):
             try:
@@ -982,7 +1115,9 @@ class WriterTracker:
             except (OSError, ValueError, IndexError):
                 continue
             if not _is_kernel(fields):
-                self._totals[pid] = _Total(_created_procfs(fields), int(fields[1]), 0, 0, name)
+                self._totals[pid] = _Total(
+                    _created_procfs(fields), int(fields[1]), 0, 0, name, image=_image(fields)
+                )
                 self._person(pid)
         for pid in new:                      # parents before their children
             if pid in self._totals:
@@ -1133,6 +1268,7 @@ class WriterTracker:
                         name=name,
                         stopped=fields[0] in (b"T", b"t"),
                         inherited=inherited,
+                        image=_image(fields),
                     )
                 except PermissionError:
                     total = self._from_outside(pid)

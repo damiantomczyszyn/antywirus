@@ -272,6 +272,20 @@ for f in files:
         os._exit(0)
 """,
 }
+#: Goes on every three files as a program that has just been written, unlike any before it.
+ANOTHER_ONE = """
+import subprocess
+me, done = pathlib.Path(sys.argv[0]), int(sys.argv[2]) if len(sys.argv) > 2 else 0
+for f in files[done:done + 3]:
+    f.write_bytes(scramble(f.read_bytes())); time.sleep(0.01)
+if done + 3 < len(files):
+    next_one = me.with_name(f'pobrane.py.{os.urandom(4).hex()}.py')
+    next_one.write_text(me.read_text() + '#' + os.urandom(20).hex())
+    {start}([sys.executable, next_one, sys.argv[1], str(done + 3)], start_new_session=True)
+me.unlink()
+"""
+SPREAD["wciaz-inny"] = ANOTHER_ONE.replace("{start}", "subprocess.Popen")
+SPREAD["inny-w-innym"] = ANOTHER_ONE.replace("{start}", "subprocess.run")
 
 
 @both_ways

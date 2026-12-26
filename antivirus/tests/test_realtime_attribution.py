@@ -376,6 +376,7 @@ class Machine:
         self.written: dict[int, int] = {}
         self.inherited: dict[int, int] = {}
         self.ran: dict[int, list[int]] = {}
+        self.image: dict[int, int] = {}
         self.tracker = WriterTracker(backend="procfs")
         monkeypatch.setattr(self.tracker, "_read_totals", self._totals)
         monkeypatch.setattr(self.tracker, "_files_written_by", lambda pid: [])
@@ -436,6 +437,7 @@ class Machine:
                 inherited=(self.inherited.get(pid, 0),) * 2,
                 # In hundredths of a second as well, which says little about most of them.
                 ran=(sum(ran), sum(ran) // 10**7 * 10**7) if (ran := self.ran.get(pid)) else None,
+                image=self.image.get(pid, pid),
             )
             for pid, info in self.running.items()
         }
@@ -536,6 +538,81 @@ def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, mo
             while True:                      # one may just be starting the next
                 os.killpg(process.pid, signal.SIGKILL)
                 time.sleep(0.01)
+
+
+def test_whoever_goes_on_as_another_program_is_still_the_same(machine):
+    """After a few files it writes a program that looks nothing like it, starts that and
+    ends.  They are all orphans by the time anybody looks, and none did much by itself."""
+    machine.start(9, SHELL)
+    for pid in range(40, 46):
+        machine.start(pid, PYTHON, f"a{pid}.py", parent=9 if pid == 40 else 1)
+        machine.write(pid)
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+        assert (machine.account(pid) > 5000) is (pid >= 42), "dwa razy z rzędu to nie przypadek"
+    assert machine.account(45) == 30_000 and machine.tracker.members(40) == [45]
+    assert machine.tracker.tools_of(45) == [
+        str(machine.folder / f"a{pid}.py") for pid in range(40, 46)
+    ]
+    # Each of its processes is gone before it can be measured, so numbers mean nothing.
+    lost = [Change("/dom/list.txt", machine.now, machine.now, 90_000)]
+    assert machine.tracker.authors(lost, "ruined") == {}
+    assert [info.pid for info in machine.tracker.suspects(topic="ruined")] == [45]
+
+
+def test_so_is_one_that_waits_for_whom_it_has_made_up(machine):
+    """They are all there until the end, each with a few files on its account."""
+    for pid in range(40, 60):
+        machine.start(pid, PYTHON, "-c", f"kod {pid}", parent=pid - 1 if pid > 40 else 1)
+        machine.write(pid)
+        machine.look()
+    assert machine.account(40) == 100_000 and machine.tracker.members(59) == [*range(40, 60)]
+
+
+@pytest.mark.parametrize("name", ["installed", "old", "slow", "together"])
+def test_not_everybody_who_starts_another_one_has_made_it_up(machine, monkeypatch, name):
+    programs = ["zbierz", "przelicz", "wyslij", "posprzataj"]
+    for program in programs:
+        (machine.folder / program).write_text(program)
+    if name == "old":                        # they have been there for longer than that
+        time.sleep(0.05)
+    if name == "installed":
+        monkeypatch.setattr("aegis.realtime.programs.is_system_file", lambda path: True)
+    after = {"old": 0.001, "slow": 2.0}.get(name, 0.1)
+    for pid, program in enumerate(programs, start=40):
+        machine.start(pid, PYTHON, program, parent=1 if name == "together" else pid - 1)
+        machine.write(pid)
+        machine.look(after)
+    assert [machine.account(pid) for pid in range(40, 44)] == [5000] * 4
+
+
+def test_what_is_installed_has_nothing_to_do_with_who_was_there_before(machine, monkeypatch):
+    """Parts of a desktop are written in Python as well, and started by somebody who ends."""
+    monkeypatch.setattr("aegis.realtime.programs.is_system_file", lambda path: "applet" in path)
+    for pid, program in enumerate(("moj", "drugi", "applet"), start=40):
+        machine.start(pid, PYTHON, program + ".py")
+        machine.write(pid)
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+    assert [machine.account(pid) for pid in range(40, 43)] == [5000] * 3
+
+
+def test_a_process_is_somebody_else_once_it_runs_its_own_program(machine):
+    """It is a copy of whoever has started it for a moment, down to the command line."""
+    boss = machine.start(30, PYTHON, "edytor.py")
+    machine.start(31, PYTHON, "edytor.py", parent=boss)
+    machine.image[31] = machine.image[30] = 30
+    machine.write(31)
+    assert machine.look() == {30: 5000}
+    machine.start(31, PYTHON, "zly.py", parent=boss)
+    machine.running[31] = replace(machine.running[31], created=machine.tracker._people[31].created)
+    machine.image[31] = 31
+    machine.write(31, size=10_000)
+    machine.look()
+    assert machine.tracker.info(31).argv == (PYTHON, "zly.py")
+    assert machine.tracker.members(31) == [31]
 
 
 @pytest.mark.parametrize("topic, closely", [("", False), ("ruined", True)])
