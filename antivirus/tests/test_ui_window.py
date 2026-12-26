@@ -40,6 +40,13 @@ from test_ui_controller import BILLS, destroy, look_around
 tk = pytest.importorskip("tkinter")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def no_window_is_left_over():
+    """The tests of other files have threads, too, and must not come across the last one."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture()
 def window(config, bus, monkeypatch):
     """The window with a controller, without background work of its own."""
@@ -63,7 +70,11 @@ def window(config, bus, monkeypatch):
     yield built
     if not built._closing:                                           # noqa: SLF001
         built.on_close()
-    assert built.ui_errors == [], "okno zgłosiło błędy"
+    errors = built.ui_errors
+    # A thread that has just finished may be the last to know the window.  It would have to
+    # clear Tk's variables away then, and wait a second for each of them in vain.
+    vars(built).clear()
+    assert errors == [], "okno zgłosiło błędy"
 
 
 def settle(window, until=lambda: True, timeout: float = 8.0) -> None:
