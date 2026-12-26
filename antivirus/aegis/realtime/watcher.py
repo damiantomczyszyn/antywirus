@@ -142,6 +142,16 @@ _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
 _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
+_FOR_THE_REST = 16                   # places in it that changed documents cannot take up
+#: So many times as many changes of documents may be waiting as of anything else.
+_MORE_DOCUMENTS = 4
+#: More changes a second than this, and taking them down is work enough for one interpreter.
+_FLOOD = 1000.0
+#: Until it is over, new files get one moment out of so many, and none of the others is longer.
+_ONE_IN = 5
+_LONGEST_BREAK = 0.25
+#: Whoever excludes something does not mind if it takes that long to be noticed.
+_RULES_SEC = 0.25
 #: Started by a double click, whatever they contain.
 _RUNS = (
     ".exe", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".msi", ".dll",
@@ -390,6 +400,7 @@ class RealtimeMonitor:
         self._stop = threading.Event()
         self._stop.set()
         self._rush = threading.Event()               # too much at once to wait for things to settle
+        self._urgent = threading.Event()             # a document has been changed
         self._rush_at = max(1, int(config.behavior_mass_ops_threshold))
         self._thread: threading.Thread | None = None
         self._observer: Any = None
@@ -397,6 +408,8 @@ class RealtimeMonitor:
         self._roots: list[_Root] = []
         self._roots_checked = 0.0
         self._began = 0.0                             # when protection was switched on
+        self._looked_at = 0.0                         # at who has written how much
+        self._news = (0, 0.0)                         # how many changes there had been, and when
         self._pending: dict[str, _Pending] = {}
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
         self._missed: list[str] = []                  # files in such directories, not yet queued
@@ -410,6 +423,12 @@ class RealtimeMonitor:
         self._file_state: dict[str, tuple[int, float | None]] = {}
         self._last_handled: dict[str, tuple[float, _Stamp, bool | None]] = {}
         self._waits: dict[str, float] = {}            # path -> next forced look
+        self._rules: tuple[str, ...] | None = None    # what the user has excluded,
+        self._rules_until = 0.0                       # until it is worth asking again,
+        self._names_left_out: set[str] = set()        # sorted into names
+        self._places_left_out: set[str] = set()       # and places,
+        self._our_names: set[str] = set()             # what our own folder may be called,
+        self._folders_left_out: dict[str, str] = {}   # and what follows for each folder
         self._trial = (
             Trial(
                 self._tracker, behavior, responder,
@@ -550,6 +569,7 @@ class RealtimeMonitor:
             self._primed = False
             self._snapshot = {}
             self._documents = Documents()
+            self._rules, self._rules_until = None, 0.0
             self._stop = stop
         self._roots_checked = time.time()
         self._began = time.time() - _CLOCK_LAG
@@ -736,7 +756,7 @@ class RealtimeMonitor:
             self._last_handled.clear()
             self._handled_actors.clear()
             self._own_actions.clear()
-            self._roots_checked = 0.0
+            self._roots_checked = self._looked_at = 0.0
             self._polled_at -= back
         if self._behavior is not None:
             self._behavior.reset()
@@ -768,6 +788,7 @@ class RealtimeMonitor:
                     pass
                 root.watch = None
             root.identity = now
+            self._folders_left_out = {}
             self._documents.folder_deleted(root.path)
             prefix = os.path.join(root.path, "")
             with self._lock:
@@ -878,7 +899,7 @@ class RealtimeMonitor:
                 if old_path and not item.old_path:
                     item.old_path = old_path
                 return True
-            if len(self._pending) >= self._max_pending:
+            if self._is_full(document):
                 # A bounded queue beats one that eats the machine during a big
                 # unzip.  The directory is remembered and gone through later.
                 self._counters["dropped"] += 1
@@ -900,9 +921,16 @@ class RealtimeMonitor:
                 quiet=quiet,
                 vague=vague,
             )
+            if document:
+                self._urgent.set()
             if len(self._pending) >= self._rush_at:
                 self._rush.set()
             return True
+
+    def _is_full(self, document: bool) -> bool:
+        """No more room for this change?  Those of documents have some of their own, or an
+        attack would be lost among the files of a big archive being unpacked."""
+        return len(self._pending) >= self._max_pending * (1 + _MORE_DOCUMENTS * document)
 
     def _note_change(self, path: str, kind: BehaviorKind, old_path: str | None) -> bool:
         """Keep the register of documents up to date.  Was there one before this change?
@@ -912,7 +940,7 @@ class RealtimeMonitor:
         """
         if kind is BehaviorKind.FILE_DELETE:
             return self._documents.deleted(path)
-        if kind is BehaviorKind.FILE_RENAME and old_path and not self._is_excluded(old_path):
+        if kind is BehaviorKind.FILE_RENAME and old_path and not self._left_out(old_path):
             return self._documents.moved(old_path, path)
         if kind is BehaviorKind.FILE_MODIFY:
             return self._documents.changed(path)
@@ -942,15 +970,67 @@ class RealtimeMonitor:
     def _should_skip(self, path: str) -> bool:
         """The loop breaker: never look at our own data directory."""
         try:
-            if self._config.is_internal(path):
-                self._count("skipped_internal")
-                return True
+            why = self._left_out(path)
         except Exception:  # noqa: BLE001 - a weird path is not a reason to crash
             return True
-        if self._is_excluded(path):
-            self._count("skipped_excluded")
-            return True
-        return False
+        if why:
+            self._count(why)
+        return bool(why)
+
+    def _left_out(self, path: str) -> str:
+        """Which counter it is one for, if it is none of our business.  "" if it is.
+
+        This is asked about every single change, thousands of times a second while something
+        is being unpacked, and the news about the documents is behind all that.  So nothing
+        in here may take long, and least of all wait for the disk: whoever does so has to
+        queue for the interpreter again afterwards.  A file that leads from here to our own
+        data is caught later on, when it is looked at.
+        """
+        now = time.monotonic()
+        if now >= self._rules_until:
+            config = self._config
+            config.refresh()
+            rules = (str(config.data_dir), *config.excluded_names, "", *config.excluded_paths)
+            if rules != self._rules:
+                names, places = config.exclusions()
+                self._names_left_out, self._places_left_out = names, set(places)
+                self._our_names = {
+                    os.path.normcase(os.path.basename(place))
+                    for place in (config.data_dir, *config.internal_paths())
+                }
+                self._rules, self._folders_left_out = rules, {}
+            self._rules_until = now + _RULES_SEC
+        folder, name = os.path.split(path)
+        why = self._folders_left_out.get(folder)
+        if why is None:
+            why = self._folder_left_out(folder)
+        if not why and (
+            name in self._names_left_out or path.replace("\\", "/") in self._places_left_out
+        ):
+            return "skipped_excluded"
+        return why
+
+    def _folder_left_out(self, folder: str) -> str:
+        """The same for a folder.  Where the one above is fine, so is this one, unless it is
+        one of ours, is excluded by itself or leads somewhere else."""
+        known = self._folders_left_out               # another thread may put away this one
+        above, name = os.path.split(folder)
+        if known.get(above) == "" and not (
+            name in self._names_left_out
+            or folder.replace("\\", "/") in self._places_left_out
+            or os.path.normcase(name) in self._our_names
+            or os.path.islink(folder)
+        ):
+            why = ""
+        elif self._config.is_internal(folder):
+            why = "skipped_internal"
+        else:
+            # (The slash is for one that is protected itself, whatever it may be called.)
+            why = "skipped_excluded" if self._is_excluded(os.path.join(folder, "")) else ""
+        if len(known) > _MAX_FILE_STATE:
+            self._folders_left_out = known = {}
+        known[folder] = why
+        return why
 
     def _is_excluded(self, path: str) -> bool:
         # The innermost protected directory counts if one lies within another.
@@ -982,10 +1062,11 @@ class RealtimeMonitor:
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
         if self._on_trial:
             debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
-        ready = self._take_ready(now, debounce, force)
-        handled = 0
-        for start in range(0, len(ready), _BATCH):
-            findings = self._handle(ready[start : start + _BATCH], debounce, now, force)
+        handled, begun, done = 0, time.time(), set()
+        started = time.monotonic()
+        while batch := self._take_batch(begun, debounce, force, done):
+            done.update(item.path for item in batch)
+            findings = self._handle(batch, debounce, time.time(), force)
             # With hundreds of files waiting, whoever keeps changing them should
             # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
@@ -1001,9 +1082,12 @@ class RealtimeMonitor:
                     else:
                         self._check(check)
             handled += len(findings)
+            if not force:
+                self._let_the_news_in(time.monotonic() - started)
+            started = time.monotonic()
         self._count("processed", handled)
         self._recover_overflow()
-        if not ready:
+        if not done:
             # Even when no file changed: an actor can also escalate on evidence from
             # the process monitor (a blocklisted connection), which has no responder
             # of its own by contract, and an experiment may have come to its end.
@@ -1024,8 +1108,11 @@ class RealtimeMonitor:
         self, batch: Sequence[_Pending], debounce: float, now: float, force: bool
     ) -> list[_Finding]:
         """Examine a batch of changed files and find out who changed them."""
-        # The counters have to include what these very changes wrote.
-        self._tracker.look()
+        # The counters have to include what these very changes wrote.  Most of those that have
+        # been waiting were there already the last time.
+        if max((item.last_ts for item in batch), default=0.0) + _CLOCK_LAG >= self._looked_at:
+            self._looked_at = time.time()
+            self._tracker.look()
         findings: list[_Finding] = []
         for item in batch:
             try:
@@ -1086,29 +1173,71 @@ class RealtimeMonitor:
         self._count("errors")
         self._log(f"Błąd przetwarzania {item.path}: {exc}", level="error")
 
-    def _take_ready(self, now: float, debounce: float, force: bool) -> list[_Pending]:
+    def _take_batch(
+        self, begun: float, debounce: float, force: bool, done: set[str]
+    ) -> list[_Pending]:
+        """What to look at next, at most :data:`_BATCH` files.  Nothing: that was all.
+
+        Whoever changes one document will go on with the next, so those come first, also if
+        the news has only just come in.  A new file can wait - behind the others, but not for
+        ever, so some places are kept for them.  Deletions stay among the new files, in the
+        order it happened: that a document is gone only means something if a copy full of
+        noise was there first.
+
+        What else has come in since we have *begun*, or was looked at then, is for the next
+        time.  Otherwise somebody who never stops writing would keep us here.
+        """
+        now = time.time()
         with self._lock:
-            if force or len(self._pending) >= self._rush_at:
-                # Dozens of files at once: whatever is doing this will not wait
-                # for them to settle, so neither do we.  Files still being
-                # written report again and are looked at a second time.
-                ready = list(self._pending.values())
-                self._pending.clear()
-                return ready
-            ready = []
-            for item in list(self._pending.values()):
-                if now - item.last_ts >= debounce:
-                    self._waits.pop(item.path, None)
-                elif now - item.first_ts >= self._waits.get(item.path, _MAX_WAIT_FIRST):
-                    if len(self._waits) > _MAX_FILE_STATE:
-                        self._waits.clear()
-                    waited = self._waits.get(item.path, _MAX_WAIT_FIRST)
-                    self._waits[item.path] = min(waited * 2, _MAX_WAIT_LONGEST)
-                else:
+            self._urgent.clear()
+            # Dozens of files at once: whatever is doing this will not wait for them to
+            # settle, so neither do we.  Files still being written report again and are
+            # looked at a second time.
+            rush = force or len(self._pending) >= self._rush_at
+            documents, others = [], []
+            for item in self._pending.values():
+                if item.path in done or not (rush or self._may_be_ready(item, now, debounce)):
                     continue
+                if item.document and item.kind is not BehaviorKind.FILE_DELETE:
+                    documents.append(item)
+                elif item.first_ts <= begun:
+                    others.append(item)
+            if not others and not any(item.first_ts <= begun for item in documents):
+                return []
+            batch = documents[: _BATCH - min(len(others), _FOR_THE_REST)]
+            batch += others[: _BATCH - len(batch)]
+            for item in batch:
                 del self._pending[item.path]
-                ready.append(item)
-            return ready
+                if not rush:
+                    self._note_the_wait(item, now, debounce)
+            return batch
+
+    def _let_the_news_in(self, spent: float) -> None:
+        """Stand back for a while if thousands of files are being reported right now.
+
+        Only one thread at a time gets anywhere in one interpreter, and what is happening to
+        the documents is somewhere behind all those.  The new files can wait until it has
+        come in, though not for ever: they get their share of the time.
+        """
+        news, now = self._counters["events"], time.monotonic()
+        (before, then), self._news = self._news, (news, now)
+        if news - before > _FLOOD * (now - then):
+            self._urgent.wait(min(spent * (_ONE_IN - 1), _LONGEST_BREAK))
+
+    def _may_be_ready(self, item: _Pending, now: float, debounce: float) -> bool:
+        """Is nobody writing to it any more, or has that gone on for long enough?"""
+        return (
+            now - item.last_ts >= debounce
+            or now - item.first_ts >= self._waits.get(item.path, _MAX_WAIT_FIRST)
+        )
+
+    def _note_the_wait(self, item: _Pending, now: float, debounce: float) -> None:
+        """One that never settles is looked at again after twice as long."""
+        waited = self._waits.pop(item.path, _MAX_WAIT_FIRST)
+        if now - item.last_ts < debounce:
+            if len(self._waits) > _MAX_FILE_STATE:
+                self._waits.clear()
+            self._waits[item.path] = min(waited * 2, _MAX_WAIT_LONGEST)
 
     def _recover_overflow(self) -> None:
         """Look again at directories whose events did not fit in the queue.
@@ -1657,8 +1786,9 @@ class RealtimeMonitor:
         changes.extend((path, BehaviorKind.FILE_DELETE) for path in gone)
         queued = 0
         for path, kind in changes:
+            document = path in self._documents
             with self._lock:
-                full = len(self._pending) >= self._max_pending and path not in self._pending
+                full = self._is_full(document) and path not in self._pending
             if full:
                 # Leave the snapshot as it was for this file, so the change is
                 # found again next time.

@@ -14,6 +14,7 @@ import hashlib
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,7 @@ from aegis.realtime.attribution import (
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
+    _BATCH,
     ENTROPY_PREFIX_BYTES,
     HAVE_WATCHDOG,
     RealtimeMonitor,
@@ -344,6 +346,37 @@ def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
     assert not bus.history(types={EventType.REALTIME_STARTED})
     logs = [e.message for e in bus.history(types={EventType.LOG})]
     assert any("plik.txt" in message and "nie jest katalog" in message for message in logs)
+
+
+def test_a_protected_folder_counts_whatever_it_is_called(config, bus):
+    """Leaving out folders of some name is about what is met on the way, not about one that
+    somebody has chosen to protect - also if it lies in another one."""
+    inner = Path(config.realtime_paths[0]) / "cache"
+    inner.mkdir()
+    config.excluded_names = ["cache"]
+    harness = Harness(config, bus, "polling")
+    try:
+        harness.monitor.start([*config.realtime_paths, str(inner)], background=False)
+        for path, wanted in (
+            (inner / "a.txt", True), (inner / "dalej" / "b.txt", True),
+            (inner / "cache" / "c.txt", False), (inner.parent / "inne" / "cache" / "d.txt", False),
+            (inner.parent / "e.txt", True), (inner.parent / "inne" / "f.txt", True),
+        ):
+            assert harness.monitor.submit(str(path), BehaviorKind.FILE_CREATE) is wanted, path
+    finally:
+        harness.stop()
+
+
+def test_a_folder_excluded_meanwhile_is_left_alone(harness, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.watcher._RULES_SEC", 0.0)
+    monitor = harness.monitor
+    monitor.start(background=False)
+    path = harness.write("praca/szkic.txt", b"a")
+    assert monitor.submit(path, BehaviorKind.FILE_CREATE) is True
+    harness.config.excluded_paths.append(os.path.dirname(path))
+    assert monitor.submit(path, BehaviorKind.FILE_MODIFY) is False
+    harness.config.excluded_paths.clear()
+    assert monitor.submit(path, BehaviorKind.FILE_MODIFY) is True
 
 
 def test_excluded_directory_names_are_skipped(harness):
@@ -796,6 +829,124 @@ def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monk
         clock.late += 10
     assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
     assert harness.monitor.status()["catching_up"] == 0
+
+
+# --------------------------------------------------------------------------
+# What is looked at first
+# --------------------------------------------------------------------------
+TEXT = "Szanowni Państwo, przesyłam umowę najmu lokalu. ".encode() * 60
+
+
+class Queue(Harness):
+    """A monitor that is told about everything by hand, and notes what it has done when."""
+
+    def __init__(self, config, bus, documents: int) -> None:
+        super().__init__(config, bus, "polling")
+        self.documents = [self.write(f"umowa{number}.txt", TEXT) for number in range(documents)]
+        self.monitor.start(background=False)
+        self.monitor._poll_filesystem = lambda: 0                    # noqa: SLF001
+        #: What was known to be lost each time that anybody asked about the culprits,
+        self.lost: list[int] = []
+        #: and how many files had been examined by then.
+        self.examined: list[int] = []
+        self.between: list = []                      # things to do at that moment
+        real, count = self.monitor._examine, []                      # noqa: SLF001
+        self.monitor._examine = (                                    # noqa: SLF001
+            lambda *args: count.append(args[0].path) or real(*args)
+        )
+
+        def ask() -> None:
+            self.lost.append(len(self.behavior.lost_files(None)))
+            self.examined.append(len(count))
+            if self.between:
+                self.between.pop(0)()
+
+        self.monitor._check_process_threats = ask                    # noqa: SLF001
+
+    def unpack(self, count: int, folder: str = "nowe") -> None:
+        for number in range(count):
+            path = self.write(f"{folder}/plik{number}.txt", TEXT)
+            self.monitor.submit(path, BehaviorKind.FILE_CREATE)
+
+    def ruin(self, paths) -> None:
+        for path in paths:
+            with open(path, "wb") as handle:
+                handle.write(os.urandom(3000))
+            self.monitor.submit(path, BehaviorKind.FILE_MODIFY)
+
+
+def test_changes_of_documents_come_before_new_files(config, bus):
+    """They waited behind thousands of files that had just been unpacked, and by the time
+    anybody looked at them all the others were gone, too."""
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(300)
+        queue.ruin(queue.documents)
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 10 and queue.examined[0] <= _BATCH
+        assert queue.examined[-1] == 310
+    finally:
+        queue.stop()
+
+
+def test_so_do_those_that_come_in_while_new_files_are_gone_through(config, bus):
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(300)
+        queue.between.append(lambda: queue.ruin(queue.documents))
+        queue.monitor.drain_once()
+        assert queue.lost[:2] == [0, 10] and queue.examined[1] <= 2 * _BATCH
+    finally:
+        queue.stop()
+
+
+def test_new_files_do_not_wait_for_ever(config, bus):
+    """However many documents are changed.  A virus may be among the new files."""
+    queue = Queue(config, bus, documents=4 * _BATCH)
+    try:
+        virus, found = queue.write("wirus.txt", EICAR), []
+        queue.monitor.submit(virus, BehaviorKind.FILE_CREATE)
+        queue.ruin(queue.documents)
+        queue.between += [lambda: found.append(virus in queue.scanner.scanned)] * 4
+        queue.monitor.drain_once()
+        assert found == [False, True, True, True], "sprawdzono go zaraz po pierwszej turze"
+    finally:
+        queue.stop()
+
+
+def test_no_change_of_a_document_is_dropped_for_the_sake_of_new_files(config, bus):
+    """Once the queue was full nothing else got in, and it was left to chance when anybody
+    would come across the documents again."""
+    config.realtime_queue_size = 10
+    queue = Queue(config, bus, documents=20)
+    try:
+        queue.unpack(50)
+        assert queue.monitor.status()["dropped"] == 40
+        queue.ruin(queue.documents)
+        assert queue.monitor.status()["dropped"] == 40
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 20
+        for _ in range(20):
+            queue.monitor.drain_once()
+        assert len(set(queue.scanner.scanned)) == 70, "a i o nowych nikt nie zapomniał"
+    finally:
+        queue.stop()
+
+
+def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
+    """Whoever encrypts copies and deletes the originals is only found out if the files of
+    noise were there first.  So deletions keep their place among the new files."""
+    queue = Queue(config, bus, documents=2 * _BATCH)
+    try:
+        for number, path in enumerate(queue.documents):
+            copy = queue.write(f"inny/{number:04d}", os.urandom(3000))
+            queue.monitor.submit(copy, BehaviorKind.FILE_CREATE)
+            os.remove(path)
+            queue.monitor.submit(path, BehaviorKind.FILE_DELETE)
+        queue.monitor.drain_once()
+        assert queue.lost[-1] == 2 * _BATCH
+    finally:
+        queue.stop()
 
 
 def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):

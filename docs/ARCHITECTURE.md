@@ -158,6 +158,10 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam.
 * **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
   prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
   dokądkolwiek, także z powrotem do góry.
+* **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
+  rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
+  Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+  dokumentów jest w niej osobne miejsce.
 
 ### Zachowanie (`behavior.py`)
 

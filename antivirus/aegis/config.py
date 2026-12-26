@@ -373,17 +373,18 @@ class Config:
     # ------------------------------------------------------------------
     def internal_paths(self) -> list[Path]:
         """Paths the engine must never scan or watch (prevents feedback loops)."""
-        return [self.data_dir.resolve()]
+        return [Path(os.path.realpath(self.data_dir))]
 
     def is_internal(self, path: str | os.PathLike[str]) -> bool:
+        # Asked about every file, so it is worth doing without the comfort of Path.
         try:
-            resolved = Path(path).resolve()
+            resolved = os.path.normcase(os.path.realpath(path))
+            internal = [os.path.normcase(place) for place in self.internal_paths()]
         except OSError:
             return False
-        for internal in self.internal_paths():
-            if resolved == internal or internal in resolved.parents:
-                return True
-        return False
+        return any(
+            resolved == place or resolved.startswith(os.path.join(place, "")) for place in internal
+        )
 
     def is_excluded(self, path: str | os.PathLike[str], below: str = "") -> bool:
         """Has the user asked not to look at *path*?

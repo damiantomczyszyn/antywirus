@@ -519,6 +519,8 @@ def test_more_at_once_than_the_queue_can_hold(config, bus, folder):
     folder.monitor.start(background=False)
     for path in paths:
         path.write_bytes(noise(5000, path.name))
+    if folder.backend == "watchdog":
+        wait_for(lambda: folder.monitor.status()["dropped"])
     deadline = time.monotonic() + 8
     while len(folder.lost) < 30 and time.monotonic() < deadline:
         folder.monitor.drain_once()
