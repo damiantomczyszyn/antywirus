@@ -150,6 +150,15 @@ błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o b
 
 ## Ochrona w czasie rzeczywistym — `aegis/realtime/`
 
+### Czego pilnuje? (`watcher.py`)
+
+O każdej zmianie w pilnowanych folderach i we wszystkim, co leży głębiej, zawiadamia
+jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam.
+
+* **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
+  prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
+  dokądkolwiek, także z powrotem do góry.
+
 ### Zachowanie (`behavior.py`)
 
 Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,

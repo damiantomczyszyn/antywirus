@@ -109,6 +109,57 @@ def test_a_folder_that_does_not_exist_yet_is_waited_for(guard, eicar_bytes, back
         assert monitor.missing_paths == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="dowiązania wymagają tam uprawnień")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_protected_folder_that_is_a_link_is_watched(guard, eicar_bytes, tmp_path, backend):
+    """The documents are on another disk, and ~/Dokumenty leads there.  Protection was said
+    to be on, but only the subfolders that had been there at the start were watched."""
+    disk, link = tmp_path / "dysk", guard.folder / "Dokumenty"
+    (disk / "stary").mkdir(parents=True)
+    link.symlink_to(disk)
+    monitor = guard(backend, path=link)
+    (link / "nowy").mkdir()
+    for name in ("sam.com", "stary/w.com", "nowy/w.com"):
+        (link / name).write_bytes(eicar_bytes)
+    assert wait(lambda: not list(disk.rglob("*.com")))
+    assert monitor.missing_paths == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dowiązania wymagają tam uprawnień")
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_link_that_leads_somewhere_else_now_is_followed_there(
+    guard, eicar_bytes, tmp_path, backend
+):
+    """After moving to a bigger disk."""
+    link = guard.folder / "Dokumenty"
+    for name in ("dysk", "wiekszy"):
+        (tmp_path / name).mkdir()
+    link.symlink_to(tmp_path / "dysk")
+    guard(backend, path=link)
+    (guard.folder / "nowe").symlink_to(tmp_path / "wiekszy")
+    (guard.folder / "nowe").rename(link)
+    for name in ("zaraz.com", "pozniej.com"):
+        (link / name).write_bytes(eicar_bytes)
+        assert wait(lambda: not (tmp_path / "wiekszy" / name).exists())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dowiązania wymagają tam uprawnień")
+@pytest.mark.parametrize("backend", BOTH)
+def test_links_met_on_the_way_are_left_alone(guard, eicar_bytes, tmp_path, backend):
+    """They may lead anywhere, also back up, and whatever is there need not be protected."""
+    outside = tmp_path / "gdzie-indziej"
+    outside.mkdir()
+    monitor = guard(backend, background=False)
+    (guard.folder / "skrot").symlink_to(outside)
+    (guard.folder / "do-siebie").symlink_to(guard.folder)
+    (outside / "obcy.com").write_bytes(eicar_bytes)
+    (guard.folder / "swoj.com").write_bytes(eicar_bytes)
+    assert wait(lambda: monitor.drain_once() >= 0 and not (guard.folder / "swoj.com").exists())
+    monitor.drain_once()
+    assert (outside / "obcy.com").exists()
+    assert monitor.status()["scanned"] == 1
+
+
 @pytest.mark.parametrize("backend", BOTH)
 def test_folders_that_arrive_whole_are_examined(guard, eicar_bytes, tmp_path, backend):
     outside = tmp_path / "zewnatrz" / "sub"

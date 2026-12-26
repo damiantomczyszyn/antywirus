@@ -616,7 +616,7 @@ class RealtimeMonitor:
             handler = _WatchdogHandler(self)
             for root in self._roots:
                 if root.identity is not None:
-                    root.watch = observer.schedule(handler, root.path, recursive=True)
+                    root.watch = self._watch(observer, handler, root.path)
             observer.start()
         except Exception as exc:  # noqa: BLE001 - inotify limits, permissions, ...
             self._log(
@@ -627,6 +627,15 @@ class RealtimeMonitor:
             return False
         self._observer, self._handler = observer, handler
         return True
+
+    @staticmethod
+    def _watch(observer: Any, handler: Any, path: str) -> Any:
+        """Have changes in *path* and everything below reported.
+
+        If it is a link, the slash at the end leads to the folder.  Without it inotify is
+        told to watch the link itself, and nothing ever happens to that.
+        """
+        return observer.schedule(handler, os.path.join(path, ""), recursive=True)
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop watching and release the backend."""
@@ -775,7 +784,7 @@ class RealtimeMonitor:
                 continue
             if self._observer is not None:
                 try:
-                    root.watch = self._observer.schedule(self._handler, root.path, recursive=True)
+                    root.watch = self._watch(self._observer, self._handler, root.path)
                 except Exception as exc:  # noqa: BLE001 - try again on the next check
                     root.identity = None
                     self._log(f"Nie udało się wznowić ochrony {root.path}: {exc}", level="error")
