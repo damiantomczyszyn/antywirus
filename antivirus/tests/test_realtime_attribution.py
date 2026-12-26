@@ -28,7 +28,7 @@ from aegis.realtime.attribution import (
 )
 from aegis.realtime.programs import (
     could_ruin_files, identity_of, is_installed, is_interpreter, is_system_file, name_of,
-    program_of,
+    program_of, script_not_found,
 )
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
@@ -560,21 +560,88 @@ def test_whoever_uses_a_tool_again_and_again_answers_for_it(machine):
 
 
 @pytest.mark.parametrize(
-    "boss, together", [((SHELL, "serwery.sh"), True), (("/usr/bin/plasmashell",), False)],
+    "boss, started, together",
+    [((SHELL, "serwery.sh"), "/usr/bin/nginx", True), (("/usr/bin/plasmashell",), OPENSSL, False)],
     ids=["obok siebie", "z pulpitu"],
 )
-def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, together):
+def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, started, together):
     """Several side by side are programs of their own, and so is what the user starts."""
     monkeypatch.setattr(os.path, "isfile", lambda path: True)
     monkeypatch.setattr("aegis.realtime.programs.fingerprint", lambda path: path)
     boss = machine.start(70, *boss)
     for pid in range(71, 75):
-        machine.start(pid, OPENSSL, "enc", parent=boss)
+        machine.start(pid, started, "enc", parent=boss)
         machine.write(pid)
         machine.look()
         if not together:
             machine.end(pid)
     assert [machine.account(pid) for pid in range(70, 75)] == [0, 5000, 5000, 5000, 5000]
+
+
+def test_what_a_script_tells_a_tool_to_do_is_its_own_doing(machine, monkeypatch):
+    """``find ... -exec openssl`` in a script: the user would have read that find is to blame,
+    and the script would have stayed where it was."""
+    monkeypatch.setattr(os.path, "isfile", lambda path: not path.endswith("bash"))
+    script = machine.start(90, SHELL, "aktualizacja.sh")
+    machine.start(91, "/usr/bin/find", "/dom", "-exec", "openssl", parent=script)
+    machine.start(92, OPENSSL, "enc", parent=91)
+    machine.write(91, 92)
+    assert machine.look() == {script: 10_000}
+    assert machine.tracker.members(script) == [90, 91, 92]
+    # But nobody but the tool can be named if the command was typed.
+    terminal = machine.start(95, "/bin/bash")
+    machine.start(96, "/usr/bin/find", "/dom", parent=terminal)
+    machine.write(96)
+    assert machine.look() == {96: 5000}
+
+
+def test_the_tools_of_a_program_are_remembered(machine):
+    """It does its work with them, and without them it would be back in no time."""
+    script = machine.start(60, SHELL, "petla.sh")
+    for pid in range(61, 66):
+        machine.start(pid, PYTHON, "szyfruj.py", str(pid), parent=script)
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+    machine.look()
+    assert machine.tracker.tools_of(script) == [str(machine.folder / "szyfruj.py")]
+    assert machine.tracker.files_of(script) == [str(machine.folder / "petla.sh")]
+
+
+@needs_proc
+@pytest.mark.parametrize("command", [
+    [sys.executable, "skrypt.py"], ["bash", "skrypt.sh"], ["sh", "skrypt.sh"], ["./skrypt.sh"],
+], ids=["python", "bash", "sh", "wprost"])
+def test_a_script_is_found_where_it_was_started(tmp_path, command):
+    """It goes somewhere else first of all, and what the user typed was only its name.  So
+    it could not be put away, and any other of that name was taken for the same program."""
+    began, elsewhere = tmp_path / "Pobrane", tmp_path / "gdzie indziej"
+    began.mkdir()
+    elsewhere.mkdir()
+    (began / "skrypt.py").write_text(f"import os, time\nos.chdir({str(elsewhere)!r})\ntime.sleep(30)\n")
+    (began / "skrypt.sh").write_text(f"#!/bin/bash\ncd '{elsewhere}'\nsleep 30\nsleep 1\n")
+    (began / "skrypt.sh").chmod(0o755)
+    process = subprocess.Popen(
+        command, cwd=began, env={**os.environ, "PWD": str(began)}, start_new_session=True
+    )
+    try:
+        end = time.monotonic() + 5
+        while (who := describe_process(process.pid)) is None or who.cwd != str(elsewhere):
+            assert time.monotonic() < end, who
+            time.sleep(0.01)
+        name = "skrypt.py" if "skrypt.py" in command else "skrypt.sh"
+        assert program_of(who) == str(began / name)
+        # Without the variable a shell still has its script open.
+        if name.endswith(".sh"):
+            assert program_of(replace(who, began="")) == str(began / name)
+        assert identity_of(who) != identity_of(replace(who, began=str(tmp_path), script=""))
+        assert script_not_found(who) == ""
+        lost = replace(who, began=str(tmp_path), cwd=str(tmp_path), script="")
+        assert script_not_found(lost) == os.path.join(tmp_path, command[-1])
+        assert script_not_found(replace(who, argv=("python3", "-c", "print(1)"), script="")) == ""
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(5)
 
 
 def test_who_merely_started_the_author_is_told_apart(machine):

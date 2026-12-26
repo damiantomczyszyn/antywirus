@@ -381,6 +381,8 @@ class RealtimeMonitor:
         members = getattr(self._tracker, "members", None)
         if hasattr(responder, "set_members") and members is not None:
             responder.set_members(members, getattr(self._tracker, "files_of", None))
+        if hasattr(responder, "set_tools") and hasattr(self._tracker, "tools_of"):
+            responder.set_tools(self._tracker.tools_of)
         if hasattr(responder, "set_witness") and behavior is not None:
             responder.set_witness(behavior.lost_files, getattr(self._tracker, "info", None))
 

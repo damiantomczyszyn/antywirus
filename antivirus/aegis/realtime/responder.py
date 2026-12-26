@@ -57,7 +57,7 @@ from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
 from .programs import (
     copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, name_of,
-    program_of, title_of,
+    program_of, script_not_found, title_of,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -166,6 +166,10 @@ class SuspendedProcess:
     # What is in its file, see programs.fingerprint(), and where else it has been run from.
     content: str = ""
     copies: list[str] = field(default_factory=list)
+    # Other files among those, which it ran to do its work, and what was in them.
+    tools: dict[str, str] = field(default_factory=dict)
+    # The script it was started with, if there is no file of that name.
+    missing: str = ""
     # The Aegis that wants to find out whether it was this one; there may be several.
     examiner: tuple[int, float] | None = None
     # Documents it has destroyed, up to _MOST_LOST of them, and how many there are in all.
@@ -222,6 +226,7 @@ class SuspendedProcess:
         if record.examiner is not None:
             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
         record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
+        record.tools = {str(path): str(content) for path, content in dict(record.tools).items()}
         return record
 
 
@@ -272,6 +277,7 @@ class Responder:
         self._counters: dict[str, int] = {}
         self._members: Callable[[int], list[int]] = lambda pid: [pid]
         self._files: Callable[[int], list[str]] = lambda pid: []
+        self._tools: Callable[[int], list[str]] = lambda pid: []
         self._lost_files: Callable[[int | None], list[str]] = lambda pid: []
         self._who: Callable[[int], ProcessInfo | None] = describe_process
         self._written_down: dict[tuple[int, float] | None, set[str]] = {}     # in the log
@@ -307,6 +313,13 @@ class Responder:
     @property
     def scanner(self) -> "Scanner | None":
         return self._scanner
+
+    def set_tools(self, tools: Callable[[int], list[str]]) -> None:
+        """Tell the responder what a program runs again and again to do its work.
+
+        See :meth:`aegis.realtime.attribution.WriterTracker.tools_of`.
+        """
+        self._tools = tools
 
     def set_members(
         self, members: Callable[[int], list[int]], files: Callable[[int], list[str]] | None = None
@@ -742,12 +755,19 @@ class Responder:
         """Later on it may be another Aegis that has to know, or nobody left to be asked."""
         if record.program and not record.content:
             record.content = fingerprint(record.program)
-        found = {*record.copies, *self._files(record.pid)}
-        for pid in record.tree:
+        used = set(self._tools(record.pid))
+        # Not whatever else it has started: that may be anything of the user's.
+        for pid in record.tree.keys() & {record.pid, *self._members(record.pid)}:
             info = describe_process(pid)
             path = program_of(info) if info is not None else None
             if path is not None:
-                found.add(path)
+                used.add(path)
+            elif info is not None and pid == record.pid and record.program is None:
+                record.missing = script_not_found(info)
+        for path in used - {record.program} - record.tools.keys():
+            if not is_system_file(path) and (content := fingerprint(path)) != record.content:
+                record.tools[path] = content
+        found = {*record.copies, *self._files(record.pid), *used}
         record.copies = sorted(found - {record.program})
 
     def _chase(self, pid: int) -> int | None:
@@ -1383,10 +1403,16 @@ class Responder:
     def _put_away(self, record: SuspendedProcess) -> list[ActionResult]:
         """Its file, and every copy of it, now that the user has decided so."""
         results = self._quarantine_program(
-            record.program or next(iter(record.copies), None), record.threat_name,
+            record.program, record.threat_name,
             parse_severity(record.severity), record.score, dry=self.dry_run,
-            copies=record.copies, content=record.content,
+            copies=record.copies, content=record.content, tools=record.tools,
         )
+        if record.missing and not record.program:
+            # Not a word about it would mean that everything is in order.
+            results.append(self._report(
+                record.missing, "nie znaleziono tego pliku: albo sam się usunął, albo został "
+                "na dysku pod inną nazwą", threat=record.threat_name, ok=False,
+            ))
         if any(result.ok for result in results) and not self.dry_run:
             with self._lock:
                 self._read_decisions()
@@ -1669,6 +1695,9 @@ class Responder:
             verdict.program, verdict.threat_name, verdict.severity, verdict.score, dry=dry,
             detections=verdict.detections,
             copies=self._files(verdict.pid) if verdict.pid is not None else (),
+            tools={
+                path: fingerprint(path) for path in self._tools(verdict.pid)
+            } if verdict.pid is not None else None,
         )
         results.extend(self._quarantine_touched(verdict, dry=dry))
         return results
@@ -1684,17 +1713,21 @@ class Responder:
         detections: Sequence[Any] = (),
         copies: Iterable[str] = (),
         content: str = "",
+        tools: dict[str, str] | None = None,
     ) -> list[ActionResult]:
-        """Without this the same program could simply be started again."""
-        if not program:
-            return []
+        """Without this the same program could simply be started again.
+
+        Its *tools* go along with it.  As a rule it is one of them that does the damage.
+        """
         # Only what is still the same: somebody may have put another file in its place.  The
         # one that has started all the others may have been over before anybody saw it, but
         # as a rule it is right next to them.
-        content = content or fingerprint(program)
-        known = [program, *(copy for copy in copies if fingerprint(copy) == content)]
+        content = content or (fingerprint(program) if program else "")
+        known = [program] if program else []
+        known += [copy for copy in copies if content and fingerprint(copy) == content]
         folders = dict.fromkeys(os.path.dirname(path) for path in known)
         alike = [copy for folder in folders for copy in copies_in(folder, content)]
+        alike += [path for path, was in (tools or {}).items() if fingerprint(path) == was]
         return [
             self._quarantine_file(
                 FileVerdict(

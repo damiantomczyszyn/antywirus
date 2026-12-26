@@ -19,7 +19,8 @@ from .attribution import ProcessInfo
 
 __all__ = [
     "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_installed",
-    "is_interpreter", "is_system_file", "name_of", "program_of", "title_of",
+    "is_interpreter", "is_system_file", "is_tool", "name_of", "program_of",
+    "script_not_found", "title_of",
 ]
 
 _INTERPRETER = re.compile(
@@ -102,6 +103,16 @@ def is_installed(info: ProcessInfo) -> bool:
     return bool(program) and is_system_file(program)
 
 
+def is_tool(info: ProcessInfo) -> bool:
+    """One of those that ruin files if they are told to."""
+    program = program_of(info) or ""
+    return is_system_file(program) and _is_tool(program) if program else False
+
+
+def _is_tool(program: str) -> bool:
+    return _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
+
+
 def could_ruin_files(info: ProcessInfo) -> bool:
     """Is it conceivable that this process is destroying documents?
 
@@ -118,7 +129,7 @@ def could_ruin_files(info: ProcessInfo) -> bool:
         program is None
         or not is_system_file(program)
         or is_interpreter(info.exe)
-        or _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
+        or _is_tool(program)
     )
 
 
@@ -141,6 +152,15 @@ def title_of(path: str) -> str:
     """What to call the program in that file.  With ``python3 -m`` its folder has the name."""
     folder, name = os.path.split(path)
     return os.path.basename(folder) or name if name == "__main__.py" else name
+
+
+def script_not_found(info: ProcessInfo) -> str:
+    """Where the script should be that this process was started with, but is not."""
+    path, code = _file_or_code(info)
+    if path is not None or not code:
+        return ""
+    folder = info.began or info.cwd or os.sep
+    return code if any(code == os.path.join(folder, word) for word in info.argv[1:]) else ""
 
 
 def identity_of(info: ProcessInfo) -> str | None:
@@ -215,8 +235,14 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
 
     def existing(path: str) -> str | None:
         path = path.strip('"')
-        full = os.path.normpath(os.path.join(info.cwd or os.sep, path))
-        return full if path and os.path.isfile(full) else None
+        if info.script and os.path.basename(path) == os.path.basename(info.script):
+            return info.script
+        # A name refers to where it was started, wherever it has gone since.
+        for folder in dict.fromkeys((info.began, info.cwd or os.sep)):
+            full = os.path.normpath(os.path.join(folder, path)) if folder else ""
+            if path and full and os.path.isfile(full):
+                return full
+        return None
 
     interpreter = re.split(r"[\d.]", name.lower())[0]
     arguments = iter(info.argv[1:])
@@ -254,7 +280,7 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
     for argument in arguments:
         if argument[:1] not in ("-", "+") or argument == "-":
             script = existing(argument)
-            return script, "" if script else os.path.join(info.cwd or os.sep, argument)
+            return script, "" if script else os.path.join(info.began or info.cwd or os.sep, argument)
         if argument.startswith("--"):
             if argument in _WORDS_CODE:
                 return None, next(arguments, "")

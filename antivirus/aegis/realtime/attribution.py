@@ -134,6 +134,11 @@ class ProcessInfo:
     argv: tuple[str, ...] = ()
     cwd: str = ""
     created: float = 0.0
+    #: Where it was when it was started, as far as is known: that is what the names in its
+    #: command line refer to.  Many a program goes somewhere else afterwards.
+    began: str = ""
+    #: The script it has open.  Shells read theirs as they go along.
+    script: str = ""
 
     @property
     def cmdline(self) -> str:
@@ -272,6 +277,30 @@ def _own_writes(pid: int) -> tuple[int, int] | None:
     return anywhere, to_disk
 
 
+def _beginnings(pid: int, argv: Sequence[str]) -> tuple[str, str]:
+    """The folder that names in *argv* refer to, and the script it is reading."""
+    names = {os.path.basename(word) for word in argv[1:6] if word[:1] not in ("/", "-", "")}
+    if not names:
+        return "", ""
+    script = began = ""
+    try:
+        for handle in os.listdir(f"/proc/{pid}/fd")[:64]:
+            target = os.readlink(f"/proc/{pid}/fd/{handle}") if int(handle) > 2 else ""
+            if target[:1] == "/" and os.path.basename(target) in names:
+                script = target
+                break
+    except (OSError, ValueError):
+        pass                                 # not ours to look at, or closed meanwhile
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            began = next(
+                (os.fsdecode(line[4:]) for line in fh.read().split(b"\0") if line[:4] == b"PWD="), ""
+            )
+    except OSError:
+        pass
+    return began if began[:1] == "/" else "", script
+
+
 def describe_process(pid: int) -> ProcessInfo | None:
     """Who is *pid*?  ``None`` when it is gone or not ours to look at."""
     if _HAVE_PROC:
@@ -289,7 +318,9 @@ def describe_process(pid: int) -> ProcessInfo | None:
                 links[link] = os.readlink(f"/proc/{pid}/{link}")
             except OSError:
                 links[link] = ""
-        return ProcessInfo(pid, name, links["exe"], argv, links["cwd"], created)
+        return ProcessInfo(
+            pid, name, links["exe"], argv, links["cwd"], created, *_beginnings(pid, argv)
+        )
     if psutil is None:
         return None
     try:
@@ -327,6 +358,21 @@ def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
         return False
     program = program_of(boss)
     return program is not None and program_of(worker) in (program, None)
+
+
+def _does_as_told(tool: ProcessInfo, boss: ProcessInfo) -> bool:
+    """Is that a script making use of ``xargs`` or ``openssl``, or ``xargs`` of ``openssl``?
+
+    They do what they are told, and the script says what that is.  So it is the script that
+    does it, from the first time on, and it is what the user knows.  Not so if somebody has
+    typed the command: there is no file behind a terminal.
+    """
+    from .programs import is_interpreter, is_system_file, is_tool, program_of
+
+    if not is_tool(tool):
+        return False
+    script = program_of(boss) if is_interpreter(boss.exe) else None
+    return is_tool(boss) if script is None else not is_system_file(script)
 
 
 def _could_ruin_files(info: ProcessInfo) -> bool:
@@ -373,6 +419,7 @@ class WriterTracker:
         self._runs: dict[tuple[int, float, str], list[int]] = {}   # who started what, in a row
         self._renewed: dict[int, list[float]] = {}          # when it went on under another number
         self._files: dict[str, set[str]] = {}               # identity -> where it was run from
+        self._tools: dict[int, set[str]] = {}               # leader -> files it runs all the time
         self._above_suspicion: dict[int, float] = {}        # pid -> created
         # Both per topic: whoever is copying photos has no bearing on the question of
         # who is ruining documents.
@@ -541,6 +588,7 @@ class WriterTracker:
             keep = self._totals.keys() | self._gone.keys()
             for known in (
                 self._people, self._leaders, self._above_suspicion, self._heirs, self._renewed,
+                self._tools,
             ):
                 for pid in known.keys() - keep:
                     del known[pid]
@@ -605,7 +653,10 @@ class WriterTracker:
             boss = self._person(above.parent) if above and self._is_alive(above.parent) else None
             if person is None or boss is None or boss.pid <= 0:
                 break
-            if not _same_program(person, boss) and not self._is_a_tool_of(person, boss):
+            if not (
+                _same_program(person, boss) or _does_as_told(person, boss)
+                or self._is_a_tool_of(person, boss)
+            ):
                 break
             leader = boss.pid
         return self._first_copy(leader)
@@ -648,6 +699,11 @@ class WriterTracker:
             identity = _identity_of(person) if person is not None else None
             return sorted(self._files.get(identity, ())) if identity is not None else []
 
+    def tools_of(self, pid: int) -> list[str]:
+        """What the program *pid* stands for runs again and again to do its work."""
+        with self._lock:
+            return sorted(self._tools.get(self._now_led_by(pid), ()))
+
     def _was_there_lately(self, pid: int) -> bool:
         return self._is_alive(pid) or pid in self._ended or (
             self._last_look is not None
@@ -677,6 +733,8 @@ class WriterTracker:
             if self._now_led_by(pid) == pid:
                 self._join(pid, boss.pid)
         del runs[:-_AGAIN_AND_AGAIN]
+        if (path := program_of(person)) is not None:
+            self._tools.setdefault(self._now_led_by(boss.pid), set()).add(path)
         return True
 
     def _join(self, former: int, leader: int) -> None:
@@ -697,6 +755,8 @@ class WriterTracker:
                 match[leader] = min(match.pop(former), match.get(leader, _MISS))
         if self._recent is not None and self._recent[1] == former:
             self._recent = (self._recent[0], leader)
+        if former in self._tools:
+            self._tools.setdefault(leader, set()).update(self._tools.pop(former))
         if former in self._renewed:
             self._renewed.setdefault(leader, [])[:0] = self._renewed.pop(former)[-_ALL_THE_TIME:]
         for pid, (created, boss) in self._leaders.items():

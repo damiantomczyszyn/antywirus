@@ -211,7 +211,8 @@ procesów. Za jeden program uchodzą:
 * kopie tego samego programu, choćby nie były spokrewnione, a ich pliki nazywały się
   różnie;
 * skrypt i narzędzie, którego używa raz za razem, jak `openssl` osobno dla każdego
-  pliku.
+  pliku. Za `find`, `xargs` i inne narzędzia systemowe skrypt odpowiada od pierwszego
+  razu, bo robią dokładnie to, co w nim napisano.
 
 Kto natomiast uruchomił coś *raz*, nie odpowiada za to, co ten program zrobił — choć
 system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.
@@ -303,7 +304,10 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
-  samej treści: te, z których był uruchamiany, i te, które leżą obok.
+  samej treści: te, z których był uruchamiany, i te, które leżą obok, oraz jego własne
+  narzędzia, na przykład `szyfruj.py`, którego używał w pętli. Skrypt jest szukany tam,
+  gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma, Aegis
+  o tym mówi.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
   na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
 * **Kto skończył, zanim dało się go wstrzymać**, też tam trafia. Kilkanaście dokumentów

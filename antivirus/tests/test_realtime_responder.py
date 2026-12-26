@@ -987,6 +987,64 @@ def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
     assert other.exists()
 
 
+@needs_proc
+def test_the_tools_of_a_culprit_go_along_with_it(config, bus, spawn, tmp_path):
+    """The loop was put away, and what had encrypted the files stayed where it was."""
+    loop, tool, editor = tmp_path / "petla.sh", tmp_path / "szyfruj.py", tmp_path / "edytor.py"
+    for path in (tool, editor):
+        path.write_text(f"# {path.name}\nimport time; time.sleep(60)\n")
+    loop.write_text(f"{sys.executable} {editor} &\n{sys.executable} {tool}\nsleep 1\n")
+    process = spawn(("sh", str(loop)))
+    end = time.monotonic() + 5
+    while len(children := _children_of(process.pid)) < 2:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.set_members(lambda pid: [process.pid] if pid == process.pid else [pid])
+    responder.set_tools(lambda pid: [str(tool)] if pid == process.pid else [])
+    verdict = process_threat(process.pid)
+    verdict.program = str(loop)
+    responder.handle_process_threat(verdict)
+    [record] = responder.suspended()
+    assert set(record.tools) == {str(tool)} and set(record.tree) >= {process.pid, *children}
+    # Decided in the terminal, where nobody has been watching.
+    Responder(config, bus, vault).end_suspended(process.pid)
+    assert sorted(path for path, _threat in vault.calls) == [str(loop), str(tool)]
+    assert editor.exists(), "to, co uruchomił przy okazji, może być czymkolwiek"
+
+
+@needs_proc
+def test_a_tool_that_has_been_replaced_meanwhile_is_left_alone(config, bus, spawn, tmp_path):
+    tool = tmp_path / "szyfruj.py"
+    tool.write_text("zly\n")
+    process = spawn(("sleep", "30"))
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.set_tools(lambda pid: [str(tool)])
+    responder.handle_process_threat(process_threat(process.pid))
+    tool.write_text("dobry\n")
+    responder.end_suspended(process.pid)
+    assert vault.calls == [] and tool.exists()
+
+
+@needs_proc
+def test_a_script_that_cannot_be_found_is_mentioned(config, bus, spawn, tmp_path):
+    """Not a word about it would mean that there is nothing left to worry about."""
+    script = tmp_path / "zly.py"
+    script.write_text("import os, time\nos.unlink(__file__)\ntime.sleep(60)\n")
+    process = spawn((sys.executable, str(script)))
+    end = time.monotonic() + 5
+    while script.exists():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(process.pid))
+    kill, remark = responder.end_suspended(process.pid)
+    assert kill.ok and not remark.ok and remark.target == str(script)
+    assert "nie znaleziono tego pliku" in remark.detail
+
+
 def test_the_program_is_looked_for_next_to_where_it_was_run_from(config, bus, tmp_path):
     """Whoever has started the others may be over in no time."""
     program, unseen, same_size, link = (tmp_path / n for n in ("a.py", "b.txt", "c.py", "d.py"))
