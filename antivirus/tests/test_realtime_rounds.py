@@ -115,9 +115,10 @@ def test_what_was_there_before_is_no_news(tree):
     tree.fill("a.txt", "x/b.txt")
     news = tree.rounds.look()
     assert tree.plain(news) == {}
+    a, b = ((tree.top / name).stat() for name in ("a.txt", "x/b.txt"))
     assert sorted((os.path.basename(folder), files) for folder, files in news.listed) == [
-        ("pilnowany", {"a.txt": (tree.top / "a.txt").stat().st_size}),
-        ("x", {"b.txt": (tree.top / "x" / "b.txt").stat().st_size}),
+        ("pilnowany", {"a.txt": (a.st_size, a.st_mtime_ns)}),
+        ("x", {"b.txt": (b.st_size, b.st_mtime_ns)}),
     ]
     assert tree.look() == {}
 

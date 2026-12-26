@@ -105,9 +105,9 @@ class News:
     """What is different now, and has not been before that moment."""
 
     since: float = 0.0
-    #: Folders that were there before us or are on a new drive, with the files in them and how
-    #: long these are.
-    listed: list[tuple[str, dict[str, int]]] = field(default_factory=list)
+    #: Folders that were there before us or are on a new drive, with the files in them, how long
+    #: these are and when they were written to.
+    listed: list[tuple[str, dict[str, tuple[int, int]]]] = field(default_factory=list)
     #: Folders that have been moved with everything in them: from where, to where.
     folders: list[tuple[str, str]] = field(default_factory=list)
     #: On a drive that has just been plugged in.
@@ -639,7 +639,7 @@ class Rounds:
         if kind == NEW:
             self._note_busy(folder, time.time())
         else:
-            news.listed.append((folder, {name: stamp[0] for name, stamp in files.items()}))
+            news.listed.append((folder, {name: stamp[:2] for name, stamp in files.items()}))
 
     def _compare(self, folder: str, inside: str, before: _Listing, now: _Listing) -> None:
         news, old, files, latest, waiting = self._news, before.files(), now.files(), 0, False

@@ -54,6 +54,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from ..config import Config
@@ -71,6 +72,7 @@ from ..models import (
     Severity,
 )
 from .attribution import Change, ProcessInfo, WriterTracker, wall_clock
+from .before import Before, is_elsewhere
 from .behavior import BehaviorEngine, parse_severity, severity_at_least
 from .checks import QUICK_SIZE, Check, Checks
 from .documents import Documents
@@ -436,6 +438,9 @@ class RealtimeMonitor:
         self._put_off: tuple[dict[str, tuple[float, bool]], ...] = ({}, {})
         self._put_off_since = 0.0                     # when the first of these documents changed
         self._documents = Documents()
+        self._before = Before()                       # those to have a look into, and who does so
+        self._reader: threading.Thread | None = None
+        self._at_leisure = True
         self._rounds = self._new_rounds()
         self._patrol: Patrol | None = None            # next to the notifications
         #: Files that have been looked at, each in one state: since everything has been
@@ -594,7 +599,8 @@ class RealtimeMonitor:
             self._roots = roots
             self._pending.clear()
             self._put_off = {}, {}
-            self._documents = Documents()
+            self._documents, self._before = Documents(), Before()
+            self._reader, self._at_leisure = None, background
             self._rounds, self._touched = self._new_rounds(), {}
             self._patrol, self._told, self._heard, self._lag = None, (set(), set()), 0.0, 0.0
             self._rules, self._rules_until = None, 0.0
@@ -644,6 +650,53 @@ class RealtimeMonitor:
             backend=self._backend,
             paths=[root.path for root in roots],
         )
+
+    def _look_into_those_from_before(self) -> None:
+        """Are there documents among them that held nothing to begin with?
+
+        That may take a while, so somebody else has to do it.  Whatever turns up meanwhile,
+        on a drive that has just been plugged in, has to wait until he is back.
+        """
+        if not self._before or self._reader is not None and self._reader.is_alive():
+            return
+        before, self._before = self._before, Before()
+        if self._at_leisure:
+            self._reader = threading.Thread(
+                target=self._survive, args=(before.go_through, self._was_fine, self._stop),
+                name="aegis-documents", daemon=True,
+            )
+            self._reader.start()
+        else:
+            before.go_through(self._was_fine, self._stop, gently=False)
+
+    def _was_fine(self, path: str) -> bool:
+        """Did this document hold anything when we came?  If not, that cannot be lost."""
+        follow = bool(self._config.follow_symlinks)
+        try:
+            stat = os.stat(path, follow_symlinks=follow)
+            if not S_ISREG(stat.st_mode) or not stat.st_size or is_elsewhere(stat):
+                return True
+            with open(path, "rb", buffering=0) as fh:
+                head = fh.read(HEAD_BYTES)
+                kind, end = content_kind(head, stat.st_size, path), expected_end(head)
+                if end:
+                    fh.seek(max(0, stat.st_size - _END_BYTES))
+                complete = not end or end in fh.read(_END_BYTES)
+            if (
+                complete and kind and not does_not_belong(path, head, kind)
+                and encoded_noise(head) < float(self._config.behavior_entropy_threshold)
+            ):
+                return True                  # most are, and this is all it takes to see that
+            lost = self._ruin_of(path, stat.st_size)
+            if lost is None or not self._is_from_before(
+                _touched(os.stat(path, follow_symlinks=follow))
+            ):
+                return True                  # or it is the work of somebody who has just begun
+        except (OSError, ValueError):
+            return True
+        # What has always been a web page is still a document, whatever its name says.
+        self._documents.seen(path, lost["replaced"], stat.st_size, odd=lost["replaced"])
+        return False
 
     def _is_from_before(self, when: float) -> bool:
         """Is that time of a file older than our protection?  In doubt, it is."""
@@ -1948,6 +2001,8 @@ class RealtimeMonitor:
         settled = not rounds.undecided or rounds.known_until > self._began
         if rounds.known_until and settled and not rounds.uncovered:
             self._documents.all_listed()
+        if rounds.known_until:
+            self._look_into_those_from_before()
 
     def _take_in_secrets(self, news: News, rounds: Rounds) -> None:
         """What has turned out to be different without a word from the kernel."""
@@ -1979,7 +2034,8 @@ class RealtimeMonitor:
         for path, stamp in news.new:
             self.submit(path, BehaviorKind.FILE_CREATE, changed=when(stamp), secret=secret)
         for folder, files in news.listed:    # except for those that are new
-            self._documents.listed(folder, files, files.values())
+            self._documents.listed(folder, files, (size for size, _when in files.values()))
+            self._before.note(folder, ((name, when / 1e9) for name, (_s, when) in files.items()))
         for old, path, stamp in news.moved:
             self.submit(
                 path, BehaviorKind.FILE_RENAME, old_path=old, changed=when(stamp), secret=secret
@@ -2005,19 +2061,23 @@ class RealtimeMonitor:
         before.
         """
         sample = list(self._touched)[:: len(self._touched) // _BATCH + 1]
-        ruined = [path for path in sample if self._is_ruined(path, self._touched.pop(path))]
+        ruined = [
+            path for path in sample if self._ruin_of(path, self._touched.pop(path)) is not None
+        ]
         if len(ruined) * 2 > len(sample):
             return ruined                    # and next time some more
         self._touched.clear()
         return []
 
-    def _is_ruined(self, path: str, size: int) -> bool:
-        """Is there only noise left of this document?"""
+    def _ruin_of(self, path: str, size: int) -> dict[str, Any] | None:
+        """What has become of this document?  ``None`` if it is still one."""
         item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
         data, _complete = self._read_prefix(path, size)
-        return bool(
-            self._judge(item, data, size, _shannon_entropy(data), lambda: False, {})[0]
+        extra: dict[str, Any] = {}
+        noise, _sound = self._judge(
+            item, data, size, _shannon_entropy(data), lambda: False, extra
         )
+        return extra if noise else None
 
     def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
         """The files in it, and the folders to go on with - which may be more than one step

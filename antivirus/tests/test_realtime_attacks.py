@@ -9,6 +9,7 @@ ordinary heavy work and must be left alone.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import os
@@ -702,6 +703,22 @@ for file, data in files:
 """
 
 
+#: Has always kept its notes encrypted, and gets a new password for them.
+CHANGING_PASSWORD = """
+import base64, os, pathlib, sys, time
+time.sleep(0.6)
+for note in pathlib.Path(sys.argv[1]).iterdir():
+    note.write_text('{"dane": "%s"}' % base64.b64encode(os.urandom(3000)).decode())
+    time.sleep(0.02)
+"""
+
+
+def _notes(folder: Path) -> None:
+    for number in range(16):
+        secret = base64.b64encode(os.urandom(2000 + number)).decode()
+        (folder / f"notatka{number}.json").write_text(f'{{"dane": "{secret}"}}')
+
+
 def _reports(folder: Path, edition: str) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(12):
@@ -764,6 +781,10 @@ EVERYDAY = {
     "pobieranie-kopii-z-serwera": (
         lambda folder, outside: None,
         lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "nowe-haslo-do-zaszyfrowanych-notatek": (
+        lambda folder, outside: _notes(folder),
+        lambda folder, outside: [sys.executable, "-c", CHANGING_PASSWORD, str(folder)],
     ),
     "aktualizacja-dokumentow-w-miejscu": (
         lambda folder, outside: (_reports(folder, "stare"), _reports(outside / "nowe", "nowe")),
