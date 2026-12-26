@@ -31,9 +31,8 @@ Safety properties
 * **Debounce, with a limit.** Events for one path are coalesced until it has
   been quiet for ``config.realtime_debounce_ms`` - but not forever, or a file
   that is written to all the time would never be looked at.
-* **Bounded queue, nothing forgotten.** Past the cap, events are counted and
-  only the *directory* is remembered; it is gone through again once there is
-  room.
+* **Bounded queue, nothing forgotten.** Past the cap, only the path is remembered, and
+  queued once there is room.  Changes of documents have room of their own.
 * **No false security.** A protected directory that disappears is reported and
   re-armed when it comes back, instead of silently watching a deleted inode.
 * **No invented evidence.** A directory that cannot be read right now has not
@@ -136,7 +135,9 @@ SAMPLE_TEXT_BYTES = 8 * 1024
 _MAX_PENDING = 2048
 _MAX_WALK_FILES = 50_000
 _MAX_FILE_STATE = 8192
-_MAX_OVERFLOW_DIRS = 512
+#: So many new files can wait for a place in the queue.  More than anybody has, and what is
+#: beyond that is counted, and mentioned.
+_MOST_PUT_OFF = 200_000
 _PROCESS_ACTION_COOLDOWN = 60.0
 _ROOT_CHECK_SEC = 2.0
 _OWN_ACTION_SEC = 30.0
@@ -171,8 +172,6 @@ _CLOCK_PUT_BACK_SEC = 1.0
 
 #: Notifications arrive within a few milliseconds; this leaves room for a busy machine.
 _NOTIFY_DELAY = 0.05
-#: Many thousands of them arrive one after another, the last ones that much later.
-_NEWS_LAG = 60.0
 #: The time stamp of a file may be that much older than the moment it was written.
 _CLOCK_LAG = 0.02
 
@@ -411,8 +410,9 @@ class RealtimeMonitor:
         self._looked_at = 0.0                         # at who has written how much
         self._news = (0, 0.0)                         # how many changes there had been, and when
         self._pending: dict[str, _Pending] = {}
-        self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
-        self._missed: list[str] = []                  # files in such directories, not yet queued
+        #: Documents, and other files, that did not fit: were they just *found*?
+        self._put_off: tuple[dict[str, bool], dict[str, bool]] = ({}, {})
+        self._put_off_since = 0.0                     # when the first of these documents changed
         self._documents = Documents()
         self._snapshot: dict[str, _Stamp] = {}
         self._polled_at = 0.0
@@ -507,7 +507,7 @@ class RealtimeMonitor:
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
                 "unchecked": self._checks.waiting + self._checks.given_up,
-                "catching_up": len(self._overflow) + bool(self._missed),
+                "catching_up": sum(map(len, self._put_off)),
                 "queue_limit": self._max_pending,
                 "debounce_ms": int(self._config.realtime_debounce_ms),
                 "min_severity": self._file_floor().value,
@@ -564,8 +564,7 @@ class RealtimeMonitor:
         with self._lock:
             self._roots = roots
             self._pending.clear()
-            self._overflow.clear()
-            self._missed.clear()
+            self._put_off = {}, {}
             self._primed = False
             self._snapshot = {}
             self._documents = Documents()
@@ -752,7 +751,7 @@ class RealtimeMonitor:
             for item in self._pending.values():
                 item.first_ts -= back
                 item.last_ts -= back
-            self._overflow = {path: since - back for path, since in self._overflow.items()}
+            self._put_off_since -= back
             self._last_handled.clear()
             self._handled_actors.clear()
             self._own_actions.clear()
@@ -879,6 +878,7 @@ class RealtimeMonitor:
             if kind is BehaviorKind.FILE_RENAME and old_path:
                 # What was waiting under the old name now lives under the new one.
                 earlier = self._pending.pop(old_path, None)
+                self._take_up(old_path)
             if earlier is not None:
                 wrote = wrote or earlier.wrote
                 document = document or earlier.document
@@ -899,16 +899,15 @@ class RealtimeMonitor:
                 if old_path and not item.old_path:
                     item.old_path = old_path
                 return True
+            if self._take_up(path):
+                quiet = vague = False                # nobody has looked at it so far
+                if kind is BehaviorKind.FILE_DELETE and not document:
+                    return True                      # came and went, too
             if self._is_full(document):
-                # A bounded queue beats one that eats the machine during a big
-                # unzip.  The directory is remembered and gone through later.
                 self._counters["dropped"] += 1
-                if len(self._overflow) < _MAX_OVERFLOW_DIRS:
-                    self._overflow.setdefault(os.path.dirname(path), now)
-                else:
-                    for root in self._roots:
-                        self._overflow.setdefault(root.path, now)
-                return False
+                if kind is BehaviorKind.FILE_DELETE and not document:
+                    return False
+                return self._put_it_off(path, document, found, now)
             self._pending[path] = _Pending(
                 path=path,
                 kind=kind,
@@ -926,6 +925,25 @@ class RealtimeMonitor:
             if len(self._pending) >= self._rush_at:
                 self._rush.set()
             return True
+
+    def _put_it_off(self, path: str, document: bool, found: bool, now: float) -> bool:
+        """A bounded queue beats one that eats the machine during a big unzip.  The path alone
+        does not take much, and its turn will come."""
+        documents, others = self._put_off
+        if document:
+            if not documents:
+                self._put_off_since = now
+            documents[path] = found
+        elif len(others) < _MOST_PUT_OFF:
+            others[path] = found
+        else:
+            self._checks.given_up += 1
+        return False
+
+    def _take_up(self, path: str) -> bool:
+        """Has it been put off?  Not any more."""
+        documents, others = self._put_off
+        return (documents.pop(path, None) is not None) | (others.pop(path, None) is not None)
 
     def _is_full(self, document: bool) -> bool:
         """No more room for this change?  Those of documents have some of their own, or an
@@ -1086,7 +1104,12 @@ class RealtimeMonitor:
                 self._let_the_news_in(time.monotonic() - started)
             started = time.monotonic()
         self._count("processed", handled)
-        self._recover_overflow()
+        self._catch_up()
+        if self._checks.given_up:
+            self._mention(
+                "Nowych plików było naraz tak dużo, że nie wszystkie zostaną sprawdzone. "
+                "Przeskanuj pilnowane foldery."
+            )
         if not done:
             # Even when no file changed: an actor can also escalate on evidence from
             # the process monitor (a blocklisted connection), which has no responder
@@ -1102,6 +1125,8 @@ class RealtimeMonitor:
         """Every change before this moment has been looked at."""
         latest = self._polled_at if self._backend == "polling" else time.time() - _NOTIFY_DELAY
         with self._lock:
+            if self._put_off[0]:
+                latest = min(latest, self._put_off_since)
             return min([latest, *(item.last_ts for item in self._pending.values())])
 
     def _handle(
@@ -1239,31 +1264,17 @@ class RealtimeMonitor:
                 self._waits.clear()
             self._waits[item.path] = min(waited * 2, _MAX_WAIT_LONGEST)
 
-    def _recover_overflow(self) -> None:
-        """Look again at directories whose events did not fit in the queue.
-
-        That may be more than fits this time, too.  The rest waits for its turn instead of
-        being looked for again, which would lead to the same files, or to none at all: by
-        then it is no longer plain that they belong to what was missed.
-        """
+    def _catch_up(self) -> None:
+        """Queue what did not fit before, as far as there is room by now."""
         while True:
             with self._lock:
-                if len(self._pending) * 2 > self._max_pending:
+                waiting = self._put_off[0] or self._put_off[1]
+                if not waiting or len(self._pending) * 2 > self._max_pending:
                     return
-                if not self._missed:
-                    if not self._overflow:
-                        return
-                    directory = next(iter(self._overflow))
-                    since = self._overflow.pop(directory) - _NEWS_LAG
-            if self._missed:
-                self.submit(self._missed.pop(), BehaviorKind.FILE_CREATE)
-                self._count("recovered")
-                continue
-            deep = any(root.path == directory for root in self._roots)
-            for path, stamp in self._walk([directory], recursive=deep).files.items():
-                known = self._last_handled.get(path)
-                if max(stamp[1:3]) / 1e9 >= since and not (known and known[1][:3] == stamp[:3]):
-                    self._missed.append(path)
+                path = next(iter(waiting))
+                found = waiting.pop(path)
+            self.submit(path, BehaviorKind.FILE_CREATE, found=found)
+            self._count("recovered")
 
     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
         """Ask who made these changes.

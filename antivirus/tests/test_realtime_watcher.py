@@ -53,6 +53,8 @@ EICAR = "".join((
     r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
 )).encode()
 
+TEXT = "Szanowni Państwo, przesyłam umowę najmu lokalu. ".encode() * 60
+
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
 
 #: Linux never gives out a higher process number than four million and some.
@@ -831,12 +833,64 @@ def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monk
     assert harness.monitor.status()["catching_up"] == 0
 
 
+def test_catching_up_does_not_mean_starting_all_over(config, bus, monkeypatch):
+    """With so many files nobody remembers which ones have been checked.  So every time that
+    something did not fit, whole folders were gone through and checked once more, and until
+    that was done nobody saw what happened to the documents."""
+    config.realtime_queue_size = 6
+    monkeypatch.setattr("aegis.realtime.watcher._MAX_FILE_STATE", 8)
+    harness = Harness(config, bus, "polling")
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    names = [f"p{number}.txt" for number in range(100)]
+    asked, real = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path=".": asked.append(path) or real(path))
+    for number, name in enumerate(names):
+        harness.monitor.submit(harness.write(name, b"tresc"), BehaviorKind.FILE_CREATE)
+        if number % 10 == 9:
+            harness.monitor.drain_once()
+    for _ in range(100):
+        harness.monitor.drain_once()
+    assert harness.monitor.status()["catching_up"] == 0
+    assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
+    assert asked == []
+
+
+def test_what_has_come_and_gone_meanwhile_is_not_waited_for(config, bus):
+    config.realtime_queue_size = 6
+    harness = Harness(config, bus, "polling")
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    paths = [harness.write(f"p{number}.tmp", b"tresc") for number in range(40)]
+    for kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_DELETE):
+        for path in paths:
+            harness.monitor.submit(path, kind)
+    assert harness.monitor.status()["catching_up"] == 0
+    assert harness.monitor.status()["pending"] == 0
+
+
+def test_nobody_claims_to_have_checked_what_was_too_much(config, bus, monkeypatch):
+    """There is an end to it at some point, but not in silence."""
+    config.realtime_queue_size = 6
+    monkeypatch.setattr("aegis.realtime.watcher._MOST_PUT_OFF", 10)
+    harness = Harness(config, bus, "polling")
+    documents = [harness.write(f"umowa{number}.txt", TEXT) for number in range(60)]
+    harness.monitor.start(background=False)
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    for number in range(40):
+        path = harness.write(f"p{number}.txt", b"tresc")
+        harness.monitor.submit(path, BehaviorKind.FILE_CREATE)
+    for path in documents:                       # these are known, and never given up
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY)
+    status = harness.monitor.status()
+    assert status["unchecked"] == 40 - 6 - 10
+    for _ in range(40):
+        harness.monitor.drain_once()
+    assert len(set(harness.scanner.scanned)) == 60 + 6 + 10
+    assert len([text for text in warnings(bus) if "Przeskanuj" in text]) == 1
+
+
 # --------------------------------------------------------------------------
 # What is looked at first
 # --------------------------------------------------------------------------
-TEXT = "Szanowni Państwo, przesyłam umowę najmu lokalu. ".encode() * 60
-
-
 class Queue(Harness):
     """A monitor that is told about everything by hand, and notes what it has done when."""
 
@@ -844,7 +898,7 @@ class Queue(Harness):
         super().__init__(config, bus, "polling")
         self.documents = [self.write(f"umowa{number}.txt", TEXT) for number in range(documents)]
         self.monitor.start(background=False)
-        self.monitor._poll_filesystem = lambda: 0                    # noqa: SLF001
+        self.monitor._poll_filesystem = lambda *_: 0                 # noqa: SLF001
         #: What was known to be lost each time that anybody asked about the culprits,
         self.lost: list[int] = []
         #: and how many files had been examined by then.
