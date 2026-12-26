@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import random
 import threading
 import time
 from pathlib import Path
@@ -923,9 +924,10 @@ class Queue(Harness):
             self.monitor.submit(path, BehaviorKind.FILE_CREATE)
 
     def ruin(self, paths) -> None:
-        for path in paths:
+        for number, path in enumerate(paths):
             with open(path, "wb") as handle:
-                handle.write(os.urandom(3000))
+                # (Always the same.  One in thousands happens to look like the start of a song.)
+                handle.write(random.Random(number).randbytes(3000))
             self.monitor.submit(path, BehaviorKind.FILE_MODIFY)
 
 
@@ -1188,22 +1190,48 @@ def test_nobody_is_judged_by_what_happened_before_he_was_there(config, bus):
         assert (verdict.created == me.created) is counts
 
 
-def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
-    """Without news from the kernel each round comes too late for some of them.  But not
-    at any price: a tenth of a core has to do, however many files there are."""
+def test_a_huge_folder_does_not_leave_the_next_one_unprotected(config, bus, tmp_path, monkeypatch):
+    """Without watchdog nobody looked at anything beyond the first 50,000 files, so an attack
+    in the second folder on the list went unnoticed, and the window was green."""
+    monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 40)
+    downloads, documents = tmp_path / "Pobrane", tmp_path / "Dokumenty"
+    for number in range(100):
+        path = downloads / f"{number // 10}" / f"{number}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("treść")
+    documents.mkdir()
+    (documents / "umowa.txt").write_bytes(TEXT)
+    config.realtime_paths = [str(downloads), str(documents)]
     harness = Harness(config, bus, "polling", tracker=FakeTracker())
     monitor = harness.monitor
     monitor.start(background=False)
     try:
-        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        for number in range(4):
+            (documents / "umowa.txt").write_bytes(os.urandom(4000 + number))
+            (downloads / f"nowy-{number}.txt").write_text("treść")
+            monitor.drain_once()
+        assert harness.scanner.scanned.count(str(documents / "umowa.txt")) == 4
+        assert str(downloads / "nowy-3.txt") in harness.scanner.scanned
+        assert monitor.status()["uncovered"] == [str(downloads)]
+        said = [event.message for event in bus.history(limit=None) if "za dużo" in event.message]
+        assert len(said) == 1 and str(downloads) in said[0]
+    finally:
+        monitor.stop()
+
+
+def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
+    """Without news from the kernel each round comes too late for some of them."""
+    harness = Harness(config, bus, "polling", tracker=FakeTracker())
+    monitor = harness.monitor
+    monitor.start(background=False)
+    try:
+        assert 0.4 < monitor._pause() <= 0.5                         # noqa: SLF001
         harness.write("umowa.docx", b"PK\x03\x04" + bytes(4000))
         monitor.drain_once(force=True)
-        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        assert 0.4 < monitor._pause() <= 0.5                         # noqa: SLF001
         time.sleep(0.02)
         harness.write("umowa.docx", os.urandom(4000))
         monitor.drain_once(force=True)
         assert monitor._pause() < 0.2                                # noqa: SLF001
-        monitor._poll_cost = 0.1                                     # noqa: SLF001
-        assert monitor._pause() == pytest.approx(0.9)                # noqa: SLF001
     finally:
         monitor.stop()

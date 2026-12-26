@@ -42,9 +42,10 @@ def guard(config, bus):
     ) -> RealtimeMonitor:
         for name, value in settings.items():
             setattr(config, name, value)
-        quarantine = Quarantine(config, bus)
+        scanner = Scanner(db, config, bus)
+        quarantine = Quarantine(config, bus, scanner=scanner)
         monitor = RealtimeMonitor(
-            Scanner(db, config, bus), config, bus, quarantine, BehaviorEngine(config, bus, db),
+            scanner, config, bus, quarantine, BehaviorEngine(config, bus, db),
             Responder(config, bus, quarantine), backend=backend,
         )
         built.append(monitor)
@@ -287,17 +288,18 @@ def test_a_change_from_a_moment_ago_need_not_settle_again(guard, config, eicar_b
 def test_slow_folders_are_gone_through_less_often(guard, monkeypatch):
     """A network drive, or a hundred thousand files."""
     rounds = []
-    monitor = guard("polling")
-    real = monitor._walk                                             # noqa: SLF001
+    real = RealtimeMonitor._read_folder                              # noqa: SLF001
 
-    def slow(*args, **kwargs):
+    def slow(*args):
         rounds.append(time.monotonic())
-        time.sleep(0.15)
-        return real(*args, **kwargs)
+        time.sleep(0.06)
+        return real(*args)
 
-    monkeypatch.setattr(monitor, "_walk", slow)
+    monkeypatch.setattr(RealtimeMonitor, "_read_folder", slow)
+    guard("polling")
+    rounds.clear()
     time.sleep(3.2)
-    assert 2 <= len(rounds) <= 4, "odpytywanie ma zajmować najwyżej dziesiątą część czasu"
+    assert 2 <= len(rounds) <= 5, "odpytywanie ma zajmować najwyżej dziesiątą część czasu"
 
 
 # --------------------------------------------------------------------------

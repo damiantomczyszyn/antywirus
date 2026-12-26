@@ -1163,13 +1163,17 @@ class AegisApp:
     def _refresh_realtime(self) -> None:
         self._refresh_realtime_status()
         self._clear_tree(self.paths_tree)
-        missing = set(self.controller.realtime_status().get("missing") or ())
+        status = self.controller.realtime_status()
+        missing, uncovered = set(status.get("missing") or ()), set(status.get("uncovered") or ())
         for path in self.controller.config.realtime_paths or []:
-            gone = str(path) in missing or not os.path.isdir(path)
+            wrong = ""
+            if str(path) in missing or not os.path.isdir(path):
+                wrong = "  — nie istnieje, więc nie jest chroniony"
+            elif str(path) in uncovered:
+                wrong = "  — ma za dużo plików, żeby pilnować wszystkich"
             self.paths_tree.insert(
-                "", "end", iid=str(path),
-                values=_cells(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else path),
-                tags=("medium",) if gone else (),
+                "", "end", iid=str(path), values=_cells(f"{path}{wrong}"),
+                tags=("medium",) if wrong else (),
             )
 
         self._clear_tree(self.rules_tree)

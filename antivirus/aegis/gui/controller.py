@@ -2403,6 +2403,11 @@ class AegisController:
         gone = realtime.get("missing") or []
         if gone:
             warnings.append(f"Nie istnieje pilnowany katalog: {', '.join(gone)}.")
+        if realtime.get("uncovered"):
+            warnings.append(
+                "Jest za dużo plików, żeby pilnować wszystkich, w katalogu: "
+                f"{', '.join(realtime['uncovered'])}."
+            )
         missing = self.missing_subsystems()
         if missing:
             names = ", ".join(SUBSYSTEM_LABELS_PL.get(key, key) for key in missing)

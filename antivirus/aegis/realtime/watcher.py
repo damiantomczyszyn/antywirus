@@ -19,9 +19,9 @@ Backends
 ``watchdog``
     Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).
 ``polling``
-    A snapshot differ: walk the watched trees, keep a map of size and time
-    stamps, and diff it on an interval.  Slower, but it needs nothing but the
-    standard library.
+    Going through the watched folders over and over, and comparing sizes and dates
+    (:mod:`aegis.realtime.rounds`).  Slower, but it needs nothing but the standard
+    library.
 
 Safety properties
 -----------------
@@ -46,7 +46,6 @@ Safety properties
 from __future__ import annotations
 
 import hashlib
-import itertools
 import math
 import os
 import sys
@@ -87,6 +86,7 @@ from .filetypes import (
 )
 from .programs import program_of
 from .responder import Responder
+from .rounds import FOUND, MOST_FILES, THERE_BEFORE, News, Rounds, Stamp
 from .trial import RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -133,8 +133,8 @@ _SETTLED_SEC = 0.3
 SAMPLE_TEXT_BYTES = 8 * 1024
 
 _MAX_PENDING = 2048
-_MAX_WALK_FILES = 50_000
 _MAX_FILE_STATE = 8192
+_MAX_FOLDERS = 65_536
 #: So many new files can wait for a place in the queue.  More than anybody has, and what is
 #: beyond that is counted, and mentioned.
 _MOST_PUT_OFF = 200_000
@@ -165,6 +165,10 @@ _GUARD_SEC = 0.1
 _ROUND_SEC = 0.5
 _ROUND_ALARM_SEC = 0.15
 _ALARM_SEC = 3.0
+#: With many files a round takes longer than what it finds can wait, so there are breaks.
+_SLICE_SEC = 0.1
+#: Usually this is enough to take down what there is before protection is said to be on.
+_FIRST_ROUND_SEC = 2.0
 #: No document lost for so long: this is a good moment to take stock.
 _CALM_SEC = 1.0
 #: A smaller step back is a clock being adjusted and does no harm.
@@ -230,14 +234,6 @@ class _Root:
     path: str
     identity: tuple[int, int] | None = None
     watch: Any = None
-
-
-@dataclass(slots=True)
-class _Snapshot:
-    """Result of walking the protected trees."""
-
-    files: dict[str, _Stamp] = field(default_factory=dict)
-    listed: set[str] = field(default_factory=set)
 
 
 def _shannon_entropy(data: bytes) -> float:
@@ -414,12 +410,10 @@ class RealtimeMonitor:
         self._put_off: tuple[dict[str, bool], dict[str, bool]] = ({}, {})
         self._put_off_since = 0.0                     # when the first of these documents changed
         self._documents = Documents()
-        self._snapshot: dict[str, _Stamp] = {}
-        self._polled_at = 0.0
+        self._rounds = self._new_rounds()
+        self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
         self._clock = (time.time(), time.monotonic())
-        self._poll_cost = 0.0                         # seconds one round takes
         self._alarm_until = 0.0
-        self._primed = False
         self._file_state: dict[str, tuple[int, float | None]] = {}
         self._last_handled: dict[str, tuple[float, _Stamp, bool | None]] = {}
         self._waits: dict[str, float] = {}            # path -> next forced look
@@ -427,6 +421,7 @@ class RealtimeMonitor:
         self._rules_until = 0.0                       # until it is worth asking again,
         self._names_left_out: set[str] = set()        # sorted into names
         self._places_left_out: set[str] = set()       # and places,
+        self._above_places: set[str] = set()          # and the folders these are in,
         self._our_names: set[str] = set()             # what our own folder may be called,
         self._folders_left_out: dict[str, str] = {}   # and what follows for each folder
         self._trial = (
@@ -504,6 +499,7 @@ class RealtimeMonitor:
                 "running": self.is_running,
                 "paths": self.paths,
                 "missing": self.missing_paths,
+                "uncovered": list(self._rounds.uncovered),
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
                 "unchecked": self._checks.waiting + self._checks.given_up,
@@ -565,9 +561,10 @@ class RealtimeMonitor:
             self._roots = roots
             self._pending.clear()
             self._put_off = {}, {}
-            self._primed = False
-            self._snapshot = {}
             self._documents = Documents()
+            self._rounds, self._touched = self._new_rounds(), {}
+            for root in roots:
+                self._rounds.add(root.path, THERE_BEFORE if root.identity else FOUND)
             self._rules, self._rules_until = None, 0.0
             self._stop = stop
         self._roots_checked = time.time()
@@ -577,8 +574,8 @@ class RealtimeMonitor:
 
         if self._backend == "watchdog" and not self._start_watchdog():
             self._backend = "polling"
-        if self._backend == "polling":
-            self._poll_filesystem()  # prime: existing files are not "changes"
+        if self._backend == "polling":           # existing files are not "changes"
+            self._poll_filesystem(_FIRST_ROUND_SEC if background else math.inf)
 
         if background:
             self._tracker.start()
@@ -613,7 +610,7 @@ class RealtimeMonitor:
 
         def look() -> None:
             try:
-                for folder, files in self._folders(_Snapshot(), roots):
+                for folder, files in self._folders(roots):
                     if stop.is_set():
                         return
                     documents.listed(folder, [entry.name for entry in files])
@@ -622,7 +619,7 @@ class RealtimeMonitor:
                 self._log(f"Nie udało się spisać wszystkich dokumentów: {exc}", level="error")
 
         if self._backend == "polling":
-            return                           # the first snapshot has said it all
+            return                           # the first round says it all
         if background:
             threading.Thread(target=look, name="aegis-documents", daemon=True).start()
         else:
@@ -705,9 +702,8 @@ class RealtimeMonitor:
             pause = _ROUND_ALARM_SEC         # each round comes too late for some documents
         else:
             pause = max(pause, _ROUND_SEC)
-        # Going through the folders again and again must not take more than a tenth of
-        # one core, however many files there are.
-        return max(pause, self._poll_cost * 9)
+        self._rounds.pace = pause
+        return self._rounds.pause
 
     def _survive(self, step: Callable[..., object], *args: object) -> bool:
         """Protection has to go on, whatever goes wrong in one of its steps."""
@@ -756,7 +752,7 @@ class RealtimeMonitor:
             self._handled_actors.clear()
             self._own_actions.clear()
             self._roots_checked = self._looked_at = 0.0
-            self._polled_at -= back
+            self._rounds.clock_put_back(back)
         if self._behavior is not None:
             self._behavior.reset()
         if self._responder is not None:
@@ -789,13 +785,7 @@ class RealtimeMonitor:
             root.identity = now
             self._folders_left_out = {}
             self._documents.folder_deleted(root.path)
-            prefix = os.path.join(root.path, "")
-            with self._lock:
-                self._snapshot = {
-                    path: seen
-                    for path, seen in self._snapshot.items()
-                    if not path.startswith(prefix)
-                }
+            self._rounds.drop(root.path)
             if now is None:
                 self._log(
                     f"Pilnowany katalog zniknął: {root.path}. Wznowię ochronę, gdy wróci.",
@@ -810,10 +800,9 @@ class RealtimeMonitor:
                     self._log(f"Nie udało się wznowić ochrony {root.path}: {exc}", level="error")
                     continue
                 # Whatever arrived before the new watch was set has not been seen.
-                found = self._walk([root.path]).files
-                for path in found:
-                    self.submit(path, BehaviorKind.FILE_CREATE, found=True)
-                self._take_down(found)
+                rounds = self._new_rounds()
+                rounds.add(root.path, FOUND)
+                self._take_in(rounds.look())
             self._tracker.watch(item.path for item in self._roots)
             self._log(f"Katalog jest na miejscu, więc go pilnuję: {root.path}", level="success")
 
@@ -1004,20 +993,7 @@ class RealtimeMonitor:
         queue for the interpreter again afterwards.  A file that leads from here to our own
         data is caught later on, when it is looked at.
         """
-        now = time.monotonic()
-        if now >= self._rules_until:
-            config = self._config
-            config.refresh()
-            rules = (str(config.data_dir), *config.excluded_names, "", *config.excluded_paths)
-            if rules != self._rules:
-                names, places = config.exclusions()
-                self._names_left_out, self._places_left_out = names, set(places)
-                self._our_names = {
-                    os.path.normcase(os.path.basename(place))
-                    for place in (config.data_dir, *config.internal_paths())
-                }
-                self._rules, self._folders_left_out = rules, {}
-            self._rules_until = now + _RULES_SEC
+        self._know_the_rules()
         folder, name = os.path.split(path)
         why = self._folders_left_out.get(folder)
         if why is None:
@@ -1027,6 +1003,24 @@ class RealtimeMonitor:
         ):
             return "skipped_excluded"
         return why
+
+    def _know_the_rules(self) -> None:
+        now = time.monotonic()
+        if now < self._rules_until:
+            return
+        config = self._config
+        config.refresh()
+        rules = (str(config.data_dir), *config.excluded_names, "", *config.excluded_paths)
+        if rules != self._rules:
+            names, places = config.exclusions()
+            self._names_left_out, self._places_left_out = names, set(places)
+            self._above_places = {os.path.dirname(place) for place in places}
+            self._our_names = {
+                os.path.normcase(os.path.basename(place))
+                for place in (config.data_dir, *config.internal_paths())
+            }
+            self._rules, self._folders_left_out = rules, {}
+        self._rules_until = now + _RULES_SEC
 
     def _folder_left_out(self, folder: str) -> str:
         """The same for a folder.  Where the one above is fine, so is this one, unless it is
@@ -1045,7 +1039,7 @@ class RealtimeMonitor:
         else:
             # (The slash is for one that is protected itself, whatever it may be called.)
             why = "skipped_excluded" if self._is_excluded(os.path.join(folder, "")) else ""
-        if len(known) > _MAX_FILE_STATE:
+        if len(known) > _MAX_FOLDERS:
             self._folders_left_out = known = {}
         known[folder] = why
         return why
@@ -1075,7 +1069,7 @@ class RealtimeMonitor:
             self._roots_checked = now
             self._check_roots()
         if self._backend == "polling":
-            self._poll_filesystem()
+            self._poll_filesystem(math.inf if force or self._thread is None else _SLICE_SEC)
 
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
         if self._on_trial:
@@ -1123,7 +1117,9 @@ class RealtimeMonitor:
 
     def _known_until(self) -> float:
         """Every change before this moment has been looked at."""
-        latest = self._polled_at if self._backend == "polling" else time.time() - _NOTIFY_DELAY
+        latest = time.time() - _NOTIFY_DELAY
+        if self._backend == "polling":
+            latest = self._rounds.known_until
         with self._lock:
             if self._put_off[0]:
                 latest = min(latest, self._put_off_since)
@@ -1750,76 +1746,68 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     # Polling backend
     # ------------------------------------------------------------------
-    def _poll_filesystem(self) -> int:
-        """Diff a fresh snapshot of the watched trees against the previous one."""
-        self._polled_at = time.time()
-        started = time.monotonic()
-        found = self._walk([root.path for root in self._roots if root.identity is not None])
-        self._poll_cost = time.monotonic() - started
-        with self._lock:
-            previous, primed = self._snapshot, self._primed
-            self._primed = True
-        current = found.files
-        gone: list[str] = []
-        for path, seen in previous.items():
-            if path in current:
-                continue
-            if self._is_gone(os.path.dirname(path), found.listed):
-                gone.append(path)
-            else:
-                current[path] = seen         # could not look this time
-        with self._lock:
-            self._snapshot = current
-        if not primed:
-            self._take_down(current)
-            return 0  # the files that already existed are not changes
+    def _new_rounds(self) -> Rounds:
+        return Rounds(
+            self._read_folder, since=time.time(), follow=bool(self._config.follow_symlinks),
+            limit=MOST_FILES,
+        )
 
-        changes, touched = [], []
-        for path, seen in current.items():
-            before = previous.get(path)
-            if before is None:
-                changes.append((path, BehaviorKind.FILE_CREATE))
-            elif before[:2] != seen[:2]:
-                changes.append((path, BehaviorKind.FILE_MODIFY))
-            elif before != seen and before[3] == seen[3] and path in self._documents:
-                touched.append(path)
-        # Something was done to these, but their size and date are what they were.  That is how
-        # it looks if somebody has put the date back so as not to be noticed - or only after
-        # reading, and ``chmod -R`` does the same to files that had these rights already.  It
-        # takes a look at the content to tell, though not at all of them in one go.  If most
-        # are fine, nobody has ruined the others, either: they were like that before.
-        sample = touched[:: len(touched) // _BATCH + 1]
-        ruined = [path for path in sample if self._is_ruined(path, current[path][0])]
+    def _poll_filesystem(self, seconds: float = math.inf) -> None:
+        """Go through the folders, as far as it is time for that and as it can be done in so
+        many *seconds* - or through all of them."""
+        self._take_in(self._rounds.look(seconds))
+        for folder in self._rounds.uncovered:
+            self._mention(
+                f"W katalogu {folder} jest za dużo plików, żeby pilnować wszystkich. "
+                "Wskaż w ustawieniach tylko te foldery w nim, które są ważne."
+            )
+
+    def _take_in(self, news: News) -> None:
+        """Queue what has turned out to be different."""
+
+        def when(stamp: Stamp) -> float:
+            # Most have been left alone since long before we came by again, so there is no
+            # point in waiting until next time to look at them.
+            return max(stamp[1:3]) / 1e9
+
+        for old, path in news.folders:
+            self.directory_moved(old, path)
+        for path, _stamp_then in news.found:
+            self.submit(path, BehaviorKind.FILE_CREATE, found=True)
+        for path, stamp in news.new:
+            self.submit(path, BehaviorKind.FILE_CREATE, changed=when(stamp))
+        for folder, names in news.listed:    # except for those that are new
+            self._documents.listed(folder, names)
+        if self._backend == "polling" and self._rounds.known_until:
+            self._documents.all_listed()
+        for old, path, stamp in news.moved:
+            self.submit(path, BehaviorKind.FILE_RENAME, old_path=old, changed=when(stamp))
+        for path, stamp in news.changed:
+            self.submit(path, BehaviorKind.FILE_MODIFY, changed=when(stamp))
+        self._touched.update(
+            (path, stamp[0]) for path, stamp in news.touched if path in self._documents
+        )
+        if self._touched:
+            for path in self._ruined_secretly():
+                self.submit(path, BehaviorKind.FILE_MODIFY)
+        for path in news.gone:
+            self.submit(path, BehaviorKind.FILE_DELETE)
+
+    def _ruined_secretly(self) -> list[str]:
+        """Something was done to these documents, but their size and date are what they were.
+
+        That is how it looks if somebody has put the date back so as not to be noticed - or
+        only after reading, and ``chmod -R`` does the same to files that had these rights
+        already.  It takes a look at the content to tell, though not at all of them in one
+        go.  If most are fine, nobody has ruined the others, either: they were like that
+        before.
+        """
+        sample = list(self._touched)[:: len(self._touched) // _BATCH + 1]
+        ruined = [path for path in sample if self._is_ruined(path, self._touched.pop(path))]
         if len(ruined) * 2 > len(sample):
-            changes.extend((path, BehaviorKind.FILE_MODIFY) for path in ruined)
-            for path in set(touched).difference(sample):
-                current[path] = previous[path]       # next time
-        changes.extend((path, BehaviorKind.FILE_DELETE) for path in gone)
-        queued = 0
-        for path, kind in changes:
-            document = path in self._documents
-            with self._lock:
-                full = self._is_full(document) and path not in self._pending
-            if full:
-                # Leave the snapshot as it was for this file, so the change is
-                # found again next time.
-                self._count("dropped")
-                if path in previous:
-                    current[path] = previous[path]
-                else:
-                    current.pop(path, None)
-                continue
-            # Most have been left alone since long before we came by again, so there
-            # is no point in waiting until next time to look at them.
-            changed = current[path][1] / 1e9 if path in current else None
-            queued += int(self.submit(path, kind, changed=changed))
-        return queued
-
-    def _take_down(self, files: Iterable[str]) -> None:
-        """Enter the documents among *files*, which come folder by folder."""
-        for folder, paths in itertools.groupby(files, key=os.path.dirname):
-            self._documents.listed(folder, map(os.path.basename, paths))
-        self._documents.all_listed()
+            return ruined                    # and next time some more
+        self._touched.clear()
+        return []
 
     def _is_ruined(self, path: str, size: int) -> bool:
         """Is there only noise left of this document?"""
@@ -1827,85 +1815,52 @@ class RealtimeMonitor:
         data, _complete = self._read_prefix(path, size)
         return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
 
-    @staticmethod
-    def _is_gone(directory: str, listed: set[str]) -> bool:
-        """Was the absence of a file in *directory* actually seen?"""
-        while directory not in listed:
-            if os.path.lexists(directory):
-                return False                 # exists, but could not be read
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                return False
-            directory = parent
-        return True
+    def _folders(self, roots: Sequence[str]) -> Iterator[tuple[str, list[os.DirEntry[str]]]]:
+        """Every folder below *roots* that can be read, with the files in it."""
+        todo, seen = [os.path.abspath(root) for root in roots], set()
+        while todo:
+            folder = todo.pop()
+            if folder in seen:
+                continue                     # one of the roots lies within another
+            seen.add(folder)
+            try:
+                files, folders = self._read_folder(folder)
+            except (OSError, ValueError):
+                continue
+            todo += [os.path.join(folder, name) for name in folders]
+            yield folder, files
 
-    def _walk(self, roots: Sequence[str], *, recursive: bool = True) -> _Snapshot:
-        found = _Snapshot()
+    def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
+        """The files in it, and the folders to go on with - which may be more than one step
+        away.  Without those that are left out."""
+        self._know_the_rules()
         follow = bool(self._config.follow_symlinks)
-        for directory, files in self._folders(found, roots, recursive=recursive):
-            if len(found.files) >= _MAX_WALK_FILES:
-                self._log(
-                    f"Przerwano przeglądanie po {_MAX_WALK_FILES} plikach - "
-                    "zawęź listę obserwowanych katalogów.",
-                    level="warning",
-                )
-                found.listed.discard(directory)
-                break
-            for entry in files:
-                try:
-                    found.files[entry.path] = _stamp(entry.stat(follow_symlinks=follow))
-                except (OSError, ValueError):
-                    continue                 # vanished mid-walk: normal
-        return found
-
-    def _folders(
-        self, found: _Snapshot, roots: Sequence[str], *, recursive: bool = True
-    ) -> Iterator[tuple[str, list[os.DirEntry[str]]]]:
-        """Every folder below *roots* that could be read, with the files in it.
-
-        They are listed in *found* as well, and none is gone through twice.
-        """
-        follow = bool(self._config.follow_symlinks)
-        config = self._config
-        names, excluded = config.exclusions()
-        places = set(excluded)
-        for root in roots:
-            root = os.path.abspath(root)
-            stack = [root]
-            while stack:
-                directory = stack.pop()
-                try:
-                    entries = list(os.scandir(directory))
-                except (OSError, ValueError):
-                    continue
-                found.listed.add(directory)
-                files = []
-                for entry in entries:
-                    try:
-                        path = entry.path
-                        if entry.is_dir(follow_symlinks=follow):
-                            if not recursive or path in found.listed or config.is_internal(path):
-                                continue
-                            if config.is_excluded(path, below=root):
-                                stack.extend(config.mount_points(path))
-                            else:
-                                stack.append(path)
-                            continue
-                        if not entry.is_file(follow_symlinks=follow):
-                            continue
-                        # Where the directory is fine, so is the file, unless it is
-                        # excluded by itself or leads somewhere else.  This is done
-                        # for every file, over and over, so it has to be cheap.
-                        if entry.name in names or (
-                            places and path.replace("\\", "/") in places
-                        ) or (
-                            follow and entry.is_symlink() and config.is_internal(path)
-                        ):
-                            continue
-                        files.append(entry)
-                    except (OSError, ValueError):
-                        continue  # vanished mid-walk: normal
-                yield directory, files
+        names, known = self._names_left_out, self._folders_left_out
+        places = self._places_left_out if folder in self._above_places else ()
+        files, folders = [], []
+        for entry in os.scandir(folder):
+            try:
+                # This is done for every file, over and over, so it has to be cheap.
+                if entry.is_dir(follow_symlinks=follow):
+                    path = entry.path
+                    why = known.get(path)
+                    if why is None:
+                        why = self._folder_left_out(path)
+                    if not why:
+                        folders.append(entry.name)
+                    elif why == "skipped_excluded":
+                        folders += [
+                            os.path.relpath(place, folder)
+                            for place in self._config.mount_points(path)
+                        ]
+                elif entry.is_file(follow_symlinks=follow) and entry.name not in names and not (
+                    places and entry.path.replace("\\", "/") in places
+                    or follow and entry.is_symlink() and self._config.is_internal(entry.path)
+                ):
+                    files.append(entry)
+            except (OSError, ValueError):
+                continue                     # vanished this very moment: normal
+        return files, folders
 
     # ------------------------------------------------------------------
     # Helpers

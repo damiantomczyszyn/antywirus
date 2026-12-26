@@ -153,8 +153,15 @@ błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o b
 ### Czego pilnuje? (`watcher.py`)
 
 O każdej zmianie w pilnowanych folderach i we wszystkim, co leży głębiej, zawiadamia
-jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam.
+jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds.py`).
 
+* **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
+  dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
+  trwa przez to jakieś 20 sekund. Szybciej widać to, co zdradza data folderu — pliki
+  dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
+  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży. Pamiętany jest
+  najwyżej milion plików; gdy jest ich więcej, każdy pilnowany folder ma swój przydział,
+  a te, w których coś zostało pominięte, wymieniają pulpit i `aegis realtime`.
 * **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
   prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
   dokądkolwiek, także z powrotem do góry.

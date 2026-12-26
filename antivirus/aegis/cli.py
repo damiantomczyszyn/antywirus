@@ -592,9 +592,11 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
             return EXIT_ERROR
         status = controller.realtime_status()
         if not args.json:
-            missing = status.get("missing") or []
+            missing, uncovered = status.get("missing") or [], status.get("uncovered") or []
             folders = [
-                f"{path} (jeszcze nie istnieje)" if path in missing else path
+                f"{path} (jeszcze nie istnieje)" if path in missing
+                else f"{path} (za dużo plików, żeby pilnować wszystkich)" if path in uncovered
+                else path
                 for path in status.get("paths", [])
             ]
             behavior = "tak" if controller.behavior_status()["available"] else "nie"
@@ -637,7 +639,8 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         take_note(events.get())
 
     waiting = controller.suspended_rows()
-    missing = controller.realtime_status().get("missing") or []
+    status_now = controller.realtime_status()
+    missing, uncovered = status_now.get("missing") or [], status_now.get("uncovered") or []
     # Programs as well as files, like in the window.
     counts = controller.dashboard()["counts"]
     summary = {
@@ -647,6 +650,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         "backend": status.get("backend", "?"),
         "paths": status.get("paths", []),
         "missing": missing,
+        "uncovered": uncovered,
     }
     if args.json:
         _dump_json(summary)
@@ -659,6 +663,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
                     ["wykryte zagrożenia", counts["threats"]],
                     ["alerty behawioralne", counts["behavior_alerts"]],
                     *(["nieistniejący katalog", path] for path in missing),
+                    *(["za dużo plików, żeby pilnować wszystkich", path] for path in uncovered),
                 ],
             )
         )
