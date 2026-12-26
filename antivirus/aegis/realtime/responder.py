@@ -134,12 +134,17 @@ _SETTLED_SEC = EVIDENCE_TTL + 60.0
 #: second was started only when the first was over or about to end.
 _SAME_ATTACK_SEC = 60.0
 _BEFORE_SEC = 2.0
+#: To end somebody, once the time has come.  After that something has come in between.
+_TAKES_A_MOMENT = 5.0
 #: How many times to go after a program that is always gone by the time we arrive.
 _CHASES = 40
 #: So many of the documents a program has destroyed are kept with it.  That is read and
 #: written all the time, so the rest is only in the log - where a window has to draw it.
 _MOST_LOST = 500
 _LOST_PER_LINE = 50
+#: Stands for whoever could not be found out.  No process has that number, and it is never
+#: among those to be stopped or ended: to the system it would mean our own group.
+_NOBODY = (0, 0.0)
 
 
 @dataclass(slots=True)
@@ -192,6 +197,10 @@ class SuspendedProcess:
     # Over before it could be stopped.  So it was never put to the test, and unless there is
     # proof, only numbers speak against it.
     got_away: bool = False
+    # When it is going to be ended without asking, 0 for never: the settings may want that,
+    # but the user has a right to know - and to more time, if he asks for it.
+    ends_at: float = 0.0
+    postponed: bool = False
 
     @property
     def label(self) -> str:
@@ -250,6 +259,7 @@ class SuspendedProcess:
             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
         record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
         record.tools = {str(path): str(content) for path, content in dict(record.tools).items()}
+        record.ends_at = float(record.ends_at)
         return record
 
 
@@ -266,6 +276,19 @@ class Outcome:
     label: str = ""
     put_away: bool = False           # its file is in quarantine
     lost_in_all: int = 0             # documents that have been written down
+
+    def describe(self) -> str:
+        """For the user, as the rest of a sentence about the program."""
+        at = time.strftime("%H:%M:%S", time.localtime(self.when))
+        return {
+            "ended": f"zakończono go o {at}",
+            "resumed": f"wznowiono go o {at} na życzenie użytkownika",
+            "released": f"wznowiono go o {at}, bo to nie on niszczył pliki",
+            "kept": "jego plik zostaje na miejscu, bo użytkownik go zna",
+            "cleared": "to nie on zniszczył dokumenty, tylko inny program",
+        }.get(self.how, "przestał działać") + (
+            ", a jego plik jest w kwarantannie" if self.put_away else ""
+        )
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "Outcome":
@@ -303,7 +326,7 @@ class Responder:
         self._tools: Callable[[int], list[str]] = lambda pid: []
         self._lost_files: Callable[[int | None], list[str]] = lambda pid: []
         self._who: Callable[[int], ProcessInfo | None] = describe_process
-        self._written_down: dict[tuple[int, float] | None, set[str]] = {}     # in the log
+        self._written_down: dict[tuple[int, float], set[str]] = {}            # in the log
         # Shared, through a file, with every other Aegis of this user: a decision
         # made on the command line has to reach the window and the other way round.
         self._lock = SharedLock(config.data_dir / "suspended.lock")
@@ -317,6 +340,9 @@ class Responder:
         self._lifeline = Lifeline()
         self._left_behind: list[SuspendedProcess] = []
         self._just_ended: list[SuspendedProcess] = []     # and nobody has been told yet
+        #: Documents that are gone, and nobody knows who it was; until the user knows that.
+        self._unsolved: SuspendedProcess | None = None
+        self._taken_note = False                          # just now, in another Aegis
         self._suspended: dict[int, SuspendedProcess] = {}
         self._decisions_seen: tuple[int, ...] | None = None
         self._read_decisions()
@@ -1165,6 +1191,7 @@ class Responder:
             for record in self._suspended.values():
                 record.since -= seconds
                 record.woken_at -= seconds
+                record.ends_at -= seconds if record.ends_at else 0.0
 
     def _is_there(self, pid: int, created: float) -> bool:
         return self._process_exists(pid) and self._is_same(pid, created)
@@ -1404,6 +1431,7 @@ class Responder:
                 record.severity = evidence.severity.value
             lost = self._note_losses(record)
             wrongly = self._clear_names(record)
+            end = self._is_to_be_ended(record, ask=ask, news=news, beyond_doubt=beyond_doubt)
             self._let_them_know(record)
             self._save_suspended()
         for name in wrongly:
@@ -1412,7 +1440,6 @@ class Responder:
                 "trwało dalej, gdy tamten program już nie działał.", level="info",
             )
         self._write_down(lost, record.label)
-        end = self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask
         if end and beyond_doubt:
             return self.end_suspended(pid)
         if not news:
@@ -1428,6 +1455,49 @@ class Responder:
         )
         self._publish(result, record.threat_name, pid=pid)
         return [result]
+
+    def _is_to_be_ended(
+        self, record: SuspendedProcess, *, ask: bool, news: bool, beyond_doubt: bool
+    ) -> bool:
+        """Without asking, that is.  As long as the verdict may turn out to be wrong the user
+        is asked all the same, and then it is only ended if he has been told so."""
+        from .trial import REOPEN_SEC        # which needs this module itself
+
+        end = (
+            self._config.behavior_action == ActionKind.KILL_PROCESS
+            and not ask and not record.postponed and bool(news or record.ends_at)
+        )
+        if not end or beyond_doubt:
+            record.ends_at = 0.0
+        else:
+            # If this is not the first time that it is found guilty, the minute has begun then.
+            record.ends_at = record.ends_at or time.time() + REOPEN_SEC
+            record.examiner = self._me
+        return end
+
+    def will_end_at(self, record: SuspendedProcess) -> float:
+        """When it is going to be ended without asking, or 0.  Whoever wanted to may be over
+        by now, or have been told something else."""
+        mine = record.examiner == self._me
+        if (
+            record.presumed or time.time() > record.ends_at + _TAKES_A_MOMENT
+            or not (mine or self.is_examined_elsewhere(record))
+            or mine and self._config.behavior_action != ActionKind.KILL_PROCESS
+        ):
+            return 0.0
+        return record.ends_at
+
+    def postpone(self, pid: int) -> str | None:
+        """Whatever the settings say, this one waits until the user has decided.  If it is
+        too late for that, this is why."""
+        with self._lock:
+            record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
+            if record is None:
+                return self._nothing_to_decide(pid)
+            record.postponed, record.ends_at = True, 0.0
+            self._save_suspended()
+        self._say(f"Program {record.label} stoi i poczeka na decyzję.", level="info")
+        return None
 
     def _clear_names(self, culprit: SuspendedProcess) -> list[str]:
         """Whoever has been named although it was the work of *culprit* all the time.
@@ -1473,7 +1543,7 @@ class Responder:
                 over = next((r for r in self._undecided() if r.is_known_as(pid)), None)
                 if over is None:
                     return self._refuse(
-                        target, f"program {pid} nie czeka na decyzję", kind=ActionKind.RESUME_PROCESS
+                        target, self._nothing_to_decide(pid), kind=ActionKind.RESUME_PROCESS
                     )
                 return self._bump(ActionResult(
                     kind=ActionKind.RESUME_PROCESS, target=target, ok=True, detail=self._keep(over),
@@ -1527,6 +1597,18 @@ class Responder:
 
     def _drop(self, over: SuspendedProcess) -> None:
         self._left_behind = [other for other in self._left_behind if other is not over]
+
+    def _nothing_to_decide(self, pid: int) -> str:
+        """Perhaps because it has been decided already, by whomever."""
+        if not pid:
+            return "nie ma go na liście" if self._unsolved is None else (
+                "nie udało się ustalić, który to jest, więc nie ma kogo zakończyć"
+            )
+        settled = [outcome for outcome in self._settled.values() if outcome.pid == pid]
+        if not settled:
+            return f"program {pid} nie czeka na decyzję"
+        last = max(settled, key=lambda outcome: outcome.when)
+        return f"{last.label or 'ten program'} nie czeka już na decyzję: {last.describe()}"
 
     def end_suspended(self, pid: int) -> list[ActionResult]:
         """The user confirms the threat: kill the process and put its program away."""
@@ -1584,7 +1666,7 @@ class Responder:
         with self._lock:
             record = next((r for r in self._undecided() if r.is_known_as(pid)), None)
             if record is None:
-                return [self._refuse(f"pid:{pid}", f"program {pid} nie czeka na decyzję")]
+                return [self._refuse(f"pid:{pid}", self._nothing_to_decide(pid))]
             again = {
                 other: self._start_time(other)
                 for other in self._running_again([record]).get(0, [])
@@ -1638,32 +1720,37 @@ class Responder:
     # ------------------------------------------------------------------
     def take_stock(
         self, serious: Iterable[ProcessVerdict], others: Iterable[ProcessVerdict] = (),
-    ) -> tuple[list[int], list[int]]:
+    ) -> tuple[list[int | None], list[int]]:
         """Put on record which documents are lost and who has got away, now that it is quiet.
 
         A file encrypted in place keeps its name.  Unless they are written down, nobody can
         tell afterwards which ones to restore from a backup.  That goes for the *others* as
         well, who have done too little for anything to be done about them.
 
-        Returns the processes about which there is nothing more to say, and those that have
-        ended as well, but cannot have done what is put down to them.
+        Returns the processes about which there is nothing more to say (``None`` is whoever
+        could not be found out), and those that have ended as well, but cannot have done what
+        is put down to them.
         """
         lost: list[tuple[str, list[str]]] = []
         got_away: list[ActionResult] = []
         done, wronged = [], []
         with self._lock:
             self._read_decisions()
+            before, known = self._unsolved, self._taken_note
+            self._taken_note = False
             for record in self._suspended.values():
                 if not record.presumed:
                     lost.append((record.label, self._note_losses(record)))
             held = {member for record in self._suspended.values() for member in record.tree}
             for verdict in others:
-                who = verdict.pid and (verdict.pid, verdict.created)
-                if who is None or not self.is_on_record(*who) and not self.is_settled(*who):
+                who = (verdict.pid, verdict.created) if verdict.pid else _NOBODY
+                if who is _NOBODY or not self.is_on_record(*who) and not self.is_settled(*who):
                     lost.append((self.name_of(verdict), self._not_yet_written(who)))
             for verdict in serious:
                 if verdict.pid is None:
-                    lost.append(("", self._not_yet_written(None)))
+                    lost.append(("", self._note_unsolved(verdict, known=known)))
+                    if known and self._unsolved is None:
+                        done.append(None)
                     continue
                 who = verdict.pid, verdict.created
                 if verdict.pid in held or self.is_let_go(*who):
@@ -1699,7 +1786,9 @@ class Responder:
                     detail=self._describe(record),
                 )))
                 self._keep_in_mind(record)
-            if got_away or done or any(files for _label, files in lost):
+            solved = self._leave_out_what_is_solved() and before is not None
+            changed = solved or self._unsolved is not before
+            if got_away or done or changed or any(files for _label, files in lost):
                 self._save_suspended()
         for result in got_away:
             self._publish(result, "", pid=int(result.target[4:]), culprit=True)
@@ -1764,12 +1853,70 @@ class Responder:
         except OSError:
             return False
 
-    def _not_yet_written(self, who: tuple[int, float] | None) -> list[str]:
+    def _note_unsolved(self, verdict: ProcessVerdict, *, known: bool) -> list[str]:
+        """Documents are gone, and nobody can be named.  That has to reach the user as well,
+        and not only for as long as there is evidence.  What is *known* already is no news.
+
+        Returns what goes into the log.
+        """
+        record = self._unsolved or SuspendedProcess(
+            *_NOBODY, name="nieznany program", threat_name=verdict.threat_name,
+            score=verdict.score, severity=verdict.severity.value, reasons=_in_words(verdict),
+            got_away=True, proven=True,
+        )
+        unwritten = self._note_losses(record)
+        if record.lost and (unwritten or not known):
+            self._unsolved = record
+        return unwritten
+
+    def _leave_out_what_is_solved(self) -> bool:
+        """The culprit may be found out only after a while.  Returns whether he was."""
+        record = self._unsolved
+        if record is None:
+            return False
+        solved = {
+            path for who, files in self._written_down.items() if who != _NOBODY for path in files
+        }
+        for other in (*self._suspended.values(), *self._left_behind):
+            solved.update(() if other.presumed else other.lost)
+        left = [path for path in record.lost if path not in solved]
+        number = len(record.lost) - len(left)
+        record.lost, record.lost_in_all = left, record.lost_in_all - number
+        if not left:
+            self._unsolved = None
+        return number > 0
+
+    def unsolved(self) -> SuspendedProcess | None:
+        """What somebody unknown has destroyed, as long as the user has not taken note of it.
+
+        It looks like the record of a program that got away, with 0 for the process.
+        """
+        with self._lock:
+            self._read_decisions()
+            return self._unsolved
+
+    def take_note(self) -> ActionResult:
+        """The user knows about it."""
+        record = self.unsolved()
+        if record is None:
+            return self._refuse(
+                "pid:0", self._nothing_to_decide(0), kind=ActionKind.RESUME_PROCESS
+            )
+        with self._lock:
+            self._unsolved = None
+            self._save_suspended()
+        number = count_pl(record.lost_in_all, "dokument", "dokumenty", "dokumentów")
+        return self._bump(ActionResult(
+            kind=ActionKind.RESUME_PROCESS, target="pid:0", ok=True,
+            detail=f"przyjęto do wiadomości, że zniszczył {number}",
+        ))
+
+    def _not_yet_written(self, who: tuple[int, float]) -> list[str]:
         """Documents that are known to be lost to *who* and not in the log yet."""
         if len(self._written_down) > 512:
             self._written_down.clear()
         known = self._written_down.setdefault(who, set())
-        news = [path for path in self._lost_files(who and who[0]) if path not in known]
+        news = [path for path in self._lost_files(who[0] or None) if path not in known]
         known.update(news)
         return news
 
@@ -1784,7 +1931,7 @@ class Responder:
         if first:
             # Of theirs not all need be listed, and then ours are among the others.
             unwritten = unwritten[max(0, record.lost_in_all - len(listed)) :]
-        lost = [*record.lost, *(p for p in self._lost_files(who[0]) if p not in listed)]
+        lost = [*record.lost, *(p for p in self._lost_files(who[0] or None) if p not in listed)]
         record.lost, record.lost_in_all = lost[:_MOST_LOST], max(record.lost_in_all, len(lost))
         return unwritten
 
@@ -1830,6 +1977,7 @@ class Responder:
             "boot": boot_id(),               # nobody in here has survived a restart
             "suspended": [record.to_dict() for record in self._suspended.values()],
             "left_behind": [record.to_dict() for record in self._left_behind],
+            "unsolved": self._unsolved and self._unsolved.to_dict(),
             "cleared": cleared,
             "settled": [asdict(outcome) for outcome in self._settled.values()],
             "known": self._known,
@@ -1858,6 +2006,7 @@ class Responder:
                 content = json.load(fh)
             records = [SuspendedProcess.from_dict(row) for row in content["suspended"]]
             over = [SuspendedProcess.from_dict(row) for row in content.get("left_behind", ())]
+            unsolved = (row := content.get("unsolved")) and SuspendedProcess.from_dict(row)
             same_boot = content.get("boot") == boot_id()
             cleared = {
                 (int(pid), float(created)) for pid, created in content["cleared"] if same_boot
@@ -1866,9 +2015,12 @@ class Responder:
             known = [str(what) for what in content.get("known", ())]
         except FileNotFoundError:
             records, over, same_boot, cleared, settled, known = [], [], True, set(), [], []
+            unsolved = None
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
         self._left_behind, self._known = over, known
+        self._taken_note |= self._unsolved is not None and not unsolved
+        self._unsolved = unsolved or None
         self._settled |= {(outcome.pid, outcome.created): outcome for outcome in settled}
         self._suspended = {}
         for record in records:

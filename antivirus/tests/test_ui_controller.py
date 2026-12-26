@@ -33,7 +33,7 @@ from aegis.models import (
     FileVerdict,
     Severity,
 )
-from aegis.realtime.attribution import describe_process
+from aegis.realtime.attribution import boot_id, describe_process
 from test_core_signatures import spoil_an_index_page
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
@@ -172,6 +172,90 @@ def test_a_threat_that_was_only_reported_is_still_there(ctrl, config, samples):
     hinted.severity = Severity.MEDIUM
     ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=hinted.to_dict(), job=False)
     assert ctrl.dashboard()["counts"]["outstanding"] == 0
+
+
+@pytest.mark.parametrize("found_by", ["ochrona", "wcześniejsze skanowanie"])
+def test_an_unhandled_threat_can_be_found_and_dealt_with(ctrl, config, samples, found_by):
+    """"Nieobsłużone zagrożenia: 1. Przenieś je do kwarantanny lub usuń" - but which?  The
+    results were empty: protection does not write there, and the next scan clears them."""
+    _needs_scanner(ctrl)
+    _needs_quarantine(ctrl)
+    virus = str(samples / "eicar.com")
+    if found_by == "ochrona":
+        config.realtime_action = ActionKind.REPORT
+        verdict = ctrl.scanner.scan_file(virus)
+        ctrl.responder.handle_file_threat(verdict)
+    else:
+        for path in (virus, str(samples / "czysty.txt")):
+            assert ctrl.start_scan([path]) and ctrl.wait_for_scan(30)
+    assert "Nieobsłużone zagrożenia (1): eicar.com." in news(ctrl)
+    [row] = ctrl.dashboard()["unhandled"]
+    assert row["path"] == virus and "EICAR" in row["threat"].upper()
+    assert "sygnatura" in ctrl.explain_path(virus).lower(), "wiadomo też dlaczego"
+    assert ctrl.quarantine_path(virus).ok
+    [entry] = ctrl.quarantine_items()
+    assert entry.threat_name and ctrl.whereabouts(virus) == "w kwarantannie"
+    assert ctrl.dashboard()["unhandled"] == [] and "Nieobsłużone" not in news(ctrl)
+
+
+def test_only_the_first_unhandled_threats_are_named(ctrl, tmp_path):
+    for number in range(controller_mod.MAX_UNHANDLED + 20):
+        path = tmp_path / f"{number:03}.exe"
+        path.touch()
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(str(path)))
+    total = controller_mod.MAX_UNHANDLED + 20
+    said = f"Nieobsłużone zagrożenia ({total}): 000.exe, 001.exe, 002.exe i jeszcze {total - 3}."
+    assert said in news(ctrl)
+    assert len(ctrl.dashboard()["unhandled"]) == controller_mod.MAX_UNHANDLED
+    # The user takes them away with a file manager, beginning at the end.
+    for number in range(100, total):
+        (tmp_path / f"{number:03}.exe").unlink()
+    for _ in range(5):
+        left = ctrl.dashboard()["counts"]["outstanding"]
+    assert left == 100
+
+
+def test_what_has_been_excluded_is_no_threat_any_more(ctrl, samples):
+    """In the settings, say, or by another Aegis."""
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(str(samples / "eicar.com")))
+    assert ctrl.dashboard()["status"] == "threat"
+    assert ctrl.apply_settings({"excluded_paths": str(samples)}) == (True, [])
+    assert ctrl.dashboard()["status"] != "threat"
+
+
+def test_what_protection_is_dealing_with_is_not_left_to_the_user(ctrl, samples, monkeypatch):
+    """The whole window would change for a moment, again and again during an attack."""
+    virus = str(samples / "eicar.com")
+
+    def find() -> None:
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(virus), job=False)
+
+    find()
+    assert ctrl.dashboard()["unhandled"] == []
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target=virus, ok=False)
+    assert [row["path"] for row in ctrl.dashboard()["unhandled"]] == [virus], "nie udało się"
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target=virus, ok=True)
+    assert ctrl.dashboard()["unhandled"] == []
+    # Nobody has said what came of it.
+    monkeypatch.setattr(controller_mod, "_IN_HAND_SEC", 0.0)
+    find()
+    assert [row["path"] for row in ctrl.dashboard()["unhandled"]] == [virus]
+
+
+@pytest.mark.parametrize(
+    "outcome, waits",
+    [({}, False), ({"severity": "low", "threat_name": "Heur"}, False),
+     ({"incomplete": "przerwano sprawdzanie"}, True)],
+    ids=["czysty", "podejrzany", "nie-sprawdzony-do-końca"],
+)
+def test_a_threat_is_over_when_the_file_has_been_checked_again(ctrl, samples, outcome, waits):
+    virus = str(samples / "eicar.com")
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(virus))
+    assert len(ctrl.dashboard()["unhandled"]) == 1
+    ctrl.bus.publish(
+        EventType.SCAN_FILE_DONE, "", path=virus, **{"severity": "clean", **outcome}, job=False
+    )
+    assert bool(ctrl.dashboard()["unhandled"]) is waits
 
 
 def test_what_is_dealt_with_during_a_scan_stays_so(ctrl, samples):
@@ -391,6 +475,61 @@ def test_estimate_total_is_bounded_by_its_budget(ctrl, tmp_path):
     assert truncated is True
 
 
+@pytest.mark.parametrize("many", [True, False], ids=["nie-do-policzenia", "policzone"])
+def test_a_scan_only_names_a_total_that_it_knows(ctrl, tmp_path, monkeypatch, many):
+    """A big scan was at "41770/40000" and had a full bar for most of the time."""
+    _needs_scanner(ctrl)
+    folder = tmp_path / "duzo"
+    folder.mkdir()
+    for index in range(30):
+        (folder / f"{index}.txt").write_text("nic")
+    count, scan = ctrl._estimate_total, ctrl.scanner.scan_paths
+    on_the_way = []
+    monkeypatch.setattr(
+        ctrl, "_estimate_total", lambda *args: count(*args, cap=10 if many else 40_000)
+    )
+    monkeypatch.setattr(
+        ctrl.scanner, "scan_paths",
+        lambda *args, **more: (on_the_way.append(ctrl.scan_progress()), scan(*args, **more))[1],
+    )
+    assert ctrl.start_scan([str(folder)]) and ctrl.wait_for_scan(20)
+    assert on_the_way[0]["total"] == (None if many else 30)
+    progress = ctrl.scan_progress()
+    assert (progress["done"], progress["percent"]) == (30, 100.0)
+
+
+def test_files_that_have_come_since_they_were_counted(ctrl, bus):
+    ctrl._progress.update(running=True, total=2)                     # noqa: SLF001
+    for number in range(3):
+        assert ctrl.scan_progress()["total"] == 2
+        bus.publish(EventType.SCAN_FILE_DONE, path=f"/dom/{number}", job=True)
+    assert ctrl.scan_progress()["total"] is None, "3/2"
+
+
+def test_a_scan_that_was_broken_off_has_no_full_bar(ctrl, tmp_path, monkeypatch):
+    _needs_scanner(ctrl)
+    for index in range(4):
+        (tmp_path / f"{index}.txt").write_text("nic")
+    monkeypatch.setattr(ctrl, "_estimate_total", lambda paths, recursive, token: (
+        token.cancel(), (None, True))[1])
+    assert ctrl.start_scan([str(tmp_path)]) and ctrl.wait_for_scan(20)
+    assert ctrl.scan_progress()["cancelled"] and ctrl.scan_progress()["percent"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "files, said", [(1, "przeskanowano 1 plik,"), (3, "przeskanowano 3 pliki,"),
+                    (5, "przeskanowano 5 plików,")],
+)
+def test_the_log_counts_files_in_proper_polish(ctrl, tmp_path, files, said):
+    _needs_scanner(ctrl)
+    folder = tmp_path / "pliki"
+    folder.mkdir()
+    for index in range(files):
+        (folder / f"{index}.txt").write_text("nic")
+    assert ctrl.start_scan([str(folder)]) and ctrl.wait_for_scan(20)
+    assert said in ctrl.log_history()[-1].message
+
+
 # --------------------------------------------------------------------------
 # Actions / quarantine
 # --------------------------------------------------------------------------
@@ -426,6 +565,23 @@ def test_quarantine_round_trip(ctrl, samples):
     entry_id = ctrl.quarantine_items()[0].entry_id
     assert ctrl.delete(entry_id).ok is True
     assert ctrl.quarantine_items() == []
+
+
+def test_another_look_into_quarantine_finds_nothing_new(ctrl, samples):
+    """The sample is known by the path it had.  There may be another file there by now, and
+    the window turned red because of it."""
+    _needs_quarantine(ctrl)
+    _needs_scanner(ctrl)
+    virus = samples / "eicar.com"
+    assert ctrl.quarantine_path(str(virus)).ok
+    virus.write_text("nowy plik o tej samej nazwie")
+    before = ctrl.dashboard()["counts"]
+    [entry] = ctrl.quarantine_items()
+    assert ctrl.rescan_quarantine_entry(entry.entry_id).is_threat
+    after = ctrl.dashboard()
+    assert after["counts"] == before and after["unhandled"] == []
+    assert "Ponowna analiza" in ctrl.log_history()[-1].message
+    assert not any("Zagrożenie (" in event.message for event in ctrl.log_history())
 
 
 def test_purge_quarantine_empties_the_vault(ctrl, samples):
@@ -1092,6 +1248,56 @@ def test_what_only_looks_like_a_number_is_refused(ctrl, key, typed):
     assert getattr(ctrl.config, key) == before
 
 
+@pytest.mark.parametrize("whole_form", [True, False], ids=["formularz", "pole"])
+@pytest.mark.parametrize(
+    "key, typed, reason",
+    [
+        ("trusted_files", "sekret.exe", "Zaufane pliki: skrót SHA-256 to 64 cyfry"),
+        ("trusted_files", "g" * 64, "„" + "g" * 64 + "”"),
+        ("trusted_files", "a" * 63, "„" + "a" * 63 + "”"),
+        ("excluded_paths", "Pobrane", "Wykluczone ścieżki: podaj pełną ścieżkę"),
+        ("excluded_paths", "./gry\nraz dwa\na\nb\nc", "„./gry”, „raz dwa”, „a”, „b” i jeszcze 1"),
+    ],
+)
+def test_nonsense_in_a_list_is_not_said_to_be_saved(ctrl, config, key, typed, reason, whole_form):
+    """"Zapisano.", and nothing was trusted or excluded.  A path that is not complete means
+    another place to every process."""
+    good = {"trusted_files": "b" * 64, "excluded_paths": "/dom/gry"}[key]
+    shown = ctrl.form_values() if whole_form else None
+    ok, errors = ctrl.apply_settings({**(shown or {}), key: f"{good}\n{typed}"}, shown=shown)
+    assert ok is False and len(errors) == 1 and reason in errors[0]
+    assert good not in errors[0] and getattr(config, key) == []
+
+
+@pytest.mark.parametrize("path", ["~", "~/Pobrane", "/dom/raz dwa"])
+def test_a_complete_path_can_be_excluded(ctrl, config, path):
+    assert ctrl.apply_settings({"excluded_paths": path}) == (True, [])
+    assert config.excluded_paths == [path]
+
+
+def test_a_checksum_counts_however_it_is_written(ctrl, config):
+    """Some programs print it in capital letters.  It was accepted, and had no effect."""
+    shown = ctrl.form_values()
+    typed = f"{'AB' * 32}\n{'ab' * 32}\n{'CD' * 32}"
+    assert ctrl.apply_settings({**shown, "trusted_files": typed}, shown=shown) == (True, [])
+    assert config.trusted_files == ["ab" * 32, "cd" * 32] and config.is_trusted("cd" * 32)
+
+
+def test_what_has_been_on_the_list_before_does_not_stand_in_the_way(ctrl, config):
+    """A file that "Ignoruj" has put there may be called anything, even with a line break.  And
+    an older version has let everything through."""
+    config.excluded_paths = ["/dom/dwa\nwiersze"]
+    config.trusted_files = ["bzdura", "EF" * 32]
+    shown = ctrl.form_values()
+    form = {
+        **shown, "excluded_paths": shown["excluded_paths"] + "\n/dom/nowe",
+        "trusted_files": shown["trusted_files"] + "\n" + "a" * 64,
+    }
+    assert ctrl.apply_settings(form, shown=shown) == (True, [])
+    assert config.excluded_paths == ["/dom/dwa\nwiersze", "/dom/nowe"]
+    assert set(config.trusted_files) == {"bzdura", "ef" * 32, "a" * 64}
+
+
 def test_only_what_was_edited_in_the_form_is_applied(ctrl, config):
     """The rest may have changed since the form was filled in: restoring a file adds to the
     trusted ones, "Ignoruj" to the exclusions.  Saving a new colour undid both."""
@@ -1334,10 +1540,10 @@ def keep_watch(config):
     """Start realtime protection in a process of its own, as from a terminal."""
     started = []
 
-    def start() -> subprocess.Popen:
+    def start(*folders: str) -> subprocess.Popen:
         process = subprocess.Popen(
             [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
-             "--paths", *config.realtime_paths, "--duration", "60"],
+             "--paths", *(folders or config.realtime_paths), "--duration", "60"],
             cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
         )
         started.append(process)
@@ -1395,6 +1601,121 @@ def test_ending_one_protection_does_not_hide_the_other(ctrl, config, keep_watch)
     assert first.wait(10) == 0
     assert ctrl.guarded_by() is None
     assert list(config.data_dir.glob("realtime*.json")) == [], "znaczniki mają po sobie znikać"
+
+
+@needs_proc
+def test_protection_of_one_folder_does_not_guard_the_others(ctrl, config, keep_watch, tmp_path):
+    """With ``aegis realtime --paths laboratorium`` in a terminal the window turned green:
+    "Wszystkie moduły ochrony działają poprawnie", and nobody guarded the documents."""
+    documents, laboratory = config.realtime_paths[0], tmp_path / "laboratorium"
+    laboratory.mkdir()
+    keeper = keep_watch(str(laboratory))
+    assert ctrl.realtime_status()["state"].startswith("wyłączona")
+    data = ctrl.dashboard()
+    assert data["status"] == "warning"
+    assert (
+        "Ochrona w czasie rzeczywistym jest wyłączona. "
+        f"Proces {keeper.pid} pilnuje tylko: {laboratory}."
+    ) in data["status_reasons"]
+    # As soon as somebody looks after them as well there is nothing to complain about.
+    keep_watch(documents)
+    assert ctrl.realtime_status()["unguarded"] == []
+    assert "włączona" in ctrl.realtime_status()["state"] and "pilnuje" not in news(ctrl)
+
+
+@pytest.fixture()
+def guard(config):
+    """The mark of another Aegis - our parent process, which is there for certain."""
+    def leave(folders: list[str] | None, **more) -> int:
+        parent = describe_process(os.getppid())
+        said = {"pid": parent.pid, "created": parent.created, "boot": boot_id(), **more}
+        if folders is not None:
+            said["paths"] = folders
+        mark = config.data_dir / f"realtime-{parent.pid}.json"
+        mark.write_text(json.dumps(said), encoding="utf-8")
+        return parent.pid
+
+    return leave
+
+
+@needs_proc
+@pytest.mark.parametrize(
+    "folder, covers",
+    [
+        (None, True), ("watched", True), (".", True), ("skrot", True), ("watched/", True),
+        ("watched-stare", False), ("watched/w-srodku", False), ("inny", False),
+    ],
+    ids=["starsza-wersja", "ten-sam", "nadrzędny", "dowiązanie", "ukośnik", "podobna-nazwa",
+         "tylko-część", "inny"],
+)
+def test_a_folder_is_guarded_if_somebody_guards_all_of_it(
+    ctrl, config, guard, tmp_path, folder, covers
+):
+    (tmp_path / "skrot").symlink_to(tmp_path / "watched")
+    for name in ("watched-stare", "watched/w-srodku", "inny"):
+        (tmp_path / name).mkdir()
+    pid = guard(folder if folder is None else [os.path.join(tmp_path, folder)])
+    assert ("Ochrona w czasie rzeczywistym jest wyłączona" in news(ctrl)) is not covers
+    assert ctrl.realtime_status()["state"] == (
+        f"włączona (w procesie {pid})" if covers else "wyłączona dla katalogów z ustawień"
+    )
+
+
+@needs_proc
+def test_what_nobody_guards_is_said_by_name(ctrl, config, guard, tmp_path):
+    documents, pictures = config.realtime_paths[0], str(tmp_path / "Obrazy")
+    os.mkdir(pictures)
+    config.realtime_paths.append(pictures)
+    pid = guard([documents])
+    assert ctrl.realtime_status()["state"] == f"włączona częściowo (w procesie {pid})"
+    assert f"Nikt nie pilnuje: {pictures}. Proces {pid} pilnuje tylko: {documents}." in news(ctrl)
+    # A part of a guarded folder may be left out because of its name.
+    config.excluded_names.append("Obrazy")
+    guard([str(tmp_path)])
+    assert ctrl.realtime_status()["unguarded"] == [pictures]
+    config.excluded_names.remove("Obrazy")
+    assert ctrl.realtime_status()["unguarded"] == []
+    # Our own protection does not guard more than it has been told to, either.
+    guard([str(tmp_path / "inny")])
+    config.realtime_paths.remove(pictures)
+    assert ctrl.set_realtime(True)
+    config.realtime_paths.append(pictures)
+    assert ctrl.realtime_status()["state"] == "włączona częściowo"
+    assert f"Nikt nie pilnuje: {pictures}." in news(ctrl)
+
+
+@needs_proc
+def test_a_folder_that_somebody_else_waits_for_is_named(ctrl, config, guard):
+    """One that does not exist is not guarded, whoever would do so."""
+    documents = config.realtime_paths[0]
+    guard([documents], missing=[documents, "/gdzie/indziej"])
+    assert f"Nie istnieje pilnowany katalog: {documents}." in news(ctrl)
+
+
+@needs_proc
+def test_the_mark_of_protection_is_never_half_written(ctrl, config):
+    """Whoever reads it at that moment would say that nobody is keeping watch."""
+    assert ctrl.set_realtime(True)
+    [mark] = config.data_dir.glob("realtime-*.json")
+    ready, broken = threading.Event(), []
+
+    def read() -> None:
+        while not ready.is_set():
+            try:
+                json.loads(mark.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                broken.append(exc)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    for number in range(300):
+        ctrl._counts["scanned"] = number                               # noqa: SLF001
+        ctrl._mark_running(True)                                       # noqa: SLF001
+    ready.set()
+    reader.join()
+    assert not broken
+    ctrl.set_realtime(False)
+    assert list(config.data_dir.glob("*realtime-*")) == []
 
 
 @needs_proc
@@ -1535,7 +1856,7 @@ def test_a_source_that_failed_is_tried_again_soon(ctrl, config, published, asked
 @pytest.fixture()
 def main_page(ctrl, monkeypatch):
     """What the main page says, as if protection were running: its colour, and the text."""
-    status = {**ctrl.realtime_status(), "running": True}
+    status = {**ctrl.realtime_status(), "running": True, "unguarded": []}
     monkeypatch.setattr(ctrl, "realtime_status", lambda: status)
 
     def look() -> tuple[str, str]:
@@ -1800,6 +2121,95 @@ def test_the_user_is_told_why_a_program_was_stopped(ctrl, monkeypatch, on_trial)
     assert "Zniszczone pliki (12)" in said and "i jeszcze 4" in said
     assert ("poszlaki" in said) is on_trial
     assert row["state"] == ("sprawdzany" if on_trial else "czeka na decyzję")
+
+
+@pytest.fixture()
+def about_to_end(ctrl, config, program):
+    """With "zakończ od razu", and found guilty, as far as that can be said by now."""
+    config.behavior_action = ActionKind.KILL_PROCESS
+    config.save()
+    culprit = program()
+    destroy(ctrl, culprit, BILLS)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program, verdict.circumstantial = str(culprit.script), True
+    assert ctrl.responder.handle_process_threat(verdict)[0].ok
+    ctrl.responder.confirm(culprit.pid, beyond_doubt=False)            # as the trial does
+    return culprit
+
+
+@needs_proc
+def test_the_user_is_told_when_a_program_will_be_ended(ctrl, about_to_end, capsys):
+    """"Program stoi i nic już nie zrobi", it said, and a minute later the program was gone
+    and its file with it.  In the window, on the dashboard and in the terminal alike."""
+    from aegis import cli
+
+    now = time.time()
+    [row] = ctrl.suspended_rows()
+    assert row["ends"] in {
+        time.strftime("%H:%M:%S", time.localtime(now + after)) for after in range(50, 62)
+    }
+    assert row["state"] == f"zakończę o {row['ends']}"
+    assert f"O {row['ends']} zakończę go sam" in news(ctrl)
+    assert f"o {row['ends']} zakończę go sam" in ctrl.advise_suspended(row)
+    assert ctrl.choices(row)["later"] == "Nie kończ — zdecyduję później"
+    assert cli.main(["--data-dir", str(ctrl.config.data_dir), "suspended", "list"]) == 1
+    said = capsys.readouterr().out
+    assert row["ends"] in said and "sam zakończy" in said
+
+
+@needs_proc
+@pytest.mark.parametrize("why", ["wyłączona", "zabita", "inne-ustawienie", "po-czasie"])
+def test_nobody_is_said_to_be_ended_with_nobody_there_to_do_it(ctrl, config, about_to_end, why):
+    """Whoever has found it guilty wants to end it.  Then he has to be there, too."""
+    record = ctrl.responder._suspended[about_to_end.pid]               # noqa: SLF001
+    assert ctrl.set_realtime(True)
+    assert "zakończę o" in ctrl.suspended_rows()[0]["state"]
+    if why == "wyłączona":
+        ctrl.set_realtime(False)
+        assert "poczeka na decyzję" in told(ctrl)
+    elif why == "zabita":
+        record.examiner = (2**22 + 7, 1.0)   # and this is the next one that was started
+    elif why == "inne-ustawienie":
+        config.behavior_action = ActionKind.SUSPEND_PROCESS
+    else:
+        record.ends_at -= 100
+    assert ctrl.suspended_rows()[0]["state"] == "czeka na decyzję"
+    # And what the user has been told holds, although protection comes back.
+    if why == "wyłączona":
+        assert ctrl.set_realtime(True)
+        assert ctrl.suspended_rows()[0]["state"] == "czeka na decyzję"
+        ctrl.responder.confirm(about_to_end.pid)                       # a minute later
+        assert about_to_end.poll() is None and about_to_end.script.exists()
+
+
+@needs_proc
+def test_a_program_the_user_was_asked_about_is_not_ended_without_a_warning(
+    ctrl, config, about_to_end
+):
+    """The settings may be changed while the question is on the screen."""
+    responder = ctrl.responder
+    config.behavior_action = ActionKind.SUSPEND_PROCESS
+    responder.reconsider(about_to_end.pid, "pliki niszczą się dalej")
+    responder.confirm(about_to_end.pid, beyond_doubt=False)
+    config.behavior_action = ActionKind.KILL_PROCESS
+    responder.confirm(about_to_end.pid)
+    assert about_to_end.poll() is None and about_to_end.script.exists()
+
+
+@needs_proc
+def test_whoever_comes_too_late_learns_what_was_decided(ctrl, about_to_end):
+    """"program 19496 nie czeka na decyzję" was all there was to learn."""
+    [row] = ctrl.suspended_rows()
+    ctrl.responder.confirm(about_to_end.pid)                           # when the minute is over
+    assert about_to_end.wait(5) is not None and not about_to_end.script.exists()
+    for late in (
+        ctrl.resume_suspended(about_to_end.pid).describe(),
+        ctrl.end_suspended(about_to_end.pid)[0].describe(),
+        ctrl.postpone(about_to_end.pid), ctrl.answered(row)["text"],
+    ):
+        assert "zakończono go o" in late and "w kwarantannie" in late
+    assert "„zly.py” został zakończony" in ctrl.answered(row)["title"]
+    assert "nie czeka na decyzję" in ctrl.resume_suspended(2**22 + 7).detail
 
 
 @pytest.fixture()
@@ -2070,8 +2480,9 @@ def test_a_browser_is_not_blamed_after_the_event(ctrl, got_away):
     have been put to the test, and there is no testing it any more."""
     installed = got_away(command=["/usr/bin/env", "sleep", "60"], leaves=lambda p: time.sleep(0.05))
     look_around(ctrl)
-    assert ctrl.suspended_rows() == [] and "sleep" not in news(ctrl)
-    assert "nie udało się ustalić, który to program" in news(ctrl)
+    [row] = ctrl.suspended_rows()
+    assert row["pid"] == 0 and "sleep" not in str(row) + news(ctrl)
+    assert "Nie udało się ustalić, który program zniszczył 12 dokumentów." in news(ctrl)
     assert "sprawca nieznany" in told(ctrl) and str(installed.pid) not in news(ctrl)
 
 
@@ -2135,6 +2546,96 @@ def test_whoever_was_ended_by_another_aegis_has_not_got_away(ctrl, config, progr
         culprit.wait(5)
         look_around(window)
         assert window.suspended_rows() == [] and "zly.py" not in news(window)
+
+
+# If nobody knows who it was, there is nobody to be stopped, but something to be known.
+@pytest.mark.parametrize("told_by", ["okno", "terminal", "polecenie"])
+def test_documents_destroyed_by_somebody_unknown_are_news_until_the_user_knows(
+    ctrl, config, monkeypatch, capsys, told_by
+):
+    """Ten minutes later the evidence did not count any more, and all was well again.  Whoever
+    had been away, or had started the window anew, never learned what had happened."""
+    from aegis import cli
+
+    said = "Nie udało się ustalić, który program zniszczył 23 dokumenty."
+    destroy(ctrl, None, BILLS)
+    assert "Ktoś niszczy pliki" in news(ctrl)
+    look_around(ctrl)
+    assert said in news(ctrl) and "Ktoś niszczy" not in news(ctrl), "to już przeszłość"
+    monkeypatch.setattr("aegis.realtime.behavior.EVIDENCE_TTL", 0.0)
+    look_around(ctrl)
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        for one in (ctrl, later):
+            assert news(one).startswith("ZAGROŻENIE") and said in news(one)
+            [row] = one.suspended_rows()
+            assert one.choices(row)["keep"] == "Rozumiem" and not one.choices(row)["end"]
+            text = one.explain_suspended(row)
+            assert "Zniszczone pliki (23)" in text and len(names_in(text)) == 8
+            assert "PID" not in text and "Polecenie" not in text and "pełne skanowanie" in text
+        if told_by == "polecenie":
+            command = ["--data-dir", str(config.data_dir), "suspended"]
+            assert cli.main([*command, "list"]) == cli.EXIT_THREATS
+            assert "suspended resume 0" in (listed := capsys.readouterr().out)
+            assert "nieznany program" in listed and "Zniszczone pliki (23)" in listed
+            assert "suspended end PID" not in listed, "nie ma kogo"
+            assert cli.main([*command, "end", "0"]) == cli.EXIT_ERROR
+            assert "nie udało się ustalić" in capsys.readouterr().err
+            assert cli.main([*command, "resume", "0"]) == cli.EXIT_CLEAN
+        else:
+            assert (ctrl if told_by == "okno" else later).resume_suspended(0).ok
+        look_around(ctrl)
+        for one in (ctrl, later):
+            assert one.suspended_rows() == [] and "dokument" not in news(one)
+
+
+def test_whoever_knows_about_it_only_hears_what_is_new(ctrl, config):
+    """All that within the ten minutes in which the evidence counts."""
+    destroy(ctrl, None, BILLS)
+    look_around(ctrl)
+    with AegisController(Config(data_dir=config.data_dir)) as elsewhere:
+        assert elsewhere.resume_suspended(0).ok
+        assert not elsewhere.resume_suspended(0).ok, "już o tym wiadomo"
+    look_around(ctrl)
+    assert "pliki" not in news(ctrl) and "dokument" not in news(ctrl)
+    destroy(ctrl, None, [f"umowa{number}.pdf" for number in range(12)])
+    assert "Ktoś niszczy pliki" in news(ctrl)
+    look_around(ctrl)
+    assert "który program zniszczył 12 dokumentów." in news(ctrl)
+
+
+@pytest.mark.parametrize("number", [23, 1200])
+def test_two_of_us_do_not_count_the_same_documents_twice(ctrl, config, number):
+    many = [f"plik{place:04}.pdf" for place in range(number)]
+    with AegisController(Config(data_dir=config.data_dir)) as terminal:
+        for one in (ctrl, terminal):
+            destroy(one, None, many)
+            look_around(one)
+        log = config.log_path.read_text(encoding="utf-8")
+        assert sum(line.count(".pdf") for line in log.splitlines()) == number
+        for one in (ctrl, terminal):
+            [row] = one.suspended_rows()
+            assert (row["lost_in_all"], len(row["lost"])) == (number, min(number, 500))
+
+
+@needs_proc
+@pytest.mark.parametrize("reaction", ["suspend_process", "kill_process"])
+def test_what_has_been_solved_is_no_riddle_any_more(ctrl, config, program, reaction):
+    """With long pauses between the documents it takes a while until the culprit is found."""
+    config.behavior_action = ActionKind(reaction)
+    destroy(ctrl, None, BILLS[:12])
+    look_around(ctrl)
+    assert "Nie udało się ustalić" in news(ctrl)
+    culprit = program()
+    destroy(ctrl, culprit, BILLS[12:])
+    ctrl.behavior.adopt(ctrl.monitor._tracker.info(culprit.pid))       # noqa: SLF001
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program = str(culprit.script)
+    ctrl.monitor._note_results(ctrl.responder.handle_process_threat(verdict))  # noqa: SLF001
+    look_around(ctrl)
+    assert "Nie udało się ustalić" not in news(ctrl)
+    assert [row["lost_in_all"] for row in ctrl.suspended_rows()] == (
+        [23] if reaction == "suspend_process" else []
+    )
 
 
 @needs_proc
@@ -2207,7 +2708,6 @@ def test_the_wrong_one_is_cleared_when_the_right_one_is_found(ctrl, program, got
 
 def test_records_of_an_older_version_are_still_understood(config, bus, tmp_path):
     """It knew nothing about destroyed files and those who had got away."""
-    from aegis.realtime.attribution import boot_id
     from aegis.realtime.responder import Responder
 
     program = tmp_path / "zly.py"

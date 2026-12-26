@@ -42,7 +42,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, count_pl, fuse
+from ..engine.verdict import (
+    SEVERITY_LABELS_PL, apply_to_file_verdict, count_pl, fuse, reason_pl,
+)
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -147,6 +149,11 @@ class ScanResult:
     def left_out(self) -> list[FileVerdict]:
         """What nobody has looked at because the settings say so."""
         return [v for v in self.verdicts if v.skipped in (_SKIP_EXCLUDED, _SKIP_FOLDER)]
+
+    @property
+    def too_big(self) -> list[FileVerdict]:
+        """What nobody has looked at because of its size."""
+        return [v for v in self.verdicts if v.skipped == _SKIP_TOO_BIG]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -325,7 +332,7 @@ class Scanner:
             try:
                 data, hashes = self._read_and_hash(path, stat_result)
             except OSError as exc:
-                verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
+                verdict.error = f"Nie można odczytać pliku: {reason_pl(exc)}"
                 verdict.skipped = _SKIP_ERROR
                 return verdict
             if hashes.size > len(data):
@@ -347,8 +354,13 @@ class Scanner:
         verdict.let_through = bool(let_through)
         return verdict
 
-    def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
-        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""
+    def scan_bytes(
+        self, data: bytes, name: str = "<memory>", *, announce: bool = True
+    ) -> FileVerdict:
+        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests).
+
+        Without *announce* if there is no file to be found under that *name*.
+        """
         started = time.perf_counter()
         payload = bytes(data)
         hashes = hash_bytes(payload)
@@ -357,7 +369,8 @@ class Scanner:
         )
         self._analyse(verdict, data=payload, hashes=hashes)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
-        self._announce(verdict)
+        if announce:
+            self._announce(verdict)
         return verdict
 
     def _vouched_for_since(self, cached: FileVerdict) -> bool:
@@ -424,7 +437,7 @@ class Scanner:
             return _Walked(
                 path,
                 skipped=_SKIP_ERROR,
-                error=f"Nie można odczytać metadanych: {exc.strerror or exc}",
+                error=f"Nie można odczytać metadanych: {reason_pl(exc)}",
             )
 
         if stat_module.S_ISLNK(lstat.st_mode):
@@ -436,7 +449,7 @@ class Scanner:
                 return _Walked(
                     path,
                     skipped=_SKIP_ERROR,
-                    error=f"Zepsuty link symboliczny: {exc.strerror or exc}",
+                    error=f"Zepsuty link symboliczny: {reason_pl(exc)}",
                 )
 
         if lstat.st_dev in _kernel_devices():
@@ -755,7 +768,7 @@ class Scanner:
 
     def _unopened(self, folder: Path, exc: OSError) -> FileVerdict:
         """Nobody knows what is in there, which is not the same as nothing."""
-        error = f"Nie można otworzyć katalogu: {exc.strerror or exc}"
+        error = f"Nie można otworzyć katalogu: {reason_pl(exc)}"
         self._publish(
             EventType.LOG, f"Pomijam {folder}: {error}", level="warning", path=str(folder)
         )

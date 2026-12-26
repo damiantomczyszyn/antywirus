@@ -99,7 +99,8 @@ nie zapchała pamięci.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie. Spakowany jest wciąż tym samym plikiem, więc
-  archiwum nie trafia przez niego do kwarantanny.
+  archiwum nie trafia przez niego do kwarantanny. Zaufanie dotyczy zawartości, a nie
+  zachowania: na program, który niszczy dokumenty, ochrona i tak zareaguje.
 * **Własny program zostaje w całości.** Pliki działającego Aegis są pełne tego, czego
   szuka, więc poszlaki w ich budowie się nie liczą; sygnatury tak. Do kwarantanny ani do
   usunięcia i tak nie trafią, bo bez nich nie byłoby czym ich przywrócić.
@@ -330,7 +331,9 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   obudził, a na koniec dzieli los winnego.
 
 Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
-i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
+i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach. Okno
+i `aegis suspended list` mówią, o której to nastąpi, a w oknie można to jeszcze odłożyć.
+Bez takiej zapowiedzi nie jest kończony nikt, o kogo już zapytano.
 
 Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
 wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
@@ -386,6 +389,10 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   o stracie trzeba się dowiedzieć. Nie ma tam programów zainstalowanych, które nie mają
   powodu niszczyć plików (sprawca jest wtedy nieznany), ani tych, za które użytkownik
   ręczył. Program uruchamiany wiele razy to jeden wpis, a gdy działa znowu, wpis to mówi.
+* **Gdy sprawcy nie udało się ustalić**, na liście zostaje „nieznany program” z numerem 0
+  i spisem zniszczonych dokumentów, aż użytkownik przyjmie to do wiadomości. Poszlaki
+  ważne są 10 minut, a strata nie mija. Jeśli winny znajdzie się później, jego dokumenty
+  znikają z tego wpisu.
 * **Zniszczone dokumenty są spisane.** Plik zaszyfrowany w miejscu zachowuje nazwę, więc
   bez listy nikt by nie wiedział, co odtworzyć z kopii. Wszystkie wymienia dziennik
   (`aegis.log`), gdy tylko zapadnie wyrok albo okaże się, że sprawcy nie widać. Pierwsze
@@ -416,9 +423,15 @@ Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny st
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
 decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
 w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
-więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
-zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
-chwili gdzie indziej.
+więc wznowić w oknie. Zapisane jest też, jaka zapadła decyzja, dlatego pytanie, które
+wisi na ekranie, przestaje pytać i mówi, co się stało, ktokolwiek zdecydował. Pliki, które
+ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian (`locking.py`), żeby
+nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
+
+W znaczniku stoi, których folderów proces pilnuje i co dotąd znalazł. Ochrona jednego
+folderu w terminalu nie uchodzi więc za ochronę wszystkich: foldery z ustawień, których
+nie pilnuje nikt, okno i `aegis status` wymieniają po nazwie. Liczby w `aegis status` też
+są stamtąd, bo samo polecenie niczego nie skanuje.
 
 Śledztwo prowadzi zawsze jeden: ten, kto pierwszy kogoś wstrzymał. Gdyby każdy
 wstrzymywał i wypuszczał po swojemu, żaden nie wiedziałby, co z czego wynika. Drugi
@@ -441,6 +454,12 @@ a te nic nie wiedzą o tym, co włączył użytkownik, więc nic nie jest kasowa
 ekranu. `app.py` tylko rysuje. Silnik pracuje na wątkach, a Tkinter wolno ruszać
 wyłącznie z głównego, więc wątki *publikują* zdarzenia na `EventBus`, a okno
 odbiera je z kolejki.
+
+Plik, w którym coś znaleziono, a nikt nic z nim nie zrobił, czeka na pulpicie pod
+nagłówkiem *Potrzebna Twoja decyzja*, obok wstrzymanych programów. Nieważne, czy
+znalazło go skanowanie, czy ochrona. Znika stamtąd po decyzji, a także wtedy, gdy
+zniknie z dysku, zostanie wykluczony albo następne skanowanie sprawdzi go w całości i
+uzna za czysty. Okno pamięta o nim do zamknięcia.
 
 ## Fałszywe alarmy
 

@@ -112,6 +112,11 @@ Responder(config, bus, quarantine)
                                            # plik albo nikt nie zdążył ich zatrzymać (got_away),
                                            # i procesy, jeśli ktoś uruchomił ich od nowa
     .end_suspended(pid) / .resume_process(pid)
+    .postpone(pid) -> str | None           # nie kończ sam, choć tak mówią ustawienia;
+                                           # napis mówi, czemu jest już na to za późno
+    .unsolved() -> SuspendedProcess | None # co zniszczył ktoś, kogo nie udało się ustalić
+                                           # (pid 0), dopóki użytkownik o tym nie wie
+    .take_note() -> ActionResult           # już wie
     .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
                                            # RealtimeMonitor, gdy już ucichnie
     .what_became_of(pid, created) -> Outcome | None          # jak się skończyło
@@ -139,6 +144,9 @@ trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 
 `apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
 od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
+
+Kto włączył ochronę, co chwilę woła `keep_mark()`: znacznik `realtime-PID.json` mówi innym
+procesom, których folderów ten pilnuje i co znalazł. `guards()` czyta takie znaczniki.
 
 ## Zasady
 

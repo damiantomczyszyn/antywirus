@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import count_pl
+from ..engine.verdict import count_pl, reason_pl
 from ..events import EventBus, EventType
 from ..models import (
     ActionKind,
@@ -175,7 +175,7 @@ class _Harmless(Exception):
 
 
 def _reason(exc: Exception) -> str:
-    return getattr(exc, "strerror", None) or str(exc)
+    return reason_pl(exc)
 
 
 @contextmanager

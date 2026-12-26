@@ -118,8 +118,11 @@ To samo z terminala, w katalogu `antywirus/antivirus`:
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
 zagrożenia lub ktoś czeka na decyzję, `2` błąd, przerwane skanowanie albo pliki
-lub foldery, których nie dało się odczytać. Pliki sprawdzone tylko częściowo, na
-przykład archiwa z hasłem, są wymienione w podsumowaniu, ale kodu nie zmieniają.
+lub foldery, których nie dało się odczytać. Podsumowanie wymienia też pliki
+zaledwie podejrzane (poziom niski), sprawdzone częściowo, na przykład archiwa
+z hasłem, i pominięte, bo są większe niż limit z ustawień (64 MB). Kodu one nie
+zmieniają, ale kto wskaże taki pominięty plik wprost, dostanie `2`, bo nikt go nie
+sprawdził.
 Nazwa, która nie jest poprawnym UTF-8, jest rozpisana: `\udcb3` to bajt `b3`.
 Z wyniku `--json` odtworzy ją w Pythonie `os.fsencode`.
 

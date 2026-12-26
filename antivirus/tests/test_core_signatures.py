@@ -1002,7 +1002,7 @@ def test_until_it_can_be_moved_the_sound_part_is_of_use(tmp_path, monkeypatch) -
     spoiled_row(path)
     with SignatureDB(path) as db:
         monkeypatch.setattr(signatures.os, "replace", refuse_to_move)
-        with pytest.raises(sqlite3.DatabaseError, match="Permission denied"):
+        with pytest.raises(sqlite3.DatabaseError, match="brak uprawnień"):
             db.lookup_hash(md5=KNOWN)
         assert db.lookup_hash(md5=f"{1:032x}") and not db.set_aside
         monkeypatch.undo()

@@ -55,7 +55,7 @@ from typing import Any, Callable, TypeVar
 from ..config import Config
 from ..core.addresses import normalise_host, normalise_url
 from ..core.signatures import acceptable, respelled
-from ..engine.verdict import count_pl
+from ..engine.verdict import count_pl, reason_pl
 from ..events import EventBus, EventType
 from ..locking import SharedLock
 from ..models import FeedResult, Indicator, IndicatorKind, Severity
@@ -1743,10 +1743,10 @@ class IntelUpdater:
                             feed_id=spec.id,
                             ok=False,
                             count=len(indicators),
-                            error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
+                            error=f"Nie udało się zapisać wskaźników do bazy: {reason_pl(exc)}",
                             duration_ms=(time.time() - started) * 1000.0,
                         ),
-                        why=f"nie udało się zapisać listy, {exc}",
+                        why=f"nie udało się zapisać listy, {reason_pl(exc)}",
                     )
 
             return self._finish(
@@ -1819,10 +1819,10 @@ class IntelUpdater:
                 FeedResult(
                     feed_id=spec.id,
                     ok=False,
-                    error=f"Nie udało się wczytać wbudowanej bazy: {exc}",
+                    error=f"Nie udało się wczytać wbudowanej bazy: {reason_pl(exc)}",
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
-                why=str(exc),
+                why=reason_pl(exc),
             )
         return self._finish(
             spec,

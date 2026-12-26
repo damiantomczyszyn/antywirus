@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO, TypeVar
 from urllib.parse import quote_from_bytes
 
-from ..engine.verdict import count_pl
+from ..engine.verdict import count_pl, reason_pl
 from ..events import EventBus, EventType
 from ..locking import SharedLock
 from ..models import (
@@ -1075,7 +1075,7 @@ class SignatureDB:
                 self._open()
             raise sqlite3.DatabaseError(
                 f"{self.path}: {trouble}; nie udało się zacząć nowej bazy: "
-                f"{getattr(exc, 'strerror', None) or exc}"
+                f"{reason_pl(exc)}"
             ) from exc
         self.set_aside = aside
 
