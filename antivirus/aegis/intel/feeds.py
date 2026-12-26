@@ -766,7 +766,7 @@ def _threatfox_indicators(
         try:
             if float(entry.get("confidence_level") or 100) < THREATFOX_MIN_CONFIDENCE:
                 continue
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
         value = str(entry.get("ioc_value") or "").strip()
         ioc_type = str(entry.get("ioc_type") or "").strip().lower()

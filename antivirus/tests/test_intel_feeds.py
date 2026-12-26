@@ -1119,6 +1119,25 @@ def test_one_bad_line_does_not_spoil_the_rest(feed_id, bad_line, good_line, expe
     assert expected in values(feed_id, bad_line + b"\n" + good_line + b"\n")
 
 
+@pytest.mark.parametrize(
+    "feed_id, odd",
+    [
+        ("feodo_ipblocklist", {"ip_address": "50.16.16.211", "country": "\ud800"}),
+        ("threatfox_recent", {"ioc_value": "x.example.org", "ioc_type": "domain", "threat_type": "\ud800"}),
+        ("threatfox_recent", {"ioc_value": "http://x.example.org/\ud800", "ioc_type": "url"}),
+        ("threatfox_recent", {"ioc_value": "a.example.org", "ioc_type": "domain", "confidence_level": 10**400}),
+    ],
+)
+def test_one_odd_entry_does_not_spoil_the_rest(real_db, config, publisher, feed_id, odd) -> None:
+    """JSON has escapes for halves of characters as well, and there is no way to store them."""
+    config.feed_api_keys = {"abuse.ch": "klucz"}
+    good = {"ip_address": "162.243.103.246", "ioc_value": "zly.example.org", "ioc_type": "domain"}
+    publisher.pages[feed_id] = json.dumps([good, odd]).encode()
+    [result] = IntelUpdater(real_db, config).update([feed_id])
+    assert result.ok, result.error
+    assert {good["ip_address"], good["ioc_value"]} & {i.value for i in real_db.iter_indicators()}
+
+
 def test_a_web_page_is_not_an_empty_list(
     monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
 ) -> None:
