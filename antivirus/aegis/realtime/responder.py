@@ -1979,12 +1979,13 @@ class Responder:
 
         if dry:
             listing = ", ".join(str(p) for p in tree)
+            number = count_pl(len(tree), "proces", "procesy", "procesów")
             return self._bump(
                 ActionResult(
                     kind=ActionKind.KILL_PROCESS,
                     target=target,
                     ok=True,
-                    detail=f"[próba] zakończono by {len(tree)} procesów: {listing}",
+                    detail=f"[próba] zakończono by {number}: {listing}",
                 )
             )
 
@@ -1998,7 +1999,8 @@ class Responder:
             return self._refuse(
                 target, f"brak uprawnień do zakończenia procesów: {sorted(denied)}"
             )
-        detail = f"zakończono {killed} z {len(tree)} procesów (drzewo PID {pid})"
+        number = count_pl(len(tree), "procesu", "procesów", "procesów")
+        detail = f"zakończono {killed} z {number} (drzewo PID {pid})"
         if survivors:
             detail += f"; nie udało się zakończyć: {sorted(survivors)}"
         if denied:
