@@ -194,6 +194,39 @@ def test_status_json_output(run_cli):
     assert "counts" in data and "realtime" in data and "db_version" in data
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+def test_status_knows_what_running_protection_has_found(run_cli, tmp_path, eicar_bytes):
+    """It said 0 files, 0 threats and 0 alerts, whatever had been found: those were its own."""
+    watched = tmp_path / "pilnowane"
+    watched.mkdir()
+    code, out, _err = run_cli("status")
+    assert not any(word in out for word in ("przeskanowane", "wykryte", "alerty"))
+    protection = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(run_cli.data_dir), "realtime",
+         "--paths", str(watched), "--duration", "60"],
+        cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    try:
+        assert any("Ctrl+C" in line for line in protection.stdout)
+        (watched / "wirus.com").write_bytes(eicar_bytes)
+        (watched / "notatka.txt").write_text("nic")
+        end = time.monotonic() + 10
+        while True:
+            guards = json.loads(run_cli("status", "--json")[1])["realtime"]["guards"]
+            if [(guard["scanned"], guard["threats"]) for guard in guards] == [(2, 1)]:
+                break
+            assert time.monotonic() < end, guards
+            time.sleep(0.1)
+        rows = run_cli("status")[1].splitlines()
+        for label, number in ("przeskanowane pliki", "2"), ("wykryte zagrożenia", "1"):
+            [row] = [row for row in rows if f"{label} (proces {protection.pid})" in row]
+            assert row.split()[-1] == number
+    finally:
+        protection.kill()
+        protection.wait(5)
+        protection.stdout.close()
+
+
 def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
     """The defaults applied without a word: no trusted files, no exclusions, and other
     folders than the ones that were to be guarded."""

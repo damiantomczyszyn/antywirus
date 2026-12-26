@@ -32,7 +32,7 @@ from aegis.models import (
     FileVerdict,
     Severity,
 )
-from aegis.realtime.attribution import describe_process
+from aegis.realtime.attribution import boot_id, describe_process
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
 
@@ -1174,10 +1174,10 @@ def keep_watch(config):
     """Start realtime protection in a process of its own, as from a terminal."""
     started = []
 
-    def start() -> subprocess.Popen:
+    def start(*folders: str) -> subprocess.Popen:
         process = subprocess.Popen(
             [sys.executable, "-m", "aegis", "--data-dir", str(config.data_dir), "realtime",
-             "--paths", *config.realtime_paths, "--duration", "60"],
+             "--paths", *(folders or config.realtime_paths), "--duration", "60"],
             cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, encoding="utf-8",
         )
         started.append(process)
@@ -1235,6 +1235,121 @@ def test_ending_one_protection_does_not_hide_the_other(ctrl, config, keep_watch)
     assert first.wait(10) == 0
     assert ctrl.guarded_by() is None
     assert list(config.data_dir.glob("realtime*.json")) == [], "znaczniki mają po sobie znikać"
+
+
+@needs_proc
+def test_protection_of_one_folder_does_not_guard_the_others(ctrl, config, keep_watch, tmp_path):
+    """With ``aegis realtime --paths laboratorium`` in a terminal the window turned green:
+    "Wszystkie moduły ochrony działają poprawnie", and nobody guarded the documents."""
+    documents, laboratory = config.realtime_paths[0], tmp_path / "laboratorium"
+    laboratory.mkdir()
+    keeper = keep_watch(str(laboratory))
+    assert ctrl.realtime_status()["state"].startswith("wyłączona")
+    data = ctrl.dashboard()
+    assert data["status"] == "warning"
+    assert (
+        "Ochrona w czasie rzeczywistym jest wyłączona. "
+        f"Proces {keeper.pid} pilnuje tylko: {laboratory}."
+    ) in data["status_reasons"]
+    # As soon as somebody looks after them as well there is nothing to complain about.
+    keep_watch(documents)
+    assert ctrl.realtime_status()["unguarded"] == []
+    assert "włączona" in ctrl.realtime_status()["state"] and "pilnuje" not in news(ctrl)
+
+
+@pytest.fixture()
+def guard(config):
+    """The mark of another Aegis - our parent process, which is there for certain."""
+    def leave(folders: list[str] | None, **more) -> int:
+        parent = describe_process(os.getppid())
+        said = {"pid": parent.pid, "created": parent.created, "boot": boot_id(), **more}
+        if folders is not None:
+            said["paths"] = folders
+        mark = config.data_dir / f"realtime-{parent.pid}.json"
+        mark.write_text(json.dumps(said), encoding="utf-8")
+        return parent.pid
+
+    return leave
+
+
+@needs_proc
+@pytest.mark.parametrize(
+    "folder, covers",
+    [
+        (None, True), ("watched", True), (".", True), ("skrot", True), ("watched/", True),
+        ("watched-stare", False), ("watched/w-srodku", False), ("inny", False),
+    ],
+    ids=["starsza-wersja", "ten-sam", "nadrzędny", "dowiązanie", "ukośnik", "podobna-nazwa",
+         "tylko-część", "inny"],
+)
+def test_a_folder_is_guarded_if_somebody_guards_all_of_it(
+    ctrl, config, guard, tmp_path, folder, covers
+):
+    (tmp_path / "skrot").symlink_to(tmp_path / "watched")
+    for name in ("watched-stare", "watched/w-srodku", "inny"):
+        (tmp_path / name).mkdir()
+    pid = guard(folder if folder is None else [os.path.join(tmp_path, folder)])
+    assert ("Ochrona w czasie rzeczywistym jest wyłączona" in news(ctrl)) is not covers
+    assert ctrl.realtime_status()["state"] == (
+        f"włączona (w procesie {pid})" if covers else "wyłączona dla katalogów z ustawień"
+    )
+
+
+@needs_proc
+def test_what_nobody_guards_is_said_by_name(ctrl, config, guard, tmp_path):
+    documents, pictures = config.realtime_paths[0], str(tmp_path / "Obrazy")
+    os.mkdir(pictures)
+    config.realtime_paths.append(pictures)
+    pid = guard([documents])
+    assert ctrl.realtime_status()["state"] == f"włączona częściowo (w procesie {pid})"
+    assert f"Nikt nie pilnuje: {pictures}. Proces {pid} pilnuje tylko: {documents}." in news(ctrl)
+    # A part of a guarded folder may be left out because of its name.
+    config.excluded_names.append("Obrazy")
+    guard([str(tmp_path)])
+    assert ctrl.realtime_status()["unguarded"] == [pictures]
+    config.excluded_names.remove("Obrazy")
+    assert ctrl.realtime_status()["unguarded"] == []
+    # Our own protection does not guard more than it has been told to, either.
+    guard([str(tmp_path / "inny")])
+    config.realtime_paths.remove(pictures)
+    assert ctrl.set_realtime(True)
+    config.realtime_paths.append(pictures)
+    assert ctrl.realtime_status()["state"] == "włączona częściowo"
+    assert f"Nikt nie pilnuje: {pictures}." in news(ctrl)
+
+
+@needs_proc
+def test_a_folder_that_somebody_else_waits_for_is_named(ctrl, config, guard):
+    """One that does not exist is not guarded, whoever would do so."""
+    documents = config.realtime_paths[0]
+    guard([documents], missing=[documents, "/gdzie/indziej"])
+    assert f"Nie istnieje pilnowany katalog: {documents}." in news(ctrl)
+
+
+@needs_proc
+def test_the_mark_of_protection_is_never_half_written(ctrl, config):
+    """Whoever reads it at that moment would say that nobody is keeping watch."""
+    assert ctrl.set_realtime(True)
+    [mark] = config.data_dir.glob("realtime-*.json")
+    ready, broken = threading.Event(), []
+
+    def read() -> None:
+        while not ready.is_set():
+            try:
+                json.loads(mark.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                broken.append(exc)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    for number in range(300):
+        ctrl._counts["scanned"] = number                               # noqa: SLF001
+        ctrl._mark_running(True)                                       # noqa: SLF001
+    ready.set()
+    reader.join()
+    assert not broken
+    ctrl.set_realtime(False)
+    assert list(config.data_dir.glob("*realtime-*")) == []
 
 
 @needs_proc
@@ -1850,7 +1965,6 @@ def test_the_wrong_one_is_cleared_when_the_right_one_is_found(ctrl, program, got
 
 def test_records_of_an_older_version_are_still_understood(config, bus, tmp_path):
     """It knew nothing about destroyed files and those who had got away."""
-    from aegis.realtime.attribution import boot_id
     from aegis.realtime.responder import Responder
 
     program = tmp_path / "zly.py"

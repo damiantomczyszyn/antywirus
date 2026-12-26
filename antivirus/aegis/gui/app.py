@@ -217,6 +217,7 @@ class AegisApp:
         self._ranks: list[int] = []                  # of the rows on top of the results, in order
         self._row_ranks: dict[str, int] = {}
         self._suspended_shown: list[tuple[Any, ...]] | None = None
+        self._folders_shown: list[tuple[str, str]] | None = None
         self._suspended_rows: dict[str, dict[str, Any]] = {}     # by their place in the table
 
         self._event_token, self._events = self.controller.bus.listen(maxsize=8000)
@@ -985,6 +986,7 @@ class AegisApp:
         self._guard("refresh_dashboard", self._refresh_dashboard)
         self._guard("refresh_progress", self._refresh_progress)
         self._guard("refresh_realtime_status", self._refresh_realtime_status)
+        self._guard("keep_mark", self.controller.keep_mark)
         self._guard("follow_settings", self._follow_settings)
         self._schedule(REFRESH_MS, self._tick_refresh)
 
@@ -1259,17 +1261,31 @@ class AegisApp:
                 tags=(row["severity"],),
             )
 
+    def _refresh_folders(self, status: dict[str, Any]) -> None:
+        """The folders to be guarded, and which of them nobody guards.
+
+        Protection may be started and ended in a terminal as well, so this is looked at again
+        and again - but not on the disk, which might be one that does not answer.
+        """
+        unguarded, missing = set(status["unguarded"]), set(status["missing"])
+        rows = [
+            (path, "teraz nie jest chroniony" if path in unguarded
+             else "nie istnieje, więc nie jest chroniony" if path in missing else "")
+            for path in self.controller.config.realtime_paths or []
+        ]
+        if rows == self._folders_shown:
+            return
+        self._folders_shown, chosen = rows, self.paths_tree.selection()
+        self._clear_tree(self.paths_tree)
+        for path, why in rows:
+            self.paths_tree.insert(
+                "", "end", iid=path, values=_cells(f"{path}  — {why}" if why else path),
+                tags=("medium",) if why else (),
+            )
+        self.paths_tree.selection_set([path for path in chosen if self.paths_tree.exists(path)])
+
     def _refresh_realtime(self) -> None:
         self._refresh_realtime_status()
-        self._clear_tree(self.paths_tree)
-        missing = set(self.controller.realtime_status().get("missing") or ())
-        for path in self.controller.config.realtime_paths or []:
-            gone = str(path) in missing or not os.path.isdir(path)
-            self.paths_tree.insert(
-                "", "end", iid=str(path),
-                values=_cells(f"{path}  — nie istnieje, więc nie jest chroniony" if gone else path),
-                tags=("medium",) if gone else (),
-            )
 
         self._clear_tree(self.rules_tree)
         for rule in self.controller.behavior_rules():
@@ -1290,6 +1306,7 @@ class AegisApp:
 
     def _refresh_realtime_status(self) -> None:
         status = self.controller.realtime_status()
+        self._refresh_folders(status)
         self.var_realtime_tab.set(bool(status["running"]))
         procmon = self.controller.procmon_status()
         self.var_realtime_backend.set(

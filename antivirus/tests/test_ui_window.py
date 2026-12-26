@@ -849,7 +849,8 @@ def test_whoever_stays_after_all_stays_protected(window, suspended, suspect, mon
 
 
 def test_a_suspect_of_another_aegis_is_its_own_affair(window, suspect, suspended, monkeypatch):
-    monkeypatch.setattr(window.controller, "guarded_by", lambda: 4321)
+    terminal = {"pid": 4321, "paths": ["/gdzie/indziej"], "missing": []}
+    monkeypatch.setattr(window.controller, "guards", lambda: [terminal])
     monkeypatch.setattr(app_mod.messagebox, "askyesnocancel", lambda title, text: True)
     window.on_close()
     assert suspect.poll() is None and state(suspect) == "T", "ktoś go właśnie sprawdza"
@@ -899,10 +900,35 @@ def test_a_window_that_is_told_to_end_does_so_tidily(config, bus):
 
 
 def test_protection_in_a_terminal_is_not_called_switched_off(window, monkeypatch):
-    monkeypatch.setattr(window.controller, "guarded_by", lambda: 4321)
+    folders = window.controller.config.realtime_paths
+    terminal = [{"pid": 4321, "paths": folders, "missing": []}]
+    monkeypatch.setattr(window.controller, "guards", lambda: terminal)
     window._refresh_dashboard()                                      # noqa: SLF001
     for said in (window.var_realtime_detail.get(), window.var_status.get()):
         assert "włączona (w procesie 4321)" in said and "wyłączona" not in said
+
+
+def test_folders_that_nobody_guards_are_marked(window, monkeypatch, tmp_path):
+    """They were listed as "Pilnowane katalogi" all the time."""
+    documents, pictures = window.controller.config.realtime_paths[0], str(tmp_path / "Obrazy")
+    window.controller.config.realtime_paths.append(pictures)
+    terminal = {"pid": 4321, "paths": [documents], "missing": []}
+
+    def shown() -> list[str]:
+        window._refresh_realtime_status()                            # noqa: SLF001
+        refresh(window)
+        return [str(row[0]) for row in rows(window.paths_tree)]
+
+    unprotected = "  — teraz nie jest chroniony"
+    assert shown() == [documents + unprotected, pictures + unprotected]
+    monkeypatch.setattr(window.controller, "guards", lambda: [terminal])
+    window.paths_tree.selection_set(pictures)
+    assert shown() == [documents, pictures + unprotected]
+    assert window.paths_tree.selection() == (pictures,), "ktoś właśnie chce go usunąć z listy"
+    assert "włączona częściowo (w procesie 4321)" in window.var_realtime_detail.get()
+    assert f"Nikt nie pilnuje: {pictures}." in window.var_banner_detail.get()
+    terminal.update(paths=[documents, pictures], missing=[pictures])
+    assert shown() == [documents, pictures + "  — nie istnieje, więc nie jest chroniony"]
 
 
 def test_an_error_behind_a_button_gets_into_the_log(window, capfd):

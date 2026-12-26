@@ -31,7 +31,9 @@ from . import __version__
 from .config import Config
 from .engine.verdict import explain
 from .events import Event, EventType
-from .gui.controller import LAYER_LABELS_PL, SEVERITY_LABELS_PL, AegisController, one_line
+from .gui.controller import (
+    LAYER_LABELS_PL, MANY_UNCHECKED, SEVERITY_LABELS_PL, AegisController, one_line,
+)
 from .models import ActionKind, FileVerdict, Severity
 
 __all__ = ["main", "build_parser"]
@@ -55,6 +57,14 @@ ACTIONS_PL: dict[ActionKind, str] = {
     ActionKind.DELETE: "usunięcie",
     ActionKind.REPORT: "zgłoszenie",
 }
+
+#: What running protection says about itself in its mark, see ``AegisController.guards``.
+GUARD_FIGURES: tuple[tuple[str, str], ...] = (
+    ("scanned", "przeskanowane pliki"),
+    ("unchecked", "pliki czekające na sprawdzenie"),
+    ("threats", "wykryte zagrożenia"),
+    ("behavior_alerts", "alerty behawioralne"),
+)
 
 #: Events worth echoing while realtime protection runs in the foreground.
 REALTIME_EVENTS: frozenset[EventType] = frozenset(
@@ -622,6 +632,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
             if deadline is None and time.monotonic() >= next_update:
                 next_update = time.monotonic() + 600.0
                 controller.update_if_due()
+            controller.keep_mark()
             try:
                 take_note(events.get(timeout=0.25))
             except queue.Empty:
@@ -961,6 +972,9 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
         EXIT_THREATS if data["status"] == "threat"
         else EXIT_ERROR if data["degraded"] else EXIT_CLEAN
     )
+    # This command has scanned nothing itself, and its zeros looked like an answer.  Whoever
+    # has protection running knows more.
+    data["counts"] = {"quarantined": data["counts"]["quarantined"]}
     if args.json:
         _dump_json(data)
         return code
@@ -971,7 +985,6 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
     if data["suspended"]:
         _out(f"  Kto czeka na decyzję i co zrobił:  {PROG} suspended list")
     _out()
-    counts = data["counts"]
     _out(
         _table(
             ["pozycja", "wartość"],
@@ -980,12 +993,14 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
                 ["wskaźniki w bazie", data["db_indicators"]],
                 ["ostatnia aktualizacja", data["db_last_update_text"]],
                 ["ochrona w czasie rzeczywistym", data["realtime"]["state"]],
+                *(
+                    [f"{label} (proces {guard['pid']})", guard[key]]
+                    for guard in data["realtime"]["guards"] for key, label in GUARD_FIGURES
+                    if guard.get(key, -1) >= (MANY_UNCHECKED if key == "unchecked" else 0)
+                ),
                 ["programy czekające na decyzję", len(data["suspended"])],
                 ["mechanizm", data["realtime"].get("backend", "?")],
-                ["przeskanowane pliki (sesja)", counts.get("scanned", 0)],
-                ["wykryte zagrożenia (sesja)", counts.get("threats", 0)],
-                ["w kwarantannie", counts.get("quarantined", 0)],
-                ["alerty behawioralne", counts.get("behavior_alerts", 0)],
+                ["w kwarantannie", data["counts"]["quarantined"]],
                 ["katalog danych", data["data_dir"]],
             ],
         )

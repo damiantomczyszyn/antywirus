@@ -139,6 +139,9 @@ trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 `apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
 od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
 
+Kto włączył ochronę, co chwilę woła `keep_mark()`: znacznik `realtime-PID.json` mówi innym
+procesom, których folderów ten pilnuje i co znalazł. `guards()` czyta takie znaczniki.
+
 ## Zasady
 
 * Python 3.10+, w głównej ścieżce sama biblioteka standardowa. `watchdog`

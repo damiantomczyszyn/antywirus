@@ -137,6 +137,10 @@ _COMMANDS: dict[int, str] = {
 }
 
 _HINTS_ONLY = LAYER_LABELS_PL[DetectionLayer.HEURISTIC]
+#: How often the mark of running protection is brought up to date at most.
+_MARK_SEC = 0.5
+#: So many new files waiting to be checked are worth a word.  A few are there all the time.
+MANY_UNCHECKED = 10
 _MB = 1024 * 1024
 
 #: Declarative description of the settings the UI exposes.  ``app.py`` renders
@@ -303,6 +307,12 @@ def _fmt_clock(value: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(value)) if value else ""
 
 
+def _the_first(names: Sequence[str], limit: int = 4) -> str:
+    """As many of them as fit into a sentence."""
+    rest = len(names) - limit
+    return ", ".join(names[:limit]) + (f" i jeszcze {rest}" if rest > 0 else "")
+
+
 def _fmt_size(size: int | float | None) -> str:
     try:
         value = float(size or 0)
@@ -407,7 +417,8 @@ class AegisController:
         self._progress: dict[str, Any] = self._blank_progress()
         self._update_results: list[Any] = []
         self._last_auto_update = 0.0
-        self._marked_running = False
+        self._mark: dict[str, Any] | None = None      # what ours says, if there is one
+        self._marked_at = 0.0
         self._found_out: set[int | None] = set()      # programs; None is somebody unknown
         self._quarantine_cache: list[QuarantineEntry] | None = None
         self._db_stats_cache: tuple[float, dict[str, Any]] | None = None
@@ -1600,29 +1611,67 @@ class AegisController:
         return ok
 
     def _mark_running(self, running: bool) -> None:
-        """Let other Aegis processes know that somebody is keeping watch.
+        """Let other Aegis processes know that somebody is keeping watch, and over what.
 
         Each process has a mark of its own.  With a common one, whoever ended first took
         away that of all the others.
         """
         me = describe_process(os.getpid())
         mark = Path(self.config.data_dir) / f"realtime-{os.getpid()}.json"
+        fresh = mark.with_suffix(".tmp")
         try:
             if running and me is not None:
-                mark.write_text(
-                    json.dumps({"pid": me.pid, "created": me.created, "boot": boot_id()}),
-                    encoding="utf-8",
-                )
-                self._marked_running = True
-            elif self._marked_running:
-                self._marked_running = False
+                says = self._monitor_says()
+                self._mark = {
+                    "pid": me.pid, "created": me.created, "boot": boot_id(),
+                    "paths": says.get("paths", []), "missing": says.get("missing", []),
+                    "unchecked": says.get("unchecked", 0), **self._found_so_far(),
+                }
+                # Whoever reads it at this moment must find all of it, or he would say that
+                # nobody is keeping watch.
+                fresh.write_text(json.dumps(self._mark), encoding="utf-8")
+                os.replace(fresh, mark)
+            elif self._mark is not None:
+                self._mark = None
                 mark.unlink(missing_ok=True)
+                fresh.unlink(missing_ok=True)
         except OSError:
             pass                              # only a courtesy to `aegis status`
 
-    def guarded_by(self) -> int | None:
-        """PID of another Aegis that has realtime protection running, if any."""
-        for mark in Path(self.config.data_dir).glob("realtime-*.json"):
+    def keep_mark(self) -> None:
+        """Bring the mark up to date.  Whoever has protection running calls this again and
+        again: `aegis status` is over in a moment and has no numbers of its own."""
+        if self._mark is None or time.monotonic() < self._marked_at + _MARK_SEC:
+            return
+        if not self._switching.acquire(blocking=False):
+            return                            # it is being switched on or off right now
+        try:
+            self._marked_at = time.monotonic()
+            says = {**self._monitor_says(), **self._found_so_far()}
+            if self.realtime_running and any(
+                says.get(key, value) != value for key, value in self._mark.items()
+            ):
+                self._mark_running(True)
+        finally:
+            self._switching.release()
+
+    def _found_so_far(self) -> dict[str, int]:
+        """Since this process was started, by protection as well as by scans."""
+        with self._lock:
+            return {
+                "scanned": self._counts["scanned"],
+                "threats": self._counts["threats"] + len(self._found_out),
+                "behavior_alerts": self._counts["behavior_alerts"],
+            }
+
+    def guards(self) -> list[dict[str, Any]]:
+        """Other Aegis processes that have realtime protection running, by their marks.
+
+        *paths* are the folders one of them guards, or None: older versions do not say.
+        Nor do they say what they have found so far.
+        """
+        others: list[dict[str, Any]] = []
+        for mark in sorted(Path(self.config.data_dir).glob("realtime-*.json")):
             try:
                 said = json.loads(mark.read_text(encoding="utf-8"))
                 pid, created = int(said["pid"]), float(said["created"])
@@ -1633,42 +1682,93 @@ class AegisController:
                 continue
             info = describe_process(pid)
             if same_boot and info is not None and abs(info.created - created) < 1.5:
-                return pid
+                folders, missing = said.get("paths"), said.get("missing")
+                others.append({
+                    "pid": pid,
+                    "paths": [*map(str, folders)] if isinstance(folders, list) else None,
+                    "missing": [*map(str, missing)] if isinstance(missing, list) else [],
+                    **{
+                        key: said[key] for key in ("unchecked", *self._found_so_far())
+                        if isinstance(said.get(key), int)
+                    },
+                })
+                continue
             try:
                 mark.unlink(missing_ok=True)  # killed, it could not do so itself
             except OSError:
                 pass
-        return None
+        return others
+
+    def guarded_by(self) -> int | None:
+        """PID of another Aegis that has realtime protection running, if any."""
+        return next((guard["pid"] for guard in self.guards()), None)
+
+    def _unguarded(self, watched: Sequence[str]) -> list[str]:
+        """Folders from the settings that are neither among these nor part of one."""
+        def place(path: str) -> str:
+            return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+        def is_part_of(path: str, folder: str) -> bool:
+            return path.startswith(folder.rstrip(os.sep) + os.sep) and not self.config.is_excluded(
+                path, below=folder
+            )
+
+        places = {place(path) for path in watched}
+        left = [path for path in self.config.realtime_paths or [] if place(path) not in places]
+        if not left or not places:
+            return left                       # as usual, and without a look at the disk
+        places = {os.path.realpath(path) for path in places}
+        return [
+            path for path in left
+            if (real := os.path.realpath(place(path))) not in places
+            and not any(is_part_of(real, folder) for folder in places)
+        ]
 
     @property
     def realtime_running(self) -> bool:
         monitor = self.monitor
         return monitor is not None and _safe_bool(getattr(monitor, "is_running", False))
 
+    def _monitor_says(self) -> dict[str, Any]:
+        try:
+            says = self.monitor.status() if self.monitor is not None else None
+        except Exception:  # noqa: BLE001
+            return {}
+        return dict(says) if isinstance(says, dict) else {}
+
     def realtime_status(self) -> dict[str, Any]:
         """Everything the realtime tab shows."""
         monitor = self.monitor
-        status: dict[str, Any] = {}
-        if monitor is not None:
-            try:
-                raw = monitor.status()
-                if isinstance(raw, dict):
-                    status = dict(raw)
-            except Exception:  # noqa: BLE001
-                status = {}
+        status = self._monitor_says()
         running = self.realtime_running
-        elsewhere = None if running else self.guarded_by()
+        folders = self.config.realtime_paths or []
+        unguarded = self._unguarded(status.get("paths", ()) if running else ())
+        others = self.guards() if unguarded or not running else []
+        if unguarded and others:
+            watched = [path for guard in others for path in guard["paths"] or folders]
+            unguarded = self._unguarded(watched + (status.get("paths", []) if running else []))
+        elsewhere = None if running or not others else others[0]["pid"]
+        if not running and not others:
+            state = "wyłączona"
+        elif len(unguarded) == len(folders):
+            state = "wyłączona dla katalogów z ustawień"
+        else:
+            state = ("włączona częściowo" if unguarded else "włączona") + (
+                f" (w procesie {elsewhere})" if elsewhere else ""
+            )
+        missing = list(status.get("missing") or ())
+        waited_for = {path for guard in others for path in guard["missing"]} - set(missing)
+        status["missing"] = missing + [path for path in folders if path in waited_for]
         status.setdefault("backend", getattr(monitor, "backend", "brak") if monitor else "brak")
-        status.setdefault("paths", list(self.config.realtime_paths or []))
+        status.setdefault("paths", list(folders))
         status.update(
             {
                 "available": monitor is not None,
                 "running": running,
                 "guarded_by": elsewhere,
-                "state": (
-                    "włączona" if running
-                    else f"włączona (w procesie {elsewhere})" if elsewhere else "wyłączona"
-                ),
+                "guards": others,
+                "unguarded": unguarded,
+                "state": state,
                 "enabled": bool(self.config.realtime_enabled),
                 "min_severity": self.config.realtime_min_severity,
                 "action": self.config.realtime_action.value,
@@ -2476,8 +2576,7 @@ class AegisController:
         if missing:
             names = ", ".join(SUBSYSTEM_LABELS_PL.get(key, key) for key in missing)
             warnings.append(f"Tryb ograniczony — brak modułów: {names}.")
-        if not realtime["running"] and not realtime["guarded_by"]:
-            warnings.append("Ochrona w czasie rzeczywistym jest wyłączona.")
+        warnings.extend(self._describe_gaps(realtime))
         warnings.extend(self.notices())
         if self.db is None:
             pass                                 # nothing else to be said about it
@@ -2543,6 +2642,20 @@ class AegisController:
             "version": self._app_version(),
             "update_running": self.update_running,
         }
+
+    def _describe_gaps(self, realtime: dict[str, Any]) -> list[str]:
+        """What realtime protection does not cover, wherever it is running."""
+        unguarded, folders = realtime["unguarded"], self.config.realtime_paths
+        if not realtime["running"] and len(unguarded) == len(folders):
+            said = "Ochrona w czasie rzeczywistym jest wyłączona."
+        elif unguarded:
+            said = f"Nikt nie pilnuje: {_the_first(unguarded)}."
+        else:
+            return []
+        return [said + "".join(
+            f" Proces {guard['pid']} pilnuje tylko: {_the_first(guard['paths'])}."
+            for guard in realtime["guards"] if guard["paths"]
+        )]
 
     @staticmethod
     def _app_version() -> str:

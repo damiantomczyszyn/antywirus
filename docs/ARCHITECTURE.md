@@ -348,6 +348,11 @@ wisi na ekranie, przestaje pytać i mówi, co się stało, ktokolwiek zdecydowa�
 ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian (`locking.py`), żeby
 nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
 
+W znaczniku stoi, których folderów proces pilnuje i co dotąd znalazł. Ochrona jednego
+folderu w terminalu nie uchodzi więc za ochronę wszystkich: foldery z ustawień, których
+nie pilnuje nikt, okno i `aegis status` wymieniają po nazwie. Liczby w `aegis status` też
+są stamtąd, bo samo polecenie niczego nie skanuje.
+
 To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
 więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
