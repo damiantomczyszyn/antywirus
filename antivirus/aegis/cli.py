@@ -305,6 +305,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     db_remove.add_argument("source", metavar="ŹRÓDŁO", help="nazwa taka, jak w `db stats`")
     db_remove.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+    db_sources = db_sub.add_parser("sources", help="pokaż źródła i które z nich są włączone")
+    db_sources.add_argument("--json", action="store_true", help="wynik w formacie JSON")
+    for name, text in (
+        ("enable", "włącz źródła, żeby pobierała je każda aktualizacja"),
+        ("disable", "wyłącz źródła i usuń z bazy listy, które podają"),
+    ):
+        command = db_sub.add_parser(name, help=text)
+        command.add_argument(
+            "sources", nargs="+", metavar="ŹRÓDŁO", help="nazwa taka, jak w `db sources`"
+        )
+        command.add_argument("--json", action="store_true", help="wynik w formacie JSON")
 
     # -- quarantine ----------------------------------------------------
     quarantine = sub.add_parser("quarantine", help="zarządzaj kwarantanną")
@@ -790,6 +801,13 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
         )
         _out()
         _out(f"Baza wirusów: wersja {stats.get('version', '?')}, wskaźników {stats.get('total', 0)}.")
+        if not feeds and (shut := controller.unused_key()):
+            _out()
+            _out(
+                "Masz klucz abuse.ch, ale źródła, które otwiera, są wyłączone: "
+                f"{', '.join(row['short_name'] for row in shut)}. Włącza je polecenie:"
+            )
+            _out(f"  {PROG} db enable {' '.join(row['id'] for row in shut)}")
     return EXIT_ERROR if failed or interrupted else EXIT_CLEAN
 
 
@@ -809,7 +827,7 @@ def _failed(controller: AegisController, args: argparse.Namespace) -> int:
 def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
     command = getattr(args, "db_command", None)
     if command is None:
-        _err("Podaj podpolecenie: stats, export, import albo remove.")
+        _err("Podaj podpolecenie: stats, sources, enable, disable, export, import albo remove.")
         return EXIT_ERROR
 
     if command == "stats":
@@ -873,6 +891,46 @@ def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
             _dump_json({"removed": gone, "source": args.source})
         else:
             _out(f"Usunięto źródło {args.source}. Ubyło wskaźników: {gone}.")
+        return EXIT_CLEAN
+
+    if command == "sources":
+        rows = controller.feeds()
+        if args.json:
+            _dump_json(rows)
+            return EXIT_CLEAN
+        _out(
+            _table(
+                ["źródło", "włączone", "stan", "wskaźniki", "ostatnia aktualizacja"],
+                [
+                    [
+                        row["id"], "tak" if row["enabled"] else "nie", row["status"],
+                        row["indicators"], row["last_update_text"],
+                    ]
+                    for row in rows
+                ],
+            )
+        )
+        return EXIT_CLEAN
+
+    if command in ("enable", "disable"):
+        on = command == "enable"
+        notes = controller.switch_sources(args.sources, on)
+        if notes is None:
+            return _failed(controller, args)
+        if args.json:
+            _dump_json({"sources": args.sources, "enabled": on, "notes": notes})
+            return EXIT_CLEAN
+        rows = [row for row in controller.feeds() if row["id"] in args.sources]
+        _out(f"{'Włączone' if on else 'Wyłączone'}: {', '.join(row['short_name'] for row in rows)}.")
+        for note in notes:
+            _out(note)
+        if locked := [r["short_name"] for r in rows if on and r["requires_key"] and not r["has_key"]]:
+            _out(
+                f"Darmowego klucza z https://auth.abuse.ch/ wymaga: {', '.join(locked)}. Wpisz go "
+                "w Ustawieniach okna albo w zmiennej środowiskowej AEGIS_ABUSE_CH_KEY."
+            )
+        if on:
+            _out(f"Listy pobiera najbliższa aktualizacja:  {PROG} update")
         return EXIT_CLEAN
 
     _err(f"Nieznane podpolecenie: {command}")

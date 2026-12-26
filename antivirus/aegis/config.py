@@ -39,7 +39,10 @@ DECISIONS = ("trusted_files", "excluded_paths")
 
 #: Settings about where the virus database comes from.  Whichever process updates it does
 #: so for all of them.
-SOURCES = ("feeds_enabled", "feed_api_keys", "auto_update_on_start", "update_interval_hours")
+SOURCES = (
+    "feeds_enabled", "feeds_declined", "feed_api_keys", "auto_update_on_start",
+    "update_interval_hours",
+)
 
 #: Guards what a Config remembers about its file.  One for all of them will do: it is
 #: only ever held for a moment, and never while waiting for another process.
@@ -279,7 +282,7 @@ class Config:
     #     One click in Settings turns it on; the description states the trade.
     #   malwarebazaar_recent / urlhaus_online / threatfox_recent - need a free
     #     key, so enabling them by default would only produce warnings on a fresh
-    #     install.
+    #     install.  Entering the key in the window switches them on.
     #   sslbl_ipblocklist - upstream deprecated it on 2025-01-03; it still
     #     answers 200 but the body is a header and zero addresses.
     #   sslbl_certs - TLS certificate fingerprints, not file hashes. They can
@@ -292,6 +295,9 @@ class Config:
             "feodo_ipblocklist",
         ]
     )
+    #: Sources behind a key that the user has switched off although there was one.  Entering
+    #: a key switches on what it opens, but not these.
+    feeds_declined: list[str] = field(default_factory=list)
     feed_api_keys: dict[str, str] = field(default_factory=dict)
     feed_timeout_sec: float = 30.0
     feed_max_indicators: int = 400_000

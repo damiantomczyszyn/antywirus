@@ -1504,17 +1504,20 @@ def main_page(ctrl, monkeypatch):
     return look
 
 
-WITH_A_KEY = ["malwarebazaar_recent", "urlhaus_online", "threatfox_recent"]
+#: What the sources behind a key have to offer.
+KEY_PAGES = {
+    "malwarebazaar_recent": f'"2026-12-24","{"ab" * 32}","","","r","x","exe"\n'.encode(),
+    "urlhaus_online": URLHAUS,
+    "threatfox_recent":
+        b'"2026-12-24","1","zla.example","domain","botnet_cc","win.x","","X","","100"\n',
+}
+WITH_A_KEY = list(KEY_PAGES)
 
 
 @pytest.fixture()
 def with_key(ctrl, config, published):
     """The three sources that need a key are switched on, and have something to offer."""
-    published["urlhaus_online"] = URLHAUS
-    published["malwarebazaar_recent"] = f'"2026-12-24","{"ab" * 32}","","","r","x","exe"\n'.encode()
-    published["threatfox_recent"] = (
-        b'"2026-12-24","1","zla.example","domain","botnet_cc","win.x","","X","","100"\n'
-    )
+    published.update(KEY_PAGES)
     config.abuse_ch_key = "k"
     config.feeds_enabled += WITH_A_KEY
     config.save()
@@ -1600,6 +1603,107 @@ def test_whoever_wants_no_list_from_outside_is_not_nagged(ctrl, config, asked, m
     updated(ctrl)
     assert main_page() == ("protected", "Wszystkie moduły ochrony działają poprawnie.")
     assert asked == []
+
+
+# --------------------------------------------------------------------------
+# A key, and what it opens
+# --------------------------------------------------------------------------
+def enter_key(controller: AegisController, key: str) -> str:
+    """Type it into the settings and save them; what the window has to say about it."""
+    former = controller.form_values()["abuse_ch_key"]
+    assert controller.apply_settings({"abuse_ch_key": key})[0] and controller.save_config()
+    said = controller.put_key_to_use(former)
+    assert controller.wait_for_update(30)
+    return said
+
+
+def opened(controller: AegisController) -> list[str]:
+    """Those of the three that are switched on, also after the next start."""
+    saved = Config.load(controller.config.config_path).feeds_enabled
+    return [feed_id for feed_id in WITH_A_KEY if feed_id in saved]
+
+
+def test_what_was_switched_off_in_spite_of_a_key_stays_off(ctrl, published, asked):
+    """A key switches on the sources that have been waiting for it, but nobody wants the false
+    alarms back that he got rid of last year."""
+    published.update(KEY_PAGES)
+    # Tried without a key, and given up: that is no decision against it.
+    ctrl.set_feed_enabled("threatfox_recent", True)
+    ctrl.set_feed_enabled("threatfox_recent", False)
+    said = enter_key(ctrl, "k")
+    assert opened(ctrl) == asked == WITH_A_KEY and "ThreatFox" in said
+
+    switch(ctrl, "urlhaus_online", False)
+    enter_key(ctrl, "")
+    said = enter_key(ctrl, "k2")
+    assert opened(ctrl) == ["malwarebazaar_recent", "threatfox_recent"] and "URLhaus" not in said
+
+    switch(ctrl, "urlhaus_online", True)                 # he has thought better of it
+    ctrl.config.decide("feeds_enabled", drop=WITH_A_KEY)
+    enter_key(ctrl, "")
+    enter_key(ctrl, "k3")
+    assert opened(ctrl) == WITH_A_KEY
+
+
+def test_a_new_key_is_tried_at_once(ctrl, published, asked, with_key):
+    """The old one was refused.  Whoever has corrected it wants to see whether it works, and
+    not in an hour.  What is switched off is none of its business."""
+    switch(ctrl, "malwarebazaar_recent", False)
+    published.update(dict.fromkeys(WITH_A_KEY, b"403"))
+    updates_itself(ctrl)
+    published.update(KEY_PAGES)
+    asked.clear()
+    said = enter_key(ctrl, "poprawiony")
+    assert asked == ["urlhaus_online", "threatfox_recent"]
+    assert "URLhaus, ThreatFox" in said and "MalwareBazaar" not in said
+    asked.clear()
+    assert enter_key(ctrl, "poprawiony") == enter_key(ctrl, "") == "" and asked == []
+
+
+def test_a_source_switched_on_during_an_update_has_its_turn_afterwards(ctrl, monkeypatch, published):
+    from aegis.intel import feeds
+
+    serve, seen = feeds.fetch, []
+    downloading, go_on = threading.Event(), threading.Event()
+
+    def slow(url, **kwargs):
+        seen.append(url)
+        downloading.set()
+        assert go_on.wait(10)
+        return serve(url, **kwargs)
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    assert ctrl.update_database(["github_curated"]) and downloading.wait(10)
+    for feed_id in ("feodo_aggressive", "feodo_ipblocklist", "feodo_aggressive", "urlhaus_online"):
+        ctrl.set_feed_enabled(feed_id, True)
+        ctrl.fetch_soon([feed_id])
+    go_on.set()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (
+        ctrl.db.count_of("feodo_aggressive") and ctrl.db.count_of("feodo_ipblocklist")
+    ):
+        time.sleep(0.02)
+    assert ctrl.wait_for_update(10)
+    assert (ctrl.db.count_of("feodo_aggressive"), ctrl.db.count_of("feodo_ipblocklist")) == (3, 2)
+    assert len(seen) == 3, "każde raz, a to, które wymaga klucza, wcale"
+
+
+def test_a_key_without_its_sources_is_mentioned(ctrl, config, published, main_page, monkeypatch):
+    """The key was in the environment, where the README says it may be, and the sources it is
+    for were off.  The main page only said that everything worked as it should."""
+    published.update(KEY_PAGES)
+    updated(ctrl)
+    assert "klucz" not in main_page()[1]
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    status, said = main_page()
+    assert status == "protected" and "MalwareBazaar, URLhaus, ThreatFox" in said and "klucz" in said
+
+    ctrl.set_feed_enabled("urlhaus_online", True)        # he knows how, so he has chosen
+    updated(ctrl)
+    assert "klucz" not in main_page()[1]
+    for feed_id in WITH_A_KEY:
+        switch(ctrl, feed_id, False)                     # and this has been decided as well
+    assert "klucz" not in main_page()[1]
 
 
 @pytest.mark.parametrize("restarted", [False, True])

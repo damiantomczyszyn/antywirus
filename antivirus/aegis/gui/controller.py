@@ -306,6 +306,14 @@ def _fmt_age(since: float) -> str:
     return count_pl(hours // 24, "dzień", "dni", "dni")
 
 
+def _name_of(source: dict[str, Any]) -> str:
+    return str(source.get("short_name") or source["name"])
+
+
+def _names_of(sources: Iterable[dict[str, Any]]) -> str:
+    return ", ".join(map(_name_of, sources))
+
+
 def _fmt_size(size: int | float | None) -> str:
     try:
         value = float(size or 0)
@@ -409,6 +417,7 @@ class AegisController:
         }
         self._progress: dict[str, Any] = self._blank_progress()
         self._update_results: list[Any] = []
+        self._fetch_next: list[str] = []              # as soon as the running update is done
         self._marked_running = False
         self._found_out: set[int | None] = set()      # programs; None is somebody unknown
         self._quarantine_cache: list[QuarantineEntry] | None = None
@@ -2144,8 +2153,8 @@ class AegisController:
         """Has an update that should have happened since then failed to appear?"""
         return time.time() - last > max(1.0, float(self.config.update_interval_hours)) * 2 * 3600
 
-    def _about_sources(self, feeds: Iterable[dict[str, Any]]) -> tuple[list[str], list[str]]:
-        """What the main page has to say about those that are switched on: ``(warnings, remarks)``.
+    def _about_sources(self, feeds: Sequence[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        """What the main page has to say about them: ``(warnings, remarks)``.
 
         One that could not be reached today still has the list of yesterday.  That is worth
         a remark, but no alarm.
@@ -2169,10 +2178,31 @@ class AegisController:
                 f"{'Baza' if whole else 'Część bazy'} wirusów jest przestarzała"
                 f"{self._reasons(old, ages=True)}."
             )
-        remarks = [
-            f"Nie udało się ostatnio odświeżyć{self._reasons(failed)}. Nadal działa poprzednia lista."
-        ] if failed else []
+        remarks: list[str] = []
+        if failed:
+            remarks.append(
+                f"Nie udało się ostatnio odświeżyć{self._reasons(failed)}. "
+                "Nadal działa poprzednia lista."
+            )
+        if shut := self.unused_key(feeds):
+            remarks.append(
+                "Masz klucz abuse.ch, ale źródła, które otwiera, są wyłączone: "
+                f"{_names_of(shut)}."
+            )
         return warnings, remarks
+
+    def unused_key(self, feeds: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Sources that are off although there is the key they need, and nobody wanted that.
+
+        Whoever has switched one of them on, or off, knows how to, and has made a choice.
+        """
+        opened = [
+            row for row in (self.feeds() if feeds is None else feeds)
+            if row.get("requires_key") and row.get("has_key")
+        ]
+        if any(row.get("enabled") for row in opened):
+            return []
+        return [row for row in opened if row["id"] not in self.config.feeds_declined]
 
     @staticmethod
     def _reasons(
@@ -2183,52 +2213,140 @@ class AegisController:
         Named together if it is the same with all of them.  If they are all there are, the
         reason *alone* will do.
         """
-        groups: dict[str, list[str]] = {}
+        groups: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             reason = "wymaga klucza" if row["status"] == "wymaga klucza" else (
                 (row.get("why") or row["last_error"]) if row.get("last_error") else ""
             )
             age = _fmt_age(row["last_update"]) if ages else ""
-            groups.setdefault(", ".join(filter(None, (age, reason))), []).append(
-                row.get("short_name") or row["name"]
-            )
+            groups.setdefault(", ".join(filter(None, (age, reason))), []).append(row)
         if alone and len(groups) == 1:
             [reason] = groups
             return f": {reason}" if reason else ""
         return ": " + "; ".join(
-            ", ".join(names) + (f" ({reason})" if reason else "")
-            for reason, names in groups.items()
+            _names_of(group) + (f" ({reason})" if reason else "") for reason, group in groups.items()
         )
 
     def set_feed_enabled(self, feed_id: str, enabled: bool) -> None:
-        changed = self.config.decide("feeds_enabled", **{"add" if enabled else "drop": [feed_id]})
+        changed = self._decide_on_sources([feed_id], enabled)
         self._persist()
         if changed and not enabled:
             self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
 
-    def _feed_switched_off(self, feed_id: str) -> None:
+    def _decide_on_sources(self, feed_ids: Sequence[str], on: bool) -> bool:
+        """Switch them, without saving that yet; False if that is how they already were."""
+        if on:
+            self.config.decide("feeds_declined", drop=feed_ids)
+            return self.config.decide("feeds_enabled", add=feed_ids)
+        # As long as there is no key they are of no use anyway, so that decides nothing.
+        self.config.decide("feeds_declined", add=[
+            row["id"] for row in self.feeds()
+            if row["id"] in feed_ids and row["requires_key"] and row["has_key"]
+        ])
+        return self.config.decide("feeds_enabled", drop=feed_ids)
+
+    def switch_sources(self, feed_ids: Sequence[str], on: bool) -> list[str] | None:
+        """The same from the terminal: done when it returns, or not at all.
+
+        Returns what there is to say about it.  None means that nothing was changed, and the
+        log says why.
+        """
+        known = [row["id"] for row in self.feeds()]
+        problem = ""
+        if self.updater is None:
+            problem = self._unavailable("updater", "przełączyć źródeł")
+        elif strangers := [feed_id for feed_id in feed_ids if feed_id not in known]:
+            problem = f"Nie ma źródła „{strangers[0]}”, a tylko: {', '.join(known)}."
+        elif not on and "builtin" in feed_ids:
+            problem = "Wbudowanych wskaźników nie da się wyłączyć, bo są częścią programu."
+        elif self.config.notice:
+            # What applies now are the defaults.  Saved, they would switch off all the others.
+            problem = (
+                "Źródła zostają, jakie były, bo nie da się odczytać ustawień z pliku "
+                f"{self.config.config_path}. Popraw go i spróbuj ponownie."
+            )
+        else:
+            self._decide_on_sources(feed_ids, on)
+            try:
+                self.config.save()
+            except OSError as exc:
+                problem = f"Nie udało się zapisać ustawień: {exc}"
+        if problem:
+            self._warn(problem)
+            return None
+        said = [] if on else [self._feed_switched_off(feed_id) for feed_id in feed_ids]
+        return [message for message in said if message]
+
+    def put_key_to_use(self, former: str) -> str:
+        """A key of abuse.ch has just been saved in place of *former*: fetch what it opens.
+
+        The first one switches the sources on that have been waiting for it.  Until then they
+        are off, and nobody would look for another switch after having entered it.  Returns a
+        sentence about that for the user.
+        """
+        if self.updater is None or self.config.abuse_ch_key in ("", former):
+            return ""
+        opened = [row for row in self.feeds() if row["requires_key"] and row["has_key"]]
+        waiting = [] if former else [
+            row for row in opened
+            if not row["enabled"] and row["id"] not in self.config.feeds_declined
+        ]
+        if waiting:
+            self._decide_on_sources([row["id"] for row in waiting], True)
+            self._persist()
+            self.bus.publish(
+                EventType.LOG,
+                f"Wpisany klucz otwiera źródła: {_names_of(waiting)}. Zostały włączone, a wyłącza "
+                "się je w zakładce „Baza wirusów”.",
+            )
+        using = [row for row in opened if row["enabled"] or row in waiting]
+        if not using:
+            return "Źródła, które otwiera ten klucz, są wyłączone."
+        self.fetch_soon([row["id"] for row in using])
+        return (                                       # still true in an hour, if it stays there
+            f"{'Klucz włączył' if waiting else 'Klucza używają'}: {_names_of(waiting or using)}. "
+            "Ich stan pokazuje zakładka „Baza wirusów”."
+        )
+
+    def fetch_soon(self, feed_ids: Sequence[str]) -> None:
+        """Fetch sources that have just been switched on: now, or right after the update that
+        is under way.  One that needs a key has to wait until there is one."""
+        within_reach = [
+            row["id"] for row in self.feeds()
+            if row["id"] in feed_ids and (row["has_key"] or not row["requires_key"])
+        ]
+        with self._lock:
+            if self.update_running:
+                self._fetch_next += [i for i in within_reach if i not in self._fetch_next]
+            elif within_reach:
+                self.update_database(within_reach, by_name=False)
+
+    def _feed_switched_off(self, feed_id: str) -> str:
         """Whoever switches off a list because of its false alarms wants to be rid of them,
         and nobody would keep it up to date any more.  Hashes that have been collected
-        day by day are another matter: they cannot be downloaded a second time."""
+        day by day are another matter: they cannot be downloaded a second time.  Returns
+        which of the two it was."""
         spec = getattr(self._feeds_mod, "AVAILABLE_FEEDS", {}).get(feed_id)
         if spec is None or feed_id == "builtin" or self.updater is None:
-            return
+            return ""
         if spec.snapshot:
             self.config.refresh()
             if feed_id in self.config.feeds_enabled:
-                return                                   # and on again, just as quickly
+                return ""                                # and on again, just as quickly
             gone = self.updater.forget(feed_id)
             message = f"Usunięte wskaźniki, których nie podaje nikt inny: {gone}."
         else:
             kept = self.db.count_of(feed_id)
             if not kept:
-                return
+                return ""
             message = (
                 f"Zebrane wskaźniki ({kept}) zostają w bazie, bo nie da się ich pobrać drugi "
                 f"raz. Usuwa je polecenie: python3 -m aegis db remove {feed_id}"
             )
         self._expire_db_stats()
-        self.bus.publish(EventType.LOG, f"Źródło „{spec.name}” wyłączone. {message}")
+        message = f"Źródło „{spec.name}” wyłączone. {message}"
+        self.bus.publish(EventType.LOG, message)
+        return message
 
     def remove_source(self, source: str) -> int | None:
         """Take everything *source* has provided out of the database, be it a feed or an
@@ -2322,6 +2440,7 @@ class AegisController:
             with self._lock:
                 self._update_results = results
                 self._update_thread = None
+                following, self._fetch_next = self._fetch_next, []
                 self._db_stats_cache = None           # whoever waited wants the new numbers
             removed = sum(int(getattr(r, "removed", 0) or 0) for r in results)
             message = (
@@ -2338,6 +2457,8 @@ class AegisController:
                 updated=updated,
                 failed=failed,
             )
+            if following:
+                self.fetch_soon(following)
 
     def wait_for_update(self, timeout: float | None = None) -> bool:
         with self._lock:

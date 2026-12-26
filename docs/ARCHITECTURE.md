@@ -134,6 +134,9 @@ udało, próbuje pobrać ponownie po godzinie. *Pulpit* wymienia z nazwy źród�
 przestarzałe i nigdy niepobrane i mówi dlaczego. Jeśli serwer zawiódł dopiero dziś, a lista
 z wczoraj nadal działa, jest to uwaga, a nie ostrzeżenie.
 
+Źródła, które wymagają klucza, są wyłączone, dopóki go nie ma. Wpisanie go w oknie włącza
+je i pobiera, z wyjątkiem tych, które użytkownik wyłączył mimo klucza (`feeds_declined`).
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.

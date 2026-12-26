@@ -31,7 +31,9 @@ from aegis.models import (
 )
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.responder import Responder, SuspendedProcess
-from test_ui_controller import BILLS, destroy, look_around
+from test_ui_controller import (  # noqa: F401 - published is a fixture
+    BILLS, KEY_PAGES, WITH_A_KEY, destroy, look_around, published,
+)
 
 tk = pytest.importorskip("tkinter")
 
@@ -228,6 +230,70 @@ def test_nothing_in_the_settings_applies_before_it_is_saved(window):
     window.on_save_settings()
     assert config.scan_threads == 4
     assert "od razu" not in texts(window.tab_settings)
+
+
+def test_a_key_entered_in_the_settings_brings_in_what_it_opens(window, published):
+    """It was saved, and that was all.  The sources it is for stayed off, and nobody said so."""
+    published.update(KEY_PAGES)
+    controller = window.controller
+    field(window, "abuse_ch_key").set("k")
+    window.on_save_settings()
+    settle(window, lambda: all(controller.db.count_of(feed_id) for feed_id in WITH_A_KEY))
+    settle(window, lambda: not controller.update_running)
+    assert "MalwareBazaar, URLhaus, ThreatFox" in window.var_settings_hint.get()
+    saved = Config.load(controller.config.config_path)
+    assert set(WITH_A_KEY) < set(saved.feeds_enabled)
+    # Somewhere else they are switched off again, and that is final.
+    for feed_id in WITH_A_KEY:
+        window.feeds_tree.selection_set(feed_id)
+        window.on_feed_toggle()
+    for key in ("", "k2"):
+        field(window, "abuse_ch_key").set(key)
+        window.on_save_settings()
+    assert "wyłączone" in window.var_settings_hint.get()
+    assert set(WITH_A_KEY).isdisjoint(controller.config.feeds_enabled)
+    assert window.answers == []
+
+
+def test_what_the_settings_say_about_a_key_fits_into_the_window(window, published):
+    published.update(KEY_PAGES)
+    window.root.geometry("{}x{}".format(*window.root.minsize()))
+    window.notebook.select(window.tab_settings)
+    field(window, "abuse_ch_key").set("k")
+    window.on_save_settings()
+    settle(window)
+    settle(window)
+    assert "URLhaus" in window.var_settings_hint.get()
+    assert out_of_sight(window.tab_settings) == []
+
+
+def test_a_source_switched_on_in_the_table_is_fetched_at_once(window, published):
+    """It stayed "jeszcze nie pobrane" until the next daily update."""
+    window.feeds_tree.selection_set("feodo_aggressive")
+    window.on_feed_toggle()
+    settle(window, lambda: window.feeds_tree.set("feodo_aggressive", "status") == "aktualne")
+    assert window.controller.db.count_of("feodo_aggressive") == 3
+    assert not window.controller.db.count_of("feodo_ipblocklist"), "o resztę nikt nie prosił"
+
+
+def test_an_update_under_way_is_no_failure(window, monkeypatch):
+    """Now that some start by themselves, a click on "Aktualizuj" can easily come too late."""
+    from aegis.intel import feeds
+
+    go_on = threading.Event()
+
+    def slow(url, **kwargs):
+        assert go_on.wait(10)
+        raise OSError("koniec testu")
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    window.on_update_all()
+    window.on_update_all()
+    window.feeds_tree.selection_set("github_curated")
+    window.on_update_selected()
+    go_on.set()
+    assert len(window.answers) == 2 and all("już trwa" in answer for answer in window.answers)
+    settle(window, lambda: not window.controller.update_running)
 
 
 def test_a_damaged_setting_is_not_an_error_every_second(window):

@@ -109,6 +109,7 @@ To samo z terminala:
 | `python3 -m aegis quarantine list` | zawartość kwarantanny (`restore ID`, `delete ID`, `purge`) |
 | `python3 -m aegis update` | pobiera nową bazę wirusów |
 | `python3 -m aegis db stats` | co jest w bazie (`export PLIK`, `import PLIK`, `remove ŹRÓDŁO`) |
+| `python3 -m aegis db sources` | skąd pochodzi baza (`enable ŹRÓDŁO`, `disable ŹRÓDŁO`) |
 | `python3 -m aegis status` | stan ochrony |
 
 Kody wyjścia nadają się do skryptów i crona: `0` czysto, `1` znaleziono
@@ -187,8 +188,13 @@ sprawdzony na żywo **2026-12-24**:
 
 **Warto zdobyć klucz.** Od kiedy abuse.ch zamknęło anonimowe pobieranie, bez
 klucza przybywają tylko adresy z Feodo. Darmowy klucz z
-[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Ustawienia*
-albo w zmiennej `AEGIS_ABUSE_CH_KEY`, i działa dla wszystkich trzech źródeł.
+[auth.abuse.ch](https://auth.abuse.ch/) wpisuje się raz, w zakładce *Ustawienia*.
+Aegis włącza wtedy wszystkie trzy źródła i od razu je pobiera. Kto nie używa okna,
+podaje klucz w zmiennej `AEGIS_ABUSE_CH_KEY`, a źródła włącza poleceniem:
+
+```bash
+python3 -m aegis db enable malwarebazaar_recent urlhaus_online threatfox_recent
+```
 
 Z tymi źródłami baza zajmuje kilkadziesiąt megabajtów, a podczas zapisu potrzebuje przez
 chwilę jeszcze dwa razy tyle. Gdy na dysku brakuje miejsca, nowa lista nie jest
@@ -212,10 +218,10 @@ Sama wzmianka nie wywołuje alarmu: lista adresów, historia przeglądarki, pocz
 i dokumentacja mogą je wymieniać. W skrypcie i w programie liczy się natomiast każdy
 adres URL z listy, nawet w komentarzu.
 
-**Wyłączenie źródła** w zakładce *Baza wirusów* usuwa z bazy to, co podawało tylko
-ono. Wyjątkiem są skróty zebrane z MalwareBazaar i ClamAV. Nie da się ich pobrać
-drugi raz, więc zostają, dopóki nie usunie ich polecenie
-`python3 -m aegis db remove malwarebazaar_recent`.
+**Wyłączenie źródła**, w zakładce *Baza wirusów* albo poleceniem `db disable`, usuwa
+z bazy to, co podawało tylko ono. Wyjątkiem są skróty zebrane z MalwareBazaar
+i ClamAV. Nie da się ich pobrać drugi raz, więc zostają, dopóki nie usunie ich
+polecenie `python3 -m aegis db remove malwarebazaar_recent`.
 
 **Własną listę** dodaje `python3 -m aegis db import PLIK`, a cofa
 `python3 -m aegis db remove import`. To plik JSON, taki jak z `db export`, w którym

@@ -917,8 +917,8 @@ class AegisApp:
             side="left"
         )
         self.var_settings_hint = tk.StringVar(value="")
-        ttk.Label(buttons, textvariable=self.var_settings_hint, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(buttons, textvariable=self.var_settings_hint).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
     def _build_setting_widget(self, parent: Any, field: dict[str, Any]) -> Any:
@@ -1734,29 +1734,32 @@ class AegisApp:
 
     def _toggle_feed(self, feed_id: str) -> None:
         current = {feed["id"]: feed["enabled"] for feed in self.controller.feeds()}
-        self.controller.set_feed_enabled(feed_id, not current.get(feed_id, False))
+        on = not current.get(feed_id, False)
+        self.controller.set_feed_enabled(feed_id, on)
+        if on:
+            self.controller.fetch_soon([feed_id])
         self._refresh_feeds()
-        self._status(f"Źródło {feed_id}: {'włączone' if not current.get(feed_id, False) else 'wyłączone'}")
+        self._status(f"Źródło {feed_id}: {'włączone' if on else 'wyłączone'}")
 
     def on_update_selected(self) -> None:
         feed_id = self._selected(self.feeds_tree)
         if feed_id is None:
             messagebox.showinfo("Baza wirusów", "Zaznacz źródło w tabeli.")
             return
-        if not self.controller.update_database([feed_id]):
-            messagebox.showwarning(
-                "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
-            )
-            return
-        self._status(f"Aktualizacja źródła {feed_id}...")
+        self._update([feed_id], f"Aktualizacja źródła {feed_id}...")
 
     def on_update_all(self) -> None:
-        if not self.controller.update_database():
+        self._update(None, "Aktualizacja bazy wirusów...")
+
+    def _update(self, feed_ids: list[str] | None, saying: str) -> None:
+        if self.controller.update_running:           # one that has started by itself, perhaps
+            messagebox.showinfo("Baza wirusów", "Aktualizacja już trwa.")
+        elif self.controller.update_database(feed_ids):
+            self._status(saying)
+        else:
             messagebox.showwarning(
                 "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
             )
-            return
-        self._status("Aktualizacja bazy wirusów...")
 
     def on_export_db(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1822,7 +1825,8 @@ class AegisApp:
             return
         self._guard("theme", self._apply_theme)
         if self.controller.save_config():
-            self.var_settings_hint.set("Zapisano.")
+            news = self.controller.put_key_to_use(self._settings_shown.get("abuse_ch_key", ""))
+            self.var_settings_hint.set(f"Zapisano. {news}".rstrip())
             self._status("Ustawienia zapisane.")
         else:
             self.var_settings_hint.set("Nie udało się zapisać pliku konfiguracyjnego.")

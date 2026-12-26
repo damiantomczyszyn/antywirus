@@ -193,6 +193,7 @@ def test_what_is_decided_about_sources_counts_in_all_processes(window, terminal)
     did all the updating - with the sources and keys of the day it had been started."""
     terminal.feeds_enabled.remove("github_curated")
     terminal.feeds_enabled.append("urlhaus_online")
+    terminal.feeds_declined.append("threatfox_recent")
     terminal.abuse_ch_key = "klucz"
     terminal.auto_update_on_start = False
     terminal.update_interval_hours = 6.0
@@ -200,7 +201,7 @@ def test_what_is_decided_about_sources_counts_in_all_processes(window, terminal)
     terminal.save()
     window.refresh()
     assert window.feeds_enabled == ["builtin", "feodo_ipblocklist", "urlhaus_online"]
-    assert window.abuse_ch_key == "klucz"
+    assert (window.feeds_declined, window.abuse_ch_key) == (["threatfox_recent"], "klucz")
     assert (window.auto_update_on_start, window.update_interval_hours) == (False, 6.0)
     assert window.scan_threads == 4, "to obowiązuje od następnego uruchomienia"
 
