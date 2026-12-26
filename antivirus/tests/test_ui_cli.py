@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import random
 import signal
 import subprocess
@@ -876,7 +877,7 @@ def fake_feeds(monkeypatch):
         pytest.skip("aegis.intel.feeds jest niedostępny")
 
     calls: list[dict[str, object]] = []
-    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, added=7, updated=2)]}
+    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, count=18, added=7, updated=2)]}
 
     def fake_update(self, feed_ids=None, *, force=False):
         calls.append({"feed_ids": list(feed_ids) if feed_ids else None, "force": force})
@@ -891,7 +892,8 @@ def test_update_all_feeds(run_cli, fake_feeds):
     code, out, _err = run_cli("update")
     assert code == cli.EXIT_CLEAN
     assert calls == [{"feed_ids": None, "force": False}]
-    assert "źródło" in out and "builtin" in out
+    assert re.search(r"^ *źródło +status +wskaźniki +nowe +zmienione ", out, re.MULTILINE)
+    assert re.search(r"^ *builtin +ok +18 +7 +2 ", out, re.MULTILINE)
     assert "Baza wirusów: wersja" in out
 
 
@@ -908,7 +910,7 @@ def test_update_json_output(run_cli, fake_feeds):
     assert code == cli.EXIT_CLEAN
     data = json.loads(out)
     assert data["ok"] is True
-    assert data["feeds"][0]["added"] == 7
+    assert (data["feeds"][0]["count"], data["feeds"][0]["added"]) == (18, 7)
     assert "db" in data
 
 

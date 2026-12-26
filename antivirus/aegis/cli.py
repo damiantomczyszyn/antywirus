@@ -801,7 +801,7 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
             [
                 getattr(r, "feed_id", "?"),
                 "ok" if getattr(r, "ok", False) else "błąd",
-                len(getattr(r, "indicators", []) or []),
+                getattr(r, "count", 0),
                 getattr(r, "added", 0),
                 getattr(r, "updated", 0),
                 "tak" if getattr(r, "skipped_unchanged", False) else "nie",
