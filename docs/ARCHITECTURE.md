@@ -237,6 +237,12 @@ swoje oryginały: dopóki większość z nich jest na miejscu, nic nie zginęło
 najpierw kopiuje wszystko, a potem kasuje, zdradza się dlatego dopiero po mniej więcej
 dwóch piątych plików.
 
+Kto spakuje wszystko do jednego zaszyfrowanego pliku, zostawia mniej śladów: tylko plik tak
+długi jak wszystkie usunięte dokumenty razem. Aegis porównuje to dwie sekundy po ostatnim
+usunięciu i tylko wtedy, gdy dokumentów jest co najmniej dziesięć i na tyle dużych, że trudno
+o przypadek. Tak samo postępuje jednak ktoś, kto odkłada stare sprawy do zaszyfrowanego
+archiwum, więc kończy się na ostrzeżeniu i nikt nie zostaje zatrzymany.
+
 Tak nie da się zauważyć:
 
 * zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
@@ -248,7 +254,8 @@ Tak nie da się zauważyć:
 * małego zniszczonego kawałka długiego dokumentu, jeśli leży między sprawdzanymi miejscami,
   oraz szumu w środku pliku, który i tak jest zaszyfrowany, bo chroni go hasło;
 * kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
-  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim;
+  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim, jeśli
+  jest skompresowane albo to zwykły ZIP, 7z czy RAR z hasłem;
 * tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych
   tekstów jednego albo dwóch typów, które zastąpiono jednym i tym samym;
 * archiwum 7z albo RAR z hasłem w miejscu dokumentu, bo wygląda jak każde inne;

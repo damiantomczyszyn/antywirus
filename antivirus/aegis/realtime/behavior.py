@@ -77,7 +77,7 @@ from ..models import (
 from .attribution import ProcessInfo, wall_clock
 from .filetypes import known_extension
 from .formats import TEXT
-from .swaps import JUST_MADE, Swaps
+from .swaps import JUST_MADE, Swaps, that_holds_all
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
     from ..core.signatures import SignatureDB
@@ -186,7 +186,8 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "name": "Masowe usuwanie plików",
         "description": (
             "Hurtowe usuwanie plików przez jeden proces - wiper albo sprzątanie "
-            "po szyfrowaniu oryginałów."
+            "po szyfrowaniu oryginałów. Samo w sobie słabe, chyba że usunięte "
+            "dokumenty trafiły przedtem do jednego zaszyfrowanego pliku."
         ),
         "score": _SCORE_BULK_DELETE,
     },
@@ -332,6 +333,7 @@ BEACON_MIN_INTERVAL = 1.0       # seconds; faster than this is a burst, not a be
 BEACON_MAX_CV = 0.25            # coefficient of variation of inter-arrival times
 BLANK_ENTROPY = 1.0             # below this a file holds next to nothing
 CLEARING_AWAY = 1.0             # seconds between the files of a folder being deleted
+ALL_GONE = 2.0                  # when no more have been deleted for that long, that was it
 CLOCKS_DIFFER = 60.0            # seconds between a change and the time stamp of the file
 SIZE_STABLE_LOW = 0.75
 SIZE_STABLE_HIGH = 1.35
@@ -837,6 +839,7 @@ class BehaviorEngine:
         self._copy_of: dict[str, str] = {}                      # encrypted copy -> original
         self._contents: dict[str, None] = {}                    # that documents were given lately
         self._cleared = 0.0           # when an encrypted copy was last seen being deleted
+        self._deleting: tuple[float, float] | None = None    # one document after the other
         self._losses: list[tuple[str, float, int | None, bool]] = []         # see losses()
         self._observed = 0
         self._fired = 0
@@ -864,6 +867,7 @@ class BehaviorEngine:
             self._made.clear()
             self._copy_of.clear()
             self._cleared = 0.0
+            self._deleting = None
             self._losses.clear()
             self._proc_names.clear()
             self._path_info.clear()
@@ -1079,6 +1083,37 @@ class BehaviorEngine:
             (path, when, state.pid, seen) for path, when, seen in state.swaps.news()
         )
         del self._losses[:-_MAX_TRACKED]      # if nobody wants to know
+
+    def look_back(self, now: float) -> None:
+        """Has everything that has just been deleted gone into one encrypted file?
+
+        While it goes on nothing can be said: sooner or later the lengths of the documents
+        add up to that of any file.  And this only deserves a warning, as people do put
+        away their documents like that.
+        """
+        with self._lock:
+            if self._deleting is None or now - self._deleting[1] < ALL_GONE:
+                return
+            since, self._deleting = self._deleting[0], None
+            actors = list(self._actors.values())
+            gone = {
+                path: length for actor in actors
+                for path, length in actor.swaps.without_a_copy(since).items()
+            }
+            files = {path: length for a in actors for path, length in a.swaps.unexplained().items()}
+            archive = that_holds_all(files, gone)
+            author = next((actor for actor in actors if archive in actor.swaps), None)
+            if archive is None or author is None:
+                return
+            author.cooldowns.pop((RULE_MASS_DELETE, ""), None)
+            found = self._fire(
+                author, RULE_MASS_DELETE, now, confidence=1.0, path=archive,
+                detail=count_pl(
+                    len(gone), "dokument usunięty", "dokumenty usunięte", "dokumentów usuniętych"
+                ) + f"; najpewniej są już tylko w zaszyfrowanym pliku {_basename(archive)}",
+            )
+        if found is not None:
+            self._publish(found, author)
 
     def is_circumstantial(self, verdict: ProcessVerdict) -> bool:
         """Does acting on *verdict* rest on an inference about who did it?
@@ -1457,6 +1492,7 @@ class BehaviorEngine:
             return copied
         own = made is not None and (made.used_up or made.is_by(state.pid))
         if event.extra.get("document", True) and known_extension(path) and not own:
+            self._deleting = (self._deleting[0] if self._deleting else now, now)
             state.swaps.deleted(
                 path, now, self._time_of(event, now),
                 int(event.size or event.extra.get("prev_size") or 0),

@@ -1278,6 +1278,56 @@ def test_the_alarm_is_taken_back_when_more_speaks_against_it(config):
     assert not alarm(engine) and engine.lost_files(None) == []
 
 
+def packed_and_deleted(engine: BehaviorEngine, packed: int, deleted: int, by=None) -> None:
+    """So many documents into one file, by 84, and so many away."""
+    engine.observe(
+        BehaviorEvent(
+            kind=BehaviorKind.FILE_CREATE, timestamp=1e6, path="/d/wszystko.enc", pid=84,
+            process="pakuje", size=packed * 101_888 + 10_272, entropy=7.99,
+            extra={"noise": True, "copy": False, "recognised": False},
+        )
+    )
+    for number in range(deleted):
+        engine.observe(
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_DELETE, timestamp=1e6 + 5 + number / 10,
+                path=f"/d/umowa{number}.docx", size=101_000, pid=by, process="pakuje" if by else None,
+            )
+        )
+
+
+@pytest.mark.parametrize("by", [None, 84], ids=["nie-wiadomo-kto-usunal", "ten-sam-program"])
+def test_everything_went_into_one_file(config, bus, by):
+    engine, told = BehaviorEngine(config, bus), []
+    bus.subscribe(lambda event: told.append(event.message))
+    packed_and_deleted(engine, 40, 40, by)
+    engine.look_back(1e6 + 10)
+    assert told == [], "może to jeszcze nie koniec"
+    engine.look_back(1e6 + 11)
+    engine.look_back(1e6 + 12)
+    assert told == [
+        "Behawior: Masowe usuwanie plików (PID 84, pakuje) - 40 dokumentów usuniętych; "
+        "najpewniej są już tylko w zaszyfrowanym pliku wszystko.enc"
+    ]
+    verdict = engine.verdict_for(84)
+    assert verdict.severity is Severity.MEDIUM, "nikogo się za to nie zatrzymuje"
+    assert engine.losses() == [] and engine.lost_files(84) == []
+    # So it was not needed any more, or it is somewhere else now.
+    changed(engine, "delete", "/d/wszystko.enc", 1e6 + 90)
+    assert engine.verdict_for(84).severity is Severity.LOW
+
+
+@pytest.mark.parametrize("deleted", [3, 36, 44, 120])
+def test_a_backup_and_documents_that_are_not_in_it(config, bus, deleted):
+    """While they are being deleted there is a moment when it would fit."""
+    engine, told = BehaviorEngine(config, bus), []
+    bus.subscribe(told.append)
+    packed_and_deleted(engine, 40, deleted)
+    for second in range(200):
+        engine.look_back(1e6 + second)
+    assert told == []
+
+
 def test_whose_work_it_was_becomes_clear_later(config):
     """Until somebody has been found, everything is on the account of nobody."""
     engine = BehaviorEngine(config)

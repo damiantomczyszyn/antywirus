@@ -85,6 +85,8 @@ BehaviorEngine(config, bus=None, db=None)
     .is_circumstantial(verdict)            # czy wina sprawcy jest tylko wywnioskowana
     .lost_files(pid)                       # dokumenty zniszczone przez ten program
     .encrypted_copy(path)                  # plik uznany za zaszyfrowaną kopię tego
+    .look_back(now)                        # raz po raz: czy wszystko, co właśnie usunięto, jest
+                                           # w jednym zaszyfrowanym pliku?
     .losses() -> list[(path, when, pid, seen)]   # od ostatniego pytania: po których została
                                            # już tylko zaszyfrowana kopia albo to samo
                                            # zdjęcie co po wszystkich innych

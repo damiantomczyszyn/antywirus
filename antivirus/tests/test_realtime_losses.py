@@ -16,6 +16,7 @@ import mmap
 import os
 import shutil
 import struct
+import tarfile
 import threading
 import time
 import zipfile
@@ -354,6 +355,34 @@ def test_only_a_copy_under_a_random_name_is_left(folder, attack):
     folder.look()
     assert sorted(folder.lost) == sorted(NAMES)
     assert folder.alarm.startswith("10 dokumentów zamienionych w szum")
+
+
+@pytest.mark.parametrize("more", [0, 400_000], ids=["tylko-one", "nie-tylko-one"])
+def test_everything_in_one_archive(folder, bus, monkeypatch, more):
+    """A backup that holds something else as well was made before they were deleted, too."""
+    monkeypatch.setattr("aegis.realtime.behavior.ALL_GONE", 60)
+    names = [f"{word}{number}.{ext}" for number in range(4) for word, ext in (
+        ("umowa", "docx"), ("faktura", "pdf"), ("zdjecie", "jpg"),
+    )]
+    for path in folder.fill(names):
+        path.write_bytes(long_document(path.name))
+        os.utime(path, (1e9, 1e9))
+    told: list[str] = []
+    bus.subscribe(lambda event: told.append(event.message) if event.level == "warning" else None)
+    folder.monitor.start(background=False)
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as archive:
+        archive.add(folder.path / "rok", "rok")
+    (folder.path / "wszystko.enc").write_bytes(noise(len(packed.getvalue()) + 32 + more))
+    shutil.rmtree(folder.path / "rok")
+    folder.look()
+    assert told == [], "może to jeszcze nie koniec"
+    monkeypatch.setattr("aegis.realtime.behavior.ALL_GONE", 0)
+    wait_for(lambda: folder.monitor.drain_once() == 0 and folder.behavior._deleting is None)    # noqa: SLF001
+    assert [("wszystko.enc" in message, "12 dokumentów" in message) for message in told] == (
+        [(True, True)] if not more else []
+    )
+    assert folder.lost == [], "każdy z nich da się odzyskać tylko z tego pliku"
 
 
 def test_types_that_are_not_so_common(folder):
