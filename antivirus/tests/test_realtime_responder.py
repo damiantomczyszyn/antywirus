@@ -27,6 +27,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
+from aegis.realtime import drives
 from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
 from conftest import process_state
@@ -1399,6 +1400,62 @@ def test_one_that_nobody_may_look_into_has_to_prove_it(config, bus, name):
         process.kill()
         process.wait(5)
         process.stdout.close()
+
+
+# --------------------------------------------------------------------------
+# whoever serves a drive
+# --------------------------------------------------------------------------
+@needs_proc
+def test_whoever_serves_a_drive_goes_on(config, bus, spawn, monkeypatch):
+    """Everybody who touches that drive waits for him: Aegis as well, for whom he used to
+    wait in turn.  And if he stops, so do those he has started to do their part."""
+    boss = spawn(("sh", "-c", "sh -c 'sleep 30 & sleep 31' & sleep 32"))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        children = _children_of(boss.pid)
+        server = next((child for child in children if len(_children_of(child)) == 2), None)
+        if server is not None and len(children) == 2:
+            break
+        time.sleep(0.01)
+    other = next(child for child in children if child != server)
+    helpers = _children_of(server)
+    monkeypatch.setattr(drives, "drives_of", lambda pid: ["/chmura"] if pid == server else None)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    try:
+        assert responder.handle_process_threat(process_threat(boss.pid))[0].ok
+        assert responder._is_stopped(boss.pid) and responder._is_stopped(other)     # noqa: SLF001
+        assert not any(responder._is_stopped(pid) for pid in (server, *helpers))    # noqa: SLF001
+        # Nor is it a reason to stop anybody again, because somebody is still running.
+        responder.suspended()[0].since -= 5.0
+        assert not responder.suspended()[0].woken
+        assert not any(responder._is_stopped(pid) for pid in (server, *helpers))    # noqa: SLF001
+    finally:
+        for pid in (*helpers, server, other):
+            os.kill(pid, 9)
+
+
+@needs_proc
+@pytest.mark.parametrize("where, proven, stopped", [
+    ("{watched}", False, False), ("/chmura", False, False),      # no experiment tells anything
+    ("{watched}", True, False), ("{watched}/w/srodku", True, False), ("/", True, False),
+    ("/chmura", True, True), ("", True, True),                   # nobody here has to go there
+])
+def test_can_he_be_stopped_himself(config, bus, spawn, monkeypatch, where, proven, stopped):
+    where = where.format(watched=config.realtime_paths[0])
+    program = spawn()
+    monkeypatch.setattr(drives, "drives_of", lambda pid: [where] if where else [])
+    responder = Responder(config, bus, FakeQuarantine(config))
+    said = []
+    bus.subscribe(said.append)
+    verdict = process_threat(program.pid)
+    verdict.circumstantial = not proven
+    result = responder.handle_process_threat(verdict)[0]
+    assert result.ok is stopped is responder._is_stopped(program.pid)               # noqa: SLF001
+    if not stopped:
+        # He has been found out, though, and the user can do what Aegis cannot.
+        assert said[-1].payload["culprit"] and f"kill {program.pid}" in said[-1].message
+        assert f"obsługuje dysk {where}," in said[-1].message
+        assert not responder.suspended()
 
 
 @needs_proc

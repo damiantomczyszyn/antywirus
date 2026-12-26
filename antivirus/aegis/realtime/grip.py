@@ -25,7 +25,7 @@ import subprocess
 import time
 from collections.abc import Collection, Iterable
 
-from .attribution import describe_process
+from .attribution import describe_process, is_closed
 from .programs import could_ruin_files
 
 __all__ = ["Grip", "find_waker"]
@@ -128,7 +128,8 @@ def find_waker(pid: int, leave_alone: Collection[int]) -> int | None:
         more = (_turns(other) or 0) - (turns or 0)
         if more * 2 >= woken or _is_running(other):
             info = describe_process(other)
-            if info is not None and could_ruin_files(info) and os.access(f"/proc/{other}/io", os.R_OK):
+            ours = os.access(f"/proc/{other}/io", os.R_OK) or is_closed(other)
+            if ours and info is not None and could_ruin_files(info):
                 candidates.append((-more, other))
     long_enough = _WATCH_SEC * _ENOUGH / woken
     for _, other in sorted(candidates)[:_MOST_CANDIDATES]:

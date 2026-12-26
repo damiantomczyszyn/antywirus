@@ -36,6 +36,7 @@ class GuessingTracker:
         self.written: dict[int, int] = {}    # pid -> bytes
         self.was_there: set[int] = set()     # who had written something before, too
         self.ended: dict[int, float] = {}    # pid -> when
+        self.server = None                   # writes it for others, and cannot be stopped
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
@@ -48,6 +49,9 @@ class GuessingTracker:
 
     def likelihood(self, topic=""):
         return [who.pid for who in self.order]
+
+    def go_between(self, topic=""):
+        return self.server
 
     def merely_started_it(self, pid, begin, end):
         return pid in self.only_started
@@ -1000,6 +1004,32 @@ def test_untouchable_suspects_are_skipped(court, programs):
     court.attack()
     assert court.trial.accuse_next(time.time())
     assert court.waiting() == {programs[0].pid: True}
+
+
+def test_the_one_who_cannot_be_tried_is_pointed_out_at_last(court, programs, monkeypatch):
+    """Whoever serves a drive writes what others have him write, so the others come first.
+    But if nobody turns up, it may well be his own work, and only the user can end it."""
+    clock, ahead = time.time, 0.0
+    monkeypatch.setattr(module.time, "time", lambda: clock() + ahead)
+    server, neighbour = programs[0], programs[1]
+    court.tracker.order, court.tracker.server = [neighbour], server
+    court.attack()
+    assert court.trial.accuse_next(time.time())
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.stopped() == [False] * 3, "to nie sąsiad"
+    assert not court.trial.accuse_next(time.time())
+    assert not court.engine.suspected_of_ruin(), "ktoś może się jeszcze znaleźć"
+    # The next attack is another matter, for which there may be somebody.
+    court.tracker.order.clear()
+    ahead += 30.0
+    court.documents_lost(3)
+    assert not court.trial.accuse_next(time.time()) and not court.engine.suspected_of_ruin()
+    ahead += module.STILL_NOBODY / 2
+    assert not court.trial.accuse_next(time.time()) and not court.engine.suspected_of_ruin()
+    ahead += module.STILL_NOBODY / 2
+    assert not court.trial.accuse_next(time.time())
+    assert court.engine.suspected_of_ruin() == [server.pid] and court.stopped() == [False] * 3
 
 
 # --------------------------------------------------------------------------

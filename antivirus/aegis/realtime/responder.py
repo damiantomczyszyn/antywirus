@@ -50,6 +50,7 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
+from . import drives
 from .attribution import (
     ProcessInfo, _stat, boot_id, describe_process, is_closed, is_kernel_thread, wall_clock,
 )
@@ -655,6 +656,10 @@ class Responder:
                 reason = "program już nie działa, więc nie ma kogo zatrzymać"
         if reason:
             return self._refuse(target, reason, kind=ActionKind.SUSPEND_PROCESS)
+        if (why := self._why_it_must_go_on(pid, on_trial=verdict.circumstantial)) is not None:
+            if formerly:
+                self._signal(pid, "resume")
+            return self._report(target, why, threat=verdict.threat_name, ok=False)
         info = describe_process(pid)
         created = created or (info.created if info else 0.0)
         record = SuspendedProcess(
@@ -732,6 +737,27 @@ class Responder:
                     if record.presumed else "czeka na decyzję: zakończyć albo wznowić"
                 ),
             )
+        )
+
+    def _why_it_must_go_on(self, pid: int, *, on_trial: bool) -> str | None:
+        """Is this one not to be stopped because of all those who would have to wait for it?
+
+        Whoever serves a drive (:mod:`aegis.realtime.drives`) cannot be tried like that.  Nor
+        can it stand still until the user has decided if Aegis has to go through that drive.
+        Otherwise somebody proven guilty is stopped all the same.
+        """
+        found = drives.drives_of(pid)
+        if found is None or not on_trial and not drives.in_the_way(
+            found, [*map(os.path.expanduser, self._config.realtime_paths), self._config.data_dir]
+        ):
+            return None
+        info = describe_process(pid)
+        where = f"dysk {found[0]}" if found else "dysk"
+        return (
+            f"{name_of(info) if info else self._process_name(pid)} zapisuje niszczone pliki, ale "
+            f"go nie wstrzymano: obsługuje {where}, więc robi to, co każą mu inne programy, a "
+            "razem z nim stanęłoby wszystko, co z tego dysku korzysta. Jeśli nie znasz tego "
+            f"programu, zakończ go: kill {pid}"
         )
 
     @staticmethod
@@ -871,18 +897,23 @@ class Responder:
     def _freeze(self, pid: int, but: Collection[int] = ()) -> dict[int, float]:
         """Stop a whole program: *pid* first, so that it cannot start anybody else.
 
-        Returns everybody who has been stopped, and when they were started.
+        Returns everybody who has been stopped, and when they were started.  Whoever serves
+        a drive goes on, and so does what it has started: Aegis may have to read the very
+        file that is running, and it lies on that drive if it came as an AppImage.
         """
         if not self._signal(pid, "suspend"):
             return {}
         frozen = {pid: self._start_time(pid)}
+        spared = self._untouchable() | set(but)
         for _ in range(5):
             pending = [
-                p for p in reversed(
-                    self._collect_tree(pid, forbidden=self._untouchable() | set(but))
-                )
+                p for p in reversed(self._collect_tree(pid, forbidden=spared))
                 if p not in frozen
             ]
+            serving = [p for p in pending if drives.serves_a_drive(p)]
+            if serving:
+                spared |= {*serving, *self._descendants(serving)}
+                pending = [p for p in pending if p not in spared]
             if not pending:
                 break
             for candidate in pending:
@@ -1178,7 +1209,7 @@ class Responder:
         known = {member for other in self._suspended.values() for member in other.tree}
         waker = find_waker(record.pid, known | self._untouchable() | self._grip.workers)
         self._searched_at = time.time()
-        if waker is None or self._why_not(waker):
+        if waker is None or self._why_not(waker) or drives.serves_a_drive(waker):
             return
         stopped = self._freeze(waker)
         if record.presumed:

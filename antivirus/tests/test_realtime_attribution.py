@@ -18,7 +18,7 @@ from dataclasses import replace
 import pytest
 
 from aegis.core.helpers import LAUNCHER
-from aegis.realtime import attribution as module
+from aegis.realtime import attribution as module, drives
 from aegis.realtime.attribution import (
     Change,
     ProcessInfo,
@@ -1050,6 +1050,75 @@ def test_rights_that_only_a_file_can_give(monkeypatch, mode, given, powers, worl
 
     monkeypatch.setattr(module.os, "getxattr", rights, raising=False)
     assert module._has_rights_from("/usr/bin/x", 7) is believed
+
+
+# --------------------------------------------------------------------------
+# whoever serves a drive
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("both", [True, False])
+def test_whoever_serves_a_drive_writes_for_others(machine, both):
+    """`rclone mount` writes what the culprit has it write: as much, at the same moment.  It
+    was stopped along with him, and then Aegis waited for it to let it look at a file."""
+    drive = machine.start(50, "/usr/bin/rclone", "mount", "chmura:", "/d")
+    culprit = machine.start(51, PYTHON, "zly.py")
+    machine.look()
+    machine.tracker._serving[drive] = machine.running[drive].created
+    machine.write(drive, *([culprit] if both else []))
+    machine.look()
+    changes = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+    named = machine.tracker.authors(changes, "ruined")
+    assert [who.pid for who in named.values()] == ([culprit] if both else [])
+    suspects = [who.pid for who in machine.tracker.suspects((), "ruined")]
+    assert suspects == ([culprit] if both else []) and machine.tracker.likelihood("ruined") == suspects
+    # Should nobody else turn up, there is somebody to point out all the same.
+    assert machine.tracker.go_between("ruined").pid == drive
+    assert machine.tracker.go_between("copied") is None
+    for _ in range(2):
+        machine.look(after=4.0)
+    assert machine.tracker.go_between("ruined") is None                 # long over
+
+
+def test_seen_with_the_file_he_writes_for_somebody_else(machine):
+    """What lies on the drive may be kept in another guarded folder, as `bindfs` does."""
+    drive = machine.start(50, PYTHON, "lustro.py")
+    machine.look()
+    machine.tracker._serving[drive] = machine.running[drive].created
+    machine.write(drive, size=100)           # the rest is still to come
+    machine.look()
+    machine.tracker._open["/d/a.docx"] = _Sighting(drive, machine.now - 0.1, machine.now)
+    changes = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+    assert machine.tracker.authors(changes, "ruined") == {}
+    assert machine.tracker.go_between("ruined").pid == drive
+    del machine.tracker._serving[drive]
+    assert [w.pid for w in machine.tracker.authors(changes, "ruined").values()] == [drive]
+
+
+@needs_proc
+def test_one_that_has_the_device_open_is_noticed(tmp_path, monkeypatch):
+    """At the very look that finds out how much it has written."""
+    device = tmp_path / "fuse"
+    device.write_text("")
+    monkeypatch.setattr(drives, "DEVICE", str(device))
+    serving = []
+    monkeypatch.setattr(drives, "serves_a_drive", lambda pid: serving.append(pid) or True)
+    busy = "import sys, time; f = open(sys.argv[2], 'w'); sys.argv[1] and open(sys.argv[1])" \
+        "; h = open(sys.argv[1]) if sys.argv[1] else None\n" \
+        "while f.write('x' * 5000) and not f.flush(): time.sleep(0.01)"
+    tracker = WriterTracker()
+    tracker.watch([str(tmp_path / "pilnowany")])
+    with running(sys.executable, "-c", busy, str(device), str(tmp_path / "1")) as one, \
+            running(sys.executable, "-c", busy, "", str(tmp_path / "2")) as other:
+        tracker.look()
+
+        def found() -> bool:
+            tracker.look()
+            return one.pid in tracker._serving
+
+        assert wait(found)
+        assert set(serving) == {one.pid} and other.pid not in tracker._serving
+        assert tracker._servants() == {one.pid}
+        monkeypatch.setattr(drives, "serves_a_drive", lambda pid: False)
+        assert wait(lambda: not found())                  # nobody uses that drive any more
 
 
 # --------------------------------------------------------------------------

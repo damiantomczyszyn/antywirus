@@ -31,6 +31,9 @@ run but not read will do.  Then there are no numbers.  But it can be stopped lik
 other, and the time it spends on a processor is there for all to see.  So it is a suspect
 if it was running whenever a document was destroyed, and only the trial can tell more.
 
+Nor can the numbers tell whoever serves a drive (:mod:`aegis.realtime.drives`) from those who
+use it.  It is never named, and only pointed out when nobody else is left.
+
 What gives a culprit away beyond doubt is going *through* files: opening one after
 another and closing them again.  A download, a torrent or a database keeps its own
 files open and stays put.  So when the numbers fit several processes, they are
@@ -59,6 +62,8 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
+
+from . import drives
 
 try:  # pragma: no cover - presence depends on the environment
     import psutil
@@ -549,6 +554,9 @@ class WriterTracker:
         self._files: dict[str, set[str]] = {}               # identity -> where it was run from
         self._tools: dict[int, set[str]] = {}               # leader -> files it runs all the time
         self._above_suspicion: dict[int, float] = {}        # pid -> created
+        self._serving: dict[int, float] = {}                # the same: whoever serves a drive
+        # topic -> when, and who has written it all, but maybe on behalf of others
+        self._go_betweens: dict[str, tuple[float, int]] = {}
         # Both per topic: whoever is copying photos has no bearing on the question of
         # who is ruining documents.
         self._matches: dict[str, deque[tuple[float, int, dict[int, float]]]] = {}
@@ -704,7 +712,7 @@ class WriterTracker:
         """The clock has been put back: nothing that was timed by it can be compared."""
         for history in (
             self._looks, self._open, self._held, self._gone, self._matches, self._rankings,
-            self._too_small, self._renewed, self._began,
+            self._too_small, self._renewed, self._began, self._go_betweens,
         ):
             history.clear()
         self._recent = None
@@ -724,7 +732,7 @@ class WriterTracker:
             keep = self._totals.keys() | self._gone.keys()
             for known in (
                 self._people, self._leaders, self._above_suspicion, self._heirs, self._renewed,
-                self._tools,
+                self._tools, self._serving,
             ):
                 for pid in known.keys() - keep:
                     del known[pid]
@@ -1204,6 +1212,7 @@ class WriterTracker:
         if not self._roots or self._backend != "procfs":
             return []             # psutil.open_files() may hang on Windows
         found: list[str] = []
+        serving = False
         try:
             handles = os.listdir(f"/proc/{pid}/fd")
         except OSError:
@@ -1211,6 +1220,7 @@ class WriterTracker:
         for handle in handles:
             try:
                 path = os.readlink(f"/proc/{pid}/fd/{handle}")
+                serving = serving or path == drives.DEVICE
                 if not path.startswith(self._roots):
                     continue
                 with open(f"/proc/{pid}/fdinfo/{handle}", "rb") as fh:
@@ -1219,7 +1229,19 @@ class WriterTracker:
                     found.append(path.removesuffix(" (deleted)"))
             except (OSError, ValueError, StopIteration, IndexError):
                 continue
+        total = self._totals.get(pid)
+        if serving and total is not None and drives.serves_a_drive(pid):
+            self._serving[pid] = total.created
+        else:
+            self._serving.pop(pid, None)
         return found
+
+    def _servants(self) -> set[int]:
+        """Programs that serve a drive, and so write whatever others have them write."""
+        return {
+            self._leader_of(pid) for pid, created in list(self._serving.items())
+            if pid in self._totals and self._totals[pid].created == created
+        }
 
     # ------------------------------------------------------------------
     # answering
@@ -1236,22 +1258,25 @@ class WriterTracker:
             return {}
         out: dict[str, int] = {}
         moved: dict[int, int] = {}           # pid -> files it opened and closed again
+        now = max(change.end for change in changes)
         with self._lock:
-            looks = list(self._looks)
+            looks, servants = list(self._looks), self._servants()
             for change in changes:
                 path = os.path.realpath(change.path)
                 sighting = self._open.get(path)
                 if sighting is None or not self._explains(sighting, change, looks):
+                    continue
+                if sighting.pid in servants:
+                    self._go_betweens[topic] = now, sighting.pid
                     continue
                 pid = out[change.path] = sighting.pid
                 if path not in self._held:
                     moved[pid] = moved.get(pid, 0) + 1
             self.seen_with = frozenset(out)
             rest = [change for change in changes if change.path not in out]
-            now = max(change.end for change in changes)
             judged = self._together(rest, now, topic) if topic else rest
         suspects, exact = self._suspects(
-            judged, [c for c in changes if c.path in out], looks, closely=bool(topic)
+            judged, [c for c in changes if c.path in out], looks, topic, now
         )
         suspects = self._averaged(
             suspects, self._busy_meanwhile(judged, looks, topic) if topic else {},
@@ -1326,6 +1351,17 @@ class WriterTracker:
                 if fit < most and self._now_led_by(other) != leader and other in self._people
             ]
 
+    def go_between(self, topic: str = "") -> ProcessInfo | None:
+        """Who has written the last changes, although maybe on behalf of somebody else.
+
+        He serves a drive (:mod:`aegis.realtime.drives`), and is never named as an author.
+        """
+        with self._lock:
+            when, pid = self._go_betweens.get(topic, (0.0, 0))
+            if self._last_look is None or self._last_look - when > _RECENT_TTL:
+                return None
+            return self._people.get(self._now_led_by(pid))
+
     def likelihood(self, topic: str = "") -> list[int]:
         """Everybody the last changes were compared with, likeliest author first."""
         with self._lock:
@@ -1362,7 +1398,7 @@ class WriterTracker:
 
     def _suspects(
         self, changes: Sequence[Change], others: Sequence[Change], looks: Sequence[_Look],
-        *, closely: bool = False,
+        topic: str, now: float,
     ) -> tuple[dict[int, float], bool]:
         """Who could have written all *changes*, and by how much their numbers are off.
 
@@ -1372,6 +1408,8 @@ class WriterTracker:
         somebody (*others*) may explain it: ransomware does not spare a file just
         because another program has it open.  The second value says whether the
         surplus means anything at all.
+
+        Whoever serves a drive is none of them, see :mod:`aegis.realtime.drives`.
         """
         bills, extra = (
             [
@@ -1391,9 +1429,13 @@ class WriterTracker:
                 able, exact = self._able_to_pay(bills, extra, looks), False
         with self._lock:
             able = {pid: s for pid, s in able.items() if pid not in self._above_suspicion}
+            servants = able.keys() & self._servants()
+            if servants:
+                self._go_betweens[topic] = now, min(servants, key=lambda pid: able[pid])
+                able = {pid: s for pid, s in able.items() if pid not in servants}
         if bills and not able:
             # Files written by another user or a container are ordinary, and go on for ever.
-            found = self._find_ever_changing() if closely else self._ever_changing()
+            found = self._find_ever_changing() if topic else self._ever_changing()
             able, exact = dict.fromkeys(found, _EXACT), False
         return able, exact
 

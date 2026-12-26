@@ -239,6 +239,15 @@ których pasują liczby. Rozstrzyga i tak próba. Co taki program mówi o sobie,
 znaczenia: za część systemu uchodzi tylko wtedy, gdy ma prawa, które mógł mu dać jedynie
 plik zainstalowany przez administratora (tak działa na przykład pulpit GNOME).
 
+**Kto obsługuje dysk, pisze za innych** (`drives.py`). `rclone mount`, sshfs, Cryptomator czy
+AppImage to zwykłe programy, które udają dysk. Cokolwiek ktoś na nim zapisze, zapisuje to
+za niego taki program: tyle samo i w tej samej chwili, więc wygląda jak sprawca. Próba
+niczego by nie rozstrzygnęła, bo razem z nim staje każdy, kto z tego dysku korzysta. Stanąłby
+sprawca, a cisza świadczyłaby przeciw niewłaściwemu, i stanąłby sam Aegis, czekając na kogoś,
+kogo sam zatrzymał. Podejrzani są więc ci, którzy z dysku korzystają. Jeśli nikogo takiego
+nie widać, a dokumenty giną dalej, Aegis wskazuje program obsługujący dysk i mówi, jak go
+zakończyć.
+
 ### Czy to na pewno on? (`trial.py`)
 
 Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
@@ -309,10 +318,11 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Nie da się wstrzymać ani zakończyć PID 1, samego Aegis, jego przodków, wątków
   jądra ani programów, na których opiera się pulpit.
 * Numery procesów wracają do obiegu, więc każdy jest sprawdzany z czasem startu.
-* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią. Kogo
-  śledztwo oczyściło, tego „Zakończ” już nie rusza, choćby uruchomił go winny: edytor
-  z tego samego terminala działa dalej. Co wstrzymał sam użytkownik (Ctrl+Z), zostaje
-  wstrzymane.
+* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią. Działa dalej
+  tylko ten, kto obsługuje dysk: może na nim leżeć właśnie ten plik, który Aegis musi teraz
+  przeczytać (tak jest z każdym AppImage). Kogo śledztwo oczyściło, tego „Zakończ” już nie
+  rusza, choćby uruchomił go winny: edytor z tego samego terminala działa dalej. Co wstrzymał
+  sam użytkownik (Ctrl+Z), zostaje wstrzymane.
 * Gdy na próbę staje program z pierwszego planu terminala, na chwilę staje też jego
   powłoka. Inaczej zabrałaby mu terminal, a po wznowieniu nie umiałby już o nic zapytać.
 * Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu

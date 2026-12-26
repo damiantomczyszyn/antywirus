@@ -182,6 +182,9 @@ class World:
             and self.likeness[p.pid] < self.likeness.get(pid, 0.0) + 1.0
         ]
 
+    def go_between(self, topic: str = "") -> None:
+        return None
+
     def when_ended(self, pid: int) -> tuple[float, float] | None:
         when = self.ended_at.get(pid)
         return None if when is None else (when - STEP, when)

@@ -166,6 +166,8 @@ class Trial:
         self._doubted: dict[Who, tuple[float, float]] = {}
         # Whoever is held to be behind it although he had ended by himself, and when that was.
         self._over: tuple[ProcessInfo, float] | None = None
+        # Since when there has been nobody left to accuse, and when that was last so.
+        self._nobody: tuple[float, float] | None = None
 
     # ------------------------------------------------------------------
     # what is known
@@ -209,6 +211,7 @@ class Trial:
                 known[who] -= seconds
         if self._over is not None:
             self._over = self._over[0], self._over[1] - seconds
+        self._nobody = None
         self._cleared = {who: (t - seconds, span) for who, (t, span) in self._cleared.items()}
         self._doubted = {w: (t - seconds, d - seconds) for w, (t, d) in self._doubted.items()}
         self._came_back = {who: (t - seconds, gap) for who, (t, gap) in self._came_back.items()}
@@ -870,7 +873,23 @@ class Trial:
             if results:
                 self._standing_still()
                 return results
+        self._point_out_the_go_between(now)
         return []
+
+    def _point_out_the_go_between(self, now: float) -> None:
+        """Nobody is left who could be put to the test.  Is there somebody who cannot be?
+
+        Whoever serves a drive (:mod:`aegis.realtime.drives`) writes what others have him
+        write.  If none of those turns up for a while, it may be his own work after all, and
+        the user is the only one who can do anything about that.
+        """
+        since, last = self._nobody or (now, now)
+        if now - last > STILL_NOBODY:
+            since = now                       # that was another time
+        self._nobody = since, now
+        who = self._tracker.go_between(RUINED)
+        if who is not None and now - since >= STILL_NOBODY:
+            self._behavior.adopt(who)
 
     def _suspend_all(self, suspects: Iterable[ProcessInfo]) -> list[ActionResult]:
         """The same charges against each of them: it could be the work of any."""

@@ -122,12 +122,14 @@ def test_nobody_is_held_for_good(run, busy, tmp_path):
     assert process_state(process.pid) != "T"
 
 
-@pytest.mark.parametrize("pause", [0, 0.002], ids=["bez przerwy", "co 2 ms"])
-def test_the_waker_is_found_among_others(run, busy, pause):
+@pytest.mark.parametrize("pause, before", [
+    (0, ""), (0.002, ""), (0.002, "import ctypes; ctypes.CDLL(None).prctl(4, 0)\n"),
+], ids=["bez przerwy", "co 2 ms", "nikt nie zajrzy"])
+def test_the_waker_is_found_among_others(run, busy, pause, before):
     """Some of them are just as busy.  They stand still for a moment, and that is all."""
     process, _progress = busy
     others = [run("while True: pass"), run("import time\nwhile True: time.sleep(0.001)")]
-    waker = run(WAKER, process.pid, pause)
+    waker = run(before + WAKER, process.pid, pause)
     time.sleep(0.2)
     os.kill(process.pid, signal.SIGSTOP)
     found = {find_waker(process.pid, {os.getpid()}) for _ in range(5)}
