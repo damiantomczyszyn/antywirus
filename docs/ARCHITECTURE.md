@@ -148,11 +148,12 @@ raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
 Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db` i zaczyna się nowa
 baza. Przechodzi do niej wszystko, co da się jeszcze odczytać, bo skrótów z MalwareBazaar
 i ClamAV ani własnych list nikt nie pobierze drugi raz. Jedna zepsuta strona pliku
-kosztuje zwykle najwyżej kilkadziesiąt wskaźników. Listy z internetu pobiera od nowa
-najbliższa aktualizacja. Co się stało, mówi *Pulpit* i każde polecenie, dopóki ktoś tego
-nie przeczyta, bo pierwsze mogło się na to natknąć zadanie, którego wyniku nikt nie
-ogląda. Wyniki `scan --json` i `update --json` mają to w polu `notices`. Baza zajęta,
-niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na miejscu.
+kosztuje zwykle najwyżej kilkadziesiąt wskaźników. Tylko bez pierwszej, z opisem całego
+pliku, nie da się odczytać niczego. Listy z internetu pobiera od nowa najbliższa
+aktualizacja. Co się stało, mówi *Pulpit* i każde polecenie, dopóki ktoś tego nie
+przeczyta, bo pierwsze mogło się na to natknąć zadanie, którego wyniku nikt nie ogląda.
+Wyniki `scan --json` i `update --json` mają to w polu `notices`. Baza zajęta, niedostępna
+albo na pełnym dysku nie jest uszkodzona i zostaje na miejscu.
 
 To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
 Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,

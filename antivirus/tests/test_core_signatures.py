@@ -459,7 +459,18 @@ def spoiled_row(path: Path) -> None:
     spoil_pages(path, lambda page: page[0] == 0x0D and KNOWN.encode() in page)
 
 
+def odd_column(path: Path) -> None:
+    path.write_bytes(path.read_bytes().replace(b"description", b"descr\xffption", 1))
+
+
+def odd_format(path: Path) -> None:
+    """One wrong byte in the header, for which SQLite has a different kind of error."""
+    raw = path.read_bytes()
+    path.write_bytes(raw[:47] + b"\x24" + raw[48:])
+
+
 NOTHING_LEFT, NOT_ALL = "Nie dało się z niej niczego odczytać", "najlepiej zaimportować ponownie"
+ALL_OF_IT = "wszystko, co w niej było: 900 wskaźników."
 
 
 @pytest.mark.parametrize(
@@ -468,7 +479,9 @@ NOTHING_LEFT, NOT_ALL = "Nie dało się z niej niczego odczytać", "najlepiej za
         (garbage, 0, 0, NOTHING_LEFT),
         (no_beginning, 0, 0, NOTHING_LEFT),
         (cut_in_half, 100, 800, NOT_ALL),
-        (spoiled_index, 900, 900, "wszystko, co w niej było: 900 wskaźników."),
+        (spoiled_index, 900, 900, ALL_OF_IT),
+        (odd_column, 900, 900, ALL_OF_IT),
+        (odd_format, 0, 0, NOTHING_LEFT),
     ],
 )
 def test_a_damaged_database_is_put_aside(tmp_path, bus, damage, least, most, said) -> None:
@@ -666,10 +679,10 @@ def test_nonsense_is_not_taken_over(tmp_path) -> None:
     path = tmp_path / "s.db"
     with SignatureDB(path) as db:
         db.add_many(many(300, "malwarebazaar_recent"))
-        db.add_many([ind(IndicatorKind.MD5, f"{n:032x}", source="import") for n in range(6)])
+        db.add_many([ind(IndicatorKind.MD5, f"{n:032x}", source="import") for n in range(5)])
         for n, wrong in enumerate((
             "value = CAST(x'61ff' AS TEXT)", "value = x'0011'", "value = 'krótki'", "kind = 'md6'",
-            "source = CAST(x'6dff' AS TEXT)", "added_at = 'wczoraj'",
+            "source = CAST(x'6dff' AS TEXT)",
         )):
             db._conn.execute(f"UPDATE indicators SET {wrong} WHERE value = ?", (f"{n:032x}",))   # noqa: SLF001
     spoil_an_index_page(path)
@@ -707,10 +720,84 @@ def test_what_has_not_been_taken_over_yet_is_left_to_the_next_one(tmp_path, monk
     monkeypatch.setattr(signatures, "_made_out", genuine)
     with SignatureDB(path) as db:
         assert db.set_aside is None and len(db) == 900
-        assert "wszystko, co w niej było: 900 wskaźników." in db.notice
+        assert ALL_OF_IT in db.notice
         db.clear_source("feed")
     with SignatureDB(path) as db:
         assert len(db) == 0, "i na tym koniec"
+
+
+def test_trouble_with_what_is_left_does_not_cost_the_new_database(tmp_path, monkeypatch) -> None:
+    """There can be anything in a damaged file.  The program would not start any more, neither
+    this time nor the next."""
+    path = database(tmp_path / "s.db")
+    spoil_an_index_page(path)
+
+    def surprised(aside: Path) -> None:
+        raise RuntimeError("tego nikt nie przewidział")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(signatures, "_legible", surprised)
+        with SignatureDB(path) as db:
+            assert db.set_aside and db.add(ind(IndicatorKind.MD5, MD5)) and db.lookup_hash(md5=MD5)
+            assert "nie udało się jeszcze przenieść (tego nikt nie przewidział)" in db.notice
+    with SignatureDB(path) as db:
+        assert len(db) == 901 and ALL_OF_IT in db.notice
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zna takich nazw")
+def test_a_damaged_database_in_a_place_with_odd_letters(tmp_path) -> None:
+    """Where it has gone is written down for the next one, and is no valid UTF-8."""
+    path = database(tmp_path / os.fsdecode(b"\xb3\xb1cza") / "s.db")
+    spoil_an_index_page(path)
+    for _turn in range(2):
+        with SignatureDB(path) as db:
+            assert len(db) == 900 and ALL_OF_IT in db.notice
+            assert "/\\udcb3\\udcb1cza/s.uszkodzona.db i zaczęto" in db.notice
+
+
+def test_a_single_wrong_letter_does_not_put_an_end_to_everything(tmp_path) -> None:
+    """What SQLite found was a "pattSrn".  Not one file was checked any more, nor could the
+    database be exported, ever."""
+    path, content = tmp_path / "s.db", b"IGLA-W-STOGU \xc0\xff\xee\x00\x11\xff"
+    with SignatureDB(path) as db:
+        db.add_many(
+            [ind(IndicatorKind.PATTERN, value, source="import") for value in (NEEDLE, "c0ffee00??ff")]
+        )
+        found = db.match_bytes(content)
+        assert len(found) == 2
+    pages = pages_of(path)
+    [concerned] = [n for n, page in enumerate(pages) if page[0] == 0x0A and b"pattern" in page]
+    pages[concerned] = pages[concerned].replace(b"pattern", b"pattSrn", 1)
+    damaged, copy = b"".join(pages), tmp_path / "kopia.json"
+    path.write_bytes(damaged)
+    with SignatureDB(path) as db:
+        assert db.match_bytes(content) == found
+        assert db.set_aside and "wszystko, co w niej było: 2 wskaźniki." in db.notice
+    path.write_bytes(damaged)
+    copy.write_text("dawna")
+    with SignatureDB(path) as db:
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            db.export_json(copy)
+        assert copy.read_text() == "dawna" and db.set_aside
+        assert db.export_json(copy) == 2, "ale za drugim razem"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    ["name = CAST(name AS BLOB)", "tags = x'00ff'", "description = x'0011'", "added_at = 'wczoraj'"],
+)
+def test_a_cell_that_makes_no_sense_costs_no_more_than_itself(tmp_path, wrong: str) -> None:
+    """A single wrong bit makes something else of a text, and every export failed."""
+    path, name = tmp_path / "s.db", "Moje.Wlasne"
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.SHA256, SHA, name=name, source=s) for s in ("feed", "import")])
+        db._conn.execute(f"UPDATE indicators SET {wrong}")                             # noqa: SLF001
+        assert db.lookup_hash(sha256=SHA).name == name
+        assert db.export_json(tmp_path / "kopia.json") == 1
+        assert [found.name for found in db.iter_indicators()] == [name]
+    spoil_an_index_page(path)
+    with SignatureDB(path) as db:
+        assert db.set_aside and db.lookup_hash(sha256=SHA).name == name and db.count_of("import") == 1
 
 
 def test_two_at_a_time_take_it_over_without_harm(tmp_path, monkeypatch) -> None:

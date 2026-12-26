@@ -468,32 +468,42 @@ def _best(rows: Sequence[Sequence[Any]]) -> Sequence[Any]:
     return max(
         rows,
         key=lambda row: (
-            row[4] == _BUILTIN, SEVERITY_ORDER[_severity(row[3])], _names_a_family(row[2])
+            row[4] == _BUILTIN, SEVERITY_ORDER[_severity(row[3])], _names_a_family(_text(row[2]))
         ),
     )
 
 
+def _text(cell: Any) -> str:
+    """A single wrong bit can make something else of a text.  The rest of the row is still good
+    for something."""
+    return _decode_anything(cell) if isinstance(cell, bytes) else str(cell or "")
+
+
 def _row_to_indicator(row: Sequence[Any]) -> Indicator:
-    tags = tuple(t for t in str(row[5] or "").split(",") if t)
+    kind, value, name, severity, source, tags, description = map(_text, row[:7])
+    try:
+        added_at = float(row[7] or 0.0)
+    except (TypeError, ValueError):
+        added_at = 0.0
     return Indicator(
-        kind=IndicatorKind(row[0]),
-        value=row[1],
-        name=row[2],
-        severity=_severity(row[3]),
-        source=row[4],
-        tags=tags,
-        description=row[6] or "",
-        added_at=float(row[7] or 0.0),
+        kind=IndicatorKind(kind),
+        value=value,
+        name=name,
+        severity=_severity(severity),
+        source=source,
+        tags=tuple(tag for tag in tags.split(",") if tag),
+        description=description,
+        added_at=added_at,
     )
 
 
 def _made_out(row: Sequence[Any] | None) -> tuple[Any, ...] | None:
     """*row* of a damaged database, unless nonsense has become of it."""
-    if row is None or not all(isinstance(text, str) for text in row[:7]):
+    if row is None:
         return None
     try:
         indicator = _row_to_indicator(row)
-    except (TypeError, ValueError):
+    except ValueError:                            # there is no such kind
         return None
     if "\ufffd" in indicator.value + indicator.source or not acceptable(indicator):
         return None
@@ -517,9 +527,12 @@ def _is_damaged(trouble: Exception) -> bool:
     """Is it the file as such that is wrong?
 
     A database that is locked, out of reach or on a full disk is an
-    ``OperationalError``.  Whoever waits, or makes room, has it back as it was.
+    ``OperationalError``.  Whoever waits, or makes room, has it back as it was.  A format that
+    SQLite has never had is one, too, but nobody can wait for that.
     """
     if isinstance(trouble, UnicodeDecodeError):   # in a message of SQLite's, quoting the file
+        return True
+    if "unsupported file format" in str(trouble):
         return True
     code = getattr(trouble, "sqlite_errorcode", None)          # since Python 3.11
     if code is not None:
@@ -602,9 +615,11 @@ def _in_turn(
     conn: sqlite3.Connection, table: str, low: int, high: int, order: str = "ASC"
 ) -> Iterator[Sequence[Any]]:
     """Rows *low* to *high* with their numbers, as far as they can be read."""
+    # With our own names for the columns: Python insists on reading them, and theirs may be what
+    # is damaged.
     question = (
-        f"SELECT rowid, * FROM {table} NOT INDEXED "
-        f"WHERE rowid BETWEEN ? AND ? ORDER BY rowid {order}"
+        f"WITH found(at, {_COLUMNS}) AS (SELECT rowid, * FROM {table} NOT INDEXED) "
+        f"SELECT * FROM found WHERE at BETWEEN ? AND ? ORDER BY at {order}"
     )
     try:
         for row in conn.execute(question, (low, high)):
@@ -1100,7 +1115,7 @@ class SignatureDB:
                 whole = whole and len(sound) == len(found)
                 SignatureDB._store.__wrapped__(self, sound, None)
                 moved.update(hash(row[:2]) for row in sound)
-        except (OSError, sqlite3.Error) as exc:
+        except Exception as exc:  # noqa: BLE001 - it must not cost us the new database, too
             trouble = exc
         told = f"Baza sygnatur była uszkodzona, więc odłożono ją do pliku {aside} i zaczęto nową. "
         number = count_pl(len(moved), "wskaźnik", "wskaźniki", "wskaźników")
@@ -1126,6 +1141,8 @@ class SignatureDB:
                 "aktualizacja, ale skróty zbierane z dnia na dzień (MalwareBazaar, ClamAV) "
                 "przepadły, a własne listy trzeba zaimportować ponownie."
             )
+        # A folder can be called anything, but SQLite takes nothing that is no valid UTF-8.
+        told = told.encode("utf-8", "backslashreplace").decode("utf-8")
         self._hear(told)
         with suppress(sqlite3.Error):
             self._note("notice", told)
@@ -1567,7 +1584,8 @@ class SignatureDB:
             rows = [row for row in rows if _NO_FILE not in str(row[5])]
         if not rows:
             return None
-        return _row_to_indicator(rows[0] if len(rows) == 1 else _best(rows))
+        row = rows[0] if len(rows) == 1 else _best(rows)
+        return _row_to_indicator((kind, value, *row[2:]))
 
     def iter_indicators(self, kind: IndicatorKind | None = None) -> Iterator[Indicator]:
         """Stream indicators out of the database, each of them once."""
@@ -1594,11 +1612,14 @@ class SignatureDB:
     def _rows_after(self, kind: str, last: tuple[str, str]) -> list[tuple[Any, ...]]:
         writer = self._conn
         try:
-            return self._read(lambda conn: conn.execute(
+            rows = self._read(lambda conn: conn.execute(
                 f"SELECT {_COLUMNS} FROM indicators "
                 "WHERE kind = ? AND (value, source) > (?, ?) ORDER BY value, source LIMIT ?",
                 (kind, *last, _BATCH),
             ).fetchall())
+            if any(row[0] != kind for row in rows):         # which SQLite does not notice
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return rows
         except sqlite3.DatabaseError as trouble:
             self._remedy(writer, trouble)
             if self._conn is not writer:
