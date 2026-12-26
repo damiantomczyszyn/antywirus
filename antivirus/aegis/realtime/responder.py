@@ -106,6 +106,8 @@ _SAME_START = 1.5
 _HAVE_PROC = os.path.isfile("/proc/self/status")
 #: Where only the state can be seen, and not that a stop is on its way.
 _STOP_SHOWS_AFTER = 0.0 if _HAVE_PROC else 2.0
+#: How long a program that has been told to stop may take to get its turn and do so.
+_STOPS_WITHIN = 0.05
 #: Woken up this many times, each within a minute of the one before, it is time to find
 #: out who does that - and even more often, that nothing helps.
 _WHO_IS_IT = 2
@@ -700,6 +702,7 @@ class Responder:
             self._save_suspended()
             for shell, _created in record.waiting:
                 self._signal(shell, "suspend")
+            self._wait_until_still(shell for shell, _created in record.waiting)
             stopped = self._freeze(pid)
             record.tree = stopped
             if pid not in record.tree:
@@ -883,6 +886,18 @@ class Responder:
         except (OSError, ValueError, IndexError):
             pass
         return found[::-1]                   # whoever is waiting for the others comes first
+
+    @staticmethod
+    def _wait_until_still(pids: Iterable[int]) -> None:
+        """A program told to stop does so when its turn comes.  Until then it still sees
+        what is going on."""
+        until = time.monotonic() + _STOPS_WITHIN
+        for pid in pids:
+            try:
+                while _stat(pid)[1][0] not in (b"T", b"t", b"Z") and time.monotonic() < until:
+                    time.sleep(0.0002)
+            except (OSError, IndexError):
+                continue                     # it has ended
 
     def _let_them_know(self, record: SuspendedProcess) -> None:
         """Whoever was kept from noticing may look at it now."""

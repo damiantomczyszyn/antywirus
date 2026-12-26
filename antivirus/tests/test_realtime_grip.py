@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from aegis.realtime.grip import Grip, find_waker
+from aegis.realtime.grip import Grip, _wakings, find_waker
 from conftest import process_state
 from test_realtime_responder import BUSY, WAKER
 
@@ -130,8 +130,9 @@ def test_the_waker_is_found_among_others(run, busy, pause, before):
     process, _progress = busy
     others = [run("while True: pass"), run("import time\nwhile True: time.sleep(0.001)")]
     waker = run(before + WAKER, process.pid, pause)
-    time.sleep(0.2)
-    os.kill(process.pid, signal.SIGSTOP)
+    deadline = time.monotonic() + 10
+    while not _wakings(process.pid, 0.01) and time.monotonic() < deadline:
+        pass                                 # it has not begun yet
     found = {find_waker(process.pid, {os.getpid()}) for _ in range(5)}
     assert found - {None} == {waker.pid}, f"inni: {[other.pid for other in others]}"
     assert "T" not in {process_state(other.pid) for other in (*others, waker)}
