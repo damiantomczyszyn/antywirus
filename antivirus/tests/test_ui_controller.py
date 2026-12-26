@@ -1550,6 +1550,8 @@ def got_away(ctrl, program):
 def look_around(*controllers: AegisController) -> None:
     """What the thread of realtime protection does all the time."""
     for controller in controllers:
+        # Without watchdog nothing counts as known until the folders have been gone through.
+        controller.monitor._polled_at = time.time()                    # noqa: SLF001
         controller.monitor._check_process_threats()                    # noqa: SLF001
 
 
