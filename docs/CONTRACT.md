@@ -109,6 +109,8 @@ Responder(config, bus, quarantine)
                                            # plik albo nikt nie zdążył ich zatrzymać (got_away),
                                            # i procesy, jeśli ktoś uruchomił ich od nowa
     .end_suspended(pid) / .resume_process(pid)
+    .postpone(pid) -> str | None           # nie kończ sam, choć tak mówią ustawienia;
+                                           # napis mówi, czemu jest już na to za późno
     .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
                                            # RealtimeMonitor, gdy już ucichnie
     .what_became_of(pid, created) -> Outcome | None          # jak się skończyło

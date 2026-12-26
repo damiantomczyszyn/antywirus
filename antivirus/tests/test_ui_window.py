@@ -22,6 +22,7 @@ from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
 from aegis.models import (
+    ActionKind,
     Detection,
     DetectionLayer,
     FileVerdict,
@@ -632,6 +633,143 @@ def test_the_user_is_asked_what_to_do(window, suspended):
     }
     assert window.banner.cget("text") == "ZAGROŻENIE"
     assert rows(window.suspended_tree)[0][0] == "sleep"
+
+
+def refresh(window) -> None:
+    window._refresh_dashboard()                                      # noqa: SLF001
+    settle(window)
+
+
+@pytest.mark.parametrize("decision", ["koniec", "wznowienie", "to-nie-on"])
+def test_a_question_that_was_answered_elsewhere_says_so(window, config, suspended, decision):
+    """In the terminal, or by Aegis itself.  "Program stoi i nic już nie zrobi", it said, while
+    the program was destroying the rest or had been in quarantine for an hour."""
+    refresh(window)
+    asked = question(window)
+    assert "Program stoi" in texts(asked)
+    terminal = Responder(config, window.controller.bus, None)
+    if decision == "koniec":
+        assert terminal.end_suspended(suspended.pid)[0].ok
+        expected = "został zakończony"
+    elif decision == "wznowienie":
+        assert terminal.resume_process(suspended.pid).ok
+        expected = "został wznowiony"
+    else:
+        assert terminal.release(suspended.pid, "to nie on").ok
+        expected = "to nie on niszczył pliki"
+    refresh(window)
+    said = texts(asked)
+    assert expected in said and "sleep" in said and "Program stoi" not in said
+    assert "17 dokumentów" in said, "co się stało, warto wiedzieć i potem"
+    assert set(buttons(asked)) == {"Zamknij"}, "nie ma już o czym decydować"
+
+    window.controller.responder._settled.clear()                     # noqa: SLF001 - later on
+    refresh(window)
+    assert texts(asked) == said, "co raz powiedziano, zostaje"
+    buttons(asked)["Zamknij"].invoke()
+    refresh(window)
+    assert not asked.winfo_exists() and window.answers == []
+
+
+def test_a_question_goes_away_with_the_decision_made_next_to_it(window, suspended):
+    """With the buttons below the table, that is.  The user knows what he has just done."""
+    refresh(window)
+    buttons(window.tab_dashboard)["Wznów — znam ten program"].invoke()
+    settle(window, lambda: not window.controller.suspended_rows())
+    refresh(window)
+    assert [w for w in window.root.winfo_children() if w.winfo_class() == "Toplevel"] == []
+
+
+def test_a_question_follows_what_becomes_of_the_program(window, suspended, tmp_path):
+    """A verdict can be taken back for a while, and a program may end before anybody has
+    decided.  Then something else is to be decided about."""
+    program = tmp_path / "zly.py"
+    program.write_text("pass")
+    responder = window.controller.responder
+    responder._suspended[suspended.pid].program = str(program)       # noqa: SLF001
+    refresh(window)
+    asked = question(window)
+    responder.reconsider(suspended.pid, "pliki niszczą się dalej")
+    refresh(window)
+    assert "zostanie wznowiony sam" in texts(asked) and "Program stoi" not in texts(asked)
+    responder.confirm(suspended.pid, beyond_doubt=False)
+    refresh(window)
+    assert "Program stoi" in texts(asked)
+    suspended.kill()
+    suspended.wait(5)
+    refresh(window)
+    assert question(window) is asked, "jedno okno, a nie nowe za każdym razem"
+    assert "Został plik programu" in texts(asked) and "Zabierz do kwarantanny" in buttons(asked)
+
+
+def test_whoever_comes_back_is_asked_about_again(window, suspended):
+    """Let go, because it seemed to be somebody else, and caught once more.  The question from
+    before had been answered with "Zdecyduję później", or closed when it had become idle."""
+    responder = window.controller.responder
+    refresh(window)
+    buttons(question(window))["Zdecyduję później"].invoke()
+    record = responder._suspended[suspended.pid]                     # noqa: SLF001
+    assert responder.release(suspended.pid, "to nie on").ok
+    refresh(window)
+    responder._suspended[suspended.pid] = record                     # noqa: SLF001
+    responder._save_suspended()                                      # noqa: SLF001
+    refresh(window)
+    asked = question(window)
+    assert "Program stoi" in texts(asked)
+    # And a question that has become idle meanwhile is one again.
+    assert responder.release(suspended.pid, "to nie on").ok
+    refresh(window)
+    assert set(buttons(asked)) == {"Zamknij"}
+    responder._suspended[suspended.pid] = record                     # noqa: SLF001
+    responder._save_suspended()                                      # noqa: SLF001
+    refresh(window)
+    assert question(window) is asked and "Zakończ program" in buttons(asked)
+
+
+@pytest.fixture()
+def about_to_end(window, suspended):
+    """With "zakończ od razu", found guilty for the time being: a minute is left."""
+    window.controller.config.behavior_action = ActionKind.KILL_PROCESS
+    responder = window.controller.responder
+    responder._suspended[suspended.pid].presumed = True              # noqa: SLF001
+    responder.confirm(suspended.pid, beyond_doubt=False)
+    return suspended
+
+
+def test_the_user_is_told_when_the_program_will_be_ended(window, about_to_end):
+    """The question offered "Zdecyduję później", and a minute later there was nothing left to
+    decide: the program had been ended and its file taken away.  Only the log had said so."""
+    refresh(window)
+    asked, now = question(window), time.time()
+    at = {time.strftime("%H:%M:%S", time.localtime(now + after)) for after in range(50, 62)}
+    for said in (
+        texts(asked), window.var_banner_detail.get(), str(rows(window.suspended_tree)[0]),
+    ):
+        assert any(moment in said for moment in at), said
+    assert "Zdecyduję później" not in buttons(asked), "bo nie będzie już o czym"
+    window.controller.responder.confirm(about_to_end.pid)            # when the minute is over
+    assert about_to_end.wait(5) is not None
+    refresh(window)
+    assert "został zakończony" in texts(asked) and set(buttons(asked)) == {"Zamknij"}
+    # Somebody may still ask for it, with a click made just before that or in the terminal.
+    late = window.controller.resume_suspended(about_to_end.pid)
+    assert not late.ok and "sleep" in late.detail and "zakończono" in late.detail
+
+
+def test_the_user_may_take_his_time_after_all(window, about_to_end):
+    refresh(window)
+    buttons(question(window))["Nie kończ — zdecyduję później"].invoke()
+    settle(window, lambda: window.controller.suspended_rows()[0]["state"] == "czeka na decyzję")
+    window.controller.responder.confirm(about_to_end.pid)            # when the minute is over
+    assert about_to_end.poll() is None and state(about_to_end) == "T"
+    refresh(window)
+    assert "Zdecyduj, co z nim zrobić" in window.var_banner_detail.get()
+    buttons(window.tab_dashboard)["Co zrobił?"].invoke()
+    settle(window)
+    assert "Program stoi" in texts(question(window)), "do pytania można wrócić"
+    window.controller.end_suspended(about_to_end.pid)
+    window._carry_out("odłożenie decyzji", window.controller.postpone, about_to_end.pid)  # noqa: SLF001
+    settle(window, lambda: any("zakończono" in said for said in window.answers))
 
 
 def test_a_question_does_not_push_the_rest_out_of_the_window(window, suspended):

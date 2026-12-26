@@ -298,6 +298,11 @@ def _fmt_timestamp(value: float | None) -> str:
         return "nieznana"
 
 
+def _fmt_clock(value: float) -> str:
+    """The time of day, for what is going to happen within minutes; "" if nothing is."""
+    return time.strftime("%H:%M:%S", time.localtime(value)) if value else ""
+
+
 def _fmt_size(size: int | float | None) -> str:
     try:
         value = float(size or 0)
@@ -1577,6 +1582,7 @@ class AegisController:
             try:
                 if _safe_bool(getattr(monitor, "is_running", False)):
                     monitor.stop()
+                    self._leave_them_to_the_user()
             except Exception as exc:  # noqa: BLE001
                 self._warn(f"Nie można zatrzymać ochrony w czasie rzeczywistym: {exc}")
                 ok = False
@@ -1792,12 +1798,15 @@ class AegisController:
                 "again": again,
                 "got_away": record.got_away,
                 "certain": record.is_certain,
+                "formerly": list(record.formerly),
+                "ends": (ends := _fmt_clock(self.responder.will_end_at(record))),
                 "file_left": bool(left := self.responder.files_left(record)),
                 "state": (
                     "znowu działa" if again
                     else "już nie działa, został plik" if not running and left
                     else "już nie działa" if not running
-                    else "sprawdzany" if record.presumed else "czeka na decyzję"
+                    else "sprawdzany" if record.presumed
+                    else f"zakończę o {ends}" if ends else "czeka na decyzję"
                 ),
             }
             for record, running, again in records
@@ -1807,20 +1816,57 @@ class AegisController:
     def choices(row: dict[str, Any]) -> dict[str, str]:
         """What the question about a program is called, and its possible answers.
 
-        Without *end* there is nothing left to be ended or put away.
+        Without *end* there is nothing left to be ended or put away, and nothing to be
+        decided *later*.
         """
         name, over = one_line(row["name"]), not row["running"]
         if over and not row["again"] and not row["file_left"]:
-            return {"title": f"Program „{name}” już nie działa", "end": "", "keep": "Rozumiem"}
+            return {
+                "title": f"Program „{name}” już nie działa", "end": "", "keep": "Rozumiem",
+                "later": "",
+            }
         if over and not row["again"]:
             title, end = f"Został plik programu „{name}”", "Zabierz do kwarantanny"
         else:
             title, end = f"Zatrzymałem program „{name}”", "Zakończ program"
             if over:
                 title = f"Program „{name}” znowu działa"
+            elif row["on_trial"]:
+                title = f"Sprawdzam program „{name}”"
         return {
             "title": title, "end": end, "keep": f"{'Zostaw' if over else 'Wznów'} — znam ten program",
+            "later": "Nie kończ — zdecyduję później" if row["ends"] else "Zdecyduję później",
         }
+
+    def answered(self, row: dict[str, Any]) -> dict[str, str]:
+        """What takes the place of a question about a program that waits no more.
+
+        *how* it ended is "" if nobody knows.  For some minutes somebody does.
+        """
+        name, outcome = one_line(row["name"]), None
+        if self.responder is not None:
+            outcome = self.responder.what_became_of(row["pid"], row["created"])
+        if outcome is None:
+            return {
+                "title": f"Program „{name}” nie czeka już na decyzję", "how": "",
+                "text": "Nie ma już o czym decydować.",
+            }
+        how, what = outcome.how, outcome.describe()
+        if how == "ended" and not row["running"] and not row["again"]:
+            how, what = "taken", "przestał działać już wcześniej" + (
+                ", a jego plik jest w kwarantannie" if outcome.put_away else ""
+            )
+        title = {
+            "ended": f"Program „{name}” został zakończony",
+            "resumed": f"Program „{name}” został wznowiony",
+            "released": f"Program „{name}” działa dalej — to nie on niszczył pliki",
+            "cleared": f"To nie program „{name}” zniszczył pliki",
+            "kept": f"Plik programu „{name}” zostaje na miejscu",
+        }.get(how, f"Program „{name}” już nie działa")
+        text = f"Nie ma już o czym decydować: {what}."
+        if outcome.put_away:
+            text += " Jeśli to był Twój program, przywróć jego plik w zakładce Kwarantanna."
+        return {"title": title, "how": how, "text": text}
 
     @staticmethod
     def advise_suspended(row: dict[str, Any]) -> str:
@@ -1849,6 +1895,12 @@ class AegisController:
             return doubt + (
                 "Program już nie działa, a jego pliku nie ma na dysku, więc nie ma czego zabrać. "
                 "Zniszczone pliki trzeba odtworzyć z kopii zapasowej."
+            )
+        if row["ends"]:
+            return (
+                f"Program stoi i nic już nie zrobi. Zgodnie z ustawieniami o {row['ends']} zakończę "
+                "go sam, a jego plik zabiorę do kwarantanny. Jeśli go znasz i to Ty zleciłeś tę "
+                "pracę, wznów go przed tą godziną."
             )
         return (
             "Program stoi i nic już nie zrobi. Jeśli go znasz i to Ty zleciłeś tę pracę, "
@@ -1913,6 +1965,17 @@ class AegisController:
         with self._lock:
             self._quarantine_cache = None
         return results
+
+    def postpone(self, pid: int) -> str | None:
+        """The user does not want it to be ended before he has decided.  Returns why, if
+        that cannot be done any more."""
+        return self.responder.postpone(int(pid)) if self.responder is not None else None
+
+    def _leave_them_to_the_user(self) -> None:
+        """Protection was going to end these in a minute, and there is none any more."""
+        for record in self.responder.suspended() if self.responder is not None else ():
+            if record.ends_at and not self.responder.is_examined_elsewhere(record):
+                self.responder.postpone(record.pid)
 
     def resume_suspended(self, pid: int) -> ActionResult:
         """The user vouches for the program."""
@@ -2372,10 +2435,16 @@ class AegisController:
             (True, "Wstrzymano podejrzany program"),
         ):
             names = ", ".join(
-                row["name"] for row in waiting if row["running"] is running and row not in away
+                row["name"] for row in waiting
+                if row["running"] is running and row not in away and not row["ends"]
             )
             if names:
                 reasons.insert(0, f"{what}: {names}. Zdecyduj, co z nim zrobić.")
+        reasons[:0] = (
+            f"Wstrzymano podejrzany program: {row['name']}. O {row['ends']} zakończę go sam, "
+            "chyba że zdecydujesz inaczej."
+            for row in waiting if row["ends"]
+        )
         reasons[:0] = map(self._describe_away, away)
         for verdict in self._serious_verdicts():
             threat = describe_threat(verdict.threat_name)

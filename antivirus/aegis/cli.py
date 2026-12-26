@@ -701,6 +701,8 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _out(f"  Wznów:    {PROG} suspended resume PID")
         if not all(row["running"] for row in rows):
             _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
+        if any(row["ends"] for row in rows):
+            _out("  Przy kim stoi godzina, tego Aegis wtedy sam zakończy, chyba że go wznowisz.")
         if not all(row["certain"] for row in rows):
             _out("  Kto skończył się, zanim dało się go sprawdzić, jest tylko podejrzany.")
 

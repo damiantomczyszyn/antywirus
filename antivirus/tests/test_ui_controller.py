@@ -1358,6 +1358,95 @@ def test_the_user_is_told_why_a_program_was_stopped(ctrl, monkeypatch, on_trial)
 
 
 @pytest.fixture()
+def about_to_end(ctrl, config, program):
+    """With "zakończ od razu", and found guilty, as far as that can be said by now."""
+    config.behavior_action = ActionKind.KILL_PROCESS
+    config.save()
+    culprit = program()
+    destroy(ctrl, culprit, BILLS)
+    verdict = ctrl.behavior.verdict_for(culprit.pid)
+    verdict.program, verdict.circumstantial = str(culprit.script), True
+    assert ctrl.responder.handle_process_threat(verdict)[0].ok
+    ctrl.responder.confirm(culprit.pid, beyond_doubt=False)            # as the trial does
+    return culprit
+
+
+@needs_proc
+def test_the_user_is_told_when_a_program_will_be_ended(ctrl, about_to_end, capsys):
+    """"Program stoi i nic już nie zrobi", it said, and a minute later the program was gone
+    and its file with it.  In the window, on the dashboard and in the terminal alike."""
+    from aegis import cli
+
+    now = time.time()
+    [row] = ctrl.suspended_rows()
+    assert row["ends"] in {
+        time.strftime("%H:%M:%S", time.localtime(now + after)) for after in range(50, 62)
+    }
+    assert row["state"] == f"zakończę o {row['ends']}"
+    assert f"O {row['ends']} zakończę go sam" in news(ctrl)
+    assert f"o {row['ends']} zakończę go sam" in ctrl.advise_suspended(row)
+    assert ctrl.choices(row)["later"] == "Nie kończ — zdecyduję później"
+    assert cli.main(["--data-dir", str(ctrl.config.data_dir), "suspended", "list"]) == 1
+    said = capsys.readouterr().out
+    assert row["ends"] in said and "sam zakończy" in said
+
+
+@needs_proc
+@pytest.mark.parametrize("why", ["wyłączona", "zabita", "inne-ustawienie", "po-czasie"])
+def test_nobody_is_said_to_be_ended_with_nobody_there_to_do_it(ctrl, config, about_to_end, why):
+    """Whoever has found it guilty wants to end it.  Then he has to be there, too."""
+    record = ctrl.responder._suspended[about_to_end.pid]               # noqa: SLF001
+    assert ctrl.set_realtime(True)
+    assert "zakończę o" in ctrl.suspended_rows()[0]["state"]
+    if why == "wyłączona":
+        ctrl.set_realtime(False)
+        assert "poczeka na decyzję" in told(ctrl)
+    elif why == "zabita":
+        record.examiner = (2**22 + 7, 1.0)   # and this is the next one that was started
+    elif why == "inne-ustawienie":
+        config.behavior_action = ActionKind.SUSPEND_PROCESS
+    else:
+        record.ends_at -= 100
+    assert ctrl.suspended_rows()[0]["state"] == "czeka na decyzję"
+    # And what the user has been told holds, although protection comes back.
+    if why == "wyłączona":
+        assert ctrl.set_realtime(True)
+        assert ctrl.suspended_rows()[0]["state"] == "czeka na decyzję"
+        ctrl.responder.confirm(about_to_end.pid)                       # a minute later
+        assert about_to_end.poll() is None and about_to_end.script.exists()
+
+
+@needs_proc
+def test_a_program_the_user_was_asked_about_is_not_ended_without_a_warning(
+    ctrl, config, about_to_end
+):
+    """The settings may be changed while the question is on the screen."""
+    responder = ctrl.responder
+    config.behavior_action = ActionKind.SUSPEND_PROCESS
+    responder.reconsider(about_to_end.pid, "pliki niszczą się dalej")
+    responder.confirm(about_to_end.pid, beyond_doubt=False)
+    config.behavior_action = ActionKind.KILL_PROCESS
+    responder.confirm(about_to_end.pid)
+    assert about_to_end.poll() is None and about_to_end.script.exists()
+
+
+@needs_proc
+def test_whoever_comes_too_late_learns_what_was_decided(ctrl, about_to_end):
+    """"program 19496 nie czeka na decyzję" was all there was to learn."""
+    [row] = ctrl.suspended_rows()
+    ctrl.responder.confirm(about_to_end.pid)                           # when the minute is over
+    assert about_to_end.wait(5) is not None and not about_to_end.script.exists()
+    for late in (
+        ctrl.resume_suspended(about_to_end.pid).describe(),
+        ctrl.end_suspended(about_to_end.pid)[0].describe(),
+        ctrl.postpone(about_to_end.pid), ctrl.answered(row)["text"],
+    ):
+        assert "zakończono go o" in late and "w kwarantannie" in late
+    assert "„zly.py” został zakończony" in ctrl.answered(row)["title"]
+    assert "nie czeka na decyzję" in ctrl.resume_suspended(2**22 + 7).detail
+
+
+@pytest.fixture()
 def program(tmp_path):
     """Programs of the user, each a script of its own that waits until it is ended."""
     started = []

@@ -33,6 +33,7 @@ import signal
 import sys
 import threading
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -98,6 +99,7 @@ STATUS_COLORS: dict[str, str] = {
     "protected": "#1e8e3e",
     "warning": "#c77700",
     "threat": "#c5221f",
+    "settled": "#4a5561",
 }
 #: Rows of the results that need attention, in this order; clean files follow.
 ROW_ORDER = ("critical", "high", "medium", "low", "unchecked")
@@ -154,9 +156,28 @@ def tkinter_available() -> bool:
     return tk is not None
 
 
+def _identity(row: dict[str, Any]) -> tuple[int, float]:
+    """Which program a row is about: numbers alone are given out again."""
+    return row["pid"], row.get("created", 0.0)
+
+
 def _cells(*values: Any) -> tuple[str, ...]:
     """One row of a table, whatever a file or a program in it is called."""
     return tuple(one_line(value) for value in values)
+
+
+@dataclass
+class _Question:
+    """A window that asks about a program.  It has to be true for as long as it is open."""
+
+    window: Any
+    title: Any
+    details: Any
+    advice: Any                      # not a variable: Tcl minds which thread clears them away
+    buttons: Any                     # the frame they are in
+    row: dict[str, Any]              # the program, as last heard of
+    said: Any = None                 # at the moment
+    settled: bool = False            # there is nothing left to be asked
 
 
 class AegisApp:
@@ -191,6 +212,8 @@ class AegisApp:
         self._trees: list[Any] = []                  # repainted when the theme changes
         self._texts: list[Any] = []
         self._asked_about: set[tuple[int, float]] = set()
+        self._questions: dict[tuple[int, float], _Question] = {}   # those on the screen
+        self._decided_here: set[tuple[int, float]] = set()
         self._ranks: list[int] = []                  # of the rows on top of the results, in order
         self._row_ranks: dict[str, int] = {}
         self._suspended_shown: list[tuple[Any, ...]] | None = None
@@ -1053,53 +1076,129 @@ class AegisApp:
                 known = list(self._suspended_rows)
                 self.suspended_tree.selection_set(chosen if chosen in known else known[0])
             self._arrange_dashboard(deciding=bool(rows))
+        self._follow_questions(rows)
+        self._asked_about &= set(map(_identity, rows))         # who comes back is news again
         for row in rows:
-            who = (row["pid"], row["created"])
+            who = _identity(row)
             if not row["on_trial"] and who not in self._asked_about:
-                self._asked_about.add(who)
                 self.ask_about_suspended(row)
+            if not row["on_trial"] or who in self._questions:
+                self._asked_about.add(who)
+
+    def _follow_questions(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Anybody may decide: the user in a terminal, or Aegis itself, once it is certain.
+
+        So what is on the screen has to be looked at again and again.  Otherwise it says that
+        a program stands still while that one is destroying the rest.
+        """
+        known_as = {tuple(who): row for row in rows for who in row["formerly"]}
+        known_as.update({_identity(row): row for row in rows})
+        questions, self._questions = self._questions, {}
+        for who, question in questions.items():
+            if not self._guard_exists(question.window):
+                continue
+            row = known_as.get(who)
+            if row is not None and _identity(row) in self._questions:
+                question.window.destroy()            # there is one about this program already
+            elif row is not None:
+                self._questions[_identity(row)] = question
+                self._ask(question, row)
+            elif who in self._decided_here:
+                question.window.destroy()
+            else:
+                self._questions[who] = question
+                self._conclude(question)
 
     def ask_about_suspended(self, row: dict[str, Any]) -> Any:
         """The question everything leads up to: end this program or let it go on?"""
+        question = self._questions.get(_identity(row))
+        if question is not None and self._guard_exists(question.window):
+            question.window.lift()
+            return question.window
         window = tk.Toplevel(self.root)
-        window.title("Aegis zatrzymał program")
         window.configure(bg=THEMES.get(self.controller.config.theme, THEMES["dark"])["window"])
         self._guard("question_geometry", self._place, window, 780, 520)
-        self._guard("question_top", window.attributes, "-topmost", True)
 
-        choices = self.controller.choices(row)
-        tk.Label(
-            window, font=FONT_H1, text=choices["title"], bg=STATUS_COLORS["threat"], fg="#ffffff",
-            padx=16, pady=12, anchor="w",
-        ).pack(fill="x")
+        title = tk.Label(window, font=FONT_H1, fg="#ffffff", padx=16, pady=12, anchor="w")
+        title.pack(fill="x")
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         buttons = ttk.Frame(frame)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
         # Not among the details, where it could be scrolled out of sight.
-        self._wrapped(frame, text=self.controller.advise_suspended(row)).pack(
-            side="bottom", fill="x", pady=(10, 0)
-        )
+        advice = self._wrapped(frame)
+        advice.pack(side="bottom", fill="x", pady=(10, 0))
         box = self._text_box(frame, wrap="word", height=12)
         box.pack(fill="both", expand=True)
-        box.insert("1.0", self.controller.explain_suspended(row, advice=False))
-        box.configure(state="disabled")
-
-        def decide(action: Callable[[int], Any], label: str) -> None:
-            window.destroy()
-            self._carry_out(label, action, row["pid"])
-
-        if choices["end"]:
-            ttk.Button(
-                buttons, text=choices["end"], style="Accent.TButton",
-                command=lambda: decide(self.controller.end_suspended, "zakończenie programu"),
-            ).pack(side="left", padx=(0, 8))
-            ttk.Button(buttons, text="Zdecyduję później", command=window.destroy).pack(side="right")
-        ttk.Button(
-            buttons, text=choices["keep"],
-            command=lambda: decide(self.controller.resume_suspended, "wznowienie programu"),
-        ).pack(side="left")
+        question = _Question(window, title, box, advice, buttons, row)
+        self._questions[_identity(row)] = question
+        self._ask(question, row)
         return window
+
+    def _ask(self, question: _Question, row: dict[str, Any]) -> None:
+        """Ask what there is to be decided about the program now."""
+        controller, question.row = self.controller, row
+        choices, advice = controller.choices(row), controller.advise_suspended(row)
+        details = controller.explain_suspended(row, advice=False)
+        if question.said == (choices, advice, details):
+            return
+        same_answers = not question.settled and question.said and question.said[0] == choices
+        question.said, question.settled = (choices, advice, details), False
+        self._guard("question_top", question.window.attributes, "-topmost", True)
+        question.window.title(f"Aegis AV — {choices['title']}")
+        question.title.configure(text=choices["title"], bg=STATUS_COLORS["threat"])
+        question.advice.configure(text=advice)
+        box, place = question.details, question.details.yview()[0]
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("1.0", details)
+        box.configure(state="disabled")
+        box.yview_moveto(place)                      # where the user has been reading
+        if same_answers:
+            return                                   # or a click might meet nothing
+
+        def decide(action: Callable[..., Any], label: str) -> None:
+            question.window.destroy()
+            self._decided_here.add(_identity(question.row))
+            self._carry_out(label, action, question.row["pid"])
+
+        def later() -> None:
+            question.window.destroy()
+            if question.row["ends"]:
+                self._carry_out("odłożenie decyzji", controller.postpone, question.row["pid"])
+
+        self._put_buttons(question, *(
+            (choices[answer], command) for answer, command in (
+                ("end", lambda: decide(controller.end_suspended, "zakończenie programu")),
+                ("keep", lambda: decide(controller.resume_suspended, "wznowienie programu")),
+                ("later", later),
+            )
+        ))
+
+    def _conclude(self, question: _Question) -> None:
+        """It has been decided elsewhere.  Whoever comes back to this window finds out what."""
+        answered = self.controller.answered(question.row)
+        if question.said == answered or question.settled and not answered["how"]:
+            return                                   # by now nobody remembers any more
+        question.said, question.settled = answered, True
+        question.window.title(f"Aegis AV — {answered['title']}")
+        question.title.configure(text=answered["title"], bg=STATUS_COLORS["settled"])
+        question.advice.configure(text=answered["text"])
+        self._put_buttons(question, ("", None), ("", None), ("Zamknij", question.window.destroy))
+        self._guard("question_top", question.window.attributes, "-topmost", False)
+
+    @staticmethod
+    def _put_buttons(question: _Question, *answers: tuple[str, Callable[[], None] | None]) -> None:
+        """The first one is the drastic one, and the last one stands apart."""
+        for old in question.buttons.winfo_children():
+            old.destroy()
+        for place, (text, command) in enumerate(answers):
+            if text:
+                button = ttk.Button(question.buttons, text=text, command=command)
+                if not place:
+                    button.configure(style="Accent.TButton")
+                last = place == len(answers) - 1
+                button.pack(side="right" if last else "left", padx=(0, 0 if last else 8))
 
     def _refresh_progress(self) -> None:
         progress = self.controller.scan_progress()
@@ -1522,6 +1621,7 @@ class AegisApp:
         if row is None:
             return
         self._status(f"Kończenie programu {row['name']}...")
+        self._decided_here.add(_identity(row))
         self._carry_out("zakończenie programu", self.controller.end_suspended, row["pid"])
 
     def on_suspended_resume(self) -> None:
@@ -1529,14 +1629,13 @@ class AegisApp:
         if row is None:
             return
         self._status(f"Wznawianie programu {row['name']}...")
+        self._decided_here.add(_identity(row))
         self._carry_out("wznowienie programu", self.controller.resume_suspended, row["pid"])
 
     def on_suspended_details(self, event: Any = None) -> None:
         row = self._chosen_suspended()
         if row is not None:
-            self.show_details(
-                f"Wstrzymany program: {row['name']}", None, self.controller.explain_suspended(row)
-            )
+            self.ask_about_suspended(row)            # which says it all, and stays true
 
     # ==================================================================
     # Commands - scan result rows

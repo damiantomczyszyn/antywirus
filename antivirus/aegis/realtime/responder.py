@@ -124,6 +124,8 @@ _SETTLED_SEC = EVIDENCE_TTL + 60.0
 #: second was started only when the first was over or about to end.
 _SAME_ATTACK_SEC = 60.0
 _BEFORE_SEC = 2.0
+#: To end somebody, once the time has come.  After that something has come in between.
+_TAKES_A_MOMENT = 5.0
 #: How many times to go after a program that is always gone by the time we arrive.
 _CHASES = 40
 #: So many of the documents a program has destroyed are kept with it.  That is read and
@@ -171,6 +173,10 @@ class SuspendedProcess:
     # Over before it could be stopped.  So it was never put to the test, and unless there is
     # proof, only numbers speak against it.
     got_away: bool = False
+    # When it is going to be ended without asking, 0 for never: the settings may want that,
+    # but the user has a right to know - and to more time, if he asks for it.
+    ends_at: float = 0.0
+    postponed: bool = False
 
     @property
     def label(self) -> str:
@@ -219,6 +225,7 @@ class SuspendedProcess:
         if record.examiner is not None:
             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
         record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
+        record.ends_at = float(record.ends_at)
         return record
 
 
@@ -235,6 +242,19 @@ class Outcome:
     label: str = ""
     put_away: bool = False           # its file is in quarantine
     lost_in_all: int = 0             # documents that have been written down
+
+    def describe(self) -> str:
+        """For the user, as the rest of a sentence about the program."""
+        at = time.strftime("%H:%M:%S", time.localtime(self.when))
+        return {
+            "ended": f"zakończono go o {at}",
+            "resumed": f"wznowiono go o {at} na życzenie użytkownika",
+            "released": f"wznowiono go o {at}, bo to nie on niszczył pliki",
+            "kept": "jego plik zostaje na miejscu, bo użytkownik go zna",
+            "cleared": "to nie on zniszczył dokumenty, tylko inny program",
+        }.get(self.how, "przestał działać") + (
+            ", a jego plik jest w kwarantannie" if self.put_away else ""
+        )
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "Outcome":
@@ -960,6 +980,7 @@ class Responder:
             for record in self._suspended.values():
                 record.since -= seconds
                 record.woken_at -= seconds
+                record.ends_at -= seconds if record.ends_at else 0.0
 
     def _is_there(self, pid: int, created: float) -> bool:
         return self._process_exists(pid) and self._is_same(pid, created)
@@ -1179,6 +1200,7 @@ class Responder:
                 record.severity = evidence.severity.value
             lost = self._note_losses(record)
             wrongly = self._clear_names(record)
+            end = self._is_to_be_ended(record, ask=ask, news=news, beyond_doubt=beyond_doubt)
             self._save_suspended()
         for name in wrongly:
             self._say(
@@ -1186,7 +1208,6 @@ class Responder:
                 "trwało dalej, gdy tamten program już nie działał.", level="info",
             )
         self._write_down(lost, record.label)
-        end = self._config.behavior_action == ActionKind.KILL_PROCESS.value and not ask
         if end and beyond_doubt:
             return self.end_suspended(pid)
         if not news:
@@ -1202,6 +1223,49 @@ class Responder:
         )
         self._publish(result, record.threat_name, pid=pid)
         return [result]
+
+    def _is_to_be_ended(
+        self, record: SuspendedProcess, *, ask: bool, news: bool, beyond_doubt: bool
+    ) -> bool:
+        """Without asking, that is.  As long as the verdict may turn out to be wrong the user
+        is asked all the same, and then it is only ended if he has been told so."""
+        from .trial import REOPEN_SEC        # which needs this module itself
+
+        end = (
+            self._config.behavior_action == ActionKind.KILL_PROCESS
+            and not ask and not record.postponed and bool(news or record.ends_at)
+        )
+        if not end or beyond_doubt:
+            record.ends_at = 0.0
+        else:
+            # If this is not the first time that it is found guilty, the minute has begun then.
+            record.ends_at = record.ends_at or time.time() + REOPEN_SEC
+            record.examiner = self._me
+        return end
+
+    def will_end_at(self, record: SuspendedProcess) -> float:
+        """When it is going to be ended without asking, or 0.  Whoever wanted to may be over
+        by now, or have been told something else."""
+        mine = record.examiner == self._me
+        if (
+            record.presumed or time.time() > record.ends_at + _TAKES_A_MOMENT
+            or not (mine or self.is_examined_elsewhere(record))
+            or mine and self._config.behavior_action != ActionKind.KILL_PROCESS
+        ):
+            return 0.0
+        return record.ends_at
+
+    def postpone(self, pid: int) -> str | None:
+        """Whatever the settings say, this one waits until the user has decided.  If it is
+        too late for that, this is why."""
+        with self._lock:
+            record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
+            if record is None:
+                return self._nothing_to_decide(pid)
+            record.postponed, record.ends_at = True, 0.0
+            self._save_suspended()
+        self._say(f"Program {record.label} stoi i poczeka na decyzję.", level="info")
+        return None
 
     def _clear_names(self, culprit: SuspendedProcess) -> list[str]:
         """Whoever has been named although it was the work of *culprit* all the time.
@@ -1247,7 +1311,7 @@ class Responder:
                 over = next((r for r in self._undecided() if r.is_known_as(pid)), None)
                 if over is None:
                     return self._refuse(
-                        target, f"program {pid} nie czeka na decyzję", kind=ActionKind.RESUME_PROCESS
+                        target, self._nothing_to_decide(pid), kind=ActionKind.RESUME_PROCESS
                     )
                 return self._bump(ActionResult(
                     kind=ActionKind.RESUME_PROCESS, target=target, ok=True, detail=self._keep(over),
@@ -1306,6 +1370,14 @@ class Responder:
     def _drop(self, over: SuspendedProcess) -> None:
         self._left_behind = [other for other in self._left_behind if other is not over]
 
+    def _nothing_to_decide(self, pid: int) -> str:
+        """Perhaps because it has been decided already, by whomever."""
+        settled = [outcome for outcome in self._settled.values() if outcome.pid == pid]
+        if not settled:
+            return f"program {pid} nie czeka na decyzję"
+        last = max(settled, key=lambda outcome: outcome.when)
+        return f"{last.label or 'ten program'} nie czeka już na decyzję: {last.describe()}"
+
     def end_suspended(self, pid: int) -> list[ActionResult]:
         """The user confirms the threat: kill the process and put its program away."""
         record = next((r for r in self.suspended() if r.is_known_as(pid)), None)
@@ -1346,7 +1418,7 @@ class Responder:
         with self._lock:
             record = next((r for r in self._undecided() if r.is_known_as(pid)), None)
             if record is None:
-                return [self._refuse(f"pid:{pid}", f"program {pid} nie czeka na decyzję")]
+                return [self._refuse(f"pid:{pid}", self._nothing_to_decide(pid))]
             again = {
                 other: self._start_time(other)
                 for other in self._running_again([record]).get(0, [])

@@ -272,7 +272,9 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   obudził, a na koniec dzieli los winnego.
 
 Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
-i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
+i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach. Okno
+i `aegis suspended list` mówią, o której to nastąpi, a w oknie można to jeszcze odłożyć.
+Bez takiej zapowiedzi nie jest kończony nikt, o kogo już zapytano.
 
 Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
 wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
@@ -341,9 +343,10 @@ Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny st
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
 decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
 w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
-więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
-zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
-chwili gdzie indziej.
+więc wznowić w oknie. Zapisane jest też, jaka zapadła decyzja, dlatego pytanie, które
+wisi na ekranie, przestaje pytać i mówi, co się stało, ktokolwiek zdecydował. Pliki, które
+ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian (`locking.py`), żeby
+nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
 
 To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
