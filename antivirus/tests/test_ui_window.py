@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from aegis.config import Config
+from aegis.core.signatures import SignatureDB
 from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
@@ -31,6 +32,7 @@ from aegis.models import (
 )
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.responder import Responder, SuspendedProcess
+from test_core_signatures import database, spoil_an_index_page
 from test_ui_controller import (  # noqa: F401 - published is a fixture
     BILLS, KEY_PAGES, WITH_A_KEY, destroy, look_around, published,
 )
@@ -274,6 +276,31 @@ def test_a_source_switched_on_in_the_table_is_fetched_at_once(window, published)
     settle(window, lambda: window.feeds_tree.set("feodo_aggressive", "status") == "aktualne")
     assert window.controller.db.count_of("feodo_aggressive") == 3
     assert not window.controller.db.count_of("feodo_ipblocklist"), "o resztę nikt nie prosił"
+
+
+@pytest.fixture()
+def damaged(config) -> Path:
+    spoil_an_index_page(database(config.db_path))
+    return config.db_path
+
+
+def test_what_became_of_a_damaged_database_is_told_on_the_main_page(damaged, window):
+    """Until it has been in front.  Whoever has not seen it is told the next time as well."""
+    def told_to_others() -> str:
+        with SignatureDB(damaged) as another:
+            return another.notice
+
+    told = told_to_others()
+    assert "signatures.uszkodzona.db" in told and "900 wskaźników" in told
+    first = window.notebook.select()
+    window.notebook.select(window.notebook.index("end") - 1)
+    settle(window)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert told in window.var_banner_detail.get() and told_to_others() == told
+    window.notebook.select(first)
+    settle(window, lambda: told_to_others() == "")
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert told in window.var_banner_detail.get()
 
 
 def test_an_update_under_way_is_no_failure(window, monkeypatch):

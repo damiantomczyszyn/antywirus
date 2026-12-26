@@ -141,16 +141,21 @@ Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. S
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
 
-Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baza
-zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
-Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
-miejscu.
+Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db` i zaczyna się nowa
+baza. Przechodzi do niej wszystko, co da się jeszcze odczytać, bo skrótów z MalwareBazaar
+i ClamAV ani własnych list nikt nie pobierze drugi raz. Jedna zepsuta strona pliku
+kosztuje zwykle najwyżej kilkadziesiąt wskaźników. Listy z internetu pobiera od nowa
+najbliższa aktualizacja. Co się stało, mówi *Pulpit* i każde polecenie, dopóki ktoś tego
+nie przeczyta, bo pierwsze mogło się na to natknąć zadanie, którego wyniku nikt nie
+ogląda. Wyniki `scan --json` i `update --json` mają to w polu `notices`. Baza zajęta,
+niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na miejscu.
 
 To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
 Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,
 która jest. Na dysku pełnym do ostatniego bajtu nie da się bazy nawet otworzyć do
 odczytu, więc skanowanie i ochrona pracują wtedy na jej kopii w pamięci, dopóki nie
-zwolni się miejsce.
+zwolni się miejsce. Jeśli jest przy tym uszkodzona, zostają im do tego czasu tylko
+wskaźniki wbudowane.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:

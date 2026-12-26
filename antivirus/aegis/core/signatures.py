@@ -25,10 +25,11 @@ Design constraints that shaped this module
   journal and in the database, so before writing much we see whether there is room
   (:meth:`SignatureDB._claim`).  And as SQLite cannot open a file on a disk that is full,
   not even for reading, a copy in memory has to do then (:meth:`SignatureDB._make_do`).
-* **Files get damaged.**  Everything in this one can be had again, from the program
-  itself and from the next update, whereas an antivirus without its database is of no
-  use to anybody.  So a damaged file is put aside and a new one begun, whether that is
-  noticed on opening it or months later (:meth:`SignatureDB._start_over`).
+* **Files get damaged.**  An antivirus without its database is of no use to anybody, so a
+  damaged file is put aside and a new one begun, whether that is noticed on opening it or
+  months later (:meth:`SignatureDB._start_over`).  Not everything can be had again from
+  the next update: neither hashes collected day by day nor the user's own lists.  So
+  whatever can still be read is taken over (:meth:`SignatureDB._rescue`).
 
 A ``PATTERN`` may carry modifiers in its tags.  ``nocase`` ignores ASCII case
 (Windows commands are case-insensitive, so any capitalisation has to match) and
@@ -55,12 +56,13 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
-from itertools import groupby
+from itertools import groupby, islice
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO, TypeVar
 from urllib.parse import quote_from_bytes
 
+from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
 from ..locking import SharedLock
 from ..models import (
@@ -119,6 +121,17 @@ _STREAM_WINDOW = 8 << 20
 #: Rows fetched at a time when going through all of them.
 _BATCH = 1000
 
+#: Rows of a damaged database taken over at a time.
+_PORTION = 20_000
+
+#: Row numbers from one attempt to the next to go on reading behind a bad page.  There are
+#: some forty rows on a page.  The further away we get, the wider the steps may be.
+_STRIDE = 8
+_WIDER = 1024
+
+#: More than there will ever be.
+_LAST_ROW = 1 << 62
+
 #: Seconds to wait for another process to finish writing.  A 100k-row feed
 #: import holds the write lock for about a second.
 _BUSY_TIMEOUT = 15.0
@@ -129,6 +142,12 @@ DISK_FULL = (
     "miejsca, Aegis jej nie zaktualizuje ani nie przeniesie niczego do kwarantanny."
 )
 _NOTHING_LEFT = 1 << 20
+
+#: And if the database is damaged as well.
+_FULL_AND_DAMAGED = (
+    "Baza sygnatur jest uszkodzona, a dysk pełny, więc nie ma gdzie zacząć nowej. Dopóki nie "
+    "zwolnisz miejsca, Aegis zna tylko wskaźniki wbudowane i niczego nie przeniesie do kwarantanny."
+)
 
 #: Bytes to be left for everybody else after writing a lot.
 _SPARE = 16 << 20
@@ -456,6 +475,19 @@ def _row_to_indicator(row: Sequence[Any]) -> Indicator:
     )
 
 
+def _made_out(row: Sequence[Any] | None) -> tuple[Any, ...] | None:
+    """*row* of a damaged database, unless nonsense has become of it."""
+    if row is None or not all(isinstance(text, str) for text in row[:7]):
+        return None
+    try:
+        indicator = _row_to_indicator(row)
+    except (TypeError, ValueError):
+        return None
+    if "\ufffd" in indicator.value + indicator.source or not acceptable(indicator):
+        return None
+    return _indicator_to_row(indicator)
+
+
 def _indicator_to_row(ind: Indicator, source: str | None = None) -> tuple[Any, ...]:
     return (
         ind.kind.value,
@@ -496,16 +528,122 @@ def _file_id(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+def _only_reading(path: Path, *, alone: bool = False) -> sqlite3.Connection:
+    """A connection that writes nothing, and creates nothing if the file has gone.
+
+    That can only be said in the form of an address.  With *alone*, nothing next to the file
+    is needed either, but then neither is a journal looked at.
+    """
+    place = os.fsencode(path.absolute().as_posix())
+    if not place.startswith(b"/"):                          # C:/Users/...
+        place = b"/" + place
+    return sqlite3.connect(
+        f"file://{quote_from_bytes(place, safe='/:')}?mode=ro{'&immutable=1' if alone else ''}",
+        uri=True, check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT,
+    )
+
+
+def _legible(path: Path) -> Iterator[Sequence[Any] | None]:
+    """The rows that can still be read in a damaged database, and ``None`` for every place
+    where there may have been others."""
+    journal = Path(f"{path}-wal")
+    alone = not journal.is_file() or not journal.stat().st_size
+    try:
+        with closing(_only_reading(path, alone=alone)) as conn:
+            conn.text_factory = _decode_anything
+            conn.execute("PRAGMA writable_schema=ON")    # or one cut in half is refused altogether
+            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            for (name,) in tables:
+                table = '"' + name.replace('"', '""') + '"'
+                # Told by how many columns it has, as a name may be what is damaged.
+                columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
+                if len(columns) == len(_COLUMNS.split(",")):
+                    yield from _legible_rows(conn, table)
+                    return
+    except sqlite3.DatabaseError:
+        pass
+    yield None
+
+
+def _legible_rows(conn: sqlite3.Connection, table: str) -> Iterator[Sequence[Any] | None]:
+    """By row number and without the indexes, so that a bad page costs no more than what is
+    on it."""
+    at = 0                                               # we have been this far
+    while True:
+        try:
+            for row in _in_turn(conn, table, at + 1, _LAST_ROW):
+                at = max(at, row[0])
+                yield row[1:]
+            return
+        except sqlite3.DatabaseError:
+            yield None
+        behind = _next_legible(conn, table, at)
+        if behind is None:                               # it was the end that is bad
+            return
+        with suppress(sqlite3.DatabaseError):            # and from there back to the bad page
+            for row in _in_turn(conn, table, at + 1, behind - 1, "DESC"):
+                yield row[1:]
+        at = behind - 1
+
+
+def _in_turn(
+    conn: sqlite3.Connection, table: str, low: int, high: int, order: str = "ASC"
+) -> Iterator[Sequence[Any]]:
+    """Rows *low* to *high* with their numbers, as far as they can be read."""
+    question = (
+        f"SELECT rowid, * FROM {table} NOT INDEXED "
+        f"WHERE rowid BETWEEN ? AND ? ORDER BY rowid {order}"
+    )
+    try:
+        for row in conn.execute(question, (low, high)):
+            if order == "ASC":
+                low = max(low, row[0] + 1)
+            else:
+                high = min(high, row[0] - 1)
+            yield row
+    except sqlite3.DatabaseError:
+        # Python is always one row ahead, and if that fails, the one it had is lost, too.
+        yield from conn.execute(f"{question} LIMIT 1", (low, high)).fetchall()
+        raise
+
+
+def _next_legible(conn: sqlite3.Connection, table: str, bad: int) -> int | None:
+    """Where something can be read again after row *bad*, or up to :data:`_STRIDE` later.
+
+    It may be on the next page or a hundred thousand rows away, and most of the numbers in
+    between may be those of rows deleted long ago.  So the steps get longer, and once there
+    is something, we go back and look more closely.
+    """
+    question = f"SELECT 1 FROM {table} NOT INDEXED WHERE rowid >= ? ORDER BY rowid LIMIT 1"
+    while True:
+        at = bad
+        while True:
+            step = _STRIDE + (at - bad) // _WIDER
+            if at + step > _LAST_ROW:
+                return None
+            with suppress(sqlite3.DatabaseError):
+                conn.execute(question, (at + step,)).fetchall()
+                break
+            at += step
+        if step == _STRIDE:
+            return at + step
+        bad = at
+
+
+def _move(database: Path, place: Path) -> None:
+    """Along with its journal.  That goes first: SQLite would apply it to whatever it finds
+    under the former name."""
+    for part in ("-wal", "-shm", ""):
+        Path(f"{place}{part}").unlink(missing_ok=True)
+        if os.path.exists(f"{database}{part}"):
+            os.replace(f"{database}{part}", f"{place}{part}")
+
+
 class _Readers:
     """Connections that only look things up, each of them lent to one thread at a time."""
 
     def __init__(self, path: Path) -> None:
-        # As an address, because only that way it can be said that nothing is to be written,
-        # and nothing created if the file has gone.
-        place = os.fsencode(path.absolute().as_posix())
-        if not place.startswith(b"/"):                      # C:/Users/...
-            place = b"/" + place
-        self._address = f"file://{quote_from_bytes(place, safe='/:')}?mode=ro"
+        self._path = path
         self.text_factory: Callable[[bytes], str] = str
         #: Taken from and returned to without a lock, as either is a single step.
         self._idle: list[sqlite3.Connection] = []
@@ -522,10 +660,7 @@ class _Readers:
                 if self._over:
                     return None
                 try:
-                    conn = sqlite3.connect(
-                        self._address, uri=True,
-                        check_same_thread=False, isolation_level=None, timeout=_BUSY_TIMEOUT,
-                    )
+                    conn = _only_reading(self._path)
                 except sqlite3.Error:
                     return None
                 self._count += 1
@@ -576,15 +711,19 @@ def _room_taken_by(row: Sequence[Any]) -> int:
 
 
 def _on_sound_data(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Should the database turn out to be damaged, do it again with a new one."""
+    """Should the database turn out to be damaged, do it again with a new one.
+
+    Twice, as the one that has just taken the place of ours may be damaged, too.
+    """
 
     @functools.wraps(method)
     def careful(self: "SignatureDB", *args: Any, **kwargs: Any) -> Any:
-        conn = self._conn
-        try:
-            return method(self, *args, **kwargs)
-        except sqlite3.DatabaseError as trouble:
-            self._remedy(conn, trouble)
+        for _attempt in range(2):
+            conn = self._conn
+            try:
+                return method(self, *args, **kwargs)
+            except sqlite3.DatabaseError as trouble:
+                self._remedy(conn, trouble)
         return method(self, *args, **kwargs)
 
     return careful
@@ -610,6 +749,9 @@ class SignatureDB:
         self._pattern_span = 0               # bytes covered by the longest pattern
         self._shipped: list[tuple[Any, ...]] = []     # what the product brings along
         self._notice = ""
+        self._aftermath = ""                 # what has become of a damaged database
+        self._untold = False                 # and does the user know?
+        self._rescuing = threading.Lock()
         #: Where a damaged database has gone, if there was one.
         self.set_aside: Path | None = None
         self._conn: sqlite3.Connection = None  # type: ignore[assignment]
@@ -624,10 +766,12 @@ class SignatureDB:
                 self._make_do(trouble)
             else:
                 self._start_over(trouble)
+        self._rescue()                       # perhaps somebody was interrupted at it
         count = len(self)
         self._publish(
             EventType.DB_LOADED,
-            f"Baza sygnatur gotowa: {count} wskaźników (wersja {self.version()})",
+            f"Baza sygnatur gotowa: {count_pl(count, 'wskaźnik', 'wskaźniki', 'wskaźników')} "
+            f"(wersja {self.version()})",
             count=count,
             version=self.version(),
             path=str(self.path) if self.path else ":memory:",
@@ -636,7 +780,25 @@ class SignatureDB:
     @property
     def notice(self) -> str:
         """What the user has to know about the file itself, if anything."""
-        return self._notice or (DISK_FULL if self._free() < _NOTHING_LEFT else "")
+        own = self._notice or (DISK_FULL if self._free() < _NOTHING_LEFT else "")
+        return " ".join(filter(None, (self._aftermath, own)))
+
+    def notice_seen(self) -> None:
+        """The user has read it.
+
+        What has become of a damaged database is kept in the new one until then: the first
+        to find the damage may well be a job whose output nobody reads.  We go on saying it
+        for as long as we run, but nobody else has to.
+        """
+        # The window says so all the time, and must not be kept waiting by somebody who writes.
+        if not self._untold or not self._lock.acquire(blocking=False):
+            return
+        try:
+            with suppress(sqlite3.Error), self._not_waiting():    # or it is told once more
+                self._note("notice", None)
+                self._untold = False
+        finally:
+            self._lock.release()
 
     # ------------------------------------------------------------------
     # internals
@@ -675,6 +837,7 @@ class SignatureDB:
         #: Tells this database from any other that has stood, or will stand, in its
         #: place.  Empty for one begun by a version that did not make the difference.
         self.identity = self._read_meta("identity") or ""
+        self._hear(self._read_meta("notice"))
         self._conn.text_factory = str                 # much faster, but see _remedy()
         if self.path is not None and copy is None:
             self._file = _file_id(self.path)
@@ -707,22 +870,25 @@ class SignatureDB:
                 if not self._closed and _file_id(self.path) not in (None, self._file):
                     self._exchange()
 
-    def _exchange(self) -> bool:
-        """Open the file anew, and only then let go of what we have (caller holds the lock)."""
+    def _exchange(self) -> Exception | None:
+        """Open the file anew, and only then let go of what we have (caller holds the lock).
+
+        Returns what the matter is if that does not work.
+        """
         conn, readers, makeshift = self._conn, self._readers, self._makeshift
         self._readers = None
+        trouble = None
         try:
             self._open()
-        except (sqlite3.DatabaseError, UnicodeDecodeError):
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
+            trouble = exc
             conn, self._conn = self._conn, conn                 # better the old one than none
             readers, self._readers = None, readers
-            self._makeshift, worked = makeshift, False
-        else:
-            worked = True
+            self._makeshift = makeshift
         if readers is not None:
             readers.dismiss()
         conn.close()
-        return worked
+        return trouble
 
     # -- room on the disk ----------------------------------------------
     def _free(self) -> int:
@@ -780,11 +946,18 @@ class SignatureDB:
         with suppress(OSError, sqlite3.Error):
             if os.path.getsize(f"{self.path}-wal") <= _BIG_JOURNAL:
                 return
-            self._conn.execute("PRAGMA busy_timeout=1000")         # it can also wait
-            try:
+            with self._not_waiting(1.0):                           # it can also wait
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            finally:
-                self._conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT * 1000)}")
+
+    @contextmanager
+    def _not_waiting(self, patience: float = 0.0) -> Iterator[None]:
+        """Do not wait for other processes the way one has to with something important."""
+        conn = self._conn
+        conn.execute(f"PRAGMA busy_timeout={int(patience * 1000)}")
+        try:
+            yield
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT * 1000)}")
 
     def _make_do(self, trouble: Exception) -> None:
         """Go on with a copy in memory for as long as the disk is full.
@@ -793,12 +966,15 @@ class SignatureDB:
         unless it has the file all to itself.  So it does, for the moment that copying
         takes.  Just to declare the file unchangeable would do as well, but then nobody
         looks at the journal, and there may be a lot in it that found no room elsewhere.
+
+        A damaged one stays where it is until there is room for another, and the copy empty.
         """
         self._shut()
         assert self.path is not None
+        damaged = _is_damaged(trouble)
         copy = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
         try:
-            if self.path.is_file():
+            if self.path.is_file() and not damaged:
                 with closing(
                     sqlite3.connect(str(self.path), isolation_level=None, timeout=_BUSY_TIMEOUT)
                 ) as there:
@@ -809,7 +985,10 @@ class SignatureDB:
             copy.close()
             raise type(trouble)(f"{self.path}: {trouble}") from trouble
         self._look_again = time.monotonic() + _LOOK_AGAIN
-        self._publish(EventType.LOG, DISK_FULL, level="warning")
+        if damaged:
+            self._tell(_FULL_AND_DAMAGED)
+        else:
+            self._publish(EventType.LOG, DISK_FULL, level="warning")
 
     def _return_to_the_file(self) -> None:
         """Is there room again?  Then the copy in memory has done its duty."""
@@ -817,9 +996,15 @@ class SignatureDB:
             if self._closed or not self._makeshift:
                 return
             self._look_again = time.monotonic() + _LOOK_AGAIN
-            if self._free() >= _NOTHING_LEFT and self._exchange() and self._shipped:
+            if self._free() < _NOTHING_LEFT:
+                return
+            trouble = self._exchange()
+            if trouble is not None and _is_damaged(trouble):
+                self._start_over(trouble)
+            elif trouble is None and self._shipped:
                 # The version of the program may be one that the file has not met yet.
                 SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
+        self._rescue()
 
     def _start_over(self, trouble: Exception) -> None:
         """Put a damaged database aside and begin a new one in its place.
@@ -832,37 +1017,109 @@ class SignatureDB:
         self._shut()
         if not _is_damaged(trouble):
             raise type(trouble)(f"{self.path}: {trouble}") from trouble
-        aside = self.path.with_name(f"{self.path.stem}.uszkodzona{self.path.suffix}")
+        if self._free() < _NOTHING_LEFT:
+            self._make_do(trouble)
+        else:
+            self._replace(trouble)
+        if self._shipped:
+            # Not to be tried again: a disk that spoils everything would keep us at it.
+            SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
+
+    def _replace(self, trouble: Exception) -> None:
+        assert self.path is not None
+        aside, moved = self._aside(), False
         try:
             with SharedLock(f"{self.path}.lock"):
                 # Another Aegis may have noticed as well.  Then what is there by now is
                 # its new database, and moving that would leave it without one.
                 if _file_id(self.path) == self._file:
-                    # The journal first: SQLite would apply it to the new database.
-                    for part in ("-wal", "-shm", ""):
-                        Path(f"{aside}{part}").unlink(missing_ok=True)
-                        if os.path.exists(f"{self.path}{part}"):
-                            os.replace(f"{self.path}{part}", f"{aside}{part}")
+                    _move(self.path, aside)
+                    moved = True
                 self._open()
+                if moved:
+                    self._note("rescue", "1")
         except (OSError, sqlite3.DatabaseError) as exc:
             # On Windows, for as long as another program has it open.  Until then the
             # part that can be read is better than nothing.
             self._shut()
-            with suppress(sqlite3.DatabaseError):
+            with suppress(OSError, sqlite3.DatabaseError):
+                if moved:                # nobody would ever look for what is left in it
+                    _move(aside, self.path)
                 self._open()
             raise sqlite3.DatabaseError(
                 f"{self.path}: {trouble}; nie udało się zacząć nowej bazy: "
                 f"{getattr(exc, 'strerror', None) or exc}"
             ) from exc
         self.set_aside = aside
-        if self._shipped:
-            # Not to be tried again: a disk that spoils everything would keep us at it.
-            SignatureDB._store.__wrapped__(self, self._shipped, _BUILTIN)
-        self._tell(
-            f"Baza sygnatur była uszkodzona, więc odłożono ją do pliku {aside} i zaczęto nową, "
-            "na razie tylko ze wskaźnikami wbudowanymi. Resztę przywróci aktualizacja, "
-            "a własne listy trzeba zaimportować ponownie."
-        )
+
+    def _aside(self) -> Path:
+        """Where a damaged database goes."""
+        assert self.path is not None
+        return self.path.with_name(f"{self.path.stem}.uszkodzona{self.path.suffix}")
+
+    def _rescue(self) -> None:
+        """Take over from the database put aside whatever can still be read.
+
+        Not only what cannot be downloaded again: until the next update nobody would be
+        protected by the rest.  That there is something to be done is on record in the new
+        one, so if we are interrupted at it, or there is no room, it is left to the next one.
+        Two at the same time do each other no harm.  Whoever asks for something meanwhile gets
+        his answer from what is there already.
+        """
+        if self.path is None or self._makeshift or not self._rescuing.acquire(blocking=False):
+            return
+        try:
+            if self._ask("SELECT 1 FROM meta WHERE key='rescue'"):
+                self._take_over(self._aside())
+        finally:
+            self._rescuing.release()
+
+    def _take_over(self, aside: Path) -> None:
+        moved: set[int] = set()                     # an indicator may be on several lists
+        whole = True
+        trouble: Exception | None = None
+        try:
+            if aside.is_file():
+                self._claim(os.path.getsize(aside))
+            rows = _legible(aside)
+            while portion := list(islice(rows, _PORTION)):
+                found = [_made_out(row) for row in portion if row is None or row[4] != _BUILTIN]
+                sound = [row for row in found if row is not None]
+                whole = whole and len(sound) == len(found)
+                SignatureDB._store.__wrapped__(self, sound, None)
+                moved.update(hash(row[:2]) for row in sound)
+        except (OSError, sqlite3.Error) as exc:
+            trouble = exc
+        told = f"Baza sygnatur była uszkodzona, więc odłożono ją do pliku {aside} i zaczęto nową. "
+        number = count_pl(len(moved), "wskaźnik", "wskaźniki", "wskaźników")
+        if trouble is not None:
+            told += (
+                "Tego, co da się z niej odczytać, nie udało się jeszcze przenieść "
+                f"({trouble}). Aegis spróbuje znowu przy następnym uruchomieniu."
+            )
+        elif whole:
+            told += (
+                f"Udało się przenieść wszystko, co w niej było: {number}." if moved else
+                "Były w niej tylko wskaźniki wbudowane, więc nic nie przepadło."
+            )
+        elif moved:
+            told += (
+                f"Udało się przenieść {number}. Listy z internetu uzupełni najbliższa aktualizacja. "
+                "Skrótów zbieranych z dnia na dzień (MalwareBazaar, ClamAV) może trochę brakować, "
+                "a własne listy najlepiej zaimportować ponownie."
+            )
+        else:
+            told += (
+                "Nie dało się z niej niczego odczytać. Listy z internetu pobierze najbliższa "
+                "aktualizacja, ale skróty zbierane z dnia na dzień (MalwareBazaar, ClamAV) "
+                "przepadły, a własne listy trzeba zaimportować ponownie."
+            )
+        self._hear(told)
+        with suppress(sqlite3.Error):
+            self._note("notice", told)
+            if trouble is None:
+                self._note("rescue", None)
+        self._publish(EventType.LOG, told, level="warning")
 
     def _remedy(self, conn: sqlite3.Connection, trouble: sqlite3.DatabaseError) -> None:
         """Do something about *trouble* with *conn*, so that a second attempt makes sense.
@@ -878,8 +1135,14 @@ class SignatureDB:
             with self._lock:
                 if self._conn is conn:             # otherwise another thread was faster
                     self._start_over(trouble)
+            self._rescue()
         else:
             raise trouble
+
+    def _hear(self, told: str | None) -> None:
+        """Somebody, maybe another process, has something to say about a damaged database."""
+        if told:
+            self._aftermath, self._untold = told, True
 
     def _tell(self, notice: str) -> None:
         self._notice = notice
@@ -946,14 +1209,25 @@ class SignatureDB:
         have moved it, and two different states sharing one version string
         would defeat the scanner's result cache.
         """
-        for key, value in (
-            ("revision", str(self._read_revision() + 1)), ("changed_at", repr(time.time()))
-        ):
-            self._conn.execute(
-                "INSERT INTO meta(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, value),
-            )
+        self._set_meta("revision", str(self._read_revision() + 1))
+        self._set_meta("changed_at", repr(time.time()))
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+    def _note(self, key: str, value: str | None) -> None:
+        """Leave a note for whoever opens the database next, or take it away again."""
+        with self._lock:
+            self._check_open()
+            with self._transaction() as run:
+                if value is None:
+                    run("DELETE FROM meta WHERE key=?", (key,))
+                else:
+                    self._set_meta(key, value)
 
     @contextmanager
     def _transaction(self) -> Iterator[Callable[..., sqlite3.Cursor]]:
@@ -1537,6 +1811,7 @@ class SignatureDB:
         """
         self._follow()
         known = dict(self._ask("SELECT key, value FROM meta"))
+        self._hear(known.get("notice"))
         revision = known.get("revision", 0)
         try:
             changed_at = time.localtime(float(known["changed_at"]))

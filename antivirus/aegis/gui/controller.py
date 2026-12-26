@@ -2054,6 +2054,11 @@ class AegisController:
         notices = (self.config.notice, self.db_notice(), self.quarantine_notice())
         return [notice for notice in notices if notice]
 
+    def notices_seen(self) -> None:
+        """The user has read them.  What has happened once need not be told by others, too."""
+        if seen := getattr(self.db, "notice_seen", None):
+            seen()
+
     def db_notice(self) -> str:
         """What the user has to know about the file with the database, if anything."""
         if self.db is None:
@@ -2106,6 +2111,13 @@ class AegisController:
         except Exception:  # noqa: BLE001
             return None
 
+    def db_last_update_text(self, feeds: Sequence[dict[str, Any]] | None = None) -> str:
+        """With lists in the database, "never" cannot be the answer."""
+        last = self.db_last_update()
+        rows = self.feeds() if feeds is None else feeds
+        undated = not last and any(row["indicators"] and row["id"] != "builtin" for row in rows)
+        return "nieznana" if undated else _fmt_timestamp(last)
+
     def feeds(self) -> list[dict[str, Any]]:
         """Rows for the virus-database tab."""
         if self.updater is None:
@@ -2127,7 +2139,10 @@ class AegisController:
             row["status"], row["tag"] = self._feed_status(row, last)
             row["source"] = "część programu" if builtin else row.get("homepage") or row.get("url", "")
             row["last_update"] = last
-            row["last_update_text"] = "-" if builtin else _fmt_timestamp(last)
+            row["last_update_text"] = (
+                "-" if builtin else
+                "nieznana" if row["indicators"] and not last else _fmt_timestamp(last)
+            )
             rows.append(row)
         return rows
 
@@ -2160,10 +2175,13 @@ class AegisController:
         a remark, but no alarm.
         """
         on = [row for row in feeds if row.get("enabled") and row["id"] != "builtin"]
-        never = [row for row in on if not row["last_update"]]
+        never = [row for row in on if not row["last_update"] and not row.get("indicators")]
+        # From a damaged database, or with a clock that was wrong.
+        undated = [row for row in on if not row["last_update"] and row.get("indicators")]
         old = [row for row in on if row["last_update"] and self._is_old(row["last_update"])]
         failed = [
-            row for row in on if row.get("last_error") and row not in never and row not in old
+            row for row in on
+            if row.get("last_error") and not any(row in rows for rows in (never, undated, old))
         ]
         warnings: list[str] = []
         if never:
@@ -2172,6 +2190,8 @@ class AegisController:
                 if len(never) == len(on) else
                 f"Baza wirusów jest niepełna, nie pobrano{self._reasons(never)}."
             )
+        if undated:
+            warnings.append(f"Nie wiadomo, z kiedy są listy w bazie{self._reasons(undated)}.")
         if old:
             whole = len(old) + len(never) == len(on)
             warnings.append(
@@ -2640,7 +2660,7 @@ class AegisController:
             "db_indicators": int(stats.get("total") or 0),
             "db_stats": stats,
             "db_last_update": last_update,
-            "db_last_update_text": _fmt_timestamp(last_update),
+            "db_last_update_text": self.db_last_update_text(feeds),
             "feeds": [
                 {key: row.get(key) for key in (
                     "id", "name", "enabled", "status", "indicators", "last_update", "last_error"

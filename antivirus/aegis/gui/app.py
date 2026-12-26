@@ -982,6 +982,8 @@ class AegisApp:
         self.var_banner_detail.set(
             "\n".join(f"• {one_line(line)}" for line in data["status_reasons"])
         )
+        if self.banner.winfo_viewable():             # the main page is in front of the user
+            self.controller.notices_seen()
 
         self._refresh_suspended(data["suspended"])
 

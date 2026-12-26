@@ -264,6 +264,9 @@ def serve(questions: IO[bytes], answers: IO[bytes], database: str) -> None:
         def _start_over(self, trouble: Exception) -> None:
             raise trouble
 
+        def _rescue(self) -> None:
+            pass
+
     scanner: Scanner | None = None
     while line := questions.readline():
         question = json.loads(line)

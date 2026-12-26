@@ -8,6 +8,7 @@ network either (the intel updater is monkeypatched).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -24,9 +25,11 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.core.signatures import SignatureDB
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
-from aegis.models import FeedResult
+from aegis.models import FeedResult, Indicator, IndicatorKind
+from test_core_signatures import database, spoil_an_index_page, spoil_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -209,7 +212,14 @@ def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
     assert config.notice == "" and "ustawień" not in run_cli("status")[2]
 
 
-def test_status_tells_about_a_damaged_database_once(run_cli):
+@pytest.fixture()
+def terminal(monkeypatch):
+    """Somebody reads what the command writes, unlike the output of a job."""
+    genuine = cli._interactive                                       # noqa: SLF001
+    monkeypatch.setattr(cli, "_interactive", lambda *stream: bool(stream) or genuine())
+
+
+def test_status_tells_about_a_damaged_database_once(run_cli, terminal):
     run_cli("status")
     (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)
     code, out, err = run_cli("status")
@@ -218,6 +228,45 @@ def test_status_tells_about_a_damaged_database_once(run_cli):
     assert str(aside) in err and str(aside) in out
     code, out, err = run_cli("status")
     assert (code, err) == (cli.EXIT_CLEAN, "") and str(aside) not in out
+
+
+@pytest.mark.parametrize("job", ["scan", "update"])
+def test_a_job_does_not_keep_to_itself_that_the_database_was_damaged(run_cli, terminal, clean_dir, job):
+    """Nobody read what it wrote, and from then on everybody else was silent about it."""
+    command = [job, str(clean_dir)] if job == "scan" else [job, "--feed", "builtin"]
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    aside = str(run_cli.data_dir / "signatures.uszkodzona.db")
+    for _night in range(2):
+        code, out, err = run_cli(*command, "--json")
+        [said] = json.loads(out)["notices"]
+        assert aside in said and "900 wskaźników" in said and (code, err) == (cli.EXIT_CLEAN, "")
+    code, out, err = run_cli("status")
+    assert said in err and said in out
+    assert not any(aside in text for text in run_cli("status")[1:])
+    assert json.loads(run_cli(*command, "--json")[1])["notices"] == []
+
+
+def test_what_ends_up_in_a_file_has_not_been_read(run_cli):
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    first, second = run_cli("db", "stats")[2], run_cli("db", "stats")[2]
+    assert "signatures.uszkodzona.db" in first and second == first
+
+
+@requires_scanner
+def test_damage_that_a_command_comes_upon_is_told_at_its_end(run_cli, terminal, clean_dir):
+    """It shows when that very page is needed, which may be never."""
+    run_cli.data_dir.mkdir()
+    path = database(run_cli.data_dir / "signatures.db")
+    digest = hashlib.sha256((clean_dir / "notatka.txt").read_bytes()).hexdigest()
+    with SignatureDB(path) as db:
+        db.add(Indicator(IndicatorKind.SHA256, digest, source="import"))
+    spoil_pages(path, lambda page: page[0] == 0x0D and digest.encode() in page)
+    assert run_cli("status")[2] == ""
+    code, _out, err = run_cli("scan", str(clean_dir))
+    assert code == cli.EXIT_CLEAN and err.count("signatures.uszkodzona.db") == 1
+    assert "własne listy najlepiej zaimportować ponownie" in err and run_cli("status")[2] == ""
 
 
 @pytest.mark.parametrize("extra", [(), ("--json",)])

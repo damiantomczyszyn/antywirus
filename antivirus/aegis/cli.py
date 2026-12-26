@@ -134,9 +134,10 @@ def _dump_json(payload: Any) -> None:
     _out(text)
 
 
-def _interactive() -> bool:
+def _interactive(stream: Any = None) -> bool:
+    """Does somebody look at what is written to it?"""
     try:
-        return sys.stdout.isatty()
+        return (stream or sys.stdout).isatty()
     except Exception:  # noqa: BLE001
         return False
 
@@ -380,11 +381,23 @@ def _build_config(args: argparse.Namespace) -> Config:
     return Config.load()
 
 
-def _report_degraded(controller: AegisController, json_mode: bool) -> None:
+def _report_notices(controller: AegisController, told: set[str]) -> None:
+    """Say what the user has to know about our own files, unless it has been *told* already.
+
+    What a job writes may end up nowhere, so there the next one gets to hear it as well.
+    """
+    for notice in controller.notices():
+        if notice not in told:
+            told.add(notice)
+            _err(f"Uwaga: {_shown(notice)}")
+    if _interactive(sys.stderr):
+        controller.notices_seen()
+
+
+def _report_degraded(controller: AegisController, json_mode: bool, told: set[str]) -> None:
     if json_mode:
         return
-    for notice in controller.notices():
-        _err(f"Uwaga: {_shown(notice)}")
+    _report_notices(controller, told)
     if controller.degraded:
         _err(
             "Uwaga: tryb ograniczony — niedostępne moduły: "
@@ -470,6 +483,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                     if isinstance(v, FileVerdict)
                 ],
                 "actions": [a.to_dict() for a in actions if hasattr(a, "to_dict")],
+                "notices": controller.notices(),
                 "exit_code": exit_code,
             }
         )
@@ -778,6 +792,7 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
             {
                 "feeds": [r.to_dict() for r in results if hasattr(r, "to_dict")],
                 "db": stats,
+                "notices": controller.notices(),
                 "ok": not failed and not interrupted,
             }
         )
@@ -842,7 +857,7 @@ def _cmd_db(controller: AegisController, args: argparse.Namespace) -> int:
                 [
                     ["wersja", stats.get("version", "?")],
                     ["wskaźniki", stats.get("total", 0)],
-                    ["ostatnia aktualizacja", _fmt_time(controller.db_last_update())],
+                    ["ostatnia aktualizacja", controller.db_last_update_text()],
                     ["plik", str(controller.config.db_path)],
                 ],
             )
@@ -1093,9 +1108,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     json_mode = bool(getattr(args, "json", False))
     controller: AegisController | None = None
+    told: set[str] = set()
     try:
         controller = AegisController(_build_config(args))
-        _report_degraded(controller, json_mode)
+        _report_degraded(controller, json_mode, told)
         if args.command == "scan":
             return _cmd_scan(controller, args)
         if args.command == "realtime":
@@ -1123,6 +1139,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ERROR
     finally:
         if controller is not None:
+            try:
+                if not json_mode:            # the command may have come upon something
+                    _report_notices(controller, told)
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 controller.shutdown()
             except Exception:  # noqa: BLE001

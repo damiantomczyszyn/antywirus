@@ -34,6 +34,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.realtime.attribution import describe_process
+from test_core_signatures import spoil_an_index_page
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
 
@@ -896,6 +897,7 @@ def test_a_damaged_database_does_not_switch_off_protection(
         assert after.scanner.scan_bytes(eicar_bytes).is_threat
         aside = str(config.data_dir / "signatures.uszkodzona.db")
         assert any(aside in reason for reason in after.dashboard()["status_reasons"])
+        after.notices_seen()
         # With 18 rows in it, it must not pass for up to date for another day.
         assert after.db_last_update() is None and after.update_if_due() is True
         assert after.wait_for_update(30)
@@ -904,6 +906,25 @@ def test_a_damaged_database_does_not_switch_off_protection(
     with AegisController(config) as later:
         assert not any(aside in reason for reason in later.dashboard()["status_reasons"])
         assert later.db_last_update()
+
+
+def test_lists_out_of_a_damaged_database_are_there_but_have_no_date(config, bus, published):
+    """Everything has been taken over, it said, and below that it had never been updated."""
+    with AegisController(config, bus) as before:
+        updated(before)
+    spoil_an_index_page(config.db_path)
+    with AegisController(config, bus) as after:
+        page = after.dashboard()
+        said = "\n".join(page["status_reasons"])
+        assert "Udało się przenieść wszystko" in said and after.db.lookup_network(ip="45.10.0.1")
+        assert "Nie wiadomo, z kiedy są listy w bazie: " in said and "Feodo Tracker" in said
+        assert "nie była jeszcze aktualizowana" not in said and "nie pobrano" not in said
+        row = next(row for row in after.feeds() if row["id"] == "feodo_ipblocklist")
+        assert page["db_last_update_text"] == row["last_update_text"] == "nieznana"
+        row = updated(after)["feodo_ipblocklist"]
+        page = after.dashboard()
+        assert "Nie wiadomo" not in "\n".join(page["status_reasons"])
+        assert page["db_last_update_text"] == row["last_update_text"] > "2"
 
 
 def test_a_database_out_of_reach_is_named(config, bus):
@@ -1726,7 +1747,7 @@ def test_an_update_from_the_future_does_not_count(config, bus, published, restar
         assert controller.db_last_update() is None
         row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
         assert (row["status"], row["indicators"], row["last_update"]) == ("nieaktualne", 2, None)
-        assert any("nie była jeszcze" in reason for reason in controller.dashboard()["status_reasons"])
+        assert any("Nie wiadomo, z kiedy" in reason for reason in controller.dashboard()["status_reasons"])
         assert controller.update_if_due() is True and controller.wait_for_update(30)
         assert abs(controller.db_last_update() - time.time()) < 60
         assert controller.update_if_due() is False

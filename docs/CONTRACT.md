@@ -29,6 +29,7 @@ SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
     .listed_addresses(blocks, *, hosts=False) -> [(adres, wskaźnik)]    # w treści programu
+    .notice / .notice_seen()                           # co użytkownik ma wiedzieć o samym pliku
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
