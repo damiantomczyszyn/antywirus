@@ -350,6 +350,12 @@ które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego
 więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
 Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
 
+Od razu wszędzie obowiązują też ustawienia źródeł bazy wirusów: które są włączone, klucz
+i jak często aktualizować. Bazę odświeża bowiem ten proces, który pierwszy zauważy, że
+pora, a służy ona wszystkim. Listę usuwa tylko wtedy, gdy plik ustawień mówi wprost, że
+jej źródło jest wyłączone. Gdy pliku nie da się odczytać, obowiązują ustawienia domyślne,
+a te nic nie wiedzą o tym, co włączył użytkownik, więc nic nie jest kasowane.
+
 ## Okno — `aegis/gui/`
 
 `controller.py` nie importuje Tkintera, dlatego całą logikę da się testować bez

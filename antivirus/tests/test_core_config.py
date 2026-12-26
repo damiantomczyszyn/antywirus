@@ -188,6 +188,44 @@ def test_what_has_not_been_saved_yet_is_not_forgotten(window, terminal) -> None:
     assert set(Config.load(window.config_path).trusted_files) == {GOOD, OTHER}
 
 
+def test_what_is_decided_about_sources_counts_in_all_processes(window, terminal) -> None:
+    """A list switched on in the window was unknown to the ``aegis realtime`` next to it, which
+    did all the updating - with the sources and keys of the day it had been started."""
+    terminal.feeds_enabled.remove("github_curated")
+    terminal.feeds_enabled.append("urlhaus_online")
+    terminal.abuse_ch_key = "klucz"
+    terminal.auto_update_on_start = False
+    terminal.update_interval_hours = 6.0
+    terminal.scan_threads = 7
+    terminal.save()
+    window.refresh()
+    assert window.feeds_enabled == ["builtin", "feodo_ipblocklist", "urlhaus_online"]
+    assert window.abuse_ch_key == "klucz"
+    assert (window.auto_update_on_start, window.update_interval_hours) == (False, 6.0)
+    assert window.scan_threads == 4, "to obowiązuje od następnego uruchomienia"
+
+    terminal.abuse_ch_key = ""                                 # and it can be withdrawn
+    terminal.save()
+    window.refresh()
+    assert window.feed_api_keys == {}
+
+
+def test_a_source_switched_here_and_another_one_there(window, terminal) -> None:
+    window.feeds_enabled.append("urlhaus_online")              # not saved yet
+    window.update_interval_hours = 12.0
+    terminal.feeds_enabled += ["feodo_aggressive"]
+    terminal.feeds_enabled.remove("github_curated")
+    terminal.feed_api_keys["abuse.ch"] = "klucz"
+    terminal.save()
+    window.refresh()
+    window.save()
+    saved = Config.load(window.config_path)
+    assert set(saved.feeds_enabled) == {
+        "builtin", "feodo_ipblocklist", "feodo_aggressive", "urlhaus_online"
+    }
+    assert (saved.update_interval_hours, saved.abuse_ch_key) == (12.0, "klucz")
+
+
 @pytest.mark.parametrize("trouble", ["brak pliku", "nie json", "katalog"])
 def test_a_file_that_cannot_be_read_withdraws_nothing(window, trouble) -> None:
     window.trusted_files.append(GOOD)

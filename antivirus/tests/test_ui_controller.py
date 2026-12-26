@@ -750,6 +750,124 @@ def test_a_source_asked_for_by_name_need_not_be_switched_on(ctrl, published):
     assert row["indicators"] == 3 and "wskaźniki zostały" in row["status"]
 
 
+# --------------------------------------------------------------------------
+# Sources are switched in one process, and another one does the updating
+# --------------------------------------------------------------------------
+URLHAUS = b'"1","2026-12-24","http://zly.example/a.exe","online","","malware_download","exe"\n'
+
+
+@pytest.fixture()
+def service(config, published):
+    """``aegis realtime``, running since before the window was opened."""
+    published["urlhaus_online"] = URLHAUS
+    config.save()
+    with AegisController(Config.load(config.config_path)) as controller:
+        updated(controller)
+        yield controller
+
+
+def test_a_list_switched_on_in_the_window_survives_the_next_update_elsewhere(ctrl, service):
+    """The other process went by the settings of the day it had been started, and took 90,000
+    addresses for a list that was switched off."""
+    ctrl.config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    assert ctrl.db.lookup_network(url="http://zly.example/a.exe")
+
+    row = updated(service)["urlhaus_online"]
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+    assert (row["enabled"], row["status"], row["indicators"]) == (True, "aktualne", 2)
+    assert "jest wyłączone" not in told(service)
+
+
+def test_a_list_switched_off_in_the_window_does_not_come_back(ctrl, service):
+    """Whoever has got rid of the false alarms of a list had them again on the next day."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    assert updated(service)["feodo_aggressive"]["indicators"] == 3
+    switch(ctrl, "feodo_aggressive", False)
+    updated(service)
+    assert service.db.lookup_network(ip="45.99.0.1") is None
+    assert not ctrl.db.count_of("feodo_aggressive")
+
+
+def test_a_key_entered_in_the_window_is_used_by_whoever_updates(ctrl, service, published):
+    """The process without a key used up the daily update, and the window claimed that the
+    source needs one."""
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    assert ctrl.apply_settings({"abuse_ch_key": "k"})[0] and ctrl.save_config()
+    published["urlhaus_online"] = URLHAUS.replace(b"a.exe", b"b.exe")
+    assert updated(service)["urlhaus_online"]["status"] == "aktualne"
+    assert ctrl.db.lookup_network(url="http://zly.example/b.exe")
+    assert not next(row for row in ctrl.feeds() if row["id"] == "urlhaus_online")["last_error"]
+
+
+@pytest.mark.parametrize("told_when", ["at the start", "meanwhile"])
+@pytest.mark.parametrize(
+    "slip",
+    ["comma", "no such setting", "a word instead of a list", "file gone", "a folder in its place"],
+)
+def test_no_list_is_deleted_on_the_strength_of_defaults(ctrl, service, config, slip, told_when):
+    """One comma too many in config.json, and the next update deleted what the default
+    settings know nothing about."""
+    ctrl.config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+    settings = json.loads(config.config_path.read_text(encoding="utf-8"))
+    config.config_path.unlink()
+    if slip == "comma":
+        config.config_path.write_text(json.dumps(settings)[:-1] + ",}", encoding="utf-8")
+    elif slip == "no such setting":
+        del settings["feeds_enabled"]
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+    elif slip == "a word instead of a list":
+        settings["feeds_enabled"] = "urlhaus_online"
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+    elif slip == "a folder in its place":
+        config.config_path.mkdir()
+
+    if told_when == "meanwhile":
+        updated(service)
+    else:
+        with AegisController(Config.load(config.config_path)) as later:
+            updated(later)
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+
+    if slip == "comma":                      # put right, it says what the user wants
+        settings["feeds_enabled"].remove("urlhaus_online")
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+        updated(service)
+        assert service.db.lookup_network(url="http://zly.example/a.exe") is None
+        assert "„URLhaus" in told(service) and "jest wyłączone" in told(service)
+
+
+@pytest.mark.parametrize("slip", ["comma", "a word instead of a list"])
+def test_defaults_written_down_in_passing_are_no_decision(ctrl, config, published, slip):
+    """The settings cannot be read, so the defaults apply.  Saving anything at all, a restored
+    file for instance, turned them into what the user wants: URLhaus off, and its list gone."""
+    published["urlhaus_online"] = URLHAUS
+    config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    settings = json.loads(config.config_path.read_text(encoding="utf-8"))
+    if slip == "comma":
+        config.config_path.write_text(json.dumps(settings)[:-1] + ",}", encoding="utf-8")
+    else:
+        settings["feeds_enabled"] = "urlhaus_online"
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    with AegisController(Config.load(config.config_path)) as window:
+        assert window.apply_settings({"theme": "light"})[0] and window.save_config()
+    with AegisController(Config.load(config.config_path)) as later:
+        assert later.config.theme == "light"
+        row = updated(later)["urlhaus_online"]
+        assert later.db.lookup_network(url="http://zly.example/a.exe")
+        assert (row["enabled"], row["indicators"]) == (False, 2)
+        later.set_feed_enabled("feodo_aggressive", True)     # this is one, made in the table
+        updated(later)
+        assert later.db.lookup_network(url="http://zly.example/a.exe") is None
+
+
 def test_the_built_in_rows_cannot_be_removed(ctrl, published):
     shipped = ctrl.db.count_of("builtin")
     switch(ctrl, "builtin", False)

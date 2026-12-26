@@ -2135,13 +2135,10 @@ class AegisController:
         return "aktualne", "clean"
 
     def set_feed_enabled(self, feed_id: str, enabled: bool) -> None:
-        feeds = self.config.feeds_enabled
-        if enabled and feed_id not in feeds:
-            feeds.append(feed_id)
-        elif not enabled and feed_id in feeds:
-            feeds.remove(feed_id)
-            self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
+        changed = self.config.decide("feeds_enabled", **{"add" if enabled else "drop": [feed_id]})
         self._persist()
+        if changed and not enabled:
+            self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
 
     def _feed_switched_off(self, feed_id: str) -> None:
         """Whoever switches off a list because of its false alarms wants to be rid of them,
@@ -2151,6 +2148,7 @@ class AegisController:
         if spec is None or feed_id == "builtin" or self.updater is None:
             return
         if spec.snapshot:
+            self.config.refresh()
             if feed_id in self.config.feeds_enabled:
                 return                                   # and on again, just as quickly
             gone = self.updater.forget(feed_id)
@@ -2187,6 +2185,7 @@ class AegisController:
             return None
         self._expire_db_stats()
         message = f"Usunięto z bazy źródło „{source}”. Ubyło wskaźników: {gone}."
+        self.config.refresh()
         if source in self.config.feeds_enabled:
             message += " Jest wciąż włączone, więc najbliższa aktualizacja pobierze je znowu."
         self.bus.publish(EventType.LOG, message, level="success")
@@ -2230,6 +2229,7 @@ class AegisController:
         Called now and then by whatever keeps running: the window, or realtime
         protection on the command line.
         """
+        self.config.refresh()
         if not self.config.auto_update_on_start or self.updater is None or self.update_running:
             return False
         interval = max(0.5, float(self.config.update_interval_hours)) * 3600.0

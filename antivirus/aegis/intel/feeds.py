@@ -1390,7 +1390,7 @@ class IntelUpdater:
     def available(self) -> list[dict[str, Any]]:
         """Describe every known feed, for the feed table in the GUI."""
         self._sync_state()
-        enabled = set(self.config.feeds_enabled or ())
+        enabled = set(self._select(None))
         out: list[dict[str, Any]] = []
         for spec in AVAILABLE_FEEDS.values():
             entry = self._state["feeds"].get(spec.id, {})
@@ -1504,6 +1504,7 @@ class IntelUpdater:
         """Refresh exactly one feed.  Never raises - failures become the result."""
         started = time.time()
         _manners.considerate = self.considerate()
+        self.config.refresh()                 # somebody may have entered a key just now
         spec = AVAILABLE_FEEDS.get(feed_id)
         if spec is None:
             return FeedResult(
@@ -1676,10 +1677,15 @@ class IntelUpdater:
     def _drop_what_is_off(self) -> None:
         """Take out lists of the present that are switched off.
 
-        Usually that happens at once.  What is left are lists switched off in a version
-        that let them stay, or while another process was just storing them.  Whoever asks
-        for one by name, though, wants to have it, switched on or not.
+        Usually that happens at once.  What is left are lists switched off in the settings
+        file, or while another process was just storing them.  Whoever asks for one by name,
+        though, wants to have it, switched on or not.
+
+        The file has to say so.  With one comma too many in it the default settings apply,
+        and they know nothing about what the user has switched on.
         """
+        if not self.config.says("feeds_enabled"):
+            return
         for feed_id, entry in list(self._state["feeds"].items()):
             spec = AVAILABLE_FEEDS.get(feed_id)
             if (
@@ -1738,10 +1744,12 @@ class IntelUpdater:
     def _select(self, feed_ids: Sequence[str] | None) -> list[str]:
         if feed_ids is not None:
             return [fid for fid in feed_ids if fid]
+        self.config.refresh()                # the window or a terminal may have switched some
         if self.config.feeds_enabled is None:
             return [spec.id for spec in AVAILABLE_FEEDS.values() if spec.enabled_by_default]
-        # An empty list means that the user wants none, not that they forgot.
-        return [fid for fid in self.config.feeds_enabled if fid in AVAILABLE_FEEDS]
+        # An empty list means that the user wants none, not that they forgot.  Copied at one
+        # go, because another thread may be taking over a change.
+        return [fid for fid in list(self.config.feeds_enabled) if fid in AVAILABLE_FEEDS]
 
     def _key_for(self, spec: FeedSpec) -> str:
         """The user's API key: for this source, or the one for all of abuse.ch."""
