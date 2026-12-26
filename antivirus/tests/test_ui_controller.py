@@ -1789,6 +1789,34 @@ def test_the_word_of_another_process_is_not_the_last(ctrl, config, guard, sample
 
 
 @needs_proc
+@pytest.mark.parametrize("found_by", ["okno", "terminal"])
+def test_a_copy_of_what_the_user_trusts_is_no_threat_any_more(
+    ctrl, guard, samples, eicar_bytes, found_by
+):
+    """He knew the program and took it out of quarantine again.  Yet the window went on
+    demanding a decision about the other copy of it, which had been found as well."""
+    _needs_scanner(ctrl)
+    _needs_quarantine(ctrl)
+    program, copy = samples / "eicar.com", samples / "kopia.com"
+    copy.write_bytes(eicar_bytes)
+    if found_by == "okno":
+        assert ctrl.start_scan([str(samples)]) and ctrl.wait_for_scan(30)
+    else:
+        guard([str(samples)], unhandled=[
+            {
+                "found_at": 5.0,
+                "verdict": ctrl.scanner.scan_bytes(eicar_bytes, str(path), announce=False).to_dict(),
+            }
+            for path in (program, copy)
+        ])
+    assert len(ctrl.dashboard()["unhandled"]) == 2
+    assert ctrl.quarantine_path(str(program)).ok
+    assert [row["name"] for row in ctrl.dashboard()["unhandled"]] == ["kopia.com"]
+    assert ctrl.restore(ctrl.quarantine_items()[0].entry_id).ok and program.exists()
+    assert ctrl.dashboard()["unhandled"] == []
+
+
+@needs_proc
 def test_the_mark_of_protection_is_never_half_written(ctrl, config):
     """Whoever reads it at that moment would say that nobody is keeping watch."""
     assert ctrl.set_realtime(True)

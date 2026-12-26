@@ -867,18 +867,25 @@ class AegisController:
             rows, key=lambda row: (-SEVERITY_ORDER[Severity(row["severity"])], row["found_at"])
         )
 
+    def _is_over(self, path: str, verdict: FileVerdict | None) -> bool:
+        """The user has taken it away by hand, or has said, wherever, that he knows it: this
+        file, its folder, or another one with the same content."""
+        return (
+            not os.path.lexists(path) or self.config.is_excluded(path)
+            or verdict is not None and self.config.is_trusted(verdict.sha256)
+        )
+
     def _unhandled_here(self) -> list[dict[str, Any]]:
         """Those that this process has found.
 
-        What the user has taken away by hand, or excluded in the settings, is none of them any
-        more.  There may be thousands, so only some are looked at each time.
+        There may be thousands, so only some are looked at each time.
         """
         with self._lock:
             paths = list(self._outstanding)
             start = self._examined if self._examined < len(paths) else 0
             self._examined = start + MAX_UNHANDLED
             for path in paths[start:self._examined]:
-                if not os.path.lexists(path) or self.config.is_excluded(path):
+                if self._is_over(path, self._verdicts.get(path)):
                     del self._outstanding[path]
             now = time.time()
             rows = [row for row in self._outstanding.values() if row["counts_from"] <= now]
@@ -892,7 +899,7 @@ class AegisController:
                 found_at, verdict = float(item["found_at"]), FileVerdict.from_dict(item["verdict"])
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            if os.path.lexists(verdict.path) and not self.config.is_excluded(verdict.path):
+            if not self._is_over(verdict.path, verdict):
                 told[verdict.path] = found_at, verdict
         rows = []
         with self._lock:
