@@ -220,7 +220,9 @@ w każdym folderze. Co już wtedy było szumem, tego nie można stracić. Każdy
 tylko za siebie, a zmienionych po włączeniu ochrony to nie dotyczy: gdy połowa folderu
 została właśnie zaszyfrowana, druga połowa nadal jest do stracenia. Kto zapisze co
 najmniej trzy takie pliki w pierwszych sekundach, zanim ktoś do nich zajrzy, wywoła
-fałszywy alarm.
+fałszywy alarm. Podobnie ten, kto zapisze na nowo co najmniej trzy długie zdjęcia od dawna
+uszkodzone w środku, na przykład przez zepsutą kartę pamięci, bo ten przegląd czyta tylko
+początek i koniec każdego pliku.
 
 ### Kopia pod inną nazwą (`swaps.py`)
 
