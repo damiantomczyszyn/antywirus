@@ -366,6 +366,12 @@ ekranu. `app.py` tylko rysuje. Silnik pracuje na wątkach, a Tkinter wolno rusza
 wyłącznie z głównego, więc wątki *publikują* zdarzenia na `EventBus`, a okno
 odbiera je z kolejki.
 
+Plik, w którym coś znaleziono, a nikt nic z nim nie zrobił, czeka na pulpicie pod
+nagłówkiem *Potrzebna Twoja decyzja*, obok wstrzymanych programów. Nieważne, czy
+znalazło go skanowanie, czy ochrona. Znika stamtąd po decyzji, a także wtedy, gdy
+zniknie z dysku, zostanie wykluczony albo następne skanowanie sprawdzi go w całości i
+uzna za czysty. Okno pamięta o nim do zamknięcia.
+
 ## Fałszywe alarmy
 
 Kompilator, instalator, `git clone` i kopiowanie zdjęć też zapisują setki plików
