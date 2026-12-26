@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import itertools
 import os
 import random
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -14,6 +17,7 @@ from dataclasses import replace
 
 import pytest
 
+from aegis.core.helpers import LAUNCHER
 from aegis.realtime import attribution as module
 from aegis.realtime.attribution import (
     Change,
@@ -23,6 +27,7 @@ from aegis.realtime.attribution import (
     _Sighting,
     _Total,
     describe_process,
+    is_closed,
     is_kernel_thread,
     wall_clock,
 )
@@ -370,6 +375,7 @@ class Machine:
         self.parent: dict[int, int] = {}
         self.written: dict[int, int] = {}
         self.inherited: dict[int, int] = {}
+        self.ran: dict[int, list[int]] = {}
         self.tracker = WriterTracker(backend="procfs")
         monkeypatch.setattr(self.tracker, "_read_totals", self._totals)
         monkeypatch.setattr(self.tracker, "_files_written_by", lambda pid: [])
@@ -378,6 +384,15 @@ class Machine:
         monkeypatch.setattr(module, "describe_process", self.running.get)
         monkeypatch.setattr(module, "_their_clock", lambda: self.now)
         self.look()
+
+    def start_closed(self, pid: int, name: str, threads: int = 1, parent: int = 1) -> int:
+        """One that nobody may look into."""
+        self.running[pid] = ProcessInfo(pid, name, "", (name,), "", self.now, str(self.folder))
+        self.parent[pid], self.written[pid], self.ran[pid] = parent, 0, [10**6] * threads
+        return pid
+
+    def run(self, pid: int, milliseconds: float, thread: int = 0) -> None:
+        self.ran[pid][thread] += int(milliseconds * 1e6)
 
     def start(self, pid: int, *argv: str, parent: int = 1) -> int:
         for word in argv[1:]:
@@ -419,6 +434,8 @@ class Machine:
             pid: _Total(
                 info.created, self.parent[pid], self.written[pid], self.written[pid], info.name,
                 inherited=(self.inherited.get(pid, 0),) * 2,
+                # In hundredths of a second as well, which says little about most of them.
+                ran=(sum(ran), sum(ran) // 10**7 * 10**7) if (ran := self.ran.get(pid)) else None,
             )
             for pid, info in self.running.items()
         }
@@ -801,6 +818,238 @@ def test_one_that_has_ended_but_was_not_collected_is_gone(tmp_path):
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)        # still on the list
     assert tracker.members(process.pid) == []
     process.wait(5)
+
+
+# --------------------------------------------------------------------------
+# programs that nobody may look into
+# --------------------------------------------------------------------------
+def ruined(tracker, *moments, size=5000):
+    """What the numbers say about those files: who is suspected, likeliest first."""
+    tracker.authors([
+        Change(f"/d/{moment}.docx", moment - 0.02, moment, size) for moment in moments
+    ], "ruined")
+    return [suspect.pid for suspect in tracker.suspects((), "ruined")]
+
+
+def test_one_that_nobody_may_look_into_is_a_suspect(machine):
+    """All it takes is a file that can be run but not read, and an attacker used to be
+    nowhere to be seen - while an innocent program next to it was found guilty."""
+    busy, idle, culprit = (
+        machine.start_closed(pid, name) for pid, name in ((20, "karta"), (21, "agent"), (22, "zly"))
+    )
+    for _ in range(20):                      # one that is always up to something
+        machine.run(busy, 2.0)
+        machine.look()
+    moments = []
+    for _ in range(6):
+        machine.run(culprit, 0.4)
+        machine.run(busy, 2.0)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments) == [culprit]
+    assert [who.pid for who in machine.tracker.suspects({culprit}, "ruined")] == [busy]
+    assert machine.tracker.suspects({culprit, busy}, "ruined") == [], "ten cały czas spał"
+    # There is no telling how much it has written.
+    assert machine.tracker.written_by(culprit, moments[0]) == float("inf")
+    assert machine.tracker.written_by(idle, moments[0]) == 0
+
+
+def test_numbers_that_fit_say_more_than_having_been_busy(machine):
+    """The more so as a machine is full of programs that nobody may look into."""
+    closed, open_one = machine.start_closed(20, "karta"), machine.start(21, "/dom/zly")
+    machine.look()
+    moments = []
+    for _ in range(6):
+        machine.run(closed, 1.0)
+        machine.write(open_one)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments)[0] == open_one
+    assert closed in [who.pid for who in machine.tracker.suspects({open_one}, "ruined")]
+
+
+@pytest.mark.parametrize("threads", [2, 100])
+def test_every_thread_counts(machine, threads):
+    """The first one may be waiting for the others all the time.  And if there are too many
+    of them to look at, it takes a while longer: until it has added up to something."""
+    closed = machine.start_closed(20, "zly", threads=2)
+    if threads > 2:
+        exact = machine._totals
+        machine.tracker._read_totals = lambda: {
+            pid: replace(total, ran=(0, total.ran[1])) for pid, total in exact().items()
+        }
+    machine.look()
+    moments = []
+    for _ in range(12):
+        machine.run(closed, 2.0, thread=1)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments) == [closed]
+
+
+def test_a_thread_that_has_ended_was_running(machine):
+    before, now = (
+        {7: _Total(1.0, 1, 0, 0, ran=ran)} for ran in ((9_000_000, 10_000_000), (4_000_000, 10_000_000))
+    )
+    assert WriterTracker._running(before, now, 10.0) == {7: 0}
+    assert WriterTracker._running(now, now, 10.0) == {}
+    # Merely seen for the first time, just started, closed itself up, and suspended.
+    assert WriterTracker._running({}, now, 10.0) == {}
+    assert WriterTracker._running({}, {7: replace(now[7], created=9.9)}, 10.0) == {7: 10_000_000}
+    assert WriterTracker._running({7: replace(now[7], ran=None)}, now, 10.0) == {7: 10_000_000}
+    assert WriterTracker._running(before, {7: replace(now[7], stopped=True)}, 10.0) == {}
+
+
+def test_when_it_ended(machine):
+    """The likeliest author of what was lost may be gone by the time somebody is to be
+    stopped for it.  With one that nobody may look into, silence is as good as that."""
+    plain, closed = machine.start(20, "/dom/zly"), machine.start_closed(21, "karta")
+    for _ in range(3):
+        machine.write(plain)
+        machine.run(closed, 1.0)
+        machine.look()
+    ended = machine.now
+    assert machine.tracker.when_ended(plain) is machine.tracker.when_ended(closed) is None
+    machine.end(plain)
+    for _ in range(3):
+        machine.look()
+    assert machine.tracker.when_ended(plain) == pytest.approx((ended, ended + 0.1))
+    assert machine.tracker.when_ended(closed) is None, "za krótko, żeby coś znaczyło"
+    for _ in range(3):
+        machine.look()
+    assert machine.tracker.when_ended(closed) == pytest.approx((ended - 0.1, ended))
+    machine.run(closed, 1.0)
+    machine.look()
+    assert machine.tracker.when_ended(closed) is None
+
+
+def test_who_else_it_may_have_been(machine):
+    """Including one that has ended since."""
+    one, other, far_off = (machine.start(pid, f"/dom/p{pid}") for pid in (20, 21, 22))
+    moments = []
+    for _ in range(6):
+        machine.write(one, size=5100)
+        machine.write(other, size=5200)
+        machine.write(far_off, size=60_000)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    machine.end(other)
+    machine.look()
+    ruined(machine.tracker, *moments)
+    assert [who.pid for who in machine.tracker.rivals(one, "ruined")] == [other]
+    assert {who.pid for who in machine.tracker.rivals(far_off, "ruined")} == {one, other}
+
+
+#: Says that nobody may look into it, then waits.
+CLOSED = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); print(flush=True); time.sleep(30)"
+as_a_user = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie"
+)
+
+
+def wait(condition, limit: float = 5.0) -> bool:
+    end = time.monotonic() + limit
+    while not condition():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@contextlib.contextmanager
+def running(*argv, **options):
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, **options)
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
+@needs_proc
+@as_a_user
+def test_a_program_file_that_may_not_be_read(tmp_path):
+    own = tmp_path / "zly"
+    own.write_bytes(open("/bin/sleep", "rb").read())
+    own.chmod(0o111)
+    def under_way(process) -> bool:
+        """It begins as a copy of ours."""
+        return is_closed(process.pid) and describe_process(process.pid).name == "zly"
+
+    with running("./zly", "30", cwd=tmp_path) as process:
+        assert wait(lambda: under_way(process)), "da się do niego zajrzeć"
+        who = describe_process(process.pid)
+        # It was started from the folder of these tests, so that is where to look for it.
+        assert who.exe == "" and who.name == "zly" and could_ruin_files(who)
+    with running(str(own), "30") as process:
+        assert wait(lambda: under_way(process))
+        assert describe_process(process.pid).exe == str(own)
+        tracker = WriterTracker()
+        tracker.look()
+        assert tracker._totals[process.pid].ran is not None
+
+
+@needs_proc
+@as_a_user
+@pytest.mark.parametrize("claim, believed", [
+    ("/usr/bin/env", False), ("systemd", False), ("sshd", False), ("", False), ("own", True),
+])
+def test_what_a_closed_program_says_about_itself(tmp_path, claim, believed):
+    """Being part of the system is worth a lie: those are above suspicion.  A name of its own
+    is not, and as a rule that is the file to put away."""
+    own = tmp_path / "program"
+    own.write_text("#!/bin/sh\n")
+    own.chmod(0o755)
+    claim = str(own) if claim == "own" else claim
+    with running(claim, "-c", CLOSED, executable=sys.executable) as process:
+        process.stdout.readline()
+        assert is_closed(process.pid) and not is_closed(os.getpid())
+        who = describe_process(process.pid)
+        assert who.exe == (claim if believed else ""), who
+        assert could_ruin_files(who) and not is_installed(who)
+
+
+def test_a_closed_program_cannot_talk_itself_out_of_it(tmp_path):
+    """Nobody knows whether it really is the interpreter running that script."""
+    for argv in (
+        ("python3", "/usr/bin/pip3", "install", "x"), ("/usr/lib/firefox/firefox",),
+        ("sh", "/usr/bin/ldd"), ("python3", str(LAUNCHER)),
+    ):
+        who = ProcessInfo(7, os.path.basename(argv[0]), "", argv, "", 1.0, str(tmp_path))
+        assert could_ruin_files(who) and not is_installed(who), argv
+
+
+@needs_proc
+@pytest.mark.parametrize("mode, given, powers, world, believed", [
+    (0o4755, 0, 0, b"0 0 1", True),          # like sudo
+    (0o755, 1 << 23, 1 << 23, b"0 0 1", True),                  # like the desktop itself
+    (0o755, 1 << 23, 1 << 13, b"0 0 1", False),                 # its rights are others
+    (0o755, 1 << 23, (1 << 40) - 1, b"0 1000 1", False),        # anybody can, in its own world
+    (0o755, 0, 1 << 23, b"0 0 1", False),
+])
+def test_rights_that_only_a_file_can_give(monkeypatch, mode, given, powers, world, believed):
+    """That one is a part of the system then, although nobody may look into it."""
+    users = "1000 0 0 0" if mode & 0o4000 else "1000 1000 1000 1000"
+
+    def status(powers, users):
+        return f"CapPrm:\t{powers:x}\nUid:\t{users}\nGid:\t1000 1000 1000 1000\n".encode()
+
+    files = {
+        "/proc/7/uid_map": world, "/proc/self/uid_map": b"0 0 1",
+        "/proc/7/status": status(powers, users),
+        "/proc/self/status": status(0, "1000 1000 1000 1000"),
+    }
+    monkeypatch.setattr(module, "open", lambda path, _mode: io.BytesIO(files[path]), raising=False)
+    monkeypatch.setattr(module.os, "stat", lambda _path: os.stat_result([mode, *[0] * 9]))
+
+    def rights(_path, _name):
+        if not given:
+            raise OSError(errno.ENODATA, "nie ma")
+        return struct.pack("<5I", 0x02000001, given & 0xFFFFFFFF, 0, given >> 32, 0)
+
+    monkeypatch.setattr(module.os, "getxattr", rights, raising=False)
+    assert module._has_rights_from("/usr/bin/x", 7) is believed
 
 
 # --------------------------------------------------------------------------

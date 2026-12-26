@@ -51,7 +51,7 @@ from ..models import (
     Severity,
 )
 from .attribution import (
-    ProcessInfo, _stat, boot_id, describe_process, is_kernel_thread, wall_clock,
+    ProcessInfo, _stat, boot_id, describe_process, is_closed, is_kernel_thread, wall_clock,
 )
 from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
@@ -87,7 +87,7 @@ _HANDS_ON = frozenset(
 _PROTECTED_NAMES: frozenset[str] = frozenset(
     {
         "init", "systemd", "systemd-journald", "systemd-logind", "kthreadd",
-        "dbus-daemon", "dbus-broker", "sshd", "login", "networkmanager",
+        "dbus-daemon", "dbus-broker", "sshd", "sshd-session", "login", "networkmanager",
         "xorg", "xwayland", "gdm", "gdm-session-wor", "sddm", "lightdm",
         "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11", "xfwm4",
         "sway", "hyprland", "i3", "openbox", "mutter", "cinnamon", "labwc",
@@ -178,6 +178,8 @@ class SuspendedProcess:
     tools: dict[str, str] = field(default_factory=dict)
     # The script it was started with, if there is no file of that name.
     missing: str = ""
+    # Nobody may look into it, so there is no telling which file it runs.
+    closed: bool = False
     # The Aegis that wants to find out whether it was this one; there may be several.
     examiner: tuple[int, float] | None = None
     # Documents it has destroyed, up to _MOST_LOST of them, and how many there are in all.
@@ -792,6 +794,11 @@ class Responder:
                 used.add(path)
             elif info is not None and pid == record.pid and record.program is None:
                 record.missing = script_not_found(info)
+                if not record.missing and not record.closed and is_closed(pid):
+                    record.closed = True
+                    remark = "nie pozwala sprawdzić, z którego pliku działa, więc nazwę mógł zmyślić"
+                    record.remarks.append(remark)
+                    record.reasons.append(remark)
         for path in used - {record.program} - record.tools.keys():
             if not is_system_file(path) and (content := fingerprint(path)) != record.content:
                 record.tools[path] = content
@@ -1523,6 +1530,11 @@ class Responder:
                 record.missing, "nie znaleziono tego pliku: albo sam się usunął, albo został "
                 "na dysku pod inną nazwą", threat=record.threat_name, ok=False,
             ))
+        if record.closed and not record.program:
+            results.append(self._report(
+                record.label, "nie wiadomo, z którego pliku działał ten program: nie pozwolił tego "
+                "sprawdzić, a nazwę mógł zmyślić", threat=record.threat_name, ok=False,
+            ))
         if any(result.ok for result in results) and not self.dry_run:
             with self._lock:
                 self._read_decisions()
@@ -1944,7 +1956,8 @@ class Responder:
         if name not in _PROTECTED_NAMES:
             return False
         info = describe_process(pid)
-        return info is None or not info.exe or is_installed(info)
+        # With /proc there is a way to tell even if nobody may look into it.
+        return info is None or is_installed(info) or not info.exe and not _HAVE_PROC
 
     def _kill_tree(
         self, pid: int, *, dry: bool, force: bool = False, created: float = 0.0,

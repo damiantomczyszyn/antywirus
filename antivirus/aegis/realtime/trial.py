@@ -36,9 +36,13 @@ go on being lost where they are looking and nothing is done about it.
 Quiet by itself proves little: an attack may have come to its end, for want of
 anything left to destroy, or merely pause.  So it has to have come together with the
 suspension, and the one suspended must have done the writing itself: whoever started
-a program that has ended since is no culprit.  Whoever that cannot be shown of is let
+a program that has ended since is no culprit.  Nor does it prove anything if somebody just
+as likely has ended at that very moment.  Whoever that cannot be shown of is let
 go, and watched: see step 4.  And even then the verdict can be revised for a while,
 which is why nothing irreversible is based on quiet alone.
+
+If the likeliest has ended before anybody was suspended, it may well be over.  So nobody
+else is troubled, unless it goes on.
 
 For a bystander this means standing still for a fraction of a second, or for some
 seconds if the attack makes long pauses, which harms nobody and is what makes the
@@ -160,6 +164,8 @@ class Trial:
         self._convicted: dict[Who, float] = {}          # because it became quiet
         # But then it started again without them: when they were convicted, and since when.
         self._doubted: dict[Who, tuple[float, float]] = {}
+        # Whoever is held to be behind it although he had ended by himself, and when that was.
+        self._over: tuple[ProcessInfo, float] | None = None
 
     # ------------------------------------------------------------------
     # what is known
@@ -201,6 +207,8 @@ class Trial:
         for known in (self._convicted, self._guilty):
             for who in known:
                 known[who] -= seconds
+        if self._over is not None:
+            self._over = self._over[0], self._over[1] - seconds
         self._cleared = {who: (t - seconds, span) for who, (t, span) in self._cleared.items()}
         self._doubted = {w: (t - seconds, d - seconds) for w, (t, d) in self._doubted.items()}
         self._came_back = {who: (t - seconds, gap) for who, (t, gap) in self._came_back.items()}
@@ -404,13 +412,15 @@ class Trial:
         now = time.time()
         times = self._times(until=now)
         times = times[bisect_right(times, now - QUIET_LONGEST) :]
-        return max(
-            (
-                after - max([before, *(r for r in self._releases if before < r <= after)])
-                for before, after in zip(times, times[1:])
-            ),
-            default=0.0,
-        )
+        releases = sorted(self._releases)
+        longest = 0.0
+        for before, after in zip(times, times[1:]):
+            if after - before > longest:      # or it does not matter what happened in between
+                last = bisect_right(releases, after)
+                longest = max(
+                    longest, after - (max(before, releases[last - 1]) if last else before)
+                )
+        return longest
 
     def _quiet_for(self, now: float) -> float:
         """Not a single document lost for this long, with the same ones standing still."""
@@ -441,6 +451,13 @@ class Trial:
         results = self._after_a_while(everybody, now)
         if results:
             return results
+        if self._over is not None:
+            late, when = self._over
+            if self._harm_since(when + GRACE, now) >= ENOUGH_HARM:
+                self._over = None
+                if now - when < REOPEN_SEC:                  # so it was not him
+                    self._guilty.pop((late.pid, late.created), None)
+                    self._behavior.disown(late.pid)
         if self._last_stop > self._releases[-1] or self._parole in self._seen:
             self._parole = None               # somebody has been stopped since then
         goes_on = self._harm_since(self._last_change, now) >= ENOUGH_HARM
@@ -561,9 +578,12 @@ class Trial:
         """It has been quiet for long enough with only this one standing still."""
         if not self._became_quiet_with(record):
             self._patience = min(self._patience * 2, 16.0)
-            return self._let_go(
+            results = self._let_go(
                 [record], "niszczenie plików ustało z innego powodu niż jego wstrzymanie", now
             )
+            if (rival := self._ended_just_then(record)) is not None:
+                self._put_down_to_the_late(rival, record.since)
+            return results
         self._convicted[_who(record)] = now
         return self._found(record, beyond_doubt=False)
 
@@ -593,12 +613,43 @@ class Trial:
             return True                       # caught in the act in any case
         return bool(before) and self._explains(
             before[-1], (when for stopped, when in self._stops if stopped == who)
-        )
+        ) and self._ended_just_then(record) is None
 
-    def _explains(self, last: float, stops: Iterable[float]) -> bool:
-        """Is one of these why no document was lost any more after the *last* one?"""
+    def _explains(self, last: float, stops: Iterable[float], *, within: float = 0.0) -> bool:
+        """Is one of these why no document was lost any more after the *last* one?
+
+        Or may it be, if they are only known to within that many seconds?
+        """
         soon = max(CAUSED_WITHIN, self._pace() * 5)
-        return any(last - GRACE <= stop <= last + soon for stop in stops)
+        return any(last - GRACE <= stop <= last + soon + within for stop in stops)
+
+    def _ended_just_then(self, record: SuspendedProcess) -> ProcessInfo | None:
+        """Somebody just as likely to be behind it who has ended when it became quiet.
+
+        It would have, then, whoever was suspended.
+        """
+        before = self._times(until=record.since + GRACE)
+        if not before or self._seen_at_it(record.pid) >= ENOUGH_HARM:
+            return None
+        for rival in self._tracker.rivals(record.pid, RUINED):
+            who = rival.pid, rival.created
+            ended = self._tracker.when_ended(rival.pid)
+            if who in self._alibi or who in self._harmless or ended is None:
+                continue
+            if any(
+                stopped == who and ended[0] - GRACE <= when <= ended[1] + GRACE
+                for stopped, when in self._stops
+            ):
+                continue                      # it was us who put an end to what he was doing
+            if self._explains(before[-1], [ended[1]], within=ended[1] - ended[0]):
+                return rival
+        return None
+
+    def _put_down_to_the_late(self, who: ProcessInfo, when: float) -> None:
+        """He is held to be behind it unless it goes on, although he had ended by himself."""
+        self._behavior.adopt(who)
+        self._over = who, when
+        self._guilty[(who.pid, who.created)] = self._found_at = time.time()
 
     def _came_back_with_it(self) -> bool:
         """Did it start again as soon as one was let go, after a much longer quiet?"""
@@ -799,9 +850,21 @@ class Trial:
             suspects = [
                 suspect for suspect in everybody
                 if not self._responder.is_let_go(suspect.pid, suspect.created)
-            ][:room]
+            ]
             if not suspects:
                 return []                     # the user's own doing, so nobody else's
+            for suspect in suspects:
+                ended = self._tracker.when_ended(suspect.pid)
+                if ended is None:
+                    continue
+                if self._harm_since(ended[1] + GRACE, now) < ENOUGH_HARM:
+                    self._last_stop = max(self._last_stop, ended[1])
+                    self._put_down_to_the_late(suspect, ended[1])
+                    return []
+                passed_over.add(suspect.pid)
+            suspects = [suspect for suspect in suspects if suspect.pid not in passed_over][:room]
+            if not suspects:
+                continue
             passed_over |= {suspect.pid for suspect in suspects}
             results = self._suspend_all(suspects)
             if results:

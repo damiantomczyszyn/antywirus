@@ -533,17 +533,22 @@ def test_dangling_link_is_reported(vault, tmp_path) -> None:
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="wymaga /proc")
-def test_unreadable_source_does_not_leak_descriptors(vault, victim, monkeypatch) -> None:
+@pytest.mark.parametrize("why", [errno.EIO, errno.EACCES])
+def test_unreadable_source_does_not_leak_descriptors(vault, victim, monkeypatch, why) -> None:
     import builtins
 
     genuine = builtins.open
 
     def refuse(path, *args, **kwargs):
         if str(path) == str(victim):
-            raise PermissionError(errno.EACCES, "Permission denied")
+            raise OSError(why, os.strerror(why))
         return genuine(path, *args, **kwargs)
 
+    def not_yours(*_args):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
     monkeypatch.setattr(builtins, "open", refuse)
+    monkeypatch.setattr(module.os, "chmod", not_yours)
     before = len(os.listdir("/proc/self/fd"))
     for _ in range(20):
         assert vault.quarantine(victim).ok is False
@@ -851,6 +856,26 @@ def test_a_folder_that_was_moved_may_be_replaced_by_a_link_of_ones_own(
     victim.parent.symlink_to(bigger)
     assert vault.restore(entry_id).ok
     assert (bigger / victim.name).read_bytes() == eicar_bytes
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH") or os.geteuid() == 0, reason="root czyta wszystko")
+def test_a_program_that_nobody_may_read_is_put_away(vault: Quarantine, victim, eicar_bytes) -> None:
+    """It can be run all the same, so that is one way of not being looked into."""
+    os.chmod(victim, 0o111)
+    entry_id = quarantine_one(vault, victim)
+    assert not os.path.exists(victim) and vault.get(entry_id).original_mode == 0o111
+    assert vault.restore(entry_id).ok
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o111
+    os.chmod(victim, 0o400)
+    assert victim.read_bytes() == eicar_bytes
+
+    # If that is as far as it gets, it is as it was.
+    os.chmod(victim, 0o000)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module.os, "chmod", lambda *_args: (_ for _ in ()).throw(OSError(1, "nie")))
+        result = vault.quarantine(victim, threat_name="Sim.Eicar.TestFile")
+    assert not result.ok and "Nie można odczytać pliku" in result.detail
+    assert stat.S_IMODE(os.stat(victim).st_mode) == 0o000
 
 
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() != 0, reason="tylko root ma cudze pliki")

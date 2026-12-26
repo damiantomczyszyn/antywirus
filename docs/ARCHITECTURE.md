@@ -230,6 +230,15 @@ nowo. Kto po każdym pliku zmienia numer, znika, zanim uda się odczytać, ile z
 odczytanie kilkuset procesów trwa dłużej niż jego życie. Aegis patrzy więc przez ułamek
 sekundy tylko na to, kto się pojawia, a kto znika.
 
+**Do niektórych programów nikt nie ma wglądu**, nawet ten, kto je uruchomił: wystarczy
+plik, który wolno uruchomić, ale nie przeczytać (`chmod 111`), albo jedna linia kodu. Nie
+widać wtedy ani liczników, ani otwartych plików. Widać jednak, ile czasu program spędza na
+procesorze, i można go zatrzymać jak każdy inny. Podejrzany jest więc ten, kto pracował za
+każdym razem, gdy ginął dokument, a przedtem nie, choć ustępuje pierwszeństwa tym, do
+których pasują liczby. Rozstrzyga i tak próba. Co taki program mówi o sobie, nie ma
+znaczenia: za część systemu uchodzi tylko wtedy, gdy ma prawa, które mógł mu dać jedynie
+plik zainstalowany przez administratora (tak działa na przykład pulpit GNOME).
+
 ### Czy to na pewno on? (`trial.py`)
 
 Wniosek z liczb może się pomylić, dlatego nikt nie jest kończony na podstawie
@@ -261,6 +270,10 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   liczona tylko do chwili, o której wszystko już wiadomo.
 * **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
   obciążają nikogo innego.
+* **Ktoś inny właśnie się skończył.** Trzydzieści dokumentów można zniszczyć w pół sekundy.
+  Jeśli najbardziej podejrzany skończył się sam, a od tej pory nic nie ginie, nikt nie jest
+  zatrzymywany: strata idzie na jego konto. A gdy skończył się akurat w chwili wstrzymania
+  kogoś innego, cisza nie świadczy przeciw temu drugiemu.
 * **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
   sprawców jest kilku i brakuje jeszcze któregoś. Alibi dotyczy tylko tego jednego
   ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą. Może też być pomyłką,
@@ -314,8 +327,8 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
   samej treści: te, z których był uruchamiany, i te, które leżą obok, oraz jego własne
   narzędzia, na przykład `szyfruj.py`, którego używał w pętli. Skrypt jest szukany tam,
-  gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma, Aegis
-  o tym mówi.
+  gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma albo nie
+  wiadomo, który to, bo program nie pozwala do siebie zajrzeć, Aegis o tym mówi.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
   na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
 * **Kto skończył, zanim dało się go wstrzymać**, też tam trafia. Kilkanaście dokumentów

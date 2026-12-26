@@ -587,13 +587,22 @@ for n in itertools.count():
 """
 
 
-@pytest.mark.parametrize("neighbour", [DOWNLOAD, COPYING], ids=["pobieranie", "kopiowanie-zdjec"])
-def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
+#: From then on nobody may look into it, not even whoever has started it.
+CLOSED = "import ctypes; ctypes.CDLL(None).prctl(4, 0)\n"
+
+
+@pytest.mark.parametrize(
+    "neighbour, at_first", [(DOWNLOAD, ""), (COPYING, ""), (COPYING, CLOSED)],
+    ids=["pobieranie", "kopiowanie-zdjec", "nikt-nie-zajrzy"],
+)
+def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour, at_first):
     """Somebody else writing far more data into the very same folder must neither
     hide the culprit nor take the blame."""
+    if at_first and (not hasattr(os, "geteuid") or os.geteuid() == 0):
+        pytest.skip("root zagląda wszędzie")
     documents(stack.folder)
     script = tmp_path / "pobrane.py"
-    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    script.write_text(at_first + SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
     innocent = subprocess.Popen([sys.executable, "-c", neighbour, str(stack.folder)])
     try:
         stack.monitor.start([str(stack.folder)])

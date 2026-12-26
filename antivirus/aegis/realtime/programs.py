@@ -97,7 +97,7 @@ def is_installed(info: ProcessInfo) -> bool:
     process by the name of the script, so anybody's own ``pipewire`` or ``make`` goes by
     the same name as the real one, and by the same executable as every other script.
     """
-    program = program_of(info)
+    program = program_of(info) if info.exe else None       # anybody can say who he is
     if program is None and not is_interpreter(info.exe):
         program = info.exe.removesuffix(" (deleted)")      # an update has replaced it
     return bool(program) and is_system_file(program)
@@ -122,6 +122,8 @@ def could_ruin_files(info: ProcessInfo) -> bool:
     a browser, a database or the display server may well write as much as the culprit
     does, but blaming one of those by mistake would do more damage than most malware.
     """
+    if not info.exe:
+        return True                           # nobody knows what it is
     program = program_of(info)
     if program == str(LAUNCHER):
         return False                          # looks into files for us, or for another Aegis
@@ -233,6 +235,8 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
     """
     exe = info.exe.removesuffix(" (deleted)")
     name = os.path.basename(exe.replace("\\", "/")) or info.name
+    if not exe and info.argv and not is_interpreter(name):
+        name = os.path.basename(info.argv[0])               # a script goes by its own name
     if not _INTERPRETER.fullmatch(name):
         if exe and os.path.isfile(exe):
             return exe, ""

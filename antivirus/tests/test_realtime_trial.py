@@ -35,9 +35,16 @@ class GuessingTracker:
         self.only_started: set[int] = set()  # what wrote the files, and ended since
         self.written: dict[int, int] = {}    # pid -> bytes
         self.was_there: set[int] = set()     # who had written something before, too
+        self.ended: dict[int, float] = {}    # pid -> when
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
+
+    def rivals(self, pid, topic=""):
+        return [who for who in self.order[: self.alike] if who.pid != pid]
+
+    def when_ended(self, pid):
+        return (self.ended[pid] - 0.1, self.ended[pid]) if pid in self.ended else None
 
     def likelihood(self, topic=""):
         return [who.pid for who in self.order]
@@ -191,6 +198,74 @@ def test_numbers_alone_do_not_hold_once_the_attack_is_over(court, programs):
     court.responder.handle_process_threat(verdict)
     court.trial.review(time.time() + 2.5)
     assert court.waiting() == {} and court.stopped() == [False, False, False]
+
+
+# --------------------------------------------------------------------------
+# Whoever has ended by himself
+# --------------------------------------------------------------------------
+def test_nobody_is_troubled_if_the_likeliest_has_ended(court, programs):
+    """Thirty documents were gone in less than a second, and so was the program.  The next
+    likeliest used to be stopped, and as it was quiet from then on, found guilty."""
+    first, second, _ = programs
+    over = court.attack()
+    court.tracker.ended[first.pid] = over
+    assert court.trial.accuse_next(time.time()) == []
+    assert court.trial.explained(time.time()) and court.stopped() == [False] * 3
+    # It is put down to him, for the user to know.
+    assert court.engine.verdict_for(first.pid).severity is Severity.HIGH
+    assert len(court.engine.lost_files(first.pid)) == 12
+    assert court.trial.review(time.time() + 30.0) == []
+
+    # A document or two may still have been on the way.  But now it goes on without him.
+    court.documents_lost(2)
+    court.trial.review(time.time())
+    assert court.trial.explained(time.time())
+    court.documents_lost(1)
+    court.trial.review(time.time())
+    assert not court.trial.explained(time.time())
+    assert court.engine.verdict_for(first.pid).detections == []
+    court.trial.accuse_next(time.time())
+    assert court.waiting() == {second.pid: True}, "kto skończył się wcześniej, tego nie szukamy"
+
+
+@pytest.mark.parametrize("when, guilty", [(0.0, False), (0.1, False), (-1.0, True), (1.0, True)])
+def test_who_was_stopped_when_somebody_else_ended(court, programs, when, guilty):
+    """It became quiet at that very moment, and it would have anyway."""
+    first, second, _ = programs
+    court.tracker.alike = 2
+    court.attack()
+    court.tracker.suspects = lambda exclude=(), topic="": [first] if not exclude else []
+    court.trial.accuse_next(time.time())
+    assert court.waiting() == {first.pid: True}
+    court.tracker.ended[second.pid] = time.time() + when
+    later = time.time() + 2.5
+    results = court.trial.review(later)
+    if guilty:
+        assert court.waiting() == {first.pid: False}
+        return
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    assert "z innego powodu" in results[0].detail and court.stopped() == [False] * 3
+    assert len(court.engine.lost_files(second.pid)) == 12
+    # Unless it comes back as soon as he is let go.  Then it was him after all.
+    court.documents_lost(3, later + 0.05)
+    court.trial.review(later + 0.06)
+    assert court.waiting() == {first.pid: False}
+    assert len(court.engine.lost_files(second.pid)) == 0
+
+
+def test_it_was_us_who_put_an_end_to_that(court, programs):
+    """One that nobody may look into counts as done when it falls silent.  So it does when
+    it is suspended, and that is no excuse for the one that was stopped along with it."""
+    first, second, _ = programs
+    court.tracker.alike = 2
+    court.attack()
+    court.trial.accuse_next(time.time())
+    assert court.stopped() == [True, True, False]
+    court.trial.review(time.time() + 0.6)
+    assert court.stopped() == [True, False, False]
+    court.tracker.ended[second.pid] = time.time()
+    court.trial.review(time.time() + 3.5)
+    assert court.waiting() == {first.pid: False}
 
 
 # --------------------------------------------------------------------------

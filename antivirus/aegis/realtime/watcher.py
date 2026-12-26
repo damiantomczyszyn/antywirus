@@ -1474,9 +1474,9 @@ class RealtimeMonitor:
                     continue                 # somebody else is already standing still for it
                 if verdict.pid is None:
                     results = self._trial.accuse_next(now)
-                    if results:
+                    if results or self._trial.explained(now):
                         self._note_results(results)
-                        continue
+                        continue             # if there are none, whoever it was has ended
             key = (verdict.pid, verdict.created)
             last = self._handled_actors.get(key)
             if last is not None:

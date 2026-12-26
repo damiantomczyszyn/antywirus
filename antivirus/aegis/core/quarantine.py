@@ -248,6 +248,34 @@ def _open(path: str | os.PathLike[str], mode: str, at: int | None) -> IO[bytes]:
     return open(path, mode, opener=opener)
 
 
+def _open_to_read(path: str | os.PathLike[str], at: int | None) -> IO[bytes]:
+    """The same for one that is to be put away, even if its rights say that nobody may read it.
+
+    A program that can be run but not read is as dangerous as any other.  Whoever owns it may
+    change that, so it is changed, for just a moment.
+    """
+    try:
+        return _open(path, "rb", at)
+    except PermissionError as refused:
+        if not hasattr(os, "O_PATH"):  # pragma: no cover - Linux only
+            raise
+        held = os.open(_name(path, at), os.O_PATH | os.O_NOFOLLOW, dir_fd=at)
+        try:
+            info, itself = os.fstat(held), f"/proc/self/fd/{held}"
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise refused
+            mode = stat.S_IMODE(info.st_mode)
+            os.chmod(itself, mode | stat.S_IRUSR)
+            try:
+                return open(itself, "rb")
+            finally:
+                os.chmod(itself, mode)
+        except OSError:
+            raise refused from None
+        finally:
+            os.close(held)
+
+
 def _place_new(src: str, dst: str, at: int | None) -> None:
     """Move *src* to *dst* without ever replacing an existing file.
 
@@ -612,7 +640,7 @@ class Quarantine:
         payload = self._payload_path(entry_id)
         try:
             with _saying("Nie można odczytać pliku: {}"):
-                src = _open(real, "rb", at)
+                src = _open_to_read(real, at)
             with src:
                 info = os.fstat(src.fileno())
                 if not stat.S_ISREG(info.st_mode):

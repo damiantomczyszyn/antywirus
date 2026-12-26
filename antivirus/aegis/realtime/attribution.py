@@ -26,6 +26,11 @@ spread the work over many processes.  One program are:
 Numbers never speak against installed software that has no business ruining
 files - see :func:`aegis.realtime.programs.could_ruin_files`.
 
+A program can be closed to everybody, even to whoever has started it: a file that can be
+run but not read will do.  Then there are no numbers.  But it can be stopped like any
+other, and the time it spends on a processor is there for all to see.  So it is a suspect
+if it was running whenever a document was destroyed, and only the trial can tell more.
+
 What gives a culprit away beyond doubt is going *through* files: opening one after
 another and closing them again.  A download, a torrent or a database keeps its own
 files open and stays put.  So when the numbers fit several processes, they are
@@ -44,6 +49,9 @@ stay in the unattributed bucket.
 from __future__ import annotations
 
 import os
+import shutil
+import stat
+import struct
 import threading
 import time
 from bisect import bisect_left, bisect_right
@@ -58,8 +66,8 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 __all__ = [
-    "Change", "ProcessInfo", "WriterTracker", "boot_id", "describe_process", "is_kernel_thread",
-    "wall_clock",
+    "Change", "ProcessInfo", "WriterTracker", "boot_id", "describe_process", "is_closed",
+    "is_kernel_thread", "wall_clock",
 ]
 
 #: Pause between looks while files are changing, and while nothing happens.
@@ -110,6 +118,8 @@ _RIGHT_AFTER = 1.5
 #: measured: what each of its processes has written is lost with it.
 _ALL_THE_TIME = 3
 _LATELY_SEC = 2.0
+#: One that cannot be measured and has not been running for this many looks is done.
+_FALLEN_SILENT = 5
 #: Changes too small to say anything are put together with earlier ones this recent.
 _TOGETHER_SEC = 10.0
 _MOST_TOGETHER = 512
@@ -130,6 +140,7 @@ class ProcessInfo:
 
     pid: int
     name: str = ""
+    #: Empty if nobody may look into it, and what it says about itself cannot be believed.
     exe: str = ""
     argv: tuple[str, ...] = ()
     cwd: str = ""
@@ -173,6 +184,8 @@ class _Total:
     # Both counters, of what was added since the previous look: written by children
     # that have ended meanwhile.
     inherited: tuple[int, int] = (0, 0)
+    # For how long one has been running that nobody may look into, see _has_run().
+    ran: tuple[int, int] | None = None
 
 
 _ANYWHERE, _TO_DISK = 0, 1
@@ -196,6 +209,9 @@ class _Look:
     written: dict[int, tuple[int, int]] = field(default_factory=dict)
     # How much of that was the work of children nobody has seen, that have ended.
     by_children: dict[int, int] = field(default_factory=dict)
+    # Those that were running although nobody may look into them, and for how many
+    # nanoseconds at least.
+    busy: dict[int, int] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -277,6 +293,108 @@ def _own_writes(pid: int) -> tuple[int, int] | None:
     return anywhere, to_disk
 
 
+def _may_be_stopped(pid: int) -> bool:
+    """Is it one of ours?  Those of other users are none of our business."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def is_closed(pid: int) -> bool:
+    """May nobody look into this process, although it is one of ours?"""
+    try:
+        os.readlink(f"/proc/{pid}/exe")
+    except PermissionError:
+        return _may_be_stopped(pid)
+    except OSError:
+        pass
+    return False
+
+
+def _has_run(pid: int, fields: list[bytes]) -> tuple[int, int]:
+    """For how many nanoseconds the threads of a process have been running so far.
+
+    To the point for those it has now, and in hundredths of a second for all it ever had.
+    """
+    exactly = 0
+    try:
+        threads = os.listdir(f"/proc/{pid}/task")
+        for thread in threads if len(threads) <= _MAX_THREADS else ():
+            with open(f"/proc/{pid}/task/{thread}/schedstat", "rb") as fh:
+                exactly += int(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        exactly = 0                          # not every kernel keeps such a record
+    return exactly, (int(fields[11]) + int(fields[12])) * int(1e9 / _TICKS)
+
+
+#: Lets users in from elsewhere: a session begins with a process of theirs that nobody may
+#: look into, started by one that belongs to the system.
+_LETS_USERS_IN = ("sshd", "sshd-session")
+
+
+def _program_from_outside(pid: int, name: str, argv: Sequence[str], folder: str, boss: int) -> str:
+    """The program of a process that nobody may look into, as far as there is any telling.
+
+    It can say about itself what it likes.  To be taken for a part of the system is worth a
+    lie, so that takes proof.  Any other name it may give would not do it any good.
+    """
+    from .programs import is_system_file
+
+    if name in _LETS_USERS_IN:
+        try:
+            if _stat(boss)[0] in _LETS_USERS_IN and not _may_be_stopped(boss):
+                return "/usr/sbin/sshd"
+        except (OSError, ValueError, IndexError):
+            pass
+    word = argv[0] if argv else ""
+    if "/" in word:
+        path = os.path.normpath(os.path.join(folder or os.sep, word))
+    else:
+        path = shutil.which(word) or "" if word else ""
+    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return ""
+    real = os.path.realpath(path)
+    if not is_system_file(real):
+        return real
+    return real if _has_rights_from(real, pid) else ""
+
+
+def _has_rights_from(path: str, pid: int) -> bool:
+    """Has the process got rights that we lack, and that running *path* gives?
+
+    It takes an administrator to give any to a file.  But in a world of its own, which
+    anybody may create, a process can have all the rights there are.
+    """
+
+    def standing(who: int | str) -> tuple[bytes, int, set[int], set[int]]:
+        with open(f"/proc/{who}/uid_map", "rb") as fh:
+            world = fh.read()
+        with open(f"/proc/{who}/status", "rb") as fh:
+            found = dict(line.split(b":", 1) for line in fh if b":" in line)
+        users, groups = (set(map(int, found[key].split())) for key in (b"Uid", b"Gid"))
+        return world, int(found[b"CapPrm"], 16), users, groups
+
+    try:
+        file = os.stat(path)
+        theirs, powers, users, groups = standing(pid)
+        ours, mine, me, my_groups = standing("self")
+        if theirs != ours:
+            return False
+        if (
+            file.st_mode & stat.S_ISUID and file.st_uid in users - me
+            or file.st_mode & stat.S_ISGID and file.st_gid in groups - my_groups
+        ):
+            return True
+        _version, low, _, high, _ = struct.unpack_from(
+            "<5I", os.getxattr(path, "security.capability")
+        )
+        return bool(powers & ~mine & (low | high << 32))
+    except (OSError, ValueError, KeyError, struct.error):
+        return False
+
+
 def _beginnings(pid: int, argv: Sequence[str]) -> tuple[str, str]:
     """The folder that names in *argv* refer to, and the script it is reading."""
     names = {os.path.basename(word) for word in argv[1:6] if word[:1] not in ("/", "-", "")}
@@ -316,6 +434,14 @@ def describe_process(pid: int) -> ProcessInfo | None:
         for link in ("exe", "cwd"):
             try:
                 links[link] = os.readlink(f"/proc/{pid}/{link}")
+            except PermissionError:
+                boss = int(fields[1])
+                try:
+                    folder = os.readlink(f"/proc/{boss}/cwd")     # it was started there, as a rule
+                except OSError:
+                    folder = ""
+                exe = _program_from_outside(pid, name, argv, folder, boss)
+                return ProcessInfo(pid, name, exe, argv, "", created, folder)
             except OSError:
                 links[link] = ""
         return ProcessInfo(
@@ -354,7 +480,9 @@ def _same_program(worker: ProcessInfo, boss: ProcessInfo) -> bool:
     """
     from .programs import program_of
 
-    if not worker.exe or worker.exe != boss.exe:
+    if not worker.exe or not boss.exe:       # nobody may look into one of them
+        return bool(boss.argv) and (worker.name, worker.argv) == (boss.name, boss.argv)
+    if worker.exe != boss.exe:
         return False
     program = program_of(boss)
     return program is not None and program_of(worker) in (program, None)
@@ -426,6 +554,7 @@ class WriterTracker:
         self._matches: dict[str, deque[tuple[float, int, dict[int, float]]]] = {}
         # topic -> when, and pid -> how badly its numbers fit, likeliest author first
         self._rankings: dict[str, tuple[float, dict[int, float]]] = {}
+        self._began: dict[str, tuple[float, float]] = {}    # and its first change, and the last
         self._too_small: dict[str, list[Change]] = {}       # to be judged with later ones
         #: Those of the last answers that somebody was seen with, not just likely to have made.
         self.seen_with: frozenset[str] = frozenset()
@@ -525,6 +654,7 @@ class WriterTracker:
                 })
             written: dict[int, tuple[int, int]] = {}
             by_children: dict[int, int] = {}
+            busy: dict[int, int] = {}
             workers: dict[int, int] = {}
             own, left = self._growth(
                 previous, totals, before_theirs if last is not None else None
@@ -538,12 +668,18 @@ class WriterTracker:
                         workers[pid] = leader
                     else:
                         by_children[leader] = by_children.get(leader, 0) + max(anywhere, to_disk)
+            for pid, ran in self._running(previous, totals, before_theirs).items():
+                leader = self._leader_of(pid)
+                busy[leader] = busy.get(leader, 0) + ran
             before = self._looks[-1].end if self._looks else 0.0
             if last is not None:
                 look = _Look(last, end)
                 for pid, part in written.items():
                     # Some may have turned out to belong to somebody else on the way.
                     self._credit(look, self._now_led_by(pid), part, by_children.get(pid, 0))
+                for pid, ran in busy.items():
+                    leader = self._now_led_by(pid)
+                    look.busy[leader] = look.busy.get(leader, 0) + ran
                 self._looks.append(look)
         holding = {path: pid for pid in workers for path in self._files_written_by(pid)}
         with self._lock:
@@ -568,7 +704,7 @@ class WriterTracker:
         """The clock has been put back: nothing that was timed by it can be compared."""
         for history in (
             self._looks, self._open, self._held, self._gone, self._matches, self._rankings,
-            self._too_small, self._renewed,
+            self._too_small, self._renewed, self._began,
         ):
             history.clear()
         self._recent = None
@@ -828,7 +964,12 @@ class WriterTracker:
                 with open(f"/proc/{pid}/io", "rb"):
                     pass                     # allowed to?
             except PermissionError:
-                self._not_ours.add(pid)
+                total = self._from_outside(pid)
+                if total is None:
+                    self._not_ours.add(pid)
+                else:                        # all it has done so far is news
+                    self._totals[pid] = replace(total, ran=(0, 0))
+                    self._person(pid)
                 continue
             except (OSError, ValueError, IndexError):
                 continue
@@ -848,16 +989,65 @@ class WriterTracker:
             left = [part for look in span if (part := look.by_children.get(pid))]
             return sum(left) * 2 > written and len(left) < _AGAIN_AND_AGAIN
 
-    def written_by(self, pid: int, since: float, until: float = float("inf")) -> int:
-        """Bytes *pid* has written between these moments, as far as that is remembered."""
+    def written_by(self, pid: int, since: float, until: float = float("inf")) -> float:
+        """Bytes *pid* has written between these moments, as far as that is remembered.
+
+        At most, that is: one that cannot be measured may have written any amount.
+        """
         with self._lock:
             pid = self._now_led_by(pid)
-            return sum(
-                max(look.written.get(pid, (0, 0))) for look in self._looks
-                if look.end >= since and look.start <= until
-            )
+            looks = [look for look in self._looks if look.end >= since and look.start <= until]
+            if any(pid in look.busy for look in looks):
+                return float("inf")
+            return sum(max(look.written.get(pid, (0, 0))) for look in looks)
+
+    def when_ended(self, pid: int) -> tuple[float, float] | None:
+        """Between which moments the program *pid* stands for has ended, if it has.
+
+        One that cannot be measured and has not been running since is as good as ended.
+        """
+        members = self.members(pid)
+        with self._lock:
+            pid = self._now_led_by(pid)
+            if not members:
+                last = self._gone.get(pid, self._last_look or 0.0)
+                after = bisect_left(self._looks, last, key=lambda look: look.start)
+                return last, self._looks[after].end if after < len(self._looks) else time.time()
+            if any(
+                total.ran is None or total.stopped
+                for member in members if (total := self._totals.get(member))
+            ):
+                return None                  # there are better ways to tell what it is doing
+            for ago, look in enumerate(reversed(self._looks)):
+                if pid in look.busy:
+                    return (look.start, look.end) if ago >= _FALLEN_SILENT else None
+            return None
 
     # -- reading the counters ----------------------------------------------
+    @staticmethod
+    def _running(
+        previous: dict[int, _Total], current: dict[int, _Total], last: float
+    ) -> dict[int, int]:
+        """Those that nobody may look into and that have been running since the last look.
+
+        And for how long, as far as that shows: nought if there is no telling.
+        """
+        out = {}
+        for pid, now in current.items():
+            if now.ran is None or now.stopped:
+                continue
+            before = previous.get(pid)
+            known = before is not None and before.created == now.created
+            if known and before.ran is not None:
+                exactly, roughly = (new - old for new, old in zip(now.ran, before.ran))
+            elif known or now.created >= last - 1.0:
+                exactly, roughly = now.ran   # has just been started, or closed itself up
+            else:
+                continue                     # seen for the first time
+            if exactly or roughly or not now.ran[0]:
+                out[pid] = max(exactly, roughly, 0)          # fewer, if a thread has ended
+        return out
+
     @staticmethod
     def _growth(
         previous: dict[int, _Total], current: dict[int, _Total], last: float | None
@@ -898,7 +1088,10 @@ class WriterTracker:
             rest = max(anywhere, 0), max(to_disk, 0)
             if not any(rest):
                 continue
-            writers = [pid for pid in children if previous[pid].anywhere or previous[pid].to_disk]
+            writers = [
+                pid for pid in children
+                if previous[pid].anywhere or previous[pid].to_disk or previous[pid].ran is not None
+            ]
             if len(writers) == 1 and writers[0] not in current:
                 own[writers[0]] = rest
             else:
@@ -934,8 +1127,11 @@ class WriterTracker:
                         inherited=inherited,
                     )
                 except PermissionError:
-                    if not self._keep_ended(pid, out):
+                    total = self._from_outside(pid)
+                    if total is None:
                         not_ours.add(pid)
+                    else:
+                        out[pid] = total
                 except (OSError, ValueError, IndexError, KeyError):
                     continue          # gone, or a kernel thread
             self._accounts, self._not_ours = accounts, not_ours
@@ -950,22 +1146,29 @@ class WriterTracker:
                 continue
         return out
 
-    def _keep_ended(self, pid: int, totals: dict[int, _Total]) -> bool:
-        """Nothing can be read any more about one that has ended.  But what it has
-        written is only added to its parent's account once it is collected."""
+    def _from_outside(self, pid: int) -> _Total | None:
+        """What there is to say about a process that nobody may look into.
+
+        One that has ended is like that.  But what it has written is only added to its
+        parent's account once it is collected.  Others are closed on purpose, and can be
+        stopped all the same.  ``None`` for those of other users.
+        """
         try:
             name, fields = _stat(pid)
             created, parent = _created_procfs(fields), int(fields[1])
+            known = self._totals.get(pid)
+            if known is None or known.created != created:
+                known = _Total(created, parent, 0, 0, name)
+            if _has_ended(fields):
+                return replace(known, ended=True, inherited=(0, 0))
+            if not _may_be_stopped(pid):
+                return None
+            return replace(
+                known, parent=parent, name=name, stopped=fields[0] in (b"T", b"t"),
+                inherited=(0, 0), ran=_has_run(pid, fields),
+            )
         except (OSError, ValueError, IndexError):
-            return False
-        if not _has_ended(fields):
-            return False
-        before = self._totals.get(pid)
-        if before is not None and before.created == created:
-            totals[pid] = replace(before, ended=True, inherited=(0, 0))
-        else:
-            totals[pid] = _Total(created, parent, 0, 0, name, ended=True)
-        return True
+            return None
 
     def _settle_accounts(
         self, pid: int, created: float, written: tuple[int, int], collected: int
@@ -1050,8 +1253,10 @@ class WriterTracker:
         suspects, exact = self._suspects(
             judged, [c for c in changes if c.path in out], looks, closely=bool(topic)
         )
-        if suspects:
-            suspects = self._averaged(suspects, len(judged), now, topic)
+        suspects = self._averaged(
+            suspects, self._busy_meanwhile(judged, looks, topic) if topic else {},
+            len(judged), now, topic,
+        )
         culprit = self._settle(suspects, exact, moved)
         if culprit is not None and culprit not in moved:
             begin = min((change.begin for change in judged), default=now)
@@ -1105,6 +1310,20 @@ class WriterTracker:
             ]
             return [
                 self._people[pid] for pid in left if ranking[pid] < ranking[left[0]] + _LEAD
+            ]
+
+    def rivals(self, pid: int, topic: str = "") -> list[ProcessInfo]:
+        """Everybody else the numbers fit about as well as *pid*, or better.
+
+        Also those that have ended since.
+        """
+        with self._lock:
+            _when, ranking = self._rankings.get(topic, (0.0, {}))
+            leader = self._now_led_by(pid)
+            most = ranking.get(leader, _MISS) + _LEAD
+            return [
+                self._people[other] for other, fit in ranking.items()
+                if fit < most and self._now_led_by(other) != leader and other in self._people
             ]
 
     def likelihood(self, topic: str = "") -> list[int]:
@@ -1296,25 +1515,69 @@ class WriterTracker:
                 cls._pay(budget, size, moment)
                 return
 
+    def _busy_meanwhile(
+        self, changes: Sequence[Change], looks: Sequence[_Look], topic: str
+    ) -> dict[int, float]:
+        """Those that cannot be measured, and how likely each of them is the author.
+
+        1 is one that was running each time a file was changed and never before.  Many are
+        running all the time, though, or not when it mattered.
+        """
+        spans = [span for change in changes if (span := self._span(change, looks))]
+        if not spans:
+            return {}
+        now = max(change.end for change in changes)
+        with self._lock:
+            began, last = self._began.get(topic, (0.0, float("-inf")))
+            if now - last > _TOGETHER_SEC:
+                began = min(change.begin for change in changes)
+            self._began[topic] = began, now
+            innocent = set(self._above_suspicion)
+        meanwhile = {index for span in spans for index in span}
+        earlier = range(bisect_right(looks, began, key=lambda look: look.end))
+
+        def busy(pid: int, indices: Iterable[int]) -> float:
+            """What share of that time it was running for."""
+            seconds = sum(looks[index].end - looks[index].start for index in indices)
+            return sum(looks[index].busy.get(pid, 0) for index in indices) / 1e9 / (seconds or 1.0)
+
+        out = {}
+        for pid in {pid for index in meanwhile for pid in looks[index].busy} - innocent:
+            then, before = busy(pid, meanwhile), busy(pid, earlier)
+            there = sum(1 for span in spans if any(pid in looks[index].busy for index in span))
+            out[pid] = min(
+                1.0 + _PLAUSIBLE * before / then + _MISS * (1 - there / len(spans)), _MISS
+            ) if then else _MISS
+        return out
+
     def _averaged(
-        self, suspects: dict[int, float], weight: int, now: float, topic: str
+        self, suspects: dict[int, float], unmeasured: dict[int, float], weight: int, now: float,
+        topic: str,
     ) -> dict[int, float]:
         """Judge the suspects by the last few batches rather than by one."""
+        found: list[dict[int, float]] = []
         with self._lock:
-            matches = self._matches.setdefault(topic, deque())
-            matches.append((now, weight, suspects))
-            while matches[0][0] < now - _MATCH_SEC:
-                matches.popleft()
-            total = sum(weight for _, weight, _ in matches)
-            average = {
-                pid: sum(
-                    weight * min(match.get(pid, _MISS), _MISS) for _, weight, match in matches
-                ) / total
-                for pid in {pid for _, _, match in matches for pid in match}
-            }
-            self._rankings[topic] = (
-                now, dict(sorted(average.items(), key=lambda entry: entry[1]))
-            )
+            for name, those in ((topic, suspects), (f"{topic}?", unmeasured)):
+                matches = self._matches.setdefault(name, deque())
+                if those:
+                    matches.append((now, weight, those))
+                while matches and matches[0][0] < now - _MATCH_SEC:
+                    matches.popleft()
+                total = sum(weight for _, weight, _ in matches)
+                found.append({
+                    pid: sum(
+                        weight * min(match.get(pid, _MISS), _MISS) for _, weight, match in matches
+                    ) / total
+                    for pid in {pid for _, _, match in matches for pid in match}
+                })
+            average, others = found
+            if suspects or unmeasured:
+                # Numbers that fit say more than being busy at the time.
+                handicap = _LEAD if average else 0.0
+                ranking = {**{pid: fit + handicap for pid, fit in others.items()}, **average}
+                self._rankings[topic] = (
+                    now, dict(sorted(ranking.items(), key=lambda entry: entry[1]))
+                )
         return {pid: average[pid] for pid in suspects}
 
     def _settle(

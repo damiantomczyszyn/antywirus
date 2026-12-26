@@ -74,7 +74,7 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
-from .attribution import ProcessInfo, describe_process, wall_clock
+from .attribution import ProcessInfo, describe_process, is_closed, wall_clock
 from .filetypes import known_extension
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
@@ -704,7 +704,9 @@ def _goes_by_its_name(pid: int | None, exe: str, created: float) -> bool:
     from .programs import is_installed, is_interpreter
 
     info = describe_process(pid) if pid is not None else None
-    if info is not None and info.exe and created and abs(info.created - created) < 1.5:
+    if info is not None and created and abs(info.created - created) < 1.5 and (
+        info.exe or is_closed(info.pid)
+    ):
         return is_installed(info)
     # It has ended.  All that is left is where its executable was, and with an interpreter,
     # which runs whatever it is given, that says nothing.

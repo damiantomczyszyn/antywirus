@@ -1367,6 +1367,40 @@ def test_a_script_is_not_protected_by_its_name_either(config, bus, spawn, tmp_pa
     assert responder.kill_process_tree(process.pid).ok
 
 
+#: Nobody may look into it, and it says that it is somebody else.
+IN_DISGUISE = (
+    "import ctypes, sys, time; libc = ctypes.CDLL(None); libc.prctl(4, 0); "
+    "libc.prctl(15, sys.argv[1].encode()); print(flush=True); time.sleep(60)"
+)
+
+
+@needs_proc
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie")
+@pytest.mark.parametrize("name", ["systemd", "sshd", "gnome-shell"])
+def test_one_that_nobody_may_look_into_has_to_prove_it(config, bus, name):
+    """It used to be enough that nobody could see who it was."""
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = subprocess.Popen(
+        [f"/usr/bin/{name}", "-c", IN_DISGUISE, name], executable=sys.executable,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        process.stdout.readline()
+        assert responder._process_name(process.pid) == name          # noqa: SLF001
+        verdict = process_threat(process.pid)
+        assert responder.handle_process_threat(verdict)[0].ok
+        record = responder.suspended()[0]
+        assert record.closed and any("nie pozwala sprawdzić" in reason for reason in record.reasons)
+        # And there is no saying which file to put away, so that is what it has to say.
+        ended, said = responder.end_suspended(process.pid)
+        assert ended.ok and process_state(process.pid) in ("", "Z")
+        assert not said.ok and said.target == name and "nie wiadomo, z którego pliku" in said.detail
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
 @needs_proc
 def test_protected_descendants_are_spared(config, bus, spawn, monkeypatch):
     proc = spawn(("sh", "-c", "sleep 30 & sleep 31"))

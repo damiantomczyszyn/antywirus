@@ -54,6 +54,7 @@ class World:
         self.alike = False                   # everybody writes exactly like the culprit
         self.second_after = None             # one of two culprits is only started later on
         self.kills = False                   # the user wants dangerous programs ended
+        self.ends = False                    # a culprit ends as soon as nothing is left
         for name, value in given.items():
             assert hasattr(self, name), name
             setattr(self, name, value)
@@ -76,6 +77,7 @@ class World:
             self.likeness[6] = min(self.likeness.values()) - 0.1
         self.records: dict[int, SuspendedProcess] = {}
         self.ended: set[int] = set()
+        self.ended_at: dict[int, float] = {}                         # by themselves, that is
         self.on_the_way: list[tuple[float, str, float, int | None]] = []
         self.lost: list[tuple[float, int]] = []
         self.orders = 0
@@ -114,6 +116,11 @@ class World:
                     when, pid if self.dice.random() < self.named else None,
                 ))
         self.now = end
+        if self.ends and not self.left:
+            for pid in self.culprits - self.ended:
+                if self._is_running(pid):
+                    self.ended.add(pid)
+                    self.ended_at[pid] = end
         protected = [record for pid, record in self.records.items() if self._protected(pid)]
         for record in protected:
             if self._just_woken(record.pid):
@@ -168,6 +175,16 @@ class World:
         ]
         by_pid = {p.pid: p for p in self.people}
         return [by_pid[p] for p in left if self.likeness[p] < self.likeness[left[0]] + 1.0]
+
+    def rivals(self, pid: int, topic: str = "") -> list[ProcessInfo]:
+        return [
+            p for p in self.people if p.pid in self.likeness and p.pid != pid
+            and self.likeness[p.pid] < self.likeness.get(pid, 0.0) + 1.0
+        ]
+
+    def when_ended(self, pid: int) -> tuple[float, float] | None:
+        when = self.ended_at.get(pid)
+        return None if when is None else (when - STEP, when)
 
     def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
         return False
@@ -580,6 +597,19 @@ def test_an_attack_that_is_over_is_not_put_down_to_anybody(investigations):
     )
     assert not any(world.left for world in worlds)
     assert sum(1 for w in worlds if w.convicted.keys() - w.culprits) <= 0.02 * len(worlds)
+
+
+@pytest.mark.parametrize("left, delay", [(30, 0.1), (30, 0.4), (45, 0.2), (60, 0.2), (90, 0.4)])
+def test_the_culprit_was_done_and_gone(investigations, left, delay):
+    """There was nothing left to destroy, so he ended.  In a small folder that happens before
+    anybody has been stopped for it, or just then - and everybody else is innocent."""
+    worlds = investigations(
+        range(120), seconds=12.0, culprits=1, left=left, pace=0.01, burst=None, named=0.0,
+        delay=delay, woken="nobody", ends=True,
+    )
+    for world in worlds:
+        assert not world.convicted.keys() - world.culprits, world.story
+        assert not world.records.keys() - world.culprits, world.story
 
 
 def test_nobody_is_left_standing(investigations):
