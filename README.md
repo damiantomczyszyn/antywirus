@@ -87,6 +87,10 @@ Na Debianie i Ubuntu wymaga to paczki `python3-venv`, a okno nadal `python3-tk`.
 Środowisko włącza się w każdym nowym terminalu od nowa, poleceniem
 `source .venv/bin/activate`.
 
+Kto chce uruchamiać Aegis z dowolnego katalogu, może go w tym środowisku
+zainstalować: `python3 -m pip install .`. Okno otwiera wtedy `aegis-gui`, a zamiast
+`python3 -m aegis` wystarczy `aegis`. Po każdym `git pull` trzeba to powtórzyć.
+
 ## Uruchomienie
 
 ```bash

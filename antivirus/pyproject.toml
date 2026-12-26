@@ -6,9 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "aegis-av"
 version = "1.0.0"
 description = "Aegis AV - antywirus edukacyjny z analizą hybrydową (sygnatury + heurystyka + behawior)"
-readme = "../README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+# The licence is named among the classifiers only: setuptools is about to refuse the table
+# that a "license" key used to be, and versions before 77 do not know the text it is now.
 authors = [{ name = "Damian Tomczyszyn" }]
 keywords = ["antivirus", "security", "malware", "heuristics", "behavioral-analysis"]
 classifiers = [
