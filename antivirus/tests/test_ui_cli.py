@@ -24,9 +24,11 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.events import EventBus
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
+from aegis.realtime.trial import Trial
 from conftest import EICAR
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -498,7 +500,8 @@ def interrupt(run_cli, monkeypatch):
         if cancelled.is_set():
             return wait(self, timeout)
         assert reached.wait(10)
-        raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)
+        return False
 
     def after(files: int) -> None:
         name, owner = ("_read_and_hash", Scanner) if files else ("_estimate_total", AegisController)
@@ -997,6 +1000,107 @@ def test_protection_ends_tidily_when_told_to(run_cli, tmp_path, ignored, sent, e
         process.kill()
         process.wait(5)
         process.stdout.close()
+
+
+class _JustTaken:
+    """A lock, and a signal at the worst moment: it has been taken, and the ``with`` that
+    is going to give it back has not begun yet."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.acquire, self.release = self._lock.acquire, self._lock.release
+        self._calm, self.waited_in_vain = False, False
+
+    def __enter__(self) -> bool:
+        if not self._lock.acquire(timeout=0.5):
+            self.waited_in_vain = True
+            raise RuntimeError("tego zamka nikt już nie odda")
+        if not self._calm and threading.current_thread() is threading.main_thread():
+            self._calm = True
+            signal.raise_signal(signal.SIGTERM)
+        return True
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+
+@pytest.fixture()
+def handlers():
+    """``main`` is not going to end the process here, so somebody has to tidy up after it."""
+    numbers = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    before = {number: signal.getsignal(number) for number in numbers}
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    yield numbers
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+def test_protection_can_be_ended_at_any_moment(run_cli, clean_dir, monkeypatch, handlers):
+    """Once in a while it hung: the interruption had come while the main thread was taking
+    the next message, and nobody could deliver one any more, not even the last."""
+    lock, listen = _JustTaken(), EventBus.listen
+
+    def listening(self, *args):
+        token, events = listen(self, *args)
+        events.mutex = lock
+        events.not_empty, events.not_full = threading.Condition(lock), threading.Condition(lock)
+        return token, events
+
+    monkeypatch.setattr(EventBus, "listen", listening)
+    code, out, _err = run_cli("realtime", "--paths", str(clean_dir), "--duration", "20")
+    assert not lock.waited_in_vain
+    assert code == cli.EXIT_CLEAN and "Zatrzymywanie ochrony" in out and "alerty" in out
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="wymaga sygnałów POSIX")
+def test_a_closed_terminal_may_say_so_twice(run_cli, clean_dir, monkeypatch, handlers):
+    """The shell does, and so does the system.  The second time cut short the tidying up,
+    and programs that were only on trial were never let go."""
+    let_go, close = [], Trial.close
+
+    def closing(self, now):
+        signal.raise_signal(signal.SIGHUP)
+        let_go.append(close(self, now))
+        return let_go[-1]
+
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    monkeypatch.setattr(Trial, "close", closing)
+    monkeypatch.setattr(
+        AegisController, "keep_mark", lambda self: signal.raise_signal(signal.SIGHUP)
+    )
+    code, out, _err = run_cli("realtime", "--paths", str(clean_dir), "--duration", "20")
+    assert let_go == [[]]
+    assert code == cli.EXIT_CLEAN and "alerty behawioralne" in out and "Przerwano" not in out
+
+
+def test_a_second_ctrl_c_is_as_quiet_as_the_first(run_cli, monkeypatch, handlers):
+    """Many press it twice.  The second one comes when everything is being closed."""
+    shutdown, closed = AegisController.shutdown, []
+
+    def closing(self):
+        signal.raise_signal(signal.SIGINT)
+        shutdown(self)
+        closed.append(True)
+
+    monkeypatch.setattr(AegisController, "shutdown", closing)
+    try:
+        code, _out, _err = run_cli("status")
+    except KeyboardInterrupt:
+        pytest.fail("widać go na ekranie, razem z miejscem w programie")
+    assert (code, closed) == (cli.EXIT_CLEAN, [True])
+
+
+def test_whoever_is_tired_of_waiting_can_leave_at_once(monkeypatch, handlers):
+    with cli._InGoodTime() as interruption:
+        interruption.now()                             # nobody has said anything
+        for number in (signal.SIGINT, signal.SIGINT, signal.SIGTERM):
+            signal.raise_signal(number)                # noted, but not in the middle of things
+        with pytest.raises(KeyboardInterrupt):
+            interruption.now()
+        monkeypatch.setattr(cli, "_PATIENCE_SEC", -1.0)
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_unexpected_error_becomes_exit_code_two(run_cli, monkeypatch):

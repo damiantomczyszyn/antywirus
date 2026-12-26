@@ -66,6 +66,9 @@ GUARD_FIGURES: tuple[tuple[str, str], ...] = (
     ("behavior_alerts", "alerty behawioralne"),
 )
 
+#: Whoever presses Ctrl+C again after this long is tired of waiting for a tidy end.
+_PATIENCE_SEC = 3.0
+
 #: Events worth echoing while realtime protection runs in the foreground.
 REALTIME_EVENTS: frozenset[EventType] = frozenset(
     {
@@ -127,6 +130,44 @@ def _shown(value: Any) -> str:
     """*value* on a single line, exactly the way it is going to appear."""
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     return one_line(value).encode(encoding, "backslashreplace").decode(encoding)
+
+
+class _InGoodTime:
+    """Ctrl+C, `kill` or a closed terminal, at a moment that suits us.
+
+    An exception out of nowhere can strike when a lock has just been taken.  It is never
+    given back then, and whoever needs it next waits for ever: ourselves, on our way out.
+    Nor must it cut short what is done there.  A closed terminal says so twice, and programs
+    that are only on trial have to be let go first.
+    """
+
+    def __init__(self) -> None:
+        self._told = 0.0                      # when
+        self._before: dict[int, Any] = {}
+
+    def __enter__(self) -> _InGoodTime:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                number = getattr(signal, name, None)
+                if number and signal.getsignal(number) is signal.default_int_handler:
+                    self._before[number] = signal.signal(number, self._take_note)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        for number, handler in self._before.items():
+            signal.signal(number, handler)
+
+    def _take_note(self, number: int, _frame: Any) -> None:
+        now = time.monotonic()
+        if not self._told:
+            self._told = now
+        elif number == signal.SIGINT and now - self._told > _PATIENCE_SEC:
+            raise KeyboardInterrupt
+
+    def now(self) -> None:
+        """Nothing is in the middle of anything here."""
+        if self._told:
+            raise KeyboardInterrupt
 
 
 def _dump_json(payload: Any) -> None:
@@ -421,15 +462,17 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
 
     show_progress = not args.json and not args.quiet and _interactive()
     try:
-        while not controller.wait_for_scan(0.2):
-            if show_progress:
-                progress = controller.scan_progress()
-                total = progress.get("total")
-                done = progress.get("done", 0)
-                counter = f"{done}/{total}" if total else str(done)
-                current = _shown(os.path.basename(str(progress.get("current", ""))))[:48]
-                sys.stdout.write(f"\r  skanowanie {counter} — {current:<48}")
-                sys.stdout.flush()
+        with _InGoodTime() as interruption:
+            while not controller.wait_for_scan(0.2):
+                interruption.now()
+                if show_progress:
+                    progress = controller.scan_progress()
+                    total = progress.get("total")
+                    done = progress.get("done", 0)
+                    counter = f"{done}/{total}" if total else str(done)
+                    current = _shown(os.path.basename(str(progress.get("current", ""))))[:48]
+                    sys.stdout.write(f"\r  skanowanie {counter} — {current:<48}")
+                    sys.stdout.flush()
     except KeyboardInterrupt:
         controller.cancel_scan()
         controller.wait_for_scan(15.0)
@@ -592,6 +635,13 @@ def _print_scan_summary(
 # realtime
 # --------------------------------------------------------------------------
 def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
+    with _InGoodTime() as interruption:
+        return _keep_guard(controller, args, interruption)
+
+
+def _keep_guard(
+    controller: AegisController, args: argparse.Namespace, interruption: _InGoodTime
+) -> int:
     if args.paths:
         controller.config.realtime_paths = [str(p) for p in args.paths]
 
@@ -637,6 +687,7 @@ def _cmd_realtime(controller: AegisController, args: argparse.Namespace) -> int:
         deadline = time.monotonic() + args.duration if args.duration else None
         next_update = time.monotonic()
         while True:
+            interruption.now()
             if deadline is not None and time.monotonic() >= deadline:
                 break
             if deadline is None and time.monotonic() >= next_update:
@@ -1092,10 +1143,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ERROR
     finally:
         if controller is not None:
-            try:
-                controller.shutdown()
-            except Exception:  # noqa: BLE001
-                pass
+            with _InGoodTime():
+                try:
+                    controller.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 if __name__ == "__main__":  # pragma: no cover - module executed via __main__.py
