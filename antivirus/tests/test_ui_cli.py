@@ -91,6 +91,76 @@ def test_exit_codes_are_the_documented_ones():
     assert (cli.EXIT_CLEAN, cli.EXIT_THREATS, cli.EXIT_ERROR) == (0, 1, 2)
 
 
+#: What Python and the system would say in the middle of a Polish sentence.
+ENGLISH = re.compile(
+    r"usage|error:|\bargument \S+:|positional|options:|show this|invalid|unrecognized|required"
+    r"|expected|choose from|not allowed|ambiguous|ignored|denied|no such|not a dir|is a dir|errno",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("scna", "nie ma czegoś takiego jak „scna”; do wyboru: scan, realtime, update"),
+        ("db usun", "nie ma czegoś takiego jak „usun”; do wyboru: stats, export, import, remove"),
+        ("scan /tmp --costam", "nieznane argumenty: --costam"),
+        ("scan /tmp --qu", "--qu pasuje do kilku opcji: --quick, --quarantine"),
+        ("scan --json=tak /tmp", "--json: nie przyjmuje wartości"),
+        ("scan --no-recursive --recursive /tmp", "--recursive: nie łączy się z --no-recursive"),
+        ("quarantine restore", "brakuje: ID"),
+        ("realtime --duration dlugo", "--duration: „dlugo” nie jest liczbą"),
+        ("suspended end abc", "PID: „abc” nie jest liczbą całkowitą"),
+        ("realtime --paths", "--paths: brakuje wartości"),
+        ("update --feed", "--feed: brakuje wartości"),
+        ("--data-dir", "--data-dir: brakuje wartości"),
+    ],
+)
+def test_a_mistake_in_the_command_is_explained_in_polish(capsys, command, reason):
+    with pytest.raises(SystemExit) as ended:
+        cli.main(command.split())
+    out, err = capsys.readouterr()
+    assert (ended.value.code, out) == (cli.EXIT_ERROR, "")
+    assert err.startswith("użycie: ") and reason in " ".join(err.split())
+    assert not ENGLISH.search(err), err
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", "scan", "realtime", "update", "db", "db import", "quarantine", "quarantine restore",
+     "suspended", "suspended end", "status", "gui"],
+)
+def test_the_help_is_all_in_polish(capsys, command):
+    with pytest.raises(SystemExit) as ended:
+        cli.main([*command.split(), "--help"])
+    said = capsys.readouterr().out
+    assert ended.value.code == 0 and "pokaż tę pomoc" in said
+    assert not ENGLISH.search(said), said
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("scan {}/nie-ma", "Nie można odczytać metadanych: nie ma takiego pliku ani katalogu"),
+        ("scan {}/plik.txt/nie-ma", "na tej ścieżce jest plik zamiast katalogu"),
+    ],
+)
+def test_a_refusal_of_the_system_is_explained_in_polish(run_cli, tmp_path, command, reason):
+    (tmp_path / "plik.txt").write_text("nic")
+    code, out, err = run_cli(*command.format(tmp_path).split())
+    assert code == cli.EXIT_ERROR and reason in out + err
+    assert not ENGLISH.search(out + err), out + err
+
+
+def test_what_is_missing_is_named_in_polish(tmp_path, capsys):
+    (tmp_path / "plik.txt").write_text("nic")
+    cli.main(["--data-dir", str(tmp_path / "plik.txt"), "scan", str(tmp_path)])
+    said = capsys.readouterr().err
+    assert "niedostępne moduły: baza sygnatur, skaner plików" in said
+    assert f": {tmp_path / 'plik.txt'})" in said, "o czym mowa"
+    assert not ENGLISH.search(said) and "Error" not in said, said
+
+
 def test_version_flag(capsys):
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["--version"])

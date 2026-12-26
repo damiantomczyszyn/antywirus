@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import Config
-from ..engine.verdict import count_pl
+from ..engine.verdict import count_pl, trouble_pl
 from ..events import Event, EventType
 from ..models import ActionResult
 from .controller import SIGNALS, AegisController, one_line
@@ -311,7 +311,7 @@ class AegisApp:
             try:
                 outcome = func(*args)
             except Exception as exc:
-                self._failures.put((label, f"{type(exc).__name__}: {exc}"))
+                self._failures.put((label, trouble_pl(exc)))
                 raise                                # the controller writes it down
             finally:
                 self._under_way.discard(request)
@@ -368,6 +368,9 @@ class AegisApp:
         self._guard("geometry", self.root.geometry, "1180x780")
         self._guard("minsize", self.root.minsize, 980, 640)
         self._guard("protocol", self.root.protocol, "WM_DELETE_WINDOW", self.on_close)
+
+        # "Tak" and "Nie" below the questions, whatever language the system speaks.
+        self._guard("language", self.root.tk.eval, "package require msgcat; ::msgcat::mclocale pl")
 
         self.style = ttk.Style(self.root)
         try:
@@ -2087,7 +2090,7 @@ class AegisApp:
         if self.controller.export_log(path):
             messagebox.showinfo("Dziennik", f"Dziennik zapisany:\n{one_line(path)}")
         else:
-            messagebox.showerror("Dziennik", "Nie udało się zapisać dziennika.")
+            messagebox.showerror("Dziennik", self._last_warning())
 
     def on_save_settings(self) -> None:
         ok, errors = self.controller.apply_settings(

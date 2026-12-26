@@ -33,7 +33,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 from ..config import DECISIONS, Config
-from ..engine.verdict import LAYER_LABELS_PL, SEVERITY_LABELS_PL, count_pl, explain
+from ..engine.verdict import (
+    LAYER_LABELS_PL, SEVERITY_LABELS_PL, count_pl, explain, reason_pl, trouble_pl,
+)
 from ..events import Event, EventBus, EventType
 from ..models import (
     SEVERITY_ORDER,
@@ -296,7 +298,7 @@ def _safe_bool(value: Any) -> bool:
 
 def _reason(exc: BaseException) -> str:
     """Why something failed, without what only a programmer wants to know."""
-    return str(getattr(exc, "strerror", None) or exc).rstrip(".")
+    return reason_pl(exc)
 
 
 def _fmt_timestamp(value: float | None) -> str:
@@ -447,7 +449,7 @@ class AegisController:
         try:
             self.config.ensure_dirs()
         except OSError as exc:
-            self._errors["config"] = str(exc)
+            self._errors["config"] = trouble_pl(exc)
 
         self._bus_token = self.bus.subscribe(self._on_event)
         if self.config.notice:
@@ -480,7 +482,10 @@ class AegisController:
         try:
             self.config.save()
         except OSError as exc:
-            self._warn(f"Zmiana działa, ale nie udało się jej zapamiętać: {exc}")
+            self._warn(
+                "Zmiana działa, ale nie udało się jej zapamiętać w pliku "
+                f"{self.config.config_path}: {_reason(exc)}."
+            )
 
     @staticmethod
     def _blank_progress() -> dict[str, Any]:
@@ -525,7 +530,7 @@ class AegisController:
                         added=added,
                     )
             except Exception as exc:  # noqa: BLE001
-                self._errors["baseline"] = str(exc)
+                self._errors["baseline"] = trouble_pl(exc)
 
         if scanner_mod is not None:
             self._token_factory = getattr(scanner_mod, "CancellationToken", None)
@@ -634,7 +639,7 @@ class AegisController:
         try:
             return factory(cls)
         except Exception as exc:  # noqa: BLE001
-            self._errors[key] = f"{type(exc).__name__}: {exc}"
+            self._errors[key] = trouble_pl(exc)
             return None
 
     # ------------------------------------------------------------------
@@ -1221,7 +1226,7 @@ class AegisController:
         except Exception as exc:  # noqa: BLE001 - engine bugs must not kill the UI
             self.bus.publish(
                 EventType.LOG,
-                f"Skanowanie zakończone błędem: {type(exc).__name__}: {exc}",
+                f"Skanowanie zakończone błędem: {trouble_pl(exc)}",
                 level="error",
             )
         finally:
@@ -1366,7 +1371,7 @@ class AegisController:
                 path, verdict=verdict, threat_name=verdict.threat_name if verdict else ""
             )
         except Exception as exc:  # noqa: BLE001
-            detail = f"Błąd kwarantanny: {type(exc).__name__}: {exc}"
+            detail = f"Błąd kwarantanny: {trouble_pl(exc)}"
             self._warn(detail)
             return ActionResult(kind=ActionKind.QUARANTINE, target=str(path), ok=False, detail=detail)
         self._after_action(result, str(path))
@@ -1432,7 +1437,7 @@ class AegisController:
                     actions.extend(self.responder.handle_file_threat(verdict, action=action) or [])
                     continue
                 except Exception as exc:  # noqa: BLE001
-                    self._warn(f"Moduł reakcji zawiódł dla {verdict.path}: {exc}")
+                    self._warn(f"Moduł reakcji zawiódł dla {verdict.path}: {_reason(exc)}")
             if any(d.layer is not DetectionLayer.HEURISTIC for d in verdict.detections):
                 actions.append(self.quarantine_path(verdict.path))
             else:
@@ -1463,7 +1468,7 @@ class AegisController:
         try:
             items = list(self.quarantine.list() or [])
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Nie można odczytać kwarantanny: {exc}")
+            self._warn(f"Nie można odczytać kwarantanny: {_reason(exc)}")
             return []
         items.sort(key=lambda e: e.quarantined_at, reverse=True)
         with self._lock:
@@ -1526,7 +1531,7 @@ class AegisController:
         try:
             result = self.quarantine.restore(entry_id)
         except Exception as exc:  # noqa: BLE001
-            detail = f"Błąd przywracania: {type(exc).__name__}: {exc}"
+            detail = f"Błąd przywracania: {trouble_pl(exc)}"
             self._warn(detail)
             result = ActionResult(
                 kind=ActionKind.RESTORE, target=str(entry_id), ok=False, detail=detail
@@ -1545,7 +1550,7 @@ class AegisController:
         try:
             result = self.quarantine.delete(entry_id)
         except Exception as exc:  # noqa: BLE001
-            detail = f"Błąd usuwania: {type(exc).__name__}: {exc}"
+            detail = f"Błąd usuwania: {trouble_pl(exc)}"
             self._warn(detail)
             return ActionResult(kind=ActionKind.DELETE, target=str(entry_id), ok=False, detail=detail)
         self._after_action(result, result.target or str(entry_id))
@@ -1558,7 +1563,7 @@ class AegisController:
         try:
             removed = int(self.quarantine.purge_all() or 0)
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Nie można wyczyścić kwarantanny: {exc}")
+            self._warn(f"Nie można wyczyścić kwarantanny: {_reason(exc)}")
             return 0
         with self._lock:
             self._quarantine_cache = None
@@ -1592,7 +1597,7 @@ class AegisController:
             payload = self.quarantine.read_payload(entry_id)
             verdict = self.scanner.scan_bytes(payload, entry.original_path, announce=False)
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Nie można przeskanować wpisu {entry_id}: {exc}")
+            self._warn(f"Nie można przeskanować wpisu {entry_id}: {_reason(exc)}")
             return None
         if isinstance(verdict, FileVerdict):
             self.bus.publish(
@@ -1632,7 +1637,7 @@ class AegisController:
                 if not _safe_bool(getattr(monitor, "is_running", False)):
                     monitor.start(list(self.config.realtime_paths or []))
             except Exception as exc:  # noqa: BLE001
-                self._warn(f"Nie można włączyć ochrony w czasie rzeczywistym: {exc}")
+                self._warn(f"Nie można włączyć ochrony w czasie rzeczywistym: {_reason(exc)}")
                 return False
             if not self.realtime_running:
                 return False                  # the monitor has said why
@@ -1641,7 +1646,7 @@ class AegisController:
                     if not _safe_bool(getattr(procmon, "is_running", False)):
                         procmon.start()
                 except Exception as exc:  # noqa: BLE001
-                    self._warn(f"Nie można uruchomić monitora procesów: {exc}")
+                    self._warn(f"Nie można uruchomić monitora procesów: {_reason(exc)}")
             self._mark_running(True)
             return True
 
@@ -1652,14 +1657,14 @@ class AegisController:
                     monitor.stop()
                     self._leave_them_to_the_user()
             except Exception as exc:  # noqa: BLE001
-                self._warn(f"Nie można zatrzymać ochrony w czasie rzeczywistym: {exc}")
+                self._warn(f"Nie można zatrzymać ochrony w czasie rzeczywistym: {_reason(exc)}")
                 ok = False
         if procmon is not None:
             try:
                 if _safe_bool(getattr(procmon, "is_running", False)):
                     procmon.stop()
             except Exception as exc:  # noqa: BLE001
-                self._warn(f"Nie można zatrzymać monitora procesów: {exc}")
+                self._warn(f"Nie można zatrzymać monitora procesów: {_reason(exc)}")
                 ok = False
         self._mark_running(self.realtime_running)
         if remember and self.config.realtime_enabled:
@@ -1932,7 +1937,7 @@ class AegisController:
             records = [(record, True, []) for record in self.responder.suspended()]
             records += [(record, False, again) for record, again in self.responder.ended()]
         except Exception as exc:  # noqa: BLE001
-            self._warn(f"Nie można sprawdzić wstrzymanych programów: {exc}")
+            self._warn(f"Nie można sprawdzić wstrzymanych programów: {_reason(exc)}")
             return []
         return [
             {
@@ -2848,14 +2853,14 @@ class AegisController:
                 try:
                     self.procmon.stop() if running else self.procmon.start()
                 except Exception as exc:  # noqa: BLE001
-                    self._warn(f"Nie można przełączyć monitora procesów: {exc}")
+                    self._warn(f"Nie można przełączyć monitora procesów: {_reason(exc)}")
         return True, []
 
     def save_config(self) -> bool:
         try:
             self.config.save()
         except OSError as exc:
-            self._warn(f"Nie można zapisać konfiguracji: {exc}")
+            self._warn(f"Nie można zapisać ustawień w pliku {self.config.config_path}: {_reason(exc)}.")
             return False
         self.bus.publish(EventType.LOG, "Ustawienia zapisane.", level="success")
         return True
@@ -2883,7 +2888,7 @@ class AegisController:
                 for event in self.log_history(self.MAX_LOG):
                     handle.write(self.format_event(event) + "\n")
         except OSError as exc:
-            self._warn(f"Nie można zapisać dziennika: {exc}")
+            self._warn(f"Nie można zapisać dziennika w pliku {path}: {_reason(exc)}.")
             return False
         self.bus.publish(EventType.LOG, f"Dziennik zapisany do {path}.", level="success")
         return True
@@ -2909,7 +2914,7 @@ class AegisController:
             except Exception as exc:  # noqa: BLE001
                 self.bus.publish(
                     EventType.LOG,
-                    f"Operacja „{label}” nie udała się: {type(exc).__name__}: {exc}",
+                    f"Operacja „{label}” nie udała się: {trouble_pl(exc)}",
                     level="error",
                 )
 

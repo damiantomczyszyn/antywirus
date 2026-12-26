@@ -20,19 +20,21 @@ import errno
 import json
 import os
 import queue
+import re
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
 
 from . import __version__
 from .config import Config
-from .engine.verdict import explain
+from .engine.verdict import explain, trouble_pl
 from .events import Event, EventType
 from .gui.controller import (
-    LAYER_LABELS_PL, MANY_UNCHECKED, SEVERITY_LABELS_PL, AegisController, one_line,
+    LAYER_LABELS_PL, MANY_UNCHECKED, SEVERITY_LABELS_PL, SUBSYSTEM_LABELS_PL, AegisController,
+    one_line,
 )
 from .models import ActionKind, FileVerdict, Severity
 
@@ -265,8 +267,46 @@ def _severity_label(value: Any) -> str:
 # --------------------------------------------------------------------------
 # Argument parser
 # --------------------------------------------------------------------------
+#: What argparse may find fault with.  It knows no language but English, and there is no
+#: catalogue in which it would look up another one.
+_MISTAKES_PL = (
+    (r"^argument ", ""),
+    (r"invalid choice: '(.+?)'(?:, maybe you meant .+\?)? \(choose from (.+)\)$",
+     lambda found: f"nie ma czegoś takiego jak „{found[1]}”; do wyboru: "
+     + found[2].replace("'", "")),
+    (r"^unrecognized arguments: ", "nieznane argumenty: "),
+    (r"^ambiguous option: (\S+) could match ", r"\1 pasuje do kilku opcji: "),
+    (r"^the following arguments are required: ", "brakuje: "),
+    (r"expected (at least )?one argument$", "brakuje wartości"),
+    (r"invalid float value: '(.*)'$", r"„\1” nie jest liczbą"),
+    (r"invalid int value: '(.*)'$", r"„\1” nie jest liczbą całkowitą"),
+    (r"ignored explicit argument '(.*)'$", r"nie przyjmuje wartości, a podano „\1”"),
+    (r"not allowed with argument (.+)$", r"nie łączy się z \1"),
+)
+
+
+class _Usage(argparse.HelpFormatter):
+    def add_usage(self, usage: Any, actions: Any, groups: Any, prefix: str | None = None) -> None:
+        super().add_usage(usage, actions, groups, "użycie: " if prefix is None else prefix)
+
+
+class _Parser(argparse.ArgumentParser):
+    """What the user reads if he asks for help or makes a mistake, in Polish as well."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(add_help=False, formatter_class=_Usage, **options)
+        self._positionals.title, self._optionals.title = "argumenty", "opcje"
+        self.add_argument("-h", "--help", action="help", help="pokaż tę pomoc i wyjdź")
+
+    def error(self, message: str) -> NoReturn:
+        for english, polish in _MISTAKES_PL:
+            message = re.sub(english, polish, message)
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG,
         description="Aegis AV — hybrydowy skaner antywirusowy (wiersz poleceń).",
         epilog="Przykład: %(prog)s scan ~/Pobrane --quarantine",
@@ -416,7 +456,7 @@ def _report_degraded(controller: AegisController, json_mode: bool) -> None:
     if controller.degraded:
         _err(
             "Uwaga: tryb ograniczony — niedostępne moduły: "
-            + ", ".join(controller.missing_subsystems())
+            + ", ".join(SUBSYSTEM_LABELS_PL.get(key, key) for key in controller.missing_subsystems())
         )
 
 
@@ -1152,7 +1192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # finished, and 0 would say that it has, or that everything is clean.
         return EXIT_CLEAN if args.command == "realtime" else EXIT_ERROR
     except Exception as exc:  # noqa: BLE001 - a CLI must not print a traceback
-        _err(f"Błąd: {type(exc).__name__}: {exc}")
+        _err(f"Błąd: {trouble_pl(exc)}")
         return EXIT_ERROR
     finally:
         if controller is not None:

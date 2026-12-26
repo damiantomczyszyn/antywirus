@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
+from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse, reason_pl
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -329,7 +329,7 @@ class Scanner:
             try:
                 data, hashes = self._read_and_hash(path, stat_result)
             except OSError as exc:
-                verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
+                verdict.error = f"Nie można odczytać pliku: {reason_pl(exc)}"
                 verdict.skipped = _SKIP_ERROR
                 return verdict
             if hashes.size > len(data):
@@ -432,7 +432,7 @@ class Scanner:
             return _Walked(
                 path,
                 skipped=_SKIP_ERROR,
-                error=f"Nie można odczytać metadanych: {exc.strerror or exc}",
+                error=f"Nie można odczytać metadanych: {reason_pl(exc)}",
             )
 
         if stat_module.S_ISLNK(lstat.st_mode):
@@ -444,7 +444,7 @@ class Scanner:
                 return _Walked(
                     path,
                     skipped=_SKIP_ERROR,
-                    error=f"Zepsuty link symboliczny: {exc.strerror or exc}",
+                    error=f"Zepsuty link symboliczny: {reason_pl(exc)}",
                 )
 
         if lstat.st_dev in _kernel_devices():
@@ -763,7 +763,7 @@ class Scanner:
 
     def _unopened(self, folder: Path, exc: OSError) -> FileVerdict:
         """Nobody knows what is in there, which is not the same as nothing."""
-        error = f"Nie można otworzyć katalogu: {exc.strerror or exc}"
+        error = f"Nie można otworzyć katalogu: {reason_pl(exc)}"
         self._publish(
             EventType.LOG, f"Pomijam {folder}: {error}", level="warning", path=str(folder)
         )

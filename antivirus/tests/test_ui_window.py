@@ -366,6 +366,21 @@ def test_a_result_says_what_has_been_done_about_it(window, scanned):
     settle(window, lambda: results(window)["0.com"] == "przywrócony")
 
 
+def test_questions_are_answered_in_polish(window):
+    """The buttons are Tk's own, and "Yes" and "No" stood below a question in Polish."""
+    labels = [
+        window.root.tk.eval(f'namespace eval ::tk {{::msgcat::mc "{label}"}}')
+        for label in ("&Yes", "&No", "&Cancel")
+    ]
+    assert labels == ["&Tak", "&Nie", "&Anuluj"]
+
+
+def test_the_log_that_could_not_be_saved_says_why(window, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_mod.filedialog, "asksaveasfilename", lambda **options: str(tmp_path))
+    window.on_save_log()
+    assert f"{tmp_path}: to katalog, a nie plik" in window.answers[0]
+
+
 def test_no_more_is_promised_than_is_kept(window, scanned, monkeypatch):
     """"Nie będzie jej więcej zgłaszać", and the next time the program was run, it was stopped
     and asked about once more: for what it does, not for what is in the file."""
@@ -395,7 +410,7 @@ def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
     for button in ("Kwarantanna", "Usuń"):
         del told[:]
         scanned(button, "1.com")
-        settle(window, lambda: any("1.com" in t and "No such file" in t for t in told))
+        settle(window, lambda: any("1.com" in t and "nie ma takiego pliku" in t for t in told))
 
     own = str(controller.config.data_dir)
     for folders, reason in (([], "dodaj katalog"), ([own], "brak katalogów")):
