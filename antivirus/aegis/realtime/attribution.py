@@ -65,6 +65,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 
+from ..core.helpers import ours
 from . import drives
 
 try:  # pragma: no cover - presence depends on the environment
@@ -917,7 +918,7 @@ class WriterTracker:
         boss = self._totals.get(total.parent)
         if boss is not None and total.parent not in self._adopters and boss.name != "systemd":
             pids = {total.parent}
-        elif boss is None and total.parent in self._not_ours - {1}:
+        elif boss is None and total.parent in (self._not_ours | {self._own}) - {1}:
             pids = set()
         else:
             pids = {pid for pid in self._gone if self._was_there_lately(pid)} | self._ended
@@ -1084,7 +1085,8 @@ class WriterTracker:
         """
         if self._backend != "procfs":
             return
-        here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
+        us = ours() | {self._own}
+        here = {int(entry) for entry in os.listdir("/proc") if entry.isdigit()} - us
         self._ended = self._totals.keys() - here
         for pid in self._newborn & here:
             try:
@@ -1096,7 +1098,7 @@ class WriterTracker:
                 self._newborn.discard(pid)
                 self._totals[pid] = replace(self._totals[pid], name=name, image=image)
                 self._leader_of(pid)
-        new = sorted(here - self._totals.keys() - self._not_ours - {self._own})
+        new = sorted(here - self._totals.keys() - self._not_ours)
         for pid in reversed(new):
             try:
                 name, fields = _stat(pid)
@@ -1243,11 +1245,12 @@ class WriterTracker:
 
     def _read_totals(self) -> dict[int, _Total]:
         out: dict[int, _Total] = {}
+        us = ours() | {self._own}
         if self._backend == "procfs":
             accounts: dict[int, tuple[float, int, bool, tuple[int, int] | None]] = {}
             not_ours: set[int] = set()
             for entry in os.listdir("/proc"):
-                if not entry.isdigit() or int(entry) == self._own:
+                if not entry.isdigit() or int(entry) in us:
                     continue
                 pid = int(entry)
                 try:
@@ -1281,7 +1284,7 @@ class WriterTracker:
             self._accounts, self._not_ours = accounts, not_ours
             return out
         for proc in psutil.process_iter():
-            if proc.pid == self._own:
+            if proc.pid in us:
                 continue
             try:
                 # Windows does not credit parents, so there is nothing to undo.

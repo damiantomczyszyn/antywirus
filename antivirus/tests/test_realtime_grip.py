@@ -103,8 +103,8 @@ def test_nobody_is_held_for_good(run, busy, tmp_path):
     process, _progress = busy
     aegis = subprocess.Popen(
         [sys.executable, "-c",
-         "import sys, time; from aegis.realtime.grip import Grip; g = Grip()\n"
-         "g.hold({int(sys.argv[1])}); print(*g.workers, flush=True); time.sleep(60)",
+         "import sys, time; from aegis.core.helpers import ours; from aegis.realtime.grip import "
+         "Grip; Grip().hold({int(sys.argv[1])}); print(*ours(), flush=True); time.sleep(60)",
          str(process.pid)],
         stdout=subprocess.PIPE, text=True, cwd=ROOT,
     )

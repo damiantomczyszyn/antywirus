@@ -17,6 +17,7 @@ from dataclasses import replace
 
 import pytest
 
+from aegis.core import helpers
 from aegis.core.helpers import LAUNCHER
 from aegis.realtime import attribution as module, drives
 from aegis.realtime.attribution import (
@@ -597,6 +598,35 @@ def test_what_is_installed_has_nothing_to_do_with_who_was_there_before(machine, 
             machine.end(pid - 1)
         machine.look()
     assert [machine.account(pid) for pid in range(40, 43)] == [5000] * 3
+
+
+def test_nor_is_it_the_work_of_the_culprit_if_aegis_starts_somebody(machine):
+    """He ends at that very moment, and it is code on the command line, never seen before."""
+    for pid in range(40, 44):
+        machine.start(pid, PYTHON, f"a{pid}.py")
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+    machine.end(43)
+    machine.start(44, "/bin/sh", "-c", "while read -r who; do :; done", parent=os.getpid())
+    machine.start(45, PYTHON, "a45.py")
+    machine.look()
+    assert machine.tracker.members(45) == [45] and machine.tracker.members(44) == [44]
+
+
+@needs_proc
+def test_nobody_keeps_a_record_of_what_aegis_has_started():
+    tracker = WriterTracker()
+    with running("sleep", "30") as ours, running("sleep", "31") as other:
+        helpers.adopt(ours)
+        try:
+            for _ in range(2):
+                tracker.look()
+                assert other.pid in tracker._totals and ours.pid not in tracker._totals
+        finally:
+            ours.kill()
+            helpers.part_with(ours)
+    assert not helpers.is_helper(ours.pid)
 
 
 def test_a_process_is_somebody_else_once_it_runs_its_own_program(machine):

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
+from aegis.core import helpers
 from aegis.realtime import drives
 from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
@@ -1400,6 +1402,26 @@ def test_one_that_nobody_may_look_into_has_to_prove_it(config, bus, name):
         process.kill()
         process.wait(5)
         process.stdout.close()
+
+
+@needs_proc
+def test_what_aegis_has_started_goes_on(config, bus, spawn):
+    """Should it be taken for a part of the culprit by whatever mistake."""
+    boss = spawn(("sh", "-c", "sleep 30 & sleep 31 & wait"))
+    deadline = time.monotonic() + 5
+    while len(children := _children_of(boss.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    ours, other = children
+    process = SimpleNamespace(pid=ours, wait=lambda: None)
+    helpers.adopt(process)
+    try:
+        responder = Responder(config, bus, FakeQuarantine(config))
+        assert responder.handle_process_threat(process_threat(boss.pid))[0].ok
+        assert [responder._is_stopped(p) for p in (boss.pid, other, ours)] == [True, True, False]
+    finally:
+        helpers.part_with(process)
+        for pid in (ours, other):
+            os.kill(pid, 9)
 
 
 # --------------------------------------------------------------------------

@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Sequence
 
 from ..config import Config
-from ..core.helpers import is_helper
+from ..core.helpers import is_helper, ours
 from ..engine.verdict import SEVERITY_LABELS_PL, count_pl
 from ..events import EventBus, EventType
 from ..locking import SharedLock
@@ -56,6 +56,7 @@ from .attribution import (
 )
 from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
+from .lifeline import Lifeline
 from .programs import (
     copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, is_terminal, name_of,
     program_of, script_not_found, title_of,
@@ -313,6 +314,7 @@ class Responder:
         self._settled: dict[tuple[int, float], Outcome] = {}
         self._known: list[str] = []                       # content of files he wants to keep
         self._me = (os.getpid(), self._start_time(os.getpid()))
+        self._lifeline = Lifeline()
         self._left_behind: list[SuspendedProcess] = []
         self._just_ended: list[SuspendedProcess] = []     # and nobody has been told yet
         self._suspended: dict[int, SuspendedProcess] = {}
@@ -911,6 +913,15 @@ class Responder:
             except (OSError, IndexError):
                 continue                     # it has ended
 
+    @staticmethod
+    def _in_order(record: SuspendedProcess) -> list[tuple[int, float]]:
+        """Those to be woken up.  Children first: the parent may be waiting for them."""
+        return [
+            who for who in sorted(
+                reversed(record.tree.items()), key=lambda who: who[0] == record.pid
+            ) if who not in record.asleep
+        ]
+
     def _let_them_know(self, record: SuspendedProcess) -> None:
         """Whoever was kept from noticing may look at it now."""
         self._wake(reversed(record.waiting))
@@ -966,11 +977,22 @@ class Responder:
                     self._suspended[record.pid] = record
                 else:
                     self._has_ended(record)
-            if gone:
+            let_go = [record for record in self._suspended.values() if self._was_let_go(record)]
+            for record in let_go:
+                del self._suspended[record.pid]
+                self._settle(record, "released")
+            if gone or let_go:
                 self._save_suspended()
             woken = self._stop_again()
             waiting = sorted(self._suspended.values(), key=lambda r: r.since)
             ended, self._just_ended = self._just_ended, []
+        if let_go:
+            self._say(
+                "Aegis przestał działać w chwili, gdy sprawdzał: "
+                f"{', '.join(record.label for record in let_go)}. Były tylko poszlaki, więc nikt "
+                "nie został wstrzymany.",
+                level="warning",
+            )
         for record in ended:
             self._say(
                 f"Program {record.label} przestał działać, zanim zapadła decyzja, ale jego plik "
@@ -985,6 +1007,13 @@ class Responder:
                 level="warning",
             )
         return waiting
+
+    def _was_let_go(self, record: SuspendedProcess) -> bool:
+        """The Aegis that examined it has been killed, see :mod:`aegis.realtime.lifeline`."""
+        return (
+            record.presumed and record.examiner not in (None, self._me)
+            and not self._is_there(*record.examiner) and not self._is_stopped(record.pid)
+        )
 
     def _has_ended(self, record: SuspendedProcess) -> None:
         """By whatever hand: its own, that of the user, or by turning the computer off.
@@ -1239,7 +1268,7 @@ class Responder:
             return
         record = min(woken, key=lambda record: record.presumed)
         known = {member for other in self._suspended.values() for member in other.tree}
-        waker = find_waker(record.pid, known | self._untouchable() | self._grip.workers)
+        waker = find_waker(record.pid, known | self._untouchable())
         self._searched_at = time.time()
         if waker is None or self._why_not(waker) or drives.serves_a_drive(waker):
             return
@@ -1457,11 +1486,7 @@ class Responder:
             self._settle(record, "resumed" if trusted else "released")
             self._save_suspended()
             self._hold_down()
-            # Children first: the parent may be waiting for them.
-            ok = self._wake(
-                who for who in sorted(reversed(record.tree.items()), key=lambda who: who[0] == pid)
-                if who not in record.asleep
-            )
+            ok = self._wake(self._in_order(record))
             self._let_them_know(record)
             if not ok and self._process_exists(pid) and self._is_stopped(pid):
                 self._suspended[pid] = record
@@ -1787,6 +1812,11 @@ class Responder:
 
     def _save_suspended(self) -> None:
         """A frozen process outlives Aegis; the next start has to know about it."""
+        self._lifeline.hold(
+            pid for record in self._suspended.values()
+            if record.presumed and record.examiner == self._me
+            for pid, _created in [*self._in_order(record), *reversed(record.waiting)]
+        )
         cleared = [who for who in self._cleared if self._process_exists(who[0])]
         now = time.time()
         self._settled = {
@@ -1992,7 +2022,7 @@ class Responder:
         return None
 
     def _untouchable(self) -> set[int]:
-        return self._own_ancestors() | {os.getpid(), 1}
+        return self._own_ancestors() | ours() | {os.getpid(), 1}
 
     @staticmethod
     def _is_same(pid: int, created: float) -> bool:

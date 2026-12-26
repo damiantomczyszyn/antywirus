@@ -21,6 +21,8 @@ import time
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
+from ..core import helpers
+
 __all__ = [
     "DEVICE", "drives_of", "found_out", "in_the_way", "served_unseen", "serves_a_drive",
     "stands_still_with",
@@ -122,6 +124,7 @@ def stands_still_with(pid: int, drive: str) -> bool:
         ["/bin/sh", "-c", f"sleep {patience + 1}; kill -CONT {pid}"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    helpers.adopt(rescue)
     try:
         os.kill(pid, signal.SIGSTOP)
         time.sleep(0.02)                     # each of its threads has to get its turn first
@@ -131,7 +134,7 @@ def stands_still_with(pid: int, drive: str) -> bool:
         return False                         # it has ended
     finally:
         rescue.kill()
-        rescue.wait()
+        helpers.part_with(rescue)
     # It may have been silent for reasons of its own.  Then it still is.
     if not silent or _answers_after(drive, _SLOWEST) is None:
         return False

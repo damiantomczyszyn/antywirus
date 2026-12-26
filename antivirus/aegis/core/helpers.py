@@ -33,7 +33,7 @@ from ..config import Config
 from ..models import FileVerdict
 from .archives import NOTE_INTERRUPTED
 
-__all__ = ["LAUNCHER", "Helpers", "is_helper"]
+__all__ = ["LAUNCHER", "Helpers", "adopt", "is_helper", "ours", "part_with"]
 
 #: A helper with nothing to do for this long is sent home.
 IDLE_SEC = 60.0
@@ -45,13 +45,28 @@ RETRY_SEC = 60.0
 #: What such a process is running, by which it can be told in a list of processes.
 LAUNCHER = Path(__file__).resolve().with_name("_helper.py")
 
-#: The helpers of this process: they are us, whatever they do.
+#: Processes that this one has started for itself: they are us, whatever they do.
 _ours: set[int] = set()
 
 
 def is_helper(pid: int) -> bool:
     """Is that one of our own?"""
     return pid in _ours
+
+
+def ours() -> set[int]:
+    return set(_ours)
+
+
+def adopt(process: subprocess.Popen[bytes]) -> None:
+    """One that is there for something else than to look into files."""
+    _ours.add(process.pid)
+
+
+def part_with(process: subprocess.Popen[bytes]) -> None:
+    """Wait until it has ended.  From then on its number may belong to anybody."""
+    process.wait()
+    _ours.discard(process.pid)
 
 
 class _Helper:
@@ -69,7 +84,7 @@ class _Helper:
             [sys.executable, "-I", "-B", str(LAUNCHER), str(database)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **apart,
         )
-        _ours.add(self._process.pid)
+        adopt(self._process)
         self._settings = ""
         self.since = time.monotonic()         # busy or idle
 
@@ -101,8 +116,7 @@ class _Helper:
                 pipe.close()                  # type: ignore[union-attr]
             except OSError:
                 pass                          # something had been left in it
-        self._process.wait()
-        _ours.discard(self._process.pid)
+        part_with(self._process)
 
 
 class Helpers:

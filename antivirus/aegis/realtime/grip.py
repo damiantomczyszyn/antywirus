@@ -25,6 +25,7 @@ import subprocess
 import time
 from collections.abc import Collection, Iterable
 
+from ..core import helpers
 from .attribution import describe_process, is_closed
 from .programs import could_ruin_files
 
@@ -70,11 +71,6 @@ class Grip:
             return frozenset()               # it also ends when one of them has
         return self._held
 
-    @property
-    def workers(self) -> frozenset[int]:
-        """Our own helpers, busy as nobody else and not to be suspected of anything."""
-        return frozenset() if self._holder is None else frozenset({self._holder.pid})
-
     def hold(self, pids: Collection[int]) -> frozenset[int]:
         """Hold down exactly these.  Returns those who were until now and are no longer."""
         wanted, before, holder = frozenset(pids), self._held, self._holder
@@ -87,12 +83,13 @@ class Grip:
                     ["/bin/sh", "-c", _HOLD, "aegis", *map(str, sorted(wanted))],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
+                helpers.adopt(self._holder)  # busy as nobody else
                 self._held = wanted
             except OSError:
                 pass
         if holder is not None:
             holder.kill()
-            holder.wait()
+            helpers.part_with(holder)
         self._seen = {pid: turns for pid, turns in self._seen.items() if pid in self._held}
         return before - self._held
 
