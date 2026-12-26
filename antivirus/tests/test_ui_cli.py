@@ -1232,6 +1232,26 @@ def test_an_update_that_was_broken_off_is_no_success(run_cli, fake_feeds, monkey
     assert (json.loads(out)["ok"] is False) if options else ("Przerwano" in out)
 
 
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="wymaga sygnałów POSIX")
+def test_what_is_being_downloaded_is_waited_for(run_cli, fake_feeds, monkeypatch, handlers):
+    """So it said, but up to Python 3.12 a thread counts as ended once waiting for it has been
+    interrupted.  The table was empty, and the download was cut off by the end of the program."""
+    _calls, outcome = fake_feeds
+    done = []
+
+    def slow_update(self, feed_ids=None, *, force=False):
+        time.sleep(0.1)                                      # until it is being waited for
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        time.sleep(0.8)
+        done.append(True)
+        return outcome["results"]
+
+    monkeypatch.setattr("aegis.intel.feeds.IntelUpdater.update", slow_update)
+    code, out, _err = run_cli("update")
+    assert done and re.search(r"^ *builtin +ok +18 +7 +2 ", out, re.MULTILINE)
+    assert code == cli.EXIT_ERROR and "Przerwano" in out
+
+
 # --------------------------------------------------------------------------
 # realtime
 # --------------------------------------------------------------------------

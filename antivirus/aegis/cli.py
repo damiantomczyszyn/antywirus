@@ -929,17 +929,19 @@ def _cmd_update(controller: AegisController, args: argparse.Namespace) -> int:
 
     show_progress = not args.json and not args.quiet and _interactive()
     interrupted = False
-    try:
-        while not controller.wait_for_update(0.5):
-            if show_progress:
-                sys.stdout.write(".")
-                sys.stdout.flush()
-    except KeyboardInterrupt:
-        interrupted = True
-        if not args.json:
-            _out()
-            _out("Przerwano — czekam na zakończenie pobierania...")
-        controller.wait_for_update(30.0)
+    with _InGoodTime() as interruption:
+        try:
+            while not controller.wait_for_update(0.5):
+                interruption.now()
+                if show_progress:
+                    sys.stdout.write(".")
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            interrupted = True
+            if not args.json:
+                _out()
+                _out("Przerwano — czekam na zakończenie pobierania...")
+            controller.wait_for_update(30.0)
     if show_progress:
         _out()
 
