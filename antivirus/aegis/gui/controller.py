@@ -698,7 +698,7 @@ class AegisController:
                     self._counts["scanned"] += 1
                     if job:
                         self._progress["done"] += 1
-                    if row and not row["is_threat"]:
+                    if row and row["tag"] in ("clean", Severity.LOW.value):
                         self._outstanding.pop(row["path"], None)      # fixed meanwhile
                 if row and job:
                     self._progress["current"] = row.get("path", self._progress["current"])

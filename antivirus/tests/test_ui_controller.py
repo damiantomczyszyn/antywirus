@@ -240,6 +240,22 @@ def test_what_protection_is_dealing_with_is_not_left_to_the_user(ctrl, samples, 
     assert [row["path"] for row in ctrl.dashboard()["unhandled"]] == [virus]
 
 
+@pytest.mark.parametrize(
+    "outcome, waits",
+    [({}, False), ({"severity": "low", "threat_name": "Heur"}, False),
+     ({"incomplete": "przerwano sprawdzanie"}, True)],
+    ids=["czysty", "podejrzany", "nie-sprawdzony-do-końca"],
+)
+def test_a_threat_is_over_when_the_file_has_been_checked_again(ctrl, samples, outcome, waits):
+    virus = str(samples / "eicar.com")
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(virus))
+    assert len(ctrl.dashboard()["unhandled"]) == 1
+    ctrl.bus.publish(
+        EventType.SCAN_FILE_DONE, "", path=virus, **{"severity": "clean", **outcome}, job=False
+    )
+    assert bool(ctrl.dashboard()["unhandled"]) is waits
+
+
 def test_what_is_dealt_with_during_a_scan_stays_so(ctrl, samples):
     """At the end of the scan all its findings are gone through once more."""
     from aegis.core.scanner import ScanResult
