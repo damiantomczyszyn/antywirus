@@ -1346,15 +1346,22 @@ class WriterTracker:
     ) -> tuple[tuple[float, int, bool, tuple[int, int] | None], tuple[int, int]]:
         """How much of what was added since the last look comes from children that ended?
 
-        Measured only if there were any, because it takes a look at every thread.
+        Measured only if there were any, because it takes a look at every thread.  To begin
+        with that goes for all there have ever been, or nobody could tell the next ones from
+        what the program itself has written long ago.
         """
         nothing = (0, 0)
+        if self._last_look is None:
+            mine = _own_writes(pid) if collected else written
+            others = None if mine is None else (
+                max(written[0] - mine[0], 0), max(written[1] - mine[1], 0)
+            )
+            return (created, collected, False, others), nothing
         known, before = self._accounts.get(pid), self._totals.get(pid)
         if before is not None and before.created != created:
             before = None
         if known is None or known[0] != created:
-            # Started since the last look, unless this is the first one.
-            known = (created, collected if self._last_look is None else 0, False, None)
+            known = (created, 0, False, None)            # started since the last look
         _, had, late, others = known
         news = collected != had
         if not news and not late:            # the two files are not read at the same moment

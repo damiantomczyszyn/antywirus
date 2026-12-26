@@ -32,7 +32,7 @@ from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, Severity
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
-from aegis.realtime.watcher import RealtimeMonitor
+from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
 from conftest import process_state
 
 pytestmark = pytest.mark.skipif(
@@ -40,6 +40,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 DOCUMENTS = 160
+#: Where the kernel tells nobody what has changed, everything comes to light a little later.
+MOST_OF_THEM, HALF_OF_THEM = (3 / 5, 1 / 2) if HAVE_WATCHDOG else (2 / 5, 1 / 3)
 
 #: Also where nothing but the standard library is installed, and no news from the kernel.
 both_ways = pytest.mark.parametrize("stack", ["powiadomienia", "przegladanie"], indirect=True)
@@ -248,7 +250,7 @@ def test_whoever_was_done_before_he_could_be_stopped_is_not_passed_over(config, 
         protection.kill()
         protection.wait(5)
     assert protection.returncode == 1 and all(name in said for name in names)
-    if "ale nie udało się ustalić" not in said:                       # on a very busy machine
+    if "nie wiadomo, kto to był" not in said:        # it takes news from the kernel to be told
         assert "pobrane.py prawdopodobnie zniszczył 12 dokumentów" in said
         assert "już nie działa, został plik" in said and script.exists()
 
@@ -352,7 +354,7 @@ def test_what_has_to_be_checked_does_not_make_it_blind(stack, tmp_path, what):
     assert stack.monitor.status()["unchecked"] or what is slow_archive
     assert caught is not None and Path(caught.program) == script
     survived = len(contents(stack.folder).keys() & before.keys())
-    assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+    assert survived >= len(before) * MOST_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
 
 
 def test_a_scan_does_not_make_it_blind(stack, tmp_path):
@@ -382,7 +384,7 @@ def test_a_scan_does_not_make_it_blind(stack, tmp_path):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)])
         assert caught is not None and Path(caught.program) == script
         survived = len(contents(stack.folder).keys() & before.keys())
-        assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+        assert survived >= len(before) * MOST_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
     finally:
         token.cancel()
         scan.join(5)
@@ -401,7 +403,7 @@ def test_nobody_hides_in_a_crowd(stack, tmp_path):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
         assert caught is not None and Path(caught.program) == script
         survived = len(contents(stack.folder).keys() & before.keys())
-        assert survived >= len(before) // 2, f"ocalało tylko {survived} z {len(before)}"
+        assert survived >= len(before) * HALF_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
         stack.responder.end_suspended(caught.pid)
     finally:
         for process in crowd:

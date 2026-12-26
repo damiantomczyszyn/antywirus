@@ -915,6 +915,38 @@ def test_what_children_leave_behind_is_measured(tmp_path):
 
 
 @needs_proc
+def test_what_a_program_has_written_long_ago_does_not_hide_its_children(tmp_path):
+    """An editor writes a lot.  When something that he had started encrypted documents and was
+    gone at once, as much of that as he had ever written himself was put down to him."""
+    write = "import sys; open(sys.argv[1], 'wb').write(bytes(int(sys.argv[2])))"
+    script = (
+        "import subprocess, sys\n"
+        "def child(name, size): subprocess.run([sys.executable, '-c', sys.argv[1], name, size])\n"
+        "open('sam', 'wb').write(bytes(200_000)); child('przedtem', '50000')\n"
+        "print('czeka', flush=True); input(); child('teraz', '80000'); print('gotowe', flush=True)\n"
+        "input()"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, write], cwd=tmp_path,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline() == "czeka\n"
+        tracker = WriterTracker()
+        tracker.look()
+        process.stdin.write("dalej\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == "gotowe\n"
+        now = time.time()
+        tracker.look()
+        assert 80_000 <= tracker._looks[-1].by_children[process.pid] < 110_000
+        assert tracker.merely_started_it(process.pid, now - 1.0, now)
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@needs_proc
 def test_a_child_answers_for_itself_even_if_it_is_collected_late(tmp_path):
     """Its writes reach its parent's account only then.  Until that moment nothing can be
     read about it any more, but it was seen at work before."""
