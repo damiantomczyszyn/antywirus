@@ -86,7 +86,7 @@ from .filetypes import (
     is_wiped,
     noise_level,
 )
-from .programs import program_of
+from .programs import file_of
 from .responder import Responder
 from .trial import RUINED, Trial
 
@@ -1562,7 +1562,7 @@ class RealtimeMonitor:
         if key not in self._programs:
             if len(self._programs) > 256:
                 self._programs.clear()
-            program = program_of(info)
+            program = file_of(info)
             self._programs[key] = (program, [])
             if program is not None and self._scanner is not None:
 

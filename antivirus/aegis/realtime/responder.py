@@ -58,8 +58,8 @@ from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
 from .lifeline import Lifeline
 from .programs import (
-    copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, is_terminal, name_of,
-    program_of, script_not_found, title_of,
+    copies_in, could_ruin_files, file_of, fingerprint, is_installed, is_system_file, is_terminal,
+    name_of, program_of, script_not_found, title_of,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -668,7 +668,7 @@ class Responder:
         created = created or (info.created if info else 0.0)
         if formerly and info is not None and not os.path.isfile(verdict.program or ""):
             # It goes on as another program, and has got rid of the one before.
-            verdict = replace(verdict, program=program_of(info), cmdline=info.cmdline)
+            verdict = replace(verdict, program=file_of(info), cmdline=info.cmdline)
         record = SuspendedProcess(
             pid=pid,
             created=created,
@@ -816,7 +816,7 @@ class Responder:
                 pid=leader, created=tree[leader],
                 name=name_of(info) if info else self._process_name(leader),
                 cmdline=info.cmdline if info else "",
-                program=program_of(info) if info else None,
+                program=file_of(info) if info else None,
                 threat_name=suspect.threat_name, score=suspect.score, severity=suspect.severity,
                 reasons=[remark], remarks=[remark], tree=tree, presumed=True, companion=True,
                 examiner=suspect.examiner,
@@ -828,11 +828,11 @@ class Responder:
         """Later on it may be another Aegis that has to know, or nobody left to be asked."""
         if record.program and not record.content:
             record.content = fingerprint(record.program)
-        used = set(self._tools(record.pid))
+        used = {drives.image_of(path) or path for path in self._tools(record.pid)}
         # Not whatever else it has started: that may be anything of the user's.
         for pid in record.tree.keys() & {record.pid, *self._members(record.pid)}:
             info = describe_process(pid)
-            path = program_of(info) if info is not None else None
+            path = file_of(info) if info is not None else None
             if path is not None:
                 used.add(path)
             elif info is not None and pid == record.pid and record.program is None:
@@ -845,7 +845,8 @@ class Responder:
         for path in used - {record.program} - record.tools.keys():
             if not is_system_file(path) and (content := fingerprint(path)) != record.content:
                 record.tools[path] = content
-        found = {*record.copies, *self._files(record.pid), *used}
+        files = {drives.image_of(path) or path for path in self._files(record.pid)}
+        found = {*record.copies, *files, *used}
         record.copies = sorted(found - {record.program})
 
     def _chase(self, pid: int) -> int | None:
@@ -1187,7 +1188,7 @@ class Responder:
         )
         record.created, record.tree = left[record.pid], left
         info = describe_process(record.pid)
-        path = program_of(info) if info is not None else None
+        path = file_of(info) if info is not None else None
         if path is not None and not os.path.isfile(record.program or "") and not is_system_file(path):
             record.program, record.content = path, fingerprint(path)
             record.name, record.cmdline = name_of(info), info.cmdline
@@ -1559,6 +1560,8 @@ class Responder:
             self._save_suspended()
         results = [kill]
         if kill.ok:
+            for server in drives.servers_of(record.program or ""):
+                self._kill_tree(server, dry=self.dry_run)        # politely, or its drive stays
             results += self._put_away(record)
         for result in results:
             self._publish(result, record.threat_name, pid=pid)

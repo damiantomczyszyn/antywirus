@@ -344,6 +344,9 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   narzędzia, na przykład `szyfruj.py`, którego używał w pętli. Skrypt jest szukany tam,
   gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma albo nie
   wiadomo, który to, bo program nie pozwala do siebie zajrzeć, Aegis o tym mówi.
+* **AppImage trafia tam w całości**: jako pobrany plik, a nie program wewnątrz niego.
+  Taki plik po uruchomieniu udaje dysk z własną zawartością, więc z tego dysku nie da się
+  niczego usunąć, a chwilę później już go nie ma.
 * Gdy ktoś zabije Aegisa w trakcie próby, podejrzani od razu działają dalej: pilnuje tego
   osobny proces powłoki (`lifeline.py`), który czeka na koniec Aegisa. Skazani stoją nadal.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje

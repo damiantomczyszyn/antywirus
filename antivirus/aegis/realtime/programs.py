@@ -15,10 +15,11 @@ from functools import lru_cache
 from itertools import islice
 
 from ..core.helpers import LAUNCHER
+from . import drives
 from .attribution import ProcessInfo
 
 __all__ = [
-    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_installed",
+    "copies_in", "could_ruin_files", "file_of", "fingerprint", "identity_of", "is_installed",
     "is_interpreter", "is_system_file", "is_terminal", "is_tool", "name_of", "program_of",
     "script_not_found", "title_of",
 ]
@@ -138,6 +139,12 @@ def could_ruin_files(info: ProcessInfo) -> bool:
 def program_of(info: ProcessInfo) -> str | None:
     """Path of the program or script behind a process, or ``None``."""
     return _file_or_code(info)[0]
+
+
+def file_of(info: ProcessInfo) -> str | None:
+    """What the user has to get rid of: that program, or the AppImage it is a part of."""
+    path = program_of(info)
+    return path and (drives.image_of(path) or path)
 
 
 def name_of(info: ProcessInfo) -> str:

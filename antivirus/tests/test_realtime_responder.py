@@ -31,6 +31,7 @@ from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
 from aegis.core import helpers
 from aegis.realtime import drives
 from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
+from aegis.realtime.programs import file_of
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
 from conftest import process_state
 
@@ -1454,6 +1455,35 @@ def test_whoever_serves_a_drive_goes_on(config, bus, spawn, monkeypatch):
     finally:
         for pid in (*helpers, server, other):
             os.kill(pid, 9)
+
+
+@needs_proc
+def test_an_appimage_is_put_away_as_a_whole(config, bus, spawn, monkeypatch, tmp_path):
+    """What it runs is on a drive of its own that nobody can delete anything from, and that is
+    gone a moment later.  The file that the user has downloaded used to stay where it was."""
+    (tmp_path / ".mount_zlyAbC123").mkdir()
+    inside, tool = (tmp_path / ".mount_zlyAbC123" / name for name in ("zly.py", "szyfr.py"))
+    for path in (inside, tool):
+        path.write_text(f"import time; time.sleep(60)  # {path.name}")
+    image = tmp_path / "zly.AppImage"
+    image.write_bytes(b"\x7fELF----AI\x02")
+    monkeypatch.setattr(drives, "image_of", lambda path: (
+        str(image) if path.startswith(str(inside.parent)) else None
+    ))
+    asked, server = [], spawn()
+    monkeypatch.setattr(drives, "servers_of", lambda path: asked.append(path) or [server.pid])
+    program = spawn((sys.executable, str(inside)))
+    quarantine = FakeQuarantine(config)
+    responder = Responder(config, bus, quarantine)
+    responder._tools = lambda pid: [str(tool)]                    # noqa: SLF001
+    verdict = process_threat(program.pid)
+    verdict.program = file_of(describe_process(program.pid))
+    assert responder.handle_process_threat(verdict)[0].ok
+    record = responder.suspended()[0]
+    assert record.label == "zly.AppImage" and record.copies == [] and record.tools == {}
+    assert responder.end_suspended(program.pid)[0].ok
+    assert asked == [str(image)] and process_state(server.pid) in ("", "Z")
+    assert [path for path, _threat in quarantine.calls] == [str(image)]
 
 
 @needs_proc

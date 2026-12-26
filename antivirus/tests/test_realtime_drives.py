@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -182,6 +183,65 @@ def test_nobody_is_left_standing_if_aegis_has_to_wait_for_him(programs, monkeypa
     began = time.monotonic()
     assert drives.stands_still_with(server.pid, "/sejf") and calls == [False, True, False]
     assert 1.0 < time.monotonic() - began < 8.0
+
+
+@pytest.fixture()
+def images(tmp_path, monkeypatch):
+    """Two AppImages that are running, and somebody who serves a drive without being one."""
+    monkeypatch.setattr(drives, "_images", {})
+    code = Path(os.path.realpath(sys.executable)).read_bytes()
+    env = {
+        **os.environ, "PYTHONHOME": sys.base_prefix,
+        "LD_LIBRARY_PATH": os.path.join(sys.base_prefix, "lib"),
+    }
+    serving, started = {}, []
+    for name, mark, drive in (
+        ("edytor.AppImage", b"AI\x02", "/tmp/.mount_edytorAbC123"),
+        ("zly.AppImage", b"AI\x02", "/tmp/.mount_zlyXyZ789"),
+        ("rclone", b"\0\0\0", "/tmp/.mount_chmura"),
+    ):
+        image = tmp_path / name
+        image.write_bytes(code[:8] + mark + code[11:])
+        image.chmod(0o755)
+        started.append(subprocess.Popen([image, "-S", "-c", "input()"], stdin=subprocess.PIPE, env=env))
+        serving[started[-1].pid] = [drive]
+    assert not any(program.poll() for program in started)
+    monkeypatch.setattr(drives, "drives_of", serving.get)
+    yield serving
+    for program in started:
+        program.communicate()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="AppImage jest tylko na Linuksie")
+def test_an_appimage_is_what_it_was_started_from(images, tmp_path, monkeypatch):
+    evil = str(tmp_path / "zly.AppImage")
+    assert drives.image_of("/tmp/.mount_zlyXyZ789/usr/bin/zly") == evil
+    assert drives.image_of("/tmp/.mount_edytorAbC123/AppRun") == str(tmp_path / "edytor.AppImage")
+    # Whatever the user keeps on a drive of his is not a part of whoever serves it.
+    assert drives.image_of("/tmp/.mount_chmura/zly.py") is None
+    assert drives.image_of("/home/ala/Chmura/zly.py") is None
+    assert drives.image_of("/tmp/.mount_nikt/zly.py") is None
+    assert drives.servers_of(evil) == [
+        pid for pid, served in images.items() if served == ["/tmp/.mount_zlyXyZ789"]
+    ]
+    assert drives.servers_of(str(tmp_path / "rclone")) == drives.servers_of("") == []
+    # Nobody can be asked any more once it has ended.
+    images.clear()
+    assert drives.image_of("/tmp/.mount_zlyXyZ789/usr/bin/inny") == evil
+    assert drives.image_of("/tmp/.mount_innyQwE456/usr/bin/inny") is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="AppImage jest tylko na Linuksie")
+@pytest.mark.parametrize("source, expected", [("zly.AppImage", "zly.AppImage"), ("dysk", None)])
+def test_older_kernels_do_not_tell_whose_drive_it_is(images, tmp_path, monkeypatch, source, expected):
+    """Better to put away nothing than what is innocent."""
+    drive = "/tmp/.mount_zlyXyZ789"
+    monkeypatch.setattr(drives, "drives_of", lambda pid: [drive] if pid in images else None)
+    monkeypatch.setattr(drives, "_mounts", lambda: [
+        drives._Mount(44, 1000, "/tmp/.mount_edytorAbC123", "edytor.AppImage"),
+        drives._Mount(45, 1000, drive, source),
+    ])
+    assert drives.image_of(drive + "/AppRun") == (expected and str(tmp_path / expected))
 
 
 MOUNT = """

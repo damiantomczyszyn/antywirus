@@ -24,8 +24,8 @@ from typing import NamedTuple
 from ..core import helpers
 
 __all__ = [
-    "DEVICE", "drives_of", "found_out", "in_the_way", "served_unseen", "serves_a_drive",
-    "stands_still_with",
+    "DEVICE", "drives_of", "found_out", "image_of", "in_the_way", "served_unseen",
+    "servers_of", "serves_a_drive", "stands_still_with",
 ]
 
 #: Requests are fetched from here, and answered.  Everybody may open it, but only whoever
@@ -45,11 +45,17 @@ _SILENT_TIMES = 4
 #: Who was found out to serve which drive: by number and start time.
 _found_out: dict[tuple[int, bytes], str] = {}
 
+#: Where an AppImage has its own drive, always under another name.
+_IMAGE_DRIVE = re.compile(r"(/.*?/\.mount_[^/]+)/")
+#: Which AppImage has which drive.  Nobody is left to tell once the program has ended.
+_images: dict[str, str] = {}
+
 
 class _Mount(NamedTuple):
     number: int                              # of the device, as the kernel calls it
     user: int | None                         # who has mounted it
     where: str
+    source: str                              # what is on it, in the words of whoever serves it
 
 
 def serves_a_drive(pid: int) -> bool:
@@ -172,6 +178,55 @@ def _started(pid: int) -> bytes:
         return b""
 
 
+def image_of(path: str) -> str | None:
+    """The AppImage that a program on such a drive has come from.
+
+    When it is started, it serves a drive with its own content and runs what is on it.  So it
+    is what the user has got from somewhere, what can be started again, and all there is to
+    put away: the drive is gone as soon as the program has ended.
+    """
+    found = _IMAGE_DRIVE.match(path)
+    if found is None:
+        return None
+    where = found[1]
+    if where not in _images:
+        images = [image for image in {
+            _runs(pid) for pid, drives in _all_servers() if where in drives
+        } if _is_image(image)]
+        if len(images) > 1:                  # older kernels do not tell them apart
+            names = {mount.source for mount in _mounts() if mount.where == where}
+            images = [image for image in images if os.path.basename(image) in names]
+        if len(images) != 1:
+            return None
+        _images[where] = images[0]
+    return _images[where]
+
+
+def servers_of(image: str) -> list[int]:
+    """Who still serves the drive of that AppImage.  It should end along with the program."""
+    if not _is_image(image):
+        return []
+    return [pid for pid, _drives in _all_servers() if _runs(pid) == image]
+
+
+def _all_servers() -> list[tuple[int, list[str]]]:
+    pids = [int(entry) for entry in os.listdir("/proc") if entry.isdigit()]
+    return [(pid, drives) for pid in pids if (drives := drives_of(pid)) is not None]
+
+
+def _runs(pid: int) -> str:
+    return os.path.realpath(f"/proc/{pid}/exe")
+
+
+def _is_image(path: str) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(11)
+    except OSError:
+        return False
+    return head[:4] == b"\x7fELF" and head[8:] in (b"AI\x01", b"AI\x02")
+
+
 def _connections(pid: int) -> set[int | None]:
     """One number for each drive the process answers for, ``None`` if it is not told."""
     found: set[int | None] = set()
@@ -203,7 +258,7 @@ def _mounts() -> list[_Mount]:
         # 56 28 0:42 / /home/ala/Chmura rw,nosuid - fuse.rclone chmura: rw,user_id=1000,...
         try:
             fields = line.split()
-            kind, _source, options = fields[fields.index(b"-") + 1 :]
+            kind, source, options = fields[fields.index(b"-") + 1 :]
             if not kind.startswith(b"fuse"):
                 continue
             major, minor = map(int, fields[2].split(b":"))
@@ -211,7 +266,8 @@ def _mounts() -> list[_Mount]:
         except (ValueError, IndexError):
             continue
         found.append(_Mount(
-            major << 20 | minor, int(user[1]) if user else None, _unescaped(fields[4])
+            major << 20 | minor, int(user[1]) if user else None, _unescaped(fields[4]),
+            _unescaped(source),
         ))
     return found
 
