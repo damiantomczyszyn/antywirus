@@ -79,9 +79,11 @@ _FORMAT = 2
 _LEGACY_KEY_NAME = "vault.key"
 _META_NAME = re.compile(r"([0-9a-f]{16})\.json")
 
-#: Whatever has such a name is part of a copy, or all of one that is about to get its real
-#: name: content and description in the vault, and the file where it is restored to.
-_UNFINISHED = re.compile(r"\.(?:q|meta)-\w+\.tmp|\.restore-[0-9a-f]{16}")
+#: Whatever has such a name in the vault is part of a copy, or all of one that is about to
+#: get its real name: content and description.
+_UNFINISHED = re.compile(r"\.(?:q|meta)-\w+\.tmp")
+#: The same where a file is restored to.  Other names in there are none of our business.
+_COMING_BACK = re.compile(r"\.restore-[0-9a-f]{16}(?:-[0-9a-f]{8})?")
 
 _KEYSTREAM_BLOCK = 64          # BLAKE2b digest size used per keystream block
 _CHUNK = 1 << 20               # obfuscate 1 MiB at a time
@@ -467,7 +469,8 @@ def _place_new(
     except FileExistsError:
         raise
     except OSError:
-        # No hard links here (FAT, some network shares): create exclusively.
+        # No hard links here (FAT, some network shares), or somebody took *src* for a
+        # leftover: create exclusively.
         with _open(dst, "xb", at) as out:
             try:
                 out.write(content)
@@ -476,7 +479,8 @@ def _place_new(
             except OSError:
                 _remove(dst, at)
                 raise
-    os.unlink(_name(src, at), dir_fd=at)
+    with suppress(FileNotFoundError):
+        os.unlink(_name(src, at), dir_fd=at)
 
 
 def delete_file(path: str | os.PathLike[str], sha256: str = "") -> str | None:
@@ -522,16 +526,21 @@ def _remove(path: str | os.PathLike[str], at: int | None = None) -> None:
         pass
 
 
-def _clear_away(folder: str | os.PathLike[str], names: Iterable[str], at: int | None = None) -> None:
+def _clear_away(
+    folder: str | os.PathLike[str], leftovers: Iterable[str], at: int | None = None, own: str = ""
+) -> None:
     """Remove what an interrupted run has left unfinished in *folder*.
 
     The original is where it was, in the vault or outside of it, or else this would have its
-    real name.  And if somebody is still at it after all, that attempt fails, and no more.
+    real name.  And if somebody is still at it after all, the worst is that they fail.  So
+    those that begin with *own* need not be old: we are about to do the same once more.
     """
-    for path in (os.path.join(folder, name) for name in names if _UNFINISHED.fullmatch(name)):
+    for name in leftovers:
+        path = os.path.join(folder, name)
         with suppress(OSError):
             info = os.stat(_name(path, at), dir_fd=at, follow_symlinks=False)
-            if time.time() - info.st_ctime > _ABANDONED:     # the other date is the original's
+            # The other date is the original's.
+            if own and name.startswith(own) or time.time() - info.st_ctime > _ABANDONED:
                 _remove(path, at)
 
 
@@ -636,7 +645,7 @@ class Quarantine:
         except OSError:
             names = []
         present = {m.group(1) for m in map(_META_NAME.fullmatch, names) if m}
-        _clear_away(self.vault_dir, names)
+        _clear_away(self.vault_dir, filter(_UNFINISHED.fullmatch, names))
         for entry_id in self._records.keys() - present:
             del self._records[entry_id]
         self._unreadable &= present
@@ -996,7 +1005,8 @@ class Quarantine:
 
     def _put_back(self, folder: str, name: str, payload: bytes, record: _Record) -> str:
         """Returns what is not as it was, in words meant for the user."""
-        tmp = os.path.join(folder, f".restore-{secrets.token_hex(8)}")
+        own = f".restore-{record.entry.entry_id}-"
+        tmp = os.path.join(folder, own + secrets.token_hex(4))
         of_file, of_folders = "", []
 
         def finish(file: int | str) -> None:
@@ -1008,7 +1018,7 @@ class Quarantine:
         former = record.folders if folder == record.folder else ()
         with _held(folder, create=former, notes=of_folders) as at:
             with suppress(OSError):
-                _clear_away(folder, os.listdir(folder), at)
+                _clear_away(folder, filter(_COMING_BACK.fullmatch, os.listdir(folder)), at, own)
             try:
                 with _open(tmp, "xb", at) as fh:
                     fh.write(payload)

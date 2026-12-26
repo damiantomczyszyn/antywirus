@@ -112,8 +112,9 @@ nie zapchała pamięci.
   się od skanowania, jest sprawdzana jeszcze raz i liczy się nowa ocena: umowa odtworzona
   z kopii zapasowej nie zniknie za to, co było w niej przedtem. Przywrócony plik
   wraca tam, skąd go zabrano. Jeśli ktoś inny podstawił po drodze dowiązanie, Aegis
-  odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu. Kopie
-  niedokończone, bo ktoś przerwał program, są sprzątane po godzinie.
+  odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu.
+  Niedokończone kopie po przerwanym programie znikają: ze skarbca po godzinie, a z folderu,
+  do którego wracał plik, przy następnym przywracaniu.
 * **Nikt nie dostaje przy okazji nowych praw.** Plik wraca z dawnym właścicielem
   i prawami, a na Linuksie także z listą dostępu (ACL) i atrybutami. Folder, którego już
   nie ma, powstaje z takimi prawami, jakie miał. Czego nie dało się odtworzyć, mówi

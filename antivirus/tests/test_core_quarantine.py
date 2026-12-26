@@ -717,7 +717,8 @@ def test_what_an_interrupted_run_has_left_is_removed(config, victim, monkeypatch
     ]
     others = [
         vault / "moje.tmp", vault / ".q-notatki", vault / f"0123456789abcdef{ENTRY_SUFFIX}",
-        home / ".restore-moje", home / ".q-moje.tmp.bak",
+        # Anybody may call a file that in a folder that is not ours.
+        home / ".restore-moje", home / ".q-moje.tmp", home / ".meta-moje.tmp",
     ]
     for path in (*left, *others):
         path.write_bytes(b"x" * 100)
@@ -729,27 +730,65 @@ def test_what_an_interrupted_run_has_left_is_removed(config, victim, monkeypatch
     assert [path.name for path in others if not path.exists()] == []
 
 
+def kill_in_the_middle(config, action: str, what: object, function: str, call: int = 1) -> None:
+    """Of what?  Of the *call*-th use of ``os.<function>`` by another process."""
+    killed = subprocess.run([sys.executable, "-c", (
+        "import os, signal, sys; from pathlib import Path; from aegis.config import Config\n"
+        "from aegis.core.quarantine import Quarantine\n"
+        "home, action, what, name, left = *sys.argv[1:5], [int(sys.argv[5])]\n"
+        "genuine = getattr(os, name)\n"
+        "def deadly(*arguments, **keywords):\n"
+        "    left[0] -= 1\n"
+        "    return genuine(*arguments, **keywords) if left[0] else os.kill(os.getpid(), signal.SIGKILL)\n"
+        "setattr(os, name, deadly); getattr(Quarantine(Config(data_dir=Path(home))), action)(what)\n"
+    ), str(config.data_dir), action, str(what), function, str(call)], timeout=30)
+    assert killed.returncode == -signal.SIGKILL
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="wymaga SIGKILL")
 @pytest.mark.parametrize("function, call", [("fsync", 1), ("fsync", 2), ("replace", 1), ("unlink", 1)])
 def test_whoever_is_killed_loses_nothing_and_leaves_nothing_for_good(
     config, victim, eicar_bytes, monkeypatch, function, call
 ) -> None:
-    killed = subprocess.run([sys.executable, "-c", (
-        "import os, signal, sys; from pathlib import Path; from aegis.config import Config\n"
-        "from aegis.core.quarantine import Quarantine\n"
-        "home, victim, name, left = sys.argv[1], sys.argv[2], sys.argv[3], [int(sys.argv[4])]\n"
-        "genuine = getattr(os, name)\n"
-        "def deadly(*arguments, **keywords):\n"
-        "    left[0] -= 1\n"
-        "    return genuine(*arguments, **keywords) if left[0] else os.kill(os.getpid(), signal.SIGKILL)\n"
-        "setattr(os, name, deadly); Quarantine(Config(data_dir=Path(home))).quarantine(victim)\n"
-    ), str(config.data_dir), str(victim), function, str(call)], timeout=30)
-    assert killed.returncode == -signal.SIGKILL
+    kill_in_the_middle(config, "quarantine", victim, function, call)
     assert victim.read_bytes() == eicar_bytes
     monkeypatch.setattr(module, "_ABANDONED", -1.0)
     vault = Quarantine(config)
     listed = 1 if function == "unlink" else 0                  # in both places, which shows
     assert len(vault) == listed and len(list(vault.vault_dir.iterdir())) == 2 * listed
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="wymaga SIGKILL")
+@pytest.mark.parametrize("function", ["fsync", "link"])
+def test_a_restore_that_was_killed_is_simply_repeated(config, victim, eicar_bytes, function) -> None:
+    """Nobody waits for an hour with that, and nobody would ever look for the first copy."""
+    entry_id = quarantine_one(Quarantine(config), victim)
+    kill_in_the_middle(config, "restore", entry_id, function)
+    assert not victim.exists() and len(list(victim.parent.iterdir())) == 1
+    assert Quarantine(config).restore(entry_id).ok
+    assert list(victim.parent.iterdir()) == [victim] and victim.read_bytes() == eicar_bytes
+
+
+@pytest.mark.parametrize("too_late", [False, True], ids=["przed", "po"])
+def test_whoever_loses_the_unfinished_copy_still_has_the_file(
+    vault, victim, eicar_bytes, monkeypatch, too_late
+) -> None:
+    """Somebody else restores the same file, takes our copy for a leftover, and is killed."""
+    entry_id = quarantine_one(vault, victim)
+    genuine = os.link
+
+    def link(*arguments, **keywords):
+        if too_late:
+            genuine(*arguments, **keywords)
+        for copy in victim.parent.glob(".restore-*"):
+            copy.unlink()
+        if not too_late:
+            genuine(*arguments, **keywords)
+
+    monkeypatch.setattr(os, "link", link)
+    result = vault.restore(entry_id)
+    assert result.ok and not result.note, result.detail
+    assert victim.read_bytes() == eicar_bytes and vault.list() == []
 
 
 def test_who_takes_too_long_loses_no_file(vault, victim, monkeypatch) -> None:
