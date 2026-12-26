@@ -925,6 +925,19 @@ def test_budget_is_shared_across_feeds_in_one_update(
     assert sum(r.added + r.updated for r in results) <= 3
 
 
+def test_a_reason_with_an_odd_name_in_it_does_not_stop_the_update(monkeypatch, db, config) -> None:
+    """A home folder from a system without UTF-8, and the disk is full."""
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (FEODO_JSON, {"status": "200"}))
+
+    def full(*args: Any) -> None:
+        raise sqlite3.OperationalError("/home/ma\udcb3gosia/.aegis/signatures.db: disk is full")
+
+    monkeypatch.setattr(db, "sync_source", full)
+    [result] = IntelUpdater(db, config).update(["feodo_ipblocklist"])
+    row = next(row for row in IntelUpdater(db, config).available() if row["id"] == "feodo_ipblocklist")
+    assert not result.ok and "ma\udcb3gosia" in row["last_error"] == result.error
+
+
 def test_a_result_does_not_hold_on_to_the_list(monkeypatch, real_db, config) -> None:
     """The window keeps the last results, and with them it kept some 200 MB."""
     many = b"\n".join(f"45.10.{n >> 8}.{n & 255}".encode() for n in range(1, 2001))

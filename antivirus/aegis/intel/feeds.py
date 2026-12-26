@@ -1357,7 +1357,8 @@ def _save_state(path: Path, state: dict[str, Any]) -> None:
     """Atomically persist the feed state with private permissions."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True)
+        # With escapes, because a name in an error message need not be valid UTF-8.
+        payload = json.dumps(state, indent=2, sort_keys=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".feedstate-", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
