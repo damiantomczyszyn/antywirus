@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aegis.realtime import patrol
 from aegis.realtime import rounds as module
 from aegis.realtime.rounds import FOUND, News, Rounds
 
@@ -670,8 +671,90 @@ def test_network_drives_are_left_to_the_kernel(notified, monkeypatch):
     notified.clock.go_on(100)
     assert notified.look(0.02) == {} and "x" in notified.read and "dysk/x" not in notified.read
     assert notified.clock.time() - notified.rounds.known_until < 5, "a nikt na to nie czeka"
+    notified.read.clear()
+    assert notified.plain(notified.rounds.look_ahead()) == {}
+    assert "x" in notified.read and "dysk/x" not in notified.read
     notified.rounds.visit(str(notified.top / "dysk" / "x"))
     assert notified.look(0.02) == {"changed": ["dysk/x/b.odt"]}
+
+
+def test_late_news_are_not_waited_for(notified):
+    """A big archive is being unpacked.  What becomes of the documents meanwhile is reported
+    after all the files in it, and by then it would be over."""
+    notified.fill("a.txt", "x/c.txt", "x/nowy.txt", "y/nowy.txt", content="przed chwilą")
+    notified.is_going_to |= {"x/nowy.txt", "y/nowy.txt"}
+    (notified.top / "b.txt").unlink()
+    known, soon = notified.rounds.known_until, notified.rounds.pause
+    notified.read.clear()
+    news = notified.plain(notified.rounds.look_ahead())
+    assert news == {"changed": ["a.txt", "x/c.txt"]}
+    assert sorted(notified.read) == [".", "x"], "w nowym folderze nie ma jeszcze nic do stracenia"
+    assert (notified.rounds.known_until, notified.rounds.pause) == (known, soon)
+    # The rest is noticed as it always is, should there be no news about it after all.
+    notified.is_going_to.clear()
+    notified.rounds.begin_again()
+    said: dict[str, list] = {}
+    while "gone" not in said:
+        for kind, names in notified.look(0.02).items():
+            said.setdefault(kind, []).extend(names)
+        notified.clock.go_on(notified.rounds.pause)
+    assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
+
+
+def test_nor_does_that_take_all_of_the_time(notified):
+    """Whoever takes down the news needs it just as much."""
+    names = notified.many(500, files=1)
+    notified.slowness = 0.001
+    notified.looked_at |= set(names)
+    notified.go_on()
+    began, at_once, spent = notified.clock.steady, 0.0, 0.0
+    longest, changed, noticed = 0.0, notified.clock.steady, True
+    for _ in range(300):
+        if noticed:
+            changed, noticed = notified.clock.steady, False
+            notified.fill("a.txt", content=f"zmieniony o {changed}")
+        notified.clock.go_on(notified.rounds.pause_ahead)
+        started = notified.clock.steady
+        noticed = notified.plain(notified.rounds.look_ahead(0.02)) == {"changed": ["a.txt"]}
+        at_once = max(at_once, notified.clock.steady - started)
+        spent += notified.clock.steady - started
+        longest = max(longest, notified.clock.steady - changed)
+    assert at_once < 0.03 and longest < 2.5
+    assert 0.3 < spent / (notified.clock.steady - began) <= 0.5
+    # With next to nothing to look at there is no need to do that all the time.
+    shutil.rmtree(notified.top / "x")
+    for name in names:
+        shutil.rmtree(notified.top / os.path.dirname(name), ignore_errors=True)
+    notified.go_on(3)
+    notified.rounds.look_ahead()
+    assert notified.rounds.pause_ahead > 0.2
+    notified.fill("a.txt", content="jeszcze raz")
+    assert notified.plain(notified.rounds.look_ahead(0.02)) == {}, "jeszcze nie pora"
+
+
+def test_everything_else_gets_its_turn_even_if_the_news_are_always_late(notified, monkeypatch):
+    """A whole drive is being copied, which takes minutes.  Meanwhile another is plugged in."""
+    clock, said = notified.clock, []
+    monkeypatch.setattr(patrol, "time", clock)
+    watch = patrol.Patrol(notified.rounds, lambda news, _rounds: said.append(news), None)
+
+    def go_on(until) -> float:
+        started = clock.steady
+        while not any(kind in news for news in map(notified.plain, said) for kind in [until]):
+            watch.go_ahead()
+            watch.step(0.02)
+            clock.go_on(0.25)
+            assert clock.steady - started < 60, until
+        said.clear()
+        return clock.steady - started
+
+    notified.fill("a.txt", content="przed chwilą")
+    assert go_on("changed") < 1
+    notified.fill("dysk/zdjecie.jpg")
+    watch.visit(str(notified.top / "dysk"), FOUND)
+    assert go_on("found") < 3
+    (notified.top / "b.txt").unlink()
+    assert go_on("gone") < 30
 
 
 def test_comparing_everything_takes_its_time(notified):

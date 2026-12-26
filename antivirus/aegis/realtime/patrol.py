@@ -8,6 +8,10 @@ And when too much is going on at once, some of the news get lost.
 So next to them everything is compared with what it was before, slowly and every now and then:
 the fewer files there are, the more often.  Whatever is different, and has not been looked at
 yet, goes the same way as any other change.
+
+And sometimes the news are only late.  When a big archive is unpacked, what happens to the
+documents meanwhile is behind tens of thousands of new files, and by the time that it comes in
+it would be over.  So for these few seconds the files we know are looked at all the time.
 """
 
 from __future__ import annotations
@@ -28,6 +32,9 @@ _REST = 100
 #: Documents are being destroyed, and the kernel does not say a word.  Until that has not
 #: happened for so long, there is nothing more important.
 _HURRY_SEC, _PACE_IN_A_HURRY = 60.0, 2.0
+#: The news are far behind, until nobody has said so for a while.  Every so often everything
+#: else gets its turn even so: that may go on for minutes.
+_AHEAD_SEC, _ASIDE_SEC = 2.0, 2.0
 #: At one go.  Everybody else has to queue for the interpreter meanwhile.
 _SLICE_SEC = 0.02
 #: Whatever has gone wrong may well go wrong again.
@@ -58,7 +65,10 @@ class Patrol:
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._orders: list[Callable[[], None]] = []      # Rounds are for one thread only
-        self._hurry_until = -math.inf
+        self._hurry_until = self._late_until = self._aside_at = -math.inf
+        self._were_late = False
+        #: Of the news from the kernel, that is, and in this very step.
+        self.is_ahead = False
 
     # ------------------------------------------------------------------
     # asked by others
@@ -76,6 +86,16 @@ class Patrol:
         """Somebody destroys documents, and only we have noticed."""
         self._hurry_until = time.monotonic() + _HURRY_SEC
         self._wake.set()
+
+    def go_ahead(self) -> None:
+        """So much is being reported right now that nothing comes in as it happens."""
+        self._late_until = time.monotonic() + _AHEAD_SEC
+        self._wake.set()
+
+    @property
+    def _are_late(self) -> bool:
+        """The news?  (Until we know our way around there is nothing we could do about it.)"""
+        return time.monotonic() < self._late_until and self.known_until > 0
 
     def visit(self, folder: str, kind: int = NEW) -> None:
         """Something has been going on in there that nobody tells us about."""
@@ -116,7 +136,10 @@ class Patrol:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            pause = self._rounds.pause if self._survive(self.step) else _AFTER_A_FAILURE
+            if not self._survive(self.step):
+                pause = _AFTER_A_FAILURE
+            else:
+                pause = self._rounds.pause_ahead if self._are_late else self._rounds.pause
             self._wake.wait(pause)
             self._wake.clear()
 
@@ -131,7 +154,14 @@ class Patrol:
             orders, self._orders = self._orders, []
         for order in orders:
             order()
-        rounds = self._rounds
+        rounds, late = self._rounds, self._are_late
+        if self._were_late and not late:
+            rounds.begin_again()                         # there is something left to do
+        self._were_late, self.is_ahead = late, late and started < self._aside_at
+        if self.is_ahead:
+            self._take_in(rounds.look_ahead(seconds), rounds)
+            return
+        self._aside_at = started + _ASIDE_SEC
         rounds.pace = _PACE_IN_A_HURRY if self.in_a_hurry else min(
             max(_PACE_SEC, rounds.took * _REST), _PACE_LONGEST
         )

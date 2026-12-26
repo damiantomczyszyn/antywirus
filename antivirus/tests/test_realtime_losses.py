@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from aegis.models import Severity
+from aegis.models import BehaviorKind, Severity
 from aegis.realtime import rounds
 from aegis.realtime import watcher as module
 from aegis.realtime.attribution import WriterTracker
@@ -524,6 +524,97 @@ def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, mo
             (folder.outside / name).write_bytes(noise(5000, name))
         wait_for(lambda: len(folder.lost) == len(NAMES))
         assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
+    finally:
+        folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_a_document_is_missed_before_the_kernel_has_told_of_it(config, bus, monkeypatch):
+    """While a big archive is unpacked the news are seconds late, and those about the documents
+    are somewhere behind all the new files.  (Here they never come, because of the hard links.)"""
+    monkeypatch.setattr(module, "_FLOOD", 100.0)     # not every computer is that fast
+    config.realtime_debounce_ms = 20
+    folder = Folder(config, bus, "watchdog")
+    paths = folder.fill()
+    for path in paths:
+        os.link(path, folder.outside / path.name)
+    unpacked = [folder.outside / f"{number}.txt" for number in range(4000)]
+    for path in unpacked:
+        path.write_text("z paczki")
+    over = threading.Event()
+
+    def report() -> None:
+        for number, path in enumerate(unpacked):
+            folder.monitor.submit(str(path), BehaviorKind.FILE_CREATE)
+            if number % 10 == 0 and over.wait(0.01):
+                break
+
+    late_news = threading.Thread(target=report)
+    try:
+        folder.monitor.start()
+        wait_for(lambda: all(str(path) in folder.monitor._documents for path in paths))  # noqa: SLF001
+        late_news.start()
+        for name in NAMES:
+            time.sleep(0.05)
+            (folder.outside / name).write_bytes(noise(5000, name))
+        wait_for(lambda: len(folder.lost) == len(NAMES))
+        assert late_news.is_alive(), "a nie dopiero, gdy wszystko już wiadomo"
+        assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
+        assert not folder.monitor._patrol.in_a_hurry, "jądro milczy? tego jeszcze nikt nie wie"  # noqa: SLF001
+    finally:
+        over.set()
+        late_news.join()
+        folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_nobody_goes_ahead_of_news_that_come_in_as_it_happens(config, bus, monkeypatch):
+    monkeypatch.setattr(module, "_FLOOD", 100.0)
+    config.realtime_debounce_ms = 0
+    folder, ahead = Folder(config, bus, "watchdog"), []
+    try:
+        folder.monitor.start(background=False)
+        monkeypatch.setattr(folder.monitor._patrol, "go_ahead", lambda: ahead.append(True))  # noqa: SLF001
+        for late in (False, True):
+            for number in range(300):
+                path = folder.outside / f"{late}{number}.txt"
+                path.write_text("z paczki")
+                if not late:
+                    folder.monitor.submit(str(path), BehaviorKind.FILE_CREATE)
+            if late:
+                time.sleep(0.2)
+                for path in folder.outside.glob("True*"):
+                    folder.monitor.submit(str(path), BehaviorKind.FILE_CREATE)
+            assert folder.monitor.drain_once(force=False) == 300
+            assert bool(ahead) is late
+    finally:
+        folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_new_files_are_left_to_a_kernel_that_is_late(config, bus, monkeypatch):
+    """Or each of the thousands being unpacked would be looked at twice.  That a document was
+    noticed at once in the meantime does not mean that the news are not late any more."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
+    folder = Folder(config, bus, "watchdog")
+    ruined, told, untold = *folder.fill()[:1], folder.path / "nowy1.docx", folder.path / "nowy2.docx"
+    os.link(ruined, folder.outside / ruined.name)
+    try:
+        folder.monitor.start(background=False)
+        with monkeypatch.context() as patch:
+            patch.setattr(folder.monitor, "submit", lambda *args, **kwargs: False)
+            for path in (told, untold):
+                path.write_bytes(document(path.name))
+            time.sleep(0.7)
+        folder.monitor.submit(str(told), BehaviorKind.FILE_CREATE)
+        folder.monitor.drain_once()
+        (folder.outside / ruined.name).write_bytes(noise(5000))
+        folder.monitor._patrol.go_ahead()                                 # noqa: SLF001
+        for _ in range(3):
+            folder.monitor._patrol.step(math.inf)                         # noqa: SLF001
+            folder.monitor.drain_once()
+        assert folder.lost == [ruined.name]
+        assert set(folder.looked_at) == {str(told), str(ruined)}
     finally:
         folder.monitor.stop()
 

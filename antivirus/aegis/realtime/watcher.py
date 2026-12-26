@@ -176,7 +176,9 @@ _MORE_DOCUMENTS = 4
 _FLOOD = 1000.0
 #: Until it is over, new files get one moment out of so many, and none of the others is longer.
 _ONE_IN = 5
-_LONGEST_BREAK = 0.25
+_LONGEST_BREAK = 1.0
+#: And whatever has happened longer ago than this when it comes in, comes in late.
+_LATE_SEC = 0.1
 #: Whoever excludes something does not mind if it takes that long to be noticed.
 _RULES_SEC = 0.25
 #: Started by a double click, whatever they contain.
@@ -488,6 +490,8 @@ class RealtimeMonitor:
         self._told: tuple[set[int], set[int]] = (set(), set())
         self._heard = 0.0                             # when the kernel had anything to say
         self._lag = 0.0                               # and how old that was by then
+        self._latest = ("", 0.0)                      # the last file it has told us about
+        self._reports = 0                             # and how many changes that makes
         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
         self._clock = (time.time(), time.monotonic())
         self._alarm_until = 0.0
@@ -1095,6 +1099,9 @@ class RealtimeMonitor:
         now = time.time()
         if changed is None and not (found or secret):
             self._heard = now
+            self._reports += 1
+            if kind is not BehaviorKind.FILE_DELETE:
+                self._latest = path, now
         if changed is not None and changed < now:
             now = changed         # otherwise it is a date that somebody has set
         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
@@ -1488,13 +1495,14 @@ class RealtimeMonitor:
         """So that nobody takes these files for changed ones, see :meth:`_is_known`."""
         if self._patrol is None:
             return
-        looked_at, late = self._told[0], 0.0
+        looked_at, late = self._told[0], []
         for finding in findings:
             if finding.kind is not BehaviorKind.FILE_DELETE:
                 looked_at.add(_state(finding.item.path, finding.stamp))
                 if not finding.item.secret:
-                    late = max(late, finding.item.first_ts - finding.touched)
-        self._lag = late
+                    late.append(finding.item.first_ts - finding.touched)
+        if late:
+            self._lag = max(0.0, *late)
         if len(looked_at) > _MOST_TOLD:
             self._told = set(), looked_at
 
@@ -1510,7 +1518,11 @@ class RealtimeMonitor:
         with self._lock:
             if path in self._pending or any(path in files for files in self._put_off):
                 return None
-        # In the middle of a big unzip the news can be a long way behind, but they do not stop.
+        # In the middle of a big unzip the news can be a long way behind.  Nobody waits for what
+        # they say about documents - unless one is empty: that depends on what is next to it.
+        if self._patrol is not None and self._patrol.is_ahead and path in self._documents:
+            return None if not stamp[0] else False
+        # Of the rest they will tell: they do not stop.
         now = time.time()
         if abs(now - self._heard) < _SILENCE_SEC and any(
             0 <= now - date / 1e9 < 2 * self._lag for date in stamp[1:3]
@@ -1579,10 +1591,20 @@ class RealtimeMonitor:
         the documents is somewhere behind all those.  The new files can wait until it has
         come in, though not for ever: they get their share of the time.
         """
-        news, now = self._counters["events"], time.monotonic()
+        news, now = self._reports, time.monotonic()
         (before, then), self._news = self._news, (news, now)
         if news - before > _FLOOD * (now - then):
+            if self._patrol is not None and self._is_late():
+                self._patrol.go_ahead()
             self._urgent.wait(min(spent * (_ONE_IN - 1), _LONGEST_BREAK))
+
+    def _is_late(self) -> bool:
+        """Had what we hear of only now happened a while ago?"""
+        path, when = self._latest
+        try:
+            return when - _touched(os.stat(path)) > _LATE_SEC
+        except (OSError, ValueError):
+            return False
 
     def _may_be_ready(self, item: _Pending, now: float, debounce: float) -> bool:
         """Is nobody writing to it any more, or has that gone on for long enough?"""
@@ -1845,7 +1867,9 @@ class RealtimeMonitor:
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
                 self._alarm_until = time.monotonic() + _ALARM_SEC
-                if item.secret and self._patrol is not None and not self._is_polled(path):
+                if item.secret and self._patrol is not None and not (
+                    self._patrol.is_ahead or self._is_polled(path)
+                ):
                     self._patrol.hurry()
                 self._trial.harm(path, finding.touched, pid, seen=item.seen)
         self._remember(path, finding.size, finding.entropy)
@@ -2210,8 +2234,11 @@ class RealtimeMonitor:
 
     def _read_and_watch(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
         """Have it watched first.  So what happens meanwhile is seen twice, but not missed."""
-        with os.scandir(folder):                     # or else it is not for us to read
-            self._watch_this(folder)
+        # (As long as we are ahead of the news these are folders that we know, and whoever would
+        # watch them has his hands full.  We would have to wait for him.)
+        if self._patrol is None or not self._patrol.is_ahead:
+            with os.scandir(folder):                 # or else it is not for us to read
+                self._watch_this(folder)
         return self._read_folder(folder)
 
     def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:

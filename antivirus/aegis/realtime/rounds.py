@@ -18,7 +18,8 @@ Besides
 
 Next to the news from the kernel there is no hurry, but another difficulty: whatever they have
 reported is different, too.  So the question is whether somebody has looked at the file in that
-very state, or is about to.
+very state, or is about to.  Unless there are so many news that they come in seconds late: then
+it is us who have to be quick, see :meth:`Rounds.look_ahead`.
 
 What is remembered of a file is its name, its size and its dates, closely packed: there may be
 a million of them.
@@ -57,6 +58,9 @@ _NEXT_TO_NOTHING = 0.05
 #: rest that is so many times as long as each of these has taken.  Whatever share is left goes
 #: to everything.
 _ASKING_REST, _BUSY_REST, _SMALL_REST = 39, 65, 65
+#: While we are ahead of the news from the kernel, there is nobody else to see in time what
+#: happens to the files.  So for these few seconds half of the time is ours.
+_PACE_AHEAD, _AHEAD_REST = 0.25, 1
 #: One folder can be as big as all the others.  So that these need not wait for it, it has a
 #: rest of its own after each look that was taken because something has changed in there.
 _BIG_FOLDER_SEC, _BIG_FOLDER_REST = 0.01, 40
@@ -244,6 +248,9 @@ class Rounds:
         self._asking = _Duty(_ASKING_REST)
         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
         self._looking_again = _Duty(_BUSY_REST)
+        self._ahead = False                  # of the news from the kernel, right now
+        self._rest_of_it: Iterator[str] | None = None    # going through what we know then
+        self._looking_ahead = _Duty(_AHEAD_REST)
 
     # ------------------------------------------------------------------
     # what to go through
@@ -398,6 +405,39 @@ class Rounds:
             self._sum_up()
         return complete
 
+    @property
+    def pause_ahead(self) -> float:
+        """How long until it is time for :meth:`look_ahead`."""
+        pace = _PACE_AHEAD if self._rest_of_it is None else 0.0
+        return max(0.0, self._looking_ahead.due(pace) - time.monotonic())
+
+    def look_ahead(self, seconds: float = math.inf) -> News:
+        """The news are seconds behind, so go through the files we know without waiting for them.
+
+        Only through those: in what is being unpacked there is nothing to lose yet.  Whatever is
+        said about a file may be said for a second time when the news come in.
+        """
+        started, news = time.monotonic(), News(self.known_until)
+        if seconds == math.inf or started > self._looking_ahead.due(_SOON_SEC):
+            self._rest_of_it = None          # what was left the last time is long out of date
+        elif self.pause_ahead:
+            return news
+        if self._rest_of_it is None:
+            self._rest_of_it = _scattered(list(self._seen))
+        self._news, self._ahead = news, True
+        try:
+            for folder in self._rest_of_it:
+                if folder in self._seen and not self._far(self._seen[folder].itself[0]):
+                    self._look(folder, NEW, [])
+                if time.monotonic() - started >= seconds:
+                    break
+            else:
+                self._rest_of_it = None
+        finally:
+            self._news, self._ahead = News(), False
+            self._looking_ahead.done(time.monotonic() - started)
+        return news
+
     def _do(self, duty: _Duty, step: Callable[[], bool]) -> bool:
         """If it is time for it.  Has everything been done then?"""
         started, self._took_for_news, self._took_for_big = time.monotonic(), 0.0, 0.0
@@ -419,8 +459,8 @@ class Rounds:
             return
         for folder in due:
             started = time.monotonic()
-            for _folder in self._work_off([(folder, NEW)]):
-                pass
+            if self._is_room_for(folder):    # (new folders in there may be thousands, and wait)
+                self._look(folder, NEW, [])
             took = time.monotonic() - started
             when, wait = self._soon.pop(folder, (now, 0.0))
             if when > now:                   # or else it is settled, or not there any more
@@ -633,9 +673,9 @@ class Rounds:
             self._report_all(folder, inside, now, kind)
         elif now.stamps != before.stamps or now.names != before.names:
             self._compare(folder, inside, before, now)
-        if self._undecided:
+        if self._undecided and not self._ahead:      # everything is looked at again afterwards
             self._come_back_soon(folder)
-        elif self._soon:
+        elif self._soon and not self._undecided:
             self._soon.pop(folder, None)
         if before is None:
             below = [(inside + name, kind) for name in reversed(folders)]
@@ -741,7 +781,7 @@ class Rounds:
         if known:
             return False
         now, limit = time.time() * 1e9, _TOLD_SEC * 1e9
-        if known is None or (
+        if known is None or not self._ahead and (
             self._soon.get(os.path.dirname(path), (0.0, 0.0))[1] < _SOON_LONGEST
             and any(0 <= now - date < limit for date in stamp[1:3])
         ):
