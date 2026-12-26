@@ -127,6 +127,13 @@ Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o
 — ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu
 widzi jej poprzedni stan.
 
+Każde źródło ma własną datę. To, że jedno odpowiada, nic nie mówi o pozostałych: mogą od
+miesiąca nie przyjmować klucza. Samoczynna aktualizacja pobiera więc te z włączonych,
+których ostatnie udane pobranie jest starsze niż ustawiony odstęp, a te, z którymi się nie
+udało, próbuje pobrać ponownie po godzinie. *Pulpit* wymienia z nazwy źródła
+przestarzałe i nigdy niepobrane i mówi dlaczego. Jeśli serwer zawiódł dopiero dziś, a lista
+z wczoraj nadal działa, jest to uwaga, a nie ostrzeżenie.
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.

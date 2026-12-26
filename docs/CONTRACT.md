@@ -56,7 +56,9 @@ Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmie
 
 ```python
 IntelUpdater(db, config, bus=None)
-    .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .update(feed_ids=None, *, force=False, by_name=True) -> list[FeedResult]
+                                                                    # nigdy nie rzuca
+    .due() -> list[str]                                             # co pora pobrać
     .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]

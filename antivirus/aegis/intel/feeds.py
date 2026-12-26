@@ -36,6 +36,7 @@ import os
 import queue
 import re
 import socket
+import ssl
 import tarfile
 import tempfile
 import threading
@@ -46,6 +47,7 @@ import urllib.request
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -53,7 +55,9 @@ from typing import Any, Callable, TypeVar
 from ..config import Config
 from ..core.addresses import normalise_host, normalise_url
 from ..core.signatures import acceptable, respelled
+from ..engine.verdict import count_pl
 from ..events import EventBus, EventType
+from ..locking import SharedLock
 from ..models import FeedResult, Indicator, IndicatorKind, Severity
 
 __all__ = [
@@ -98,6 +102,9 @@ MAX_DOWNLOAD_SEC = 600.0
 ABUSE_CH = "abuse.ch"
 ABUSE_CH_ENV = "AEGIS_ABUSE_CH_KEY"
 
+#: Seconds before a source that could not be had is asked again without anybody asking for it.
+TRY_AGAIN = 3600.0
+
 #: Seconds of computing at a stretch, and of rest afterwards; see :func:`_in_turns`.
 STRETCH = 0.0005
 
@@ -135,6 +142,12 @@ class FeedSpec:
     severity: Severity = Severity.HIGH
     homepage: str = ""
     snapshot: bool = True
+    nickname: str = ""
+
+    @property
+    def short_name(self) -> str:
+        """For a sentence that names several of them."""
+        return self.nickname or self.name.partition(" - ")[0]
 
     def resolved_url(self, key: str | None = None) -> str:
         """The URL to request, with the API key substituted if needed."""
@@ -173,6 +186,7 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         threat_prefix="Aegis",
         enabled_by_default=True,
         homepage="https://github.com/damiantomczyszyn/antywirus",
+        nickname="GitHub",
     ),
     # ------------------------------------------------- Feodo Tracker (anonymous)
     "feodo_ipblocklist": FeedSpec(
@@ -204,6 +218,7 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         enabled_by_default=False,
         severity=Severity.MEDIUM,
         homepage="https://feodotracker.abuse.ch/blocklist/",
+        nickname="Feodo Tracker (lista agresywna)",
     ),
     # --------------------------------------------------------- SSLBL (abuse.ch)
     "sslbl_ipblocklist": FeedSpec(
@@ -220,6 +235,7 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         enabled_by_default=False,
         severity=Severity.HIGH,
         homepage="https://sslbl.abuse.ch/blacklist/",
+        nickname="SSLBL (adresy IP)",
     ),
     "sslbl_certs": FeedSpec(
         id="sslbl_certs",
@@ -236,6 +252,7 @@ AVAILABLE_FEEDS: dict[str, FeedSpec] = {
         enabled_by_default=False,
         severity=Severity.HIGH,
         homepage="https://sslbl.abuse.ch/blacklist/",
+        nickname="SSLBL (certyfikaty)",
     ),
     # ----------------------------- abuse.ch exports behind a (free) Auth-Key
     "malwarebazaar_recent": FeedSpec(
@@ -1274,6 +1291,30 @@ def fetch(
     raise OSError(f"nie udało się pobrać {url}: {last_error}")
 
 
+def _in_short(trouble: BaseException, needs_key: bool) -> str:
+    """Why a download failed, in a few words for the main page."""
+    if isinstance(trouble, urllib.error.HTTPError):
+        code = trouble.code
+        if needs_key and code in (401, 403):
+            what = "serwer nie przyjmuje klucza"
+        else:
+            what = {
+                401: "serwer odmawia dostępu", 403: "serwer odmawia dostępu",
+                404: "nie ma listy pod tym adresem", 410: "nie ma listy pod tym adresem",
+                429: "zbyt wiele zapytań",
+            }.get(code, "awaria serwera" if code >= 500 else "nieoczekiwana odpowiedź")
+        return f"{what}, HTTP {code}"
+    if isinstance(trouble, urllib.error.URLError) and isinstance(trouble.reason, BaseException):
+        trouble = trouble.reason
+    if isinstance(trouble, _OutOfTime):
+        return str(trouble)
+    if isinstance(trouble, ssl.SSLCertVerificationError):
+        return "certyfikat serwera się nie zgadza"
+    if isinstance(trouble, TimeoutError):
+        return "serwer nie odpowiada"
+    return "brak połączenia z serwerem" if isinstance(trouble, OSError) else "nieczytelna odpowiedź"
+
+
 # ==========================================================================
 # Feed state (ETag / Last-Modified bookkeeping)
 # ==========================================================================
@@ -1281,9 +1322,10 @@ def _load_state(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"feeds": {}, "last_update": None}
+        return {"feeds": {}}
     if not isinstance(data, dict):
-        return {"feeds": {}, "last_update": None}
+        return {"feeds": {}}
+    data.pop("last_update", None)            # there used to be one date for all of them
     feeds = data.get("feeds")
     data["feeds"] = {
         feed_id: entry for feed_id, entry in feeds.items() if isinstance(entry, dict)
@@ -1307,7 +1349,7 @@ def _state_about(database: str | None, state: dict[str, Any]) -> dict[str, Any]:
             entry.pop("etag", None)
             entry.pop("last_modified", None)
     if state["database"] != database:
-        state = {"feeds": {}, "last_update": None, "database": database}
+        state = {"feeds": {}, "database": database}
     return state
 
 
@@ -1351,6 +1393,9 @@ class IntelUpdater:
 
     Feeds run **sequentially** so the event order on the bus is deterministic:
     ``DB_UPDATE_STARTED``, one ``DB_UPDATE_FEED`` per feed, ``DB_UPDATE_FINISHED``.
+
+    Each of them has dates of its own.  One that works says nothing about the others: they
+    may have refused our key for a month.
     """
 
     def __init__(self, db: Any, config: Config, bus: EventBus | None = None) -> None:
@@ -1359,45 +1404,60 @@ class IntelUpdater:
         self.bus = bus
         #: Is protection running in this very process?  Whoever has started it knows.
         self.considerate: Callable[[], bool] = lambda: False
-        self._state: dict[str, Any] = {"feeds": {}, "last_update": None}
+        self._state: dict[str, Any] = {"feeds": {}}
         self._state_seen: tuple[int, ...] | None = None
+        self._remembering = threading.RLock()       # both are used by the window as well
         # Held while a list is stored or taken out.  Otherwise one that is switched off
         # while it is still being downloaded would come back a moment later.
         self._storing = threading.Lock()
         self._sync_state()
 
-    def _sync_state(self) -> None:
-        """Take over what another Aegis has written: an update from cron, say."""
-        try:
-            stat = os.stat(self.config.feed_state_path)
-            stamp: tuple[int, ...] | None = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
-        except OSError:
-            stamp = None
-        if stamp is not None and stamp != self._state_seen:
-            self._state = _load_state(self.config.feed_state_path)
-        self._state_seen = stamp
-        self._state = _state_about(getattr(self.db, "identity", None), self._state)
+    def _sync_state(self) -> dict[str, dict[str, Any]]:
+        """Take over what another Aegis has written: an update from cron, say.
 
-    def _keep_state(self) -> None:
-        _save_state(self.config.feed_state_path, self._state)
+        Returns what is known about each source.
+        """
+        with self._remembering:
+            stamp = self._state_stamp()
+            if stamp is not None and stamp != self._state_seen:
+                self._state = _load_state(self.config.feed_state_path)
+            self._state_seen = stamp
+            self._state = _state_about(getattr(self.db, "identity", None), self._state)
+            return self._state["feeds"]
+
+    @contextmanager
+    def _noting_down(self) -> Iterator[dict[str, dict[str, Any]]]:
+        """Change what is known about a source.
+
+        One process after the other, and each on top of what the others have written: it
+        only knows about its own updates, and there may be two at a time.
+        """
+        with SharedLock(f"{self.config.feed_state_path}.lock"), self._remembering:
+            yield self._sync_state()
+            _save_state(self.config.feed_state_path, self._state)
+            self._state_seen = self._state_stamp()
+
+    def _state_stamp(self) -> tuple[int, ...] | None:
         try:
             stat = os.stat(self.config.feed_state_path)
-            self._state_seen = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
         except OSError:
-            self._state_seen = None
+            return None
+        return stat.st_mtime_ns, stat.st_ino, stat.st_size
 
     # -- public API ------------------------------------------------------
     def available(self) -> list[dict[str, Any]]:
         """Describe every known feed, for the feed table in the GUI."""
-        self._sync_state()
+        known = self._sync_state()
         enabled = set(self._select(None))
         out: list[dict[str, Any]] = []
         for spec in AVAILABLE_FEEDS.values():
-            entry = self._state["feeds"].get(spec.id, {})
+            entry = known.get(spec.id, {})
+            error = str(entry.get("error") or "")
             out.append(
                 {
                     "id": spec.id,
                     "name": spec.name,
+                    "short_name": spec.short_name,
                     "description": spec.description,
                     "url": spec.url,
                     "kind": spec.kind.value,
@@ -1410,29 +1470,66 @@ class IntelUpdater:
                     "last_success": _in_the_past(entry.get("last_success")),
                     "last_attempt": _in_the_past(entry.get("last_attempt")),
                     "last_count": entry.get("count"),
-                    "last_error": entry.get("error") or "",
+                    "last_error": error,
+                    # Older versions did not write down the reason by itself.
+                    "why": entry.get("why") or error.partition(" przy pobieraniu ")[0],
                 }
             )
         return out
 
     def last_update(self) -> float | None:
-        """When something new was last fetched, or confirmed to be current."""
-        self._sync_state()
-        return _in_the_past(self._state.get("last_update"))
+        """When anything the user relies on was last fetched, or confirmed to be current.
+
+        That is what is switched on, short of the rows that come with the product - unless
+        there is nothing else.  How old each of the others is, :meth:`available` can tell.
+        """
+        known = self._sync_state()
+        on = self._select(None)
+        dates = [
+            _in_the_past(known.get(feed_id, {}).get("last_success"))
+            for feed_id in ([i for i in on if i != "builtin"] or on)
+        ]
+        return max((date for date in dates if date), default=None)
+
+    def due(self) -> list[str]:
+        """Which sources should be fetched by now, of those that are switched on?
+
+        Whose last success is longer ago than the user wants it to be, and whoever has
+        failed, but not every few minutes: without a connection that would only fill the
+        log.  A source that needs a key is of no concern to a process that has none.
+        """
+        known = self._sync_state()
+        interval = max(0.5, float(self.config.update_interval_hours)) * 3600.0
+        now = time.time()
+        due: list[str] = []
+        for feed_id in self._select(None):
+            spec, entry = AVAILABLE_FEEDS[feed_id], known.get(feed_id, {})
+            succeeded = _in_the_past(entry.get("last_success")) or 0.0
+            tried = _in_the_past(entry.get("last_attempt")) or 0.0
+            if now - succeeded < interval and not entry.get("error"):
+                continue
+            if now - tried < min(interval, TRY_AGAIN) or (spec.requires_key and not self._key_for(spec)):
+                continue
+            due.append(feed_id)
+        return due
 
     def update(
-        self, feed_ids: Sequence[str] | None = None, *, force: bool = False
+        self, feed_ids: Sequence[str] | None = None, *, force: bool = False, by_name: bool = True
     ) -> list[FeedResult]:
-        """Refresh *feed_ids* (default: ``config.feeds_enabled``)."""
+        """Refresh *feed_ids* (default: all that are switched on).
+
+        Whoever asks for a source *by_name* gets it, switched on or not, and it stays until
+        he wants to be rid of it.  Otherwise *feed_ids* are a part of the ordinary update.
+        """
         self._sync_state()
-        by_name = feed_ids is not None
+        by_name = by_name and feed_ids is not None
         if not by_name:
             self._drop_what_is_off()
         ids = self._select(feed_ids)
         started = time.time()
         self._publish(
             EventType.DB_UPDATE_STARTED,
-            f"Aktualizacja bazy sygnatur: {len(ids)} źródeł",
+            f"Aktualizacja bazy sygnatur: {count_pl(len(ids), 'źródło', 'źródła', 'źródeł')}",
             feeds=list(ids),
             count=len(ids),
         )
@@ -1452,9 +1549,9 @@ class IntelUpdater:
                 message = f"{name}: bez zmian"
                 level = "info"
             elif result.ok:
+                number = count_pl(len(result.indicators), "wskaźnik", "wskaźniki", "wskaźników")
                 message = (
-                    f"{name}: {len(result.indicators)} wskaźników "
-                    f"(nowych {result.added}, zmienionych {result.updated}, "
+                    f"{name}: {number} (nowych {result.added}, zmienionych {result.updated}, "
                     f"wycofanych {result.removed})"
                 )
             else:
@@ -1464,16 +1561,10 @@ class IntelUpdater:
         total_added = sum(r.added for r in results)
         total_updated = sum(r.updated for r in results)
         failed = [r.feed_id for r in results if not r.ok]
-        # Without a connection only the built-in rows get through, and those are
-        # not news.  The database must not pass for fresh because of a mere try.
-        if any(r.ok and r.feed_id != "builtin" for r in results) or ids == ["builtin"]:
-            self._state["last_update"] = started
-            self._keep_state()
         self._publish(
             EventType.DB_UPDATE_FINISHED,
             (
-                f"Zakończono aktualizację: +{total_added} nowych, "
-                f"{total_updated} zaktualizowanych"
+                f"Zakończono aktualizację: nowych {total_added}, zmienionych {total_updated}"
                 + (f", nieudane źródła: {', '.join(failed)}" if failed else "")
             ),
             level="warning" if failed else "success",
@@ -1492,9 +1583,9 @@ class IntelUpdater:
         """
         with self._storing:
             gone = int(self.db.clear_source(feed_id))
-            self._sync_state()
-            if self._state["feeds"].pop(feed_id, None) is not None:
-                self._keep_state()
+            if feed_id in self._sync_state():
+                with self._noting_down() as known:
+                    known.pop(feed_id, None)
         return gone
 
     def update_feed(
@@ -1520,24 +1611,21 @@ class IntelUpdater:
         key = self._key_for(spec)
         if spec.requires_key and not key:
             # Do not even attempt the request: it would only produce a
-            # confusing 401/403/410 in the log.
+            # confusing 401/403/410 in the log.  Nor is it written down.  Another process
+            # may have a key in its environment, and get along well with this source.
             env_name = f"{ABUSE_CH_ENV} (lub AEGIS_{spec.id.upper()}_KEY)"
-            return self._finish(
-                spec,
-                FeedResult(
-                    feed_id=spec.id,
-                    ok=False,
-                    error=(
-                        f"Źródło '{spec.name}' wymaga darmowego klucza API z "
-                        "https://auth.abuse.ch/. Wpisz go w Ustawieniach albo w zmiennej "
-                        f"środowiskowej {env_name}."
-                    ),
-                    duration_ms=(time.time() - started) * 1000.0,
+            return FeedResult(
+                feed_id=spec.id,
+                ok=False,
+                error=(
+                    f"Źródło '{spec.name}' wymaga darmowego klucza API z "
+                    "https://auth.abuse.ch/. Wpisz go w Ustawieniach albo w zmiennej "
+                    f"środowiskowej {env_name}."
                 ),
-                attempted=False,
+                duration_ms=(time.time() - started) * 1000.0,
             )
 
-        entry = self._state["feeds"].get(spec.id, {})
+        entry = self._sync_state().get(spec.id, {})
         if force or entry.get("kept") != self._rows_of(spec.id):
             # "Nothing has changed" is no help when something has, on our side.
             entry = {}
@@ -1556,6 +1644,7 @@ class IntelUpdater:
                 max_bytes=max_bytes,
             )
         except urllib.error.HTTPError as exc:
+            refused = spec.requires_key and exc.code in (401, 403)
             return self._finish(
                 spec,
                 FeedResult(
@@ -1563,10 +1652,11 @@ class IntelUpdater:
                     ok=False,
                     error=(
                         f"HTTP {exc.code} {exc.reason} przy pobieraniu {spec.url}"
-                        + (" - sprawdź klucz API" if key and exc.code in (401, 403) else "")
+                        + (" - sprawdź klucz API" if refused else "")
                     ),
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
+                why=_in_short(exc, spec.requires_key),
             )
         except Exception as exc:  # noqa: BLE001 - a feed must never break update()
             return self._finish(
@@ -1577,6 +1667,7 @@ class IntelUpdater:
                     error=f"Błąd sieci przy pobieraniu {spec.url}: {explain(exc)}",
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
+                why=_in_short(exc, spec.requires_key),
             )
 
         if body is None:
@@ -1607,6 +1698,7 @@ class IntelUpdater:
                     error=f"Nieczytelne dane: {explain(exc)}",
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
+                why=explain(exc),
             )
 
         complete = meta.get("truncated") != "1" and len(entries) <= limit
@@ -1621,8 +1713,9 @@ class IntelUpdater:
             indicators = indicators[:limit]
             self._publish(
                 EventType.LOG,
-                f"{spec.name}: przyjęto tylko {len(indicators)} wskaźników, bo limit na jedną "
-                f"aktualizację to {self.config.feed_max_indicators}",
+                f"{spec.name}: przyjęto tylko "
+                f"{count_pl(len(indicators), 'wskaźnik', 'wskaźniki', 'wskaźników')}, bo limit "
+                f"na jedną aktualizację to {self.config.feed_max_indicators}",
                 level="warning",
             )
 
@@ -1652,6 +1745,7 @@ class IntelUpdater:
                             error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
                             duration_ms=(time.time() - started) * 1000.0,
                         ),
+                        why=f"nie udało się zapisać listy, {exc}",
                     )
 
             return self._finish(
@@ -1686,7 +1780,7 @@ class IntelUpdater:
         """
         if not self.config.says("feeds_enabled"):
             return
-        for feed_id, entry in list(self._state["feeds"].items()):
+        for feed_id, entry in list(self._sync_state().items()):
             spec = AVAILABLE_FEEDS.get(feed_id)
             if (
                 spec is None or not spec.snapshot or spec.id == "builtin"
@@ -1727,6 +1821,7 @@ class IntelUpdater:
                     error=f"Nie udało się wczytać wbudowanej bazy: {exc}",
                     duration_ms=(time.time() - started) * 1000.0,
                 ),
+                why=str(exc),
             )
         return self._finish(
             spec,
@@ -1760,35 +1855,27 @@ class IntelUpdater:
         return next((key.strip() for key in candidates if key and key.strip()), "")
 
     def _finish(
-        self,
-        spec: FeedSpec,
-        result: FeedResult,
-        *,
-        meta: dict[str, str] | None = None,
-        attempted: bool = True,
+        self, spec: FeedSpec, result: FeedResult, *, meta: dict[str, str] | None = None,
+        why: str = "",
     ) -> FeedResult:
-        """Record per-feed bookkeeping and persist it atomically."""
-        entry = dict(self._state["feeds"].get(spec.id, {}))
-        entry["by_name"] = not self._is_on(spec.id)
-        if attempted:
-            entry["last_attempt"] = result.fetched_at
-        if result.ok:
-            entry["last_success"] = result.fetched_at
-            entry["error"] = ""
-            if not result.skipped_unchanged:
-                entry["count"] = len(result.indicators)
-                entry["kept"] = self._rows_of(spec.id)
+        """Write down how it went with this source, and *why* it failed in a few words."""
+        news = result.ok and not result.skipped_unchanged
+        rows = self._rows_of(spec.id) if news else None
+        by_name = not self._is_on(spec.id)
+        with self._noting_down() as known:
+            entry = known.setdefault(spec.id, {})
+            entry.update(
+                by_name=by_name, last_attempt=result.fetched_at, error=result.error, why=why
+            )
+            if result.ok:
+                entry["last_success"] = result.fetched_at
+            if news:
+                entry.update(count=len(result.indicators), kept=rows)
                 entry.pop("etag", None)
                 entry.pop("last_modified", None)
-            if meta:
-                if meta.get("etag"):
-                    entry["etag"] = meta["etag"]
-                if meta.get("last_modified"):
-                    entry["last_modified"] = meta["last_modified"]
-        else:
-            entry["error"] = result.error
-        self._state["feeds"][spec.id] = entry
-        self._keep_state()
+            for name in ("etag", "last_modified"):
+                if result.ok and meta and meta.get(name):
+                    entry[name] = meta[name]
         return result
 
     def _publish(

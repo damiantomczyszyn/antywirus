@@ -974,7 +974,7 @@ class AegisApp:
 
     def _refresh_dashboard(self) -> None:
         data = self.controller.dashboard()
-        self._dashboard = data
+        before, self._dashboard = self._dashboard, data
         self.banner.configure(
             text=data["status_label"].upper(),
             bg=STATUS_COLORS.get(data["status"], STATUS_COLORS["warning"]),
@@ -998,8 +998,8 @@ class AegisApp:
             detail = "wyłączona — pliki nie są sprawdzane w tle"
         self.var_realtime_detail.set(detail)
 
-        if data["db_version"] != self.var_db_version.get():
-            self._refresh_feeds()                    # the numbers there have changed, too
+        if data["db_version"] != self.var_db_version.get() or data["feeds"] != before.get("feeds"):
+            self._refresh_feeds()                    # or it was another process that did something
         self.var_db_version.set(str(data["db_version"]))
         self.var_db_count.set(f"{data['db_indicators']:,}".replace(",", " "))
         self.var_db_updated.set(str(data["db_last_update_text"]))
