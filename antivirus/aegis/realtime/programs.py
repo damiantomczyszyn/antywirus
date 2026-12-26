@@ -18,8 +18,8 @@ from ..core.helpers import LAUNCHER
 from .attribution import ProcessInfo
 
 __all__ = [
-    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "name_of",
-    "program_of", "title_of",
+    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_installed",
+    "is_interpreter", "is_system_file", "name_of", "program_of", "title_of",
 ]
 
 _INTERPRETER = re.compile(
@@ -83,13 +83,33 @@ def is_system_file(path: str) -> bool:
     return os.path.abspath(path).replace("\\", "/").lower().startswith(_SYSTEM)
 
 
+def is_interpreter(path: str) -> bool:
+    """Does it run whatever it is given?  Then what matters is that."""
+    name = os.path.basename(path.replace("\\", "/")).removesuffix(" (deleted)")
+    return _INTERPRETER.fullmatch(name) is not None
+
+
+def is_installed(info: ProcessInfo) -> bool:
+    """Has an administrator put there what this process is running?
+
+    With a script the question is not where its interpreter lies.  The system calls the
+    process by the name of the script, so anybody's own ``pipewire`` or ``make`` goes by
+    the same name as the real one, and by the same executable as every other script.
+    """
+    program = program_of(info)
+    if program is None and not is_interpreter(info.exe):
+        program = info.exe.removesuffix(" (deleted)")      # an update has replaced it
+    return bool(program) and is_system_file(program)
+
+
 def could_ruin_files(info: ProcessInfo) -> bool:
     """Is it conceivable that this process is destroying documents?
 
     Whatever somebody brought along, code handed to an interpreter, and tools that
-    do as they are told.  Not the rest of what is installed: a browser, a database
-    or the display server may well write as much as the culprit does, but blaming
-    one of those by mistake would do more damage than most malware.
+    do as they are told.  Installed scripts as well: ``pip`` and ``pytest`` are there to run
+    what others have written, within their own process.  Not the rest of what is installed:
+    a browser, a database or the display server may well write as much as the culprit
+    does, but blaming one of those by mistake would do more damage than most malware.
     """
     program = program_of(info)
     if program == str(LAUNCHER):
@@ -97,6 +117,7 @@ def could_ruin_files(info: ProcessInfo) -> bool:
     return (
         program is None
         or not is_system_file(program)
+        or is_interpreter(info.exe)
         or _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
     )
 

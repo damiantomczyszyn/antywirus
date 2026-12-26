@@ -1134,6 +1134,24 @@ def test_protected_names_only_protect_system_programs(config, bus, spawn, tmp_pa
 
 
 @needs_proc
+@pytest.mark.parametrize("line", ["#!/bin/sh", "#!" + sys.executable], ids=["powloka", "python"])
+def test_a_script_is_not_protected_by_its_name_either(config, bus, spawn, tmp_path, line):
+    """The system calls it by its file, and its executable is an installed interpreter."""
+    impostor = tmp_path / "pipewire"
+    impostor.write_text(
+        f"{line}\n" + ("sleep 30; true\n" if "sh" in line else "import time; time.sleep(30)\n")
+    )
+    impostor.chmod(0o755)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = spawn((str(impostor),))
+    end = time.monotonic() + 5
+    while responder._process_name(process.pid) != "pipewire":        # noqa: SLF001
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    assert responder.kill_process_tree(process.pid).ok
+
+
+@needs_proc
 def test_protected_descendants_are_spared(config, bus, spawn, monkeypatch):
     proc = spawn(("sh", "-c", "sleep 30 & sleep 31"))
     deadline = time.monotonic() + 5

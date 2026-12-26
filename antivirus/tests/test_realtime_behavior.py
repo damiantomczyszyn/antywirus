@@ -7,6 +7,9 @@ and cooldown logic is exercised deterministically.
 
 from __future__ import annotations
 
+import subprocess
+import time
+
 import pytest
 
 from aegis.models import (
@@ -22,6 +25,8 @@ from aegis.models import (
     Severity,
 )
 from aegis.events import EventType
+from aegis.realtime import behavior
+from aegis.realtime.attribution import describe_process
 from aegis.realtime.behavior import (
     BEHAVIOR_RULES,
     BehaviorEngine,
@@ -825,6 +830,39 @@ def test_mass_delete(config):
         )
         t += 0.01
     assert MASS_DELETE in rules_fired(engine, 1000)
+
+
+def test_a_script_named_like_a_build_tool_is_none(config, tmp_path):
+    """It goes by the name of its file, and its executable is an installed interpreter.  So a
+    script called ``make`` could encrypt everything, and there was only a remark about it."""
+    fake = tmp_path / "make"
+    fake.write_text("#!/bin/sh\nsleep 30; true\n")
+    fake.chmod(0o755)
+    process = subprocess.Popen([str(fake)])
+    try:
+        end = time.monotonic() + 5
+        while (info := describe_process(process.pid)) is None or info.name != "make":
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        engine = BehaviorEngine(config)
+        for number in range(60):
+            engine.observe(
+                BehaviorEvent(
+                    kind=BehaviorKind.FILE_MODIFY, path=f"/dom/{number}.txt", pid=info.pid,
+                    process=info.name, timestamp=time.time(),
+                    extra={"exe": info.exe, "create_time": info.created},
+                )
+            )
+        verdict = engine.verdict_for(info.pid)
+        assert [d.rule for d in verdict.detections], "nazwa niczego nie usprawiedliwia"
+        state = engine._actors[info.pid]                             # noqa: SLF001
+        assert state.genuine is False
+        # The real one, also when it has ended and all that is left is where it was.
+        assert behavior._goes_by_its_name(None, "/usr/bin/make", 0.0)       # noqa: SLF001
+        assert not behavior._goes_by_its_name(None, "/usr/bin/python3.12", 0.0)   # noqa: SLF001
+    finally:
+        process.kill()
+        process.wait(5)
 
 
 def test_mass_delete_is_allowlisted_for_build_tools(config):

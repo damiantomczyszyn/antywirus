@@ -56,7 +56,8 @@ from .attribution import (
 from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
 from .programs import (
-    copies_in, could_ruin_files, fingerprint, is_system_file, name_of, program_of, title_of,
+    copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, name_of,
+    program_of, title_of,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -1791,7 +1792,7 @@ class Responder:
         if name not in _PROTECTED_NAMES:
             return False
         info = describe_process(pid)
-        return info is None or not info.exe or is_system_file(info.exe)
+        return info is None or not info.exe or is_installed(info)
 
     def _kill_tree(
         self, pid: int, *, dry: bool, force: bool = False, created: float = 0.0,

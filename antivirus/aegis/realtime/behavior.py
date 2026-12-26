@@ -74,7 +74,7 @@ from ..models import (
     ProcessVerdict,
     Severity,
 )
-from .attribution import ProcessInfo, wall_clock
+from .attribution import ProcessInfo, describe_process, wall_clock
 from .filetypes import known_extension
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
@@ -370,6 +370,7 @@ BENIGN_PROCESS_NAMES: frozenset[str] = frozenset(
 
 #: Where a program has to live for its name to mean anything.  Everybody can
 #: call a file ``make``; putting it into one of these takes an administrator.
+#: With a script it is the script that counts, see :func:`_goes_by_its_name`.
 _TRUSTED_LOCATIONS: tuple[str, ...] = (
     "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/",
     "/system/", "/applications/", "/library/", "c:/windows/", "c:/program files",
@@ -698,6 +699,19 @@ def _size_is_stable(old: int, new: int) -> bool:
 # --------------------------------------------------------------------------
 # Per-actor state
 # --------------------------------------------------------------------------
+def _goes_by_its_name(pid: int | None, exe: str, created: float) -> bool:
+    """Is this the installed program that its name says it is?"""
+    from .programs import is_installed, is_interpreter
+
+    info = describe_process(pid) if pid is not None else None
+    if info is not None and info.exe and created and abs(info.created - created) < 1.5:
+        return is_installed(info)
+    # It has ended.  All that is left is where its executable was, and with an interpreter,
+    # which runs whatever it is given, that says nothing.
+    where = exe.replace("\\", "/").lower()
+    return not where or where.startswith(_TRUSTED_LOCATIONS) and not is_interpreter(where)
+
+
 @dataclass(slots=True)
 class _ActorState:
     """What is known about one pid (or the unattributed bucket)."""
@@ -711,6 +725,7 @@ class _ActorState:
     last_seen: float = field(default_factory=time.time)
     event_count: int = 0
     ended: bool = False
+    genuine: bool | None = None     # is it the installed program of that name, once asked
 
     # pace: pruned to config.behavior_window_sec
     writes: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=_MAX_TRACKED))
@@ -1778,10 +1793,9 @@ class BehaviorEngine:
         program was seen going to a listed number.  We cannot tell whether that is the
         same place, and somebody who clicked on a bad link must not lose the browser.
         """
-        exe = state.exe.replace("\\", "/").lower()
         if self._db is None or "://" not in event.cmdline or (
             _norm_name(event.process) in _ONLY_LOOKING
-            and (not exe or exe.startswith(_TRUSTED_LOCATIONS))
+            and _goes_by_its_name(state.pid, state.exe, state.created)
         ) or any(rule == RULE_BLOCKLISTED_CONNECTION for rule, _key in state.evidence):
             return None
         try:
@@ -1866,8 +1880,9 @@ class BehaviorEngine:
     def _allowlisted(self, state: _ActorState) -> bool:
         if _norm_name(state.process) not in self._allowlist:
             return False
-        exe = state.exe.replace("\\", "/").lower()
-        return not exe or exe.startswith(_TRUSTED_LOCATIONS)
+        if state.genuine is None:
+            state.genuine = _goes_by_its_name(state.pid, state.exe, state.created)
+        return state.genuine
 
     def _scaled_confidence(self, state: _ActorState, rule: str) -> float:
         """Confidence of a bulk rule, as a function of corroborating evidence."""

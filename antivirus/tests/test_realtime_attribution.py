@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -26,7 +27,8 @@ from aegis.realtime.attribution import (
     wall_clock,
 )
 from aegis.realtime.programs import (
-    could_ruin_files, identity_of, is_system_file, name_of, program_of,
+    could_ruin_files, identity_of, is_installed, is_interpreter, is_system_file, name_of,
+    program_of,
 )
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
@@ -880,6 +882,31 @@ def test_who_could_be_ruining_files(tmp_path):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(os.path, "isfile", lambda path: True)
             assert not could_ruin_files(info(tmp_path, *argv)), argv
+
+
+def test_installed_scripts_run_what_others_have_written(tmp_path, monkeypatch):
+    """A package that encrypts everything while it is being installed was above suspicion,
+    because ``pip`` is installed.  The trial is there to clear those that are innocent."""
+    monkeypatch.setattr(os.path, "isfile", lambda path: True)
+    for argv in (
+        ("/usr/bin/python3", "/usr/bin/pip", "install", "x"), ("/usr/bin/node", "/usr/bin/npm"),
+        ("/usr/bin/python3", "/usr/bin/pytest"),
+    ):
+        assert could_ruin_files(info(tmp_path, *argv)), argv
+        assert is_installed(info(tmp_path, *argv)), argv
+
+
+def test_what_a_program_is_called_says_nothing(tmp_path):
+    """It is the name of the file, and with a script the executable is the interpreter."""
+    script = tmp_path / "systemd"
+    script.write_text("#!/bin/sh\n")
+    assert not is_installed(info(tmp_path, "/bin/sh", str(script)))
+    assert not is_installed(info(tmp_path, "/bin/sh", "-c", "echo"))
+    assert not is_installed(info(tmp_path, str(script)))
+    assert is_interpreter("/usr/bin/python3.12") and not is_interpreter("/usr/bin/pipewire")
+    # Replaced by an update while it was running.
+    gone = replace(info(tmp_path, "/usr/bin/pipewire"), exe="/usr/bin/pipewire-nie-ma (deleted)")
+    assert is_installed(gone)
 
 
 def test_installed_programs_are_above_suspicion(tracker, monkeypatch):

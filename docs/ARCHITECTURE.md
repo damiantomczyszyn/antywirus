@@ -219,8 +219,10 @@ system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.
 Gdy liczby pasują do kilku programów, rozstrzyga ruch: szkodnik otwiera plik za
 plikiem, a pobieranie czy baza danych trzyma wciąż te same. Jeśli i to nie
 wystarczy, nikt nie zostaje wskazany. Zainstalowane programy, które nie mają
-powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
-`openssl` czy `7z` już nie.
+powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem.
+Narzędzia w rodzaju `openssl` czy `7z` już nie, podobnie jak zainstalowane skrypty, bo
+`pip` albo `pytest` wykonują cudzy kod. Nazwa nie znaczy nic: system nazywa proces tak,
+jak nazywa się plik, więc każdy może uruchomić własny skrypt `pipewire` albo `make`.
 
 Gdy liczby nie pasują do nikogo, podejrzany jest program, który ciągle rodzi się na
 nowo. Kto po każdym pliku zmienia numer, znika, zanim uda się odczytać, ile zapisał —
