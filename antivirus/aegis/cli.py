@@ -63,7 +63,7 @@ ACTIONS_PL: dict[ActionKind, str] = {
 #: What running protection says about itself in its mark, see ``AegisController.guards``.
 GUARD_FIGURES: tuple[tuple[str, str], ...] = (
     ("scanned", "przeskanowane pliki"),
-    ("unchecked", "pliki czekające na sprawdzenie"),
+    ("unchecked", "jeszcze niesprawdzone nowe pliki"),
     ("threats", "wykryte zagrożenia"),
     ("behavior_alerts", "alerty behawioralne"),
 )

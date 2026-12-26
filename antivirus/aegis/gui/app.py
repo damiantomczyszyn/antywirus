@@ -42,7 +42,7 @@ from ..config import Config
 from ..engine.verdict import count_pl, trouble_pl
 from ..events import Event, EventType
 from ..models import ActionResult
-from .controller import SIGNALS, AegisController, one_line
+from .controller import MANY_UNCHECKED, SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
 try:  # pragma: no cover - exercised by whichever branch the host supports
@@ -1053,6 +1053,10 @@ class AegisApp:
             detail = realtime["state"]
         else:
             detail = "wyłączona — pliki nie są sprawdzane w tle"
+        guards = [realtime] if realtime["running"] else realtime["guards"]
+        unchecked = sum(guard.get("unchecked", 0) for guard in guards)
+        if unchecked >= MANY_UNCHECKED:
+            detail += f" · jeszcze niesprawdzone nowe pliki: {unchecked}"
         self.var_realtime_detail.set(detail)
 
         if data["db_version"] != self.var_db_version.get():

@@ -1215,6 +1215,23 @@ def test_protection_in_a_terminal_is_not_called_switched_off(window, monkeypatch
         assert "włączona (w procesie 4321)" in said and "wyłączona" not in said
 
 
+@pytest.mark.parametrize("where", ["tutaj", "w terminalu"])
+def test_the_window_says_how_many_files_have_not_been_checked_yet(window, monkeypatch, where):
+    """After an archive with thousands of them has been unpacked, that takes minutes.  A few
+    are always there, and nothing to talk about."""
+    controller, folders = window.controller, window.controller.config.realtime_paths
+    says = {"paths": folders, "missing": [], "unchecked": 0}
+    if where == "tutaj":
+        monkeypatch.setattr(type(controller), "realtime_running", True)
+        monkeypatch.setattr(controller.monitor, "status", lambda: dict(says))
+    else:
+        monkeypatch.setattr(controller, "guards", lambda: [{"pid": 4321, **says}])
+    for number, said in ((0, False), (9, False), (3200, True)):
+        says["unchecked"] = number
+        refresh(window)
+        assert ("niesprawdzone nowe pliki: 3200" in window.var_realtime_detail.get()) is said
+
+
 def test_folders_that_nobody_guards_are_marked(window, monkeypatch, tmp_path):
     """They were listed as "Pilnowane katalogi" all the time."""
     documents, pictures = window.controller.config.realtime_paths[0], str(tmp_path / "Obrazy")
