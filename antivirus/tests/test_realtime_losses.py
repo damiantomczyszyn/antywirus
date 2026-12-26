@@ -29,6 +29,7 @@ from aegis.realtime import unfinished
 from aegis.realtime import watcher as module
 from aegis.realtime.attribution import WriterTracker
 from aegis.realtime.behavior import BehaviorEngine
+from aegis.realtime.structure import expected_end
 from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
 
 BOTH = ["polling", pytest.param("watchdog", marks=pytest.mark.skipif(
@@ -69,6 +70,35 @@ def document(name: str) -> bytes:
     if kind in signatures:
         return signatures[kind] + noise(9000, name)
     return f"{name}: zakupy, plany i adresy na nowy rok. ".encode() * 200
+
+
+def long_document(name: str) -> bytes:
+    """The same with everything that says where the rest of it is; a few times as long as
+    what is always read of a file."""
+    parts = [
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01" + bytes(7) + b"\xff\xda\x00\x0c" + bytes(10)
+        + noise(60_000, f"{name}{part}").replace(b"\xff", b"\xff\x00") + b"\xff\xd9"
+        for part in range(4)
+    ]
+    kind = name.rpartition(".")[2]
+    if kind == "docx":
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            for number, part in enumerate(parts):
+                archive.writestr(f"word/media/image{number}.jpeg", part)
+        return buffer.getvalue()
+    if kind == "pdf":
+        data, places = b"%PDF-1.7\n", []
+        for number, part in enumerate(parts, 1):
+            places.append(len(data))
+            data += b"%d 0 obj\n<< /Filter /DCTDecode >>\nstream\n" % number + part
+            data += b"\nendstream\nendobj\n"
+        return (
+            data + b"xref\n1 4\n" + b"".join(b"%010d 00000 n \n" % place for place in places)
+            + b"trailer\n<< /Size 5 >>\nstartxref\n%d\n%%%%EOF\n" % len(data)
+        )
+    return parts[0][:-2] + b"".join(part[20 + 14 : -2] for part in parts[1:]) + b"\xff\xd9"
 
 
 NAMES = (
@@ -414,6 +444,26 @@ def test_content_that_no_program_knows(folder):
     assert sorted(folder.lost) == ["baza.sqlite", "plan.bmp", "stare.xls"] and folder.alarm
 
 
+@pytest.mark.parametrize("name", ["zdjecie{}.jpg", "umowa{}.docx", "skan{}.pdf"])
+def test_the_rest_of_a_long_document(folder, name):
+    """Leaving the first 64 KB alone was enough for nobody to notice anything."""
+    names = [name.format(number) for number in range(6)]
+    paths = folder.fill(names)
+    for path in paths:
+        path.write_bytes(long_document(path.name))
+        os.utime(path, (1e9, 1e9))
+    folder.monitor.start(background=False)
+    for number, path in enumerate(paths):
+        size = path.stat().st_size
+        with open(path, "r+b") as handle:
+            handle.seek(65536)
+            # Half of them keep the end as well, with everything that is written there.
+            handle.write(noise(size - 65536 - 70_000 * (number % 2), f"szum{number}"))
+    folder.look()
+    assert sorted(folder.lost) == names
+    assert "6 dokumentów zamienionych w szum" in folder.alarm
+
+
 def test_the_rest_of_a_long_text(folder):
     """Only its first 64 KB are read in full."""
     path = folder.path / "dziennik.txt"
@@ -697,6 +747,40 @@ def never_what_the_name_says(folder: Folder) -> None:
         folder.look()
 
 
+def new_editions_of_long_documents(folder: Folder) -> None:
+    """Written over the old ones, in several pieces, or put in their place."""
+    names = [f"{kind}{number}.{ext}" for number in range(3) for kind, ext in (
+        ("album", "jpg"), ("raport", "docx"), ("skan", "pdf"))]
+    for name in names:
+        (folder.path / name).write_bytes(long_document(name))
+    folder.look()
+    for number, name in enumerate(names):
+        path, newer = folder.path / name, long_document(f"nowy-{name}")
+        if number % 3 == 0:
+            path.with_suffix(".tmp").write_bytes(newer)
+            path.with_suffix(".tmp").replace(path)
+            continue
+        with open(path, "r+b" if number % 3 == 1 else "wb") as handle:
+            for at in range(0, len(newer), 50_000):
+                handle.write(newer[at : at + 50_000])
+                handle.flush()
+            handle.truncate()
+
+
+def photos_from_a_phone(folder: Folder) -> None:
+    """With a short film behind each of them.  Now they get a description as well."""
+    film = b"\x00\x00\x00\x18ftypmp42" + bytes(12) + noise(150_000, "film")
+    names = [f"IMG_2024{number}.jpg" for number in range(9)]
+    for name in names:
+        (folder.path / name).write_bytes(long_document(name) + film)
+    folder.look()
+    for name in names:
+        path = folder.path / name
+        photo, about = path.read_bytes(), b"\xff\xe1\x00\x17http://ns.adobe.com/x"
+        path.with_name(name + "_exiftool_tmp").write_bytes(photo[:20] + about + photo[20:])
+        path.with_name(name + "_exiftool_tmp").replace(path)
+
+
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
@@ -709,6 +793,7 @@ INTACT = {
     "zamkniete": locked_away, "inny-program": saved_by_another_program, "git": git_puts_them_back,
     "z-szablonu": from_a_template, "inne-nazwy": only_other_names,
     "strona-jako-arkusz": never_what_the_name_says,
+    "nowe-wersje-dlugich": new_editions_of_long_documents, "zdjecia-z-telefonu": photos_from_a_phone,
 }
 
 
@@ -968,6 +1053,49 @@ def test_a_document_is_not_finished_while_somebody_has_it_open(slow, name, half)
         handle.write(newer)
     wait_for_news(slow)
     assert slow.monitor.drain_once(force=False) == 1
+    assert slow.lost == [] and str(path) in slow.monitor._documents
+
+
+@needs_procfs
+@pytest.mark.parametrize("ext", ["jpg", "docx", "pdf"])
+def test_a_long_document_is_brought_up_to_date_where_it_is(slow, ext):
+    """As "rsync --inplace" does: for a while, the rest of it is that of the old one."""
+    path = slow.path / f"dlugi.{ext}"
+    path.write_bytes(long_document(path.name))
+    newer = long_document(f"nowszy.{ext}")
+    newer = newer[:20] + b"\xff\xe1\x00\x07Exif\x00" * (ext == "jpg") + newer[20:]
+    slow.monitor.start(background=False)
+    with open(path, "r+b") as handle:
+        handle.write(newer[:100_000])
+        handle.flush()
+        wait_for_news(slow)
+        slow.monitor.drain_once(force=False)
+        assert slow.lost == []
+        handle.write(newer[100_000:])
+        handle.truncate()
+    wait_for_news(slow)
+    slow.monitor.drain_once(force=False)
+    assert slow.lost == [] and str(path) in slow.monitor._documents
+
+
+def test_a_document_is_saved_while_we_are_looking_at_it(slow, monkeypatch):
+    """Then its beginning is that of the old one, and the rest does not go with it."""
+    path = slow.path / "umowa.docx"
+    path.write_bytes(long_document("umowa.docx"))
+    slow.monitor.start(background=False)
+    editions = [long_document("druga.docx"), long_document("trzecia.docx")]
+    path.write_bytes(editions.pop(0))
+    wait_for_news(slow)
+
+    def in_the_middle(data: bytes) -> bytes:
+        if editions:
+            path.write_bytes(editions.pop())
+        return expected_end(data)
+
+    monkeypatch.setattr(module, "expected_end", in_the_middle)
+    slow.monitor.drain_once(force=False)
+    assert slow.lost == [] and not editions
+    slow.look()
     assert slow.lost == [] and str(path) in slow.monitor._documents
 
 

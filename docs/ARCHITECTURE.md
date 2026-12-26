@@ -159,8 +159,16 @@ zostały same zera. Sama wysoka losowość niczego nie dowodzi — tak wyglądaj
 archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64,
 base85, szesnastkowo) udaje tekst, a plik z nietkniętym początkiem zachowuje swoją
 sygnaturę. Dlatego sygnatura liczy się tylko wtedy, gdy pasuje do niej to, co po niej
-następuje (`formats.py`), a dokument sprawdzany jest także dalej: czy tekst pozostaje
-tekstem, a kolejne części archiwum albo zdjęcia są tam, gdzie powinny.
+następuje (`formats.py`).
+
+Nietknięte bywa nawet pierwsze 64 KB, bo tak szyfruje się szybciej, a pliku i tak nikt już
+nie otworzy. Większość formatów mówi jednak, co ma być dalej, więc długi dokument sprawdzany
+jest w kilkunastu miejscach (`structure.py`): czy tekst pozostaje tekstem, a wnętrze zdjęcia
+JPEG wnętrzem zdjęcia; czy części archiwum (jest nim też `.docx`, `.xlsx` i `.odt`) oraz
+pliku PDF są tam, gdzie mówi spis na końcu, i czy dają się rozpakować; czy zgadzają się
+długości i sumy kontrolne w PNG. Zmienić mogą się naraz tysiące plików, więc z jednego
+Aegis czyta najwyżej 1 MB, co trwa kilka milisekund. Same zera w środku to nie szkoda, tylko
+miejsce na część, która jeszcze nie dotarła.
 
 Zniszczyć dokument można też bez szumu. Stracony jest więc również ten,
 
@@ -233,8 +241,12 @@ Tak nie da się zauważyć:
 
 * zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
   odkąd włączono ochronę — nie wiadomo, co w nim było;
-* szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi, na przykład
-  w filmach, muzyce i obrazach GIF;
+* szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi albo Aegis jej nie
+  sprawdza: w filmach, muzyce i bazach danych, w obrazach GIF, TIFF i WebP oraz w zdjęciach
+  HEIC i RAW. W dawnych plikach Office'a (`.doc`, `.xls`, `.ppt`) sprawdzany jest tylko
+  szkielet;
+* małego zniszczonego kawałka długiego dokumentu, jeśli leży między sprawdzanymi miejscami,
+  oraz szumu w środku pliku, który i tak jest zaszyfrowany, bo chroni go hasło;
 * kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
   najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim;
 * tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych

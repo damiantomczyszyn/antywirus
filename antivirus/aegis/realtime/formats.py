@@ -8,6 +8,7 @@ takes a few microseconds, and noise hardly ever passes.
 
 from __future__ import annotations
 
+import codecs
 import re
 import struct
 import zlib
@@ -15,7 +16,7 @@ from collections.abc import Callable
 
 __all__ = [
     "DOCUMENT", "FILM", "FONT", "PACKED", "PICTURE", "PROGRAM", "TEXT", "ZIP", "begins_like",
-    "is_only_begun", "kind_of",
+    "is_only_begun", "is_text", "kind_of",
 ]
 
 #: Kinds of content.  Finer distinctions are of no use: programs that save a picture as
@@ -27,7 +28,10 @@ FILM = "film"               # and sound: many containers may hold either
 PACKED = "packed"
 PROGRAM = "program"
 FONT = "font"
-TEXT = "text"               # never found here, see filetypes.is_text()
+TEXT = "text"               # has no signature, see is_text()
+
+#: Bytes that do not occur in a text, whatever its encoding.
+_CONTROLS = bytes(set(range(32)) - set(b"\t\n\r\f\x1b"))
 
 #: Four printable letters, which is how many formats name what comes next.
 _NAME = rb"[ -~]{4}"
@@ -121,6 +125,28 @@ def is_only_begun(data: bytes) -> bool:
         data.startswith(b"7z\xbc\xaf\x27\x1c") and data[8:32] == bytes(24)
         or data.startswith((b"II*\x00", b"MM\x00*")) and data[4:8] == bytes(4)
     )
+
+
+def is_text(data: bytes) -> bool:
+    """Does all of *data* read as text, in whatever encoding?"""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            codecs.getincrementaldecoder("utf-16")().decode(data)     # may be cut off anywhere
+            return True
+        except UnicodeDecodeError:
+            return False
+    if b"\x00" in data:
+        return False
+    try:
+        data[: len(data) - 3 if len(data) > 3 else None].decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        pass
+    # An older encoding: accented letters, but hardly any controls, and a line ends somewhere.
+    controls = len(data) - len(data.translate(None, _CONTROLS))
+    if controls * 50 >= len(data):
+        return False
+    return len(data) < 1000 or sum(map(data.count, (b" ", b"\n", b"\r"))) * 2000 >= len(data)
 
 
 def _without_signature(data: bytes, size: int) -> str:

@@ -1252,8 +1252,9 @@ class RealtimeMonitor:
             return None
 
         extra: dict[str, Any] = {"backend": self._backend, "document": item.document}
+        follow = bool(self._config.follow_symlinks)
         try:
-            stat = os.stat(path, follow_symlinks=bool(self._config.follow_symlinks))
+            stat = os.stat(path, follow_symlinks=follow)
         except (OSError, ValueError) as exc:
             stat = None
             if isinstance(exc, PermissionError) and item.document and self._is_shut_in(item):
@@ -1317,10 +1318,15 @@ class RealtimeMonitor:
                 extra["content_hash"] = extra["begins"]
 
         def still_written() -> bool:
-            return not force and (
-                0 <= time.time() - _touched(stat) < _SETTLED_SEC
-                or self._unfinished.may_be_completed(path, stamp)
-            )
+            if force:
+                return False
+            if 0 <= time.time() - _touched(stat) < _SETTLED_SEC:
+                return True
+            try:                             # while we were looking at it?
+                changed = _stamp(os.stat(path, follow_symlinks=follow)) != stamp
+            except (OSError, ValueError):
+                changed = True
+            return changed or self._unfinished.may_be_completed(path, stamp)
 
         noise, sound = self._judge(item, data, size, entropy or 0.0, still_written, extra)
         if noise is None:
@@ -1424,9 +1430,11 @@ class RealtimeMonitor:
                 or (locked_up is not None and any(name[-4:].lower() != ".zip" for name in names))
                 or (fits is False and self._noisiest(data) >= enough)   # a part, or a short one
             )
-            if not spoiled and (unfinished or wiped or emptied or gone) and still_written():
+            # Of a new edition being written over an old one, only a part is there yet.
+            torn = not spoiled and self._is_torn(path, data, size)
+            if (unfinished or wiped or emptied or gone or torn) and not spoiled and still_written():
                 return None, None
-            spoiled = spoiled or unfinished
+            spoiled = spoiled or unfinished or torn
         if spoiled:
             fits, recognised = None if fits is None else False, False
 
@@ -1467,6 +1475,21 @@ class RealtimeMonitor:
             if not is_text(part) and self._noisiest(part) >= enough:
                 return True
         return False
+
+    @staticmethod
+    def _is_torn(path: str, data: bytes, size: int) -> bool:
+        """Does the rest of a long document not go with its beginning?"""
+        if size <= len(data):
+            return False
+        try:
+            with open(path, "rb", buffering=0) as fh:
+                def read(at: int, length: int) -> bytes:
+                    fh.seek(at)
+                    return fh.read(length)
+
+                return falls_apart(data, size, read)
+        except OSError:
+            return False
 
     def _look_again(self, item: _Pending) -> None:
         """Later, when whoever is writing to the file is likely to have finished."""
