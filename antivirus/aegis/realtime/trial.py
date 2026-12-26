@@ -461,6 +461,9 @@ class Trial:
                 if now - when < REOPEN_SEC:                  # so it was not him
                     self._guilty.pop((late.pid, late.created), None)
                     self._behavior.disown(late.pid)
+            elif min(now, self._known_until()) - when < REOPEN_SEC:
+                # Most of what is done in no time comes to light only after he has been named.
+                self._behavior.adopt(late)
         if self._last_stop > self._releases[-1] or self._parole in self._seen:
             self._parole = None               # somebody has been stopped since then
         goes_on = self._harm_since(self._last_change, now) >= ENOUGH_HARM

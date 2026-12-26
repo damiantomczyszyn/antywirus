@@ -232,6 +232,25 @@ def test_nobody_is_troubled_if_the_likeliest_has_ended(court, programs):
     assert court.waiting() == {second.pid: True}, "kto skończył się wcześniej, tego nie szukamy"
 
 
+def test_all_that_he_had_done_is_put_down_to_him(court, programs):
+    """Three hundred documents in a tenth of a second.  The first ones that were looked at
+    counted against him, and all the others against somebody unknown who "may still run"."""
+    first, *_ = programs
+    over = court.attack()
+    court.tracker.ended[first.pid] = over
+    court.trial.accuse_next(time.time())
+    court.documents_lost(20, over - 0.1)
+    assert court.trial.explained(time.time())
+    court.trial.review(time.time())
+    assert len(court.engine.lost_files(first.pid)) == 32
+    assert court.engine.lost_files(None) == [] and court.stopped() == [False] * 3
+    # What is lost an hour later has nothing to do with him.
+    later = over + 3600.0
+    court.documents_lost(1, later)
+    court.trial.review(later)
+    assert len(court.engine.lost_files(first.pid)) == 32
+
+
 @pytest.mark.parametrize("when, guilty", [(0.0, False), (0.1, False), (-1.0, True), (1.0, True)])
 def test_who_was_stopped_when_somebody_else_ended(court, programs, when, guilty):
     """It became quiet at that very moment, and it would have anyway."""
