@@ -114,6 +114,8 @@ _SEARCH_AGAIN_SEC = 0.3
 _WOKEN_FORGET_SEC = 60.0
 #: Held down for this long after the last attempt to wake it.
 _HOLD_DOWN_SEC = 1.0
+#: Two that see the same turn on somebody at the same moment.  The second one leaves it.
+_JUST_NOW = 0.5
 #: Of culprits that have ended before anybody had decided, so many are remembered.
 _MOST_LEFT_BEHIND = 32
 #: And so many programs that the user has vouched for after they had ended.
@@ -644,6 +646,13 @@ class Responder:
             if any(pid in other.tree for other in self._suspended.values()):
                 return self._report(
                     target, "proces jest już wstrzymany", threat=verdict.threat_name
+                )
+            if record.presumed and any(
+                other.presumed and self.is_examined_elsewhere(other)
+                and time.time() - other.since < _JUST_NOW for other in self._suspended.values()
+            ):
+                return self._report(
+                    target, "sprawdza to właśnie inny Aegis", threat=verdict.threat_name
                 )
             # On record first: should Aegis be ended this very moment, it would be frozen
             # without anybody knowing.

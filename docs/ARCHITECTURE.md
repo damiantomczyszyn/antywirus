@@ -347,6 +347,10 @@ więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem
 zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
 chwili gdzie indziej.
 
+Śledztwo prowadzi zawsze jeden: ten, kto pierwszy kogoś wstrzymał. Gdyby każdy
+wstrzymywał i wypuszczał po swojemu, żaden nie wiedziałby, co z czego wynika. Drugi
+wkracza tylko wtedy, gdy u niego pliki giną dalej, bo tamten może patrzeć na inny folder.
+
 To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
 więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.

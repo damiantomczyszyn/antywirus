@@ -446,23 +446,91 @@ def test_another_aegis_has_cases_of_its_own(court, config, bus, programs, switch
     assert court.waiting() == {} and court.stopped()[0] is False
 
 
-def test_two_that_see_the_same_do_not_convict_two(court, config, bus, programs):
-    """They guard the same folder.  It becomes quiet, and each has a suspect of its own."""
-    culprit, bystander, terminal = programs
+def another_aegis(court, config, bus, programs, *order) -> Trial:
+    """The one we have been talking about so far runs in a terminal.  This is the window."""
+    terminal = programs[2]
     court.responder._me = (terminal.pid, terminal.created)           # noqa: SLF001
-    now = court.attack()
-    court.trial.accuse_next(now)
-    tracker = GuessingTracker(bystander, culprit)
-    window = Trial(
-        tracker, BehaviorEngine(config, bus), Responder(config, bus, None),
+    return Trial(
+        GuessingTracker(*order), BehaviorEngine(config, bus), Responder(config, bus, None),
         known_until=lambda: float("inf"),
     )
-    for number in range(12):
-        window.harm(f"/dom/{number}", now - 0.6 + number * 0.05)
-    tracker.order = [culprit, bystander]
-    assert window.review(now + 0.5) == [], "za wcześnie"
+
+
+def sees_it_too(window: Trial, now: float, count: int = 12) -> None:
+    for number in range(count):
+        window.harm(f"/dom/{number}", now - 0.05 * (count - 1 - number))
+        window._behavior.observe(                                    # noqa: SLF001
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_MODIFY, path=f"/dom/{number}", size=5000, entropy=7.95,
+                timestamp=now - 0.05 * (count - 1 - number), extra={"fits_name": False},
+            )
+        )
+
+
+def test_two_that_see_the_same_do_not_convict_two(court, config, bus, programs):
+    """They guard the same folder.  It becomes quiet, and each used to have a suspect of its
+    own.  Only one of them holds court: whoever has suspended somebody first."""
+    culprit, bystander, _ = programs
+    window = another_aegis(court, config, bus, programs, bystander)
+    now = court.attack()
+    sees_it_too(window, now)
+    court.trial.accuse_next(now)
+    assert window.explained(time.time()) and window.accuse_next(time.time()) == []
+    assert window.review(now + 3.0) == [], "to nie jego sprawa"
+    assert court.waiting() == {culprit.pid: True} and not window.in_progress
+    court.trial.review(now + 3.0)
+    assert window.review(now + 3.1) == [] and court.waiting() == {culprit.pid: False}
+
+
+@pytest.fixture()
+def two_courts(court, config, bus, programs, monkeypatch):
+    """The first one has suspended somebody, and where the second one is looking it goes on.
+    So it may be looking somewhere else, and that one turns on somebody as well."""
+    monkeypatch.setattr("aegis.realtime.responder._JUST_NOW", 0.1)
+    monkeypatch.setattr(module, "LEAVE_IT_SEC", 0.3)
+    suspect, culprit, _ = programs
+    window = another_aegis(court, config, bus, programs, culprit)
+    court.trial.accuse_next(court.attack())
+    time.sleep(module.GRACE + 0.05)
+    sees_it_too(window, time.time(), count=5)
+    sees_it_too(window, time.time(), count=12)
+    assert window.accuse_next(time.time()) == [], "tamten może właśnie coś z tym robić"
+    time.sleep(0.35)
+    sees_it_too(window, time.time(), count=14)
+    assert window.accuse_next(time.time())
+    assert court.waiting() == {suspect.pid: True, culprit.pid: True}
+    return window, suspect, culprit
+
+
+def test_each_decides_about_those_it_has_suspended(court, two_courts):
+    window, suspect, culprit = two_courts
+    now = time.time()
     window.review(now + 3.0)
-    assert court.waiting() == {culprit.pid: False}
+    assert court.waiting() == {suspect.pid: True, culprit.pid: False}
+    # So the first one knows that it was somebody else.
+    court.trial.review(now + 3.1)
+    assert court.waiting() == {culprit.pid: False} and court.stopped()[0] is False
+
+
+def test_who_is_let_go_elsewhere_was_not_the_culprit(court, two_courts):
+    """He has disappeared from the list.  That used to be taken for the end of him, and of
+    the matter, so everybody else was let go as well: the real culprit, for one."""
+    window, suspect, culprit = two_courts
+    court.responder.release(suspect.pid, "to nie on")
+    assert window.review(time.time() + 0.3) == []
+    assert court.waiting() == {culprit.pid: True} and window.in_progress
+
+
+def test_two_begin_at_the_very_same_moment(court, config, bus, programs):
+    """Each has looked at the list, found it empty and picked somebody."""
+    first, second, _ = programs
+    window = another_aegis(court, config, bus, programs, second)
+    now = court.attack()
+    sees_it_too(window, now)
+    window.explained = lambda now: False                 # as it was a moment ago
+    court.trial.accuse_next(now)
+    assert window.accuse_next(now) == []
+    assert court.waiting() == {first.pid: True} and court.stopped() == [True, False, False]
 
 
 def test_vouching_for_one_says_nothing_about_the_others(court, programs):
