@@ -196,6 +196,24 @@ def test_an_unhandled_threat_can_be_found_and_dealt_with(ctrl, config, samples, 
     assert ctrl.dashboard()["unhandled"] == [] and "Nieobsłużone" not in news(ctrl)
 
 
+def test_a_file_is_explained_by_what_has_been_found_last(ctrl, samples):
+    """It had been repaired and was in the list as clean, but the details still said that it
+    was dangerous.  Nor could a file be deleted if another one had had its name before."""
+    _needs_scanner(ctrl)
+    path = samples / "eicar.com"
+    genuine = path.read_bytes()
+    assert ctrl.start_scan([str(path)]) and ctrl.wait_for_scan(30)
+    path.write_text("nic")
+    assert ctrl.start_scan([str(path)]) and ctrl.wait_for_scan(30)
+    assert "Nic podejrzanego nie znaleziono" in ctrl.explain_path(str(path))
+
+    for content in genuine, b"MZ" + bytes(range(256)) + genuine:       # as protection does it
+        path.write_bytes(content)
+        verdict = ctrl.scanner.scan_file(str(path))
+        assert verdict.is_threat and verdict.sha256 in ctrl.explain_path(str(path))
+    assert ctrl.delete_path(str(path)).ok and not path.exists()
+
+
 def test_only_the_first_unhandled_threats_are_named(ctrl, tmp_path):
     for number in range(controller_mod.MAX_UNHANDLED + 20):
         path = tmp_path / f"{number:03}.exe"

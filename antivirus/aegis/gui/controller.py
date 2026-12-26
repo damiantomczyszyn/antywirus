@@ -735,6 +735,7 @@ class AegisController:
                         self._progress["done"] += 1
                     if row and row["tag"] in ("clean", Severity.LOW.value):
                         self._outstanding.pop(row["path"], None)      # fixed meanwhile
+                        self._verdicts.pop(row["path"], None)
                 if row and job:
                     self._progress["current"] = row.get("path", self._progress["current"])
                     if etype is EventType.SCAN_FILE_DONE:
@@ -980,18 +981,6 @@ class AegisController:
         if not path:
             return None
         detections = detections_from_dicts(data.get("detections") or ())
-        if detections:
-            self._verdicts.setdefault(
-                path,
-                FileVerdict(
-                    path=path,
-                    size=int(data.get("size", 0) or 0),
-                    sha256=str(data.get("sha256", "") or ""),
-                    score=float(data.get("score", 0.0) or 0.0),
-                    severity=Severity(data.get("severity", Severity.CLEAN)),
-                    detections=detections,
-                ),
-            )
         try:
             severity = Severity(data.get("severity", Severity.CLEAN))
         except ValueError:
@@ -1008,6 +997,8 @@ class AegisController:
             incomplete=str(data["incomplete"]) if data.get("incomplete") else None,
             trusted=bool(data.get("trusted")),
         )
+        if detections:
+            self._verdicts[path] = known               # not what was found some time ago
         row = self.row_from_verdict(known)
         named = str(data.get("threat_name") or data.get("threat") or "")
         if named:
