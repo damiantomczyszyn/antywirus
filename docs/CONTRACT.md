@@ -146,7 +146,8 @@ trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
 
 Kto włączył ochronę, co chwilę woła `keep_mark()`: znacznik `realtime-PID.json` mówi innym
-procesom, których folderów ten pilnuje i co znalazł. `guards()` czyta takie znaczniki.
+procesom, których folderów ten pilnuje, co znalazł i których plików nikt nie ruszył.
+`guards()` czyta takie znaczniki.
 
 ## Zasady
 

@@ -578,7 +578,7 @@ class AegisApp:
             self.suspended_box,
             ("name", "threat", "since", "state", "path"),
             ("Program lub plik", "Rozpoznanie", "Od", "Stan", "Położenie"),
-            (135, 190, 155, 185, 215),
+            (175, 190, 155, 185, 175),
             height=3,
         )
         self.suspended_tree.bind("<Double-1>", self.on_suspended_details)
@@ -768,9 +768,9 @@ class AegisApp:
         actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.quarantine_tree = self._make_tree(
             parent,
-            ("path", "threat", "severity", "date", "size"),
-            ("Plik", "Zagrożenie", "Poziom", "Data", "Rozmiar"),
-            (385, 190, 90, 165, 90),
+            ("name", "threat", "severity", "date", "size", "folder"),
+            ("Plik", "Zagrożenie", "Poziom", "Data", "Rozmiar", "Folder"),
+            (210, 185, 85, 160, 85, 195),
             height=16,
         )
         self.quarantine_tree.bind("<Double-1>", self.on_quarantine_details)
@@ -1308,7 +1308,8 @@ class AegisApp:
                 place if place < size - 1 else "end",        # Tk would count its way there
                 iid=row["entry_id"],
                 values=_cells(
-                    row["path"], row["threat"], row["severity_label"], row["date"], row["size_text"]
+                    row["name"], row["threat"], row["severity_label"], row["date"],
+                    row["size_text"], os.path.dirname(row["path"]),
                 ),
                 tags=(row["severity"],),
             )

@@ -556,6 +556,20 @@ def test_the_user_is_told_why_the_database_could_not_be_copied(
     assert "/dom/baza.json" in window.var_status.get() and window.answers == []
 
 
+def test_files_in_quarantine_can_be_told_apart(window, tmp_path, eicar_bytes):
+    """Of a long path only the beginning fitted into the table, and that was always the same."""
+    folder = tmp_path / ("Dokumenty z poprzedniego komputera " * 3).strip()
+    folder.mkdir()
+    for name in "faktura.com", "zdjęcie.com":
+        (folder / name).write_bytes(eicar_bytes)
+        assert window.controller.quarantine_path(str(folder / name)).ok
+    window._refresh_quarantine()                                     # noqa: SLF001
+    table = rows(window.quarantine_tree)
+    assert {(row[0], row[-1]) for row in table} == {
+        ("faktura.com", str(folder)), ("zdjęcie.com", str(folder)),
+    }
+
+
 def test_the_user_is_told_what_is_left_in_quarantine(window, tmp_path, monkeypatch):
     """"Kwarantanna wyczyszczona — usunięto 0 wpisów", and the virus was still there."""
     (tmp_path / "wirus.com").write_bytes(EICAR)
@@ -824,13 +838,13 @@ def test_a_flood_of_threats_does_not_freeze_the_window(window, monkeypatch):
     )
     settle(window)
     for number in range(60):
-        vault.append(QuarantineEntry(f"id{number}", f"/dom/{number}", "x", 1, "", "Zly",
+        vault.append(QuarantineEntry(f"id{number}", f"/dom/plik{number}", "x", 1, "", "Zly",
                                      quarantined_at=1000.0 + number))
         controller.bus.publish(EventType.QUARANTINE_CHANGED, "")
         controller.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target="x", ok=True)
     window._pump()                                                   # noqa: SLF001
     assert len(drawn) == 60, "każdy wiersz raz, a nie wszystkie przy każdym pliku"
-    assert [row[0] for row in rows(window.quarantine_tree)] == [f"/dom/{n}" for n in range(59, -1, -1)]
+    assert [row[0] for row in rows(window.quarantine_tree)] == [f"plik{n}" for n in range(59, -1, -1)]
 
     # Later ones find their place, and those that are gone leave it.
     del drawn[:]
@@ -840,7 +854,7 @@ def test_a_flood_of_threats_does_not_freeze_the_window(window, monkeypatch):
     window._pump()                                                   # noqa: SLF001
     assert len(drawn) == 1
     shown = [row[0] for row in rows(window.quarantine_tree)]
-    assert shown == ["/dom/nowy", *(f"/dom/{n}" for n in range(59, -1, -1) if n != 30)]
+    assert shown == ["nowy", *(f"plik{n}" for n in range(59, -1, -1) if n != 30)]
 
 
 def test_alerts_that_come_together_are_all_shown(window, bus):
@@ -1175,17 +1189,23 @@ def test_a_question_does_not_push_the_rest_out_of_the_window(window, suspended):
     assert out_of_sight(window.tab_dashboard) == []
 
 
-@pytest.fixture()
-def reported(window, tmp_path, eicar_bytes):
-    """Files with a virus in them that have been found by protection, and only reported."""
-    window.controller.config.realtime_action = ActionKind.REPORT
-    paths = []
-    for name in ("wirus.com", "drugi.com"):
-        path = tmp_path / "watched" / name
-        path.write_bytes(eicar_bytes)
-        verdict = window.controller.scanner.scan_file(str(path))
-        window.controller.responder.handle_file_threat(verdict)
-        paths.append(str(path))
+@pytest.fixture(params=["okno", "terminal"])
+def reported(request, window, monkeypatch, tmp_path, eicar_bytes):
+    """Files with a virus in them that have been found by protection, and only reported - by
+    our own or by one that is running in a terminal."""
+    controller, told = window.controller, []
+    controller.config.realtime_action = ActionKind.REPORT
+    monkeypatch.setattr(controller, "guards", lambda: [
+        {"pid": 4321, "paths": None, "missing": [], "unhandled": told}
+    ] if told else [])
+    paths = [str(tmp_path / "watched" / name) for name in ("wirus.com", "drugi.com")]
+    for number, path in enumerate(paths):
+        Path(path).write_bytes(eicar_bytes)
+        if request.param == "okno":
+            controller.responder.handle_file_threat(controller.scanner.scan_file(path))
+        else:
+            verdict = controller.scanner.scan_bytes(eicar_bytes, path, announce=False)
+            told.append({"found_at": float(number), "verdict": verdict.to_dict()})
     refresh(window)
     return paths
 
