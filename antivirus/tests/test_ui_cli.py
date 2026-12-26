@@ -576,6 +576,18 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert json.loads(out) == []
 
 
+@requires_scanner
+def test_what_has_not_come_back_with_the_file_is_said(run_cli, eicar_dir, monkeypatch):
+    """It used to stand in the log alone."""
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    entry_id = json.loads(run_cli("quarantine", "list", "--json")[1])[0]["entry_id"]
+    monkeypatch.setattr(
+        "aegis.core.quarantine._Rights.give_to", lambda *_: "Nie udało się odtworzyć: grupy."
+    )
+    code, out, _err = run_cli("quarantine", "restore", entry_id)
+    assert code == cli.EXIT_CLEAN and "Przywrócono" in out and "odtworzyć: grupy." in out
+
+
 class Keyboard(io.StringIO):
     """Somebody sits at the terminal and has typed this."""
 
