@@ -980,7 +980,8 @@ def test_database_export_import_round_trip(ctrl, tmp_path):
         pytest.skip("aegis.core.signatures jest niedostępna")
     target = tmp_path / "wskazniki.json"
     exported = ctrl.export_database(str(target))
-    assert target.is_file() and exported == ctrl.db_stats()["total"]
+    assert target.is_file() and exported == ctrl.db_stats()["total"] == 18
+    assert "Wyeksportowano 18 wskaźników do" in ctrl.log_history(1)[-1].message
     assert ctrl.import_database(str(target)) == (0, 0, 0)
 
 

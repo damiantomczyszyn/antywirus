@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import Config
+from ..engine.verdict import count_pl
 from ..events import Event, EventType
 from ..models import ActionResult
 from .controller import SIGNALS, AegisController, one_line
@@ -1028,8 +1029,8 @@ class AegisApp:
 
         self._status(
             f"Stan: {data['status_label']} · baza {data['db_version']} "
-            f"({data['db_indicators']} wskaźników) · ochrona w czasie rzeczywistym: "
-            f"{realtime['state']} · "
+            f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')}) · "
+            f"ochrona w czasie rzeczywistym: {realtime['state']} · "
             f"przeskanowano {counts.get('scanned', 0)}"
         )
 
@@ -1786,7 +1787,10 @@ class AegisApp:
 
     def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
         """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
-        return self._last_warning() if copy(path) is None else None
+        outcome = copy(path)
+        if isinstance(outcome, tuple) and outcome[-1]:        # (new, changed, left out)
+            self._remarks.put(("import bazy", [self._last_warning()]))
+        return self._last_warning() if outcome is None else None
 
     # ==================================================================
     # Commands - log / settings

@@ -8,6 +8,7 @@ Skipped on a machine without Tk or without a screen.  To run it there anyway::
 from __future__ import annotations
 
 import gc
+import json
 import os
 import subprocess
 import sys
@@ -501,6 +502,27 @@ def test_the_user_is_told_why_the_database_could_not_be_copied(
     settle(window, lambda: not window._under_way)                    # noqa: SLF001
     settle(window)
     assert window.answers == []
+
+
+def test_an_import_that_leaves_something_out_says_so(window, monkeypatch, tmp_path):
+    """Two of the five rows were not taken over, and only the log knew."""
+    own = tmp_path / "moje.json"
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **options: str(own))
+    good = [{"kind": "md5", "value": f"{number:032x}"} for number in range(1, 5)]
+
+    def bring_in(rows: list) -> list[str]:
+        own.write_text(json.dumps(rows), encoding="utf-8")
+        del window.answers[:]
+        buttons(window.tab_database)["Import bazy..."].invoke()
+        settle(window, lambda: not window._under_way)                # noqa: SLF001
+        settle(window)
+        return window.answers
+
+    [said] = bring_in([*good[:3], {"kind": "domain", "value": "github.com"}, 7])
+    assert "moje.json" in said and "nowych 3" in said and "Pominięto 2" in said
+    assert bring_in(good) == [], "co się udało, widać po liczbach"
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert "(22 wskaźniki)" in window.var_status.get()
 
 
 def test_a_file_that_has_another_name_is_not_gone(window, tmp_path, eicar_bytes):
