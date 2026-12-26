@@ -454,6 +454,61 @@ def test_estimate_total_is_bounded_by_its_budget(ctrl, tmp_path):
     assert truncated is True
 
 
+@pytest.mark.parametrize("many", [True, False], ids=["nie-do-policzenia", "policzone"])
+def test_a_scan_only_names_a_total_that_it_knows(ctrl, tmp_path, monkeypatch, many):
+    """A big scan was at "41770/40000" and had a full bar for most of the time."""
+    _needs_scanner(ctrl)
+    folder = tmp_path / "duzo"
+    folder.mkdir()
+    for index in range(30):
+        (folder / f"{index}.txt").write_text("nic")
+    count, scan = ctrl._estimate_total, ctrl.scanner.scan_paths
+    on_the_way = []
+    monkeypatch.setattr(
+        ctrl, "_estimate_total", lambda *args: count(*args, cap=10 if many else 40_000)
+    )
+    monkeypatch.setattr(
+        ctrl.scanner, "scan_paths",
+        lambda *args, **more: (on_the_way.append(ctrl.scan_progress()), scan(*args, **more))[1],
+    )
+    assert ctrl.start_scan([str(folder)]) and ctrl.wait_for_scan(20)
+    assert on_the_way[0]["total"] == (None if many else 30)
+    progress = ctrl.scan_progress()
+    assert (progress["done"], progress["percent"]) == (30, 100.0)
+
+
+def test_files_that_have_come_since_they_were_counted(ctrl, bus):
+    ctrl._progress.update(running=True, total=2)                     # noqa: SLF001
+    for number in range(3):
+        assert ctrl.scan_progress()["total"] == 2
+        bus.publish(EventType.SCAN_FILE_DONE, path=f"/dom/{number}", job=True)
+    assert ctrl.scan_progress()["total"] is None, "3/2"
+
+
+def test_a_scan_that_was_broken_off_has_no_full_bar(ctrl, tmp_path, monkeypatch):
+    _needs_scanner(ctrl)
+    for index in range(4):
+        (tmp_path / f"{index}.txt").write_text("nic")
+    monkeypatch.setattr(ctrl, "_estimate_total", lambda paths, recursive, token: (
+        token.cancel(), (None, True))[1])
+    assert ctrl.start_scan([str(tmp_path)]) and ctrl.wait_for_scan(20)
+    assert ctrl.scan_progress()["cancelled"] and ctrl.scan_progress()["percent"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "files, said", [(1, "przeskanowano 1 plik,"), (3, "przeskanowano 3 pliki,"),
+                    (5, "przeskanowano 5 plików,")],
+)
+def test_the_log_counts_files_in_proper_polish(ctrl, tmp_path, files, said):
+    _needs_scanner(ctrl)
+    folder = tmp_path / "pliki"
+    folder.mkdir()
+    for index in range(files):
+        (folder / f"{index}.txt").write_text("nic")
+    assert ctrl.start_scan([str(folder)]) and ctrl.wait_for_scan(20)
+    assert said in ctrl.log_history()[-1].message
+
+
 # --------------------------------------------------------------------------
 # Actions / quarantine
 # --------------------------------------------------------------------------

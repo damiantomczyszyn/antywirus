@@ -520,6 +520,37 @@ def test_the_log_is_not_a_list_of_files(window, tmp_path):
     assert ".txt" not in log and log.count("Skanowanie zakończone") == 1
 
 
+@pytest.mark.parametrize(
+    "progress, shown",
+    [
+        ({"total": 200, "done": 50, "percent": 25.0}, "50/200 — zdjęcie.jpg"),
+        ({"total": None, "done": 1}, "1 plik — zdjęcie.jpg"),
+        ({"total": None, "done": 41_770}, "41770 plików — zdjęcie.jpg"),
+        ({"total": 2, "done": 2, "running": False, "finished_at": 1.0, "threats": 1},
+         "Skanowanie zakończone: 2 pliki, zagrożeń: 1."),
+    ],
+)
+def test_what_is_said_about_a_running_scan(window, monkeypatch, progress, shown):
+    known = {**window.controller.scan_progress(), "running": True, "current": "zdjęcie.jpg"}
+    monkeypatch.setattr(window.controller, "scan_progress", lambda: {**known, **progress})
+    window._refresh_progress()                                       # noqa: SLF001
+    assert window.var_scan_current.get() == shown
+
+
+def test_old_errors_are_found_in_the_log(window, bus):
+    """Only the last two hundred entries were looked through, and of all the others nothing
+    was left when the filter was taken away again."""
+    bus.publish(EventType.LOG, "dawny błąd", level="error")
+    for number in range(300):
+        bus.publish(EventType.LOG, f"wpis {number}")
+    settle(window, lambda: "wpis 299" in window.log_text.get("1.0", "end"))
+    for choice, others in (("Tylko błędy", False), ("Wszystko", True)):
+        window.var_log_filter.set(choice)
+        window.on_log_filter()
+        shown = window.log_text.get("1.0", "end")
+        assert "dawny błąd" in shown and ("wpis 0" in shown) is others
+
+
 # --------------------------------------------------------------------------
 # The question everything leads up to
 # --------------------------------------------------------------------------

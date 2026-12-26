@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import Config
+from ..engine.verdict import count_pl
 from ..events import Event, EventType
 from ..models import ActionResult
 from .controller import SIGNALS, AegisController, one_line
@@ -1056,7 +1057,8 @@ class AegisApp:
 
         self._status(
             f"Stan: {data['status_label']} · baza {data['db_version']} "
-            f"({data['db_indicators']} wskaźników) · ochrona w czasie rzeczywistym: "
+            f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')})"
+            " · ochrona w czasie rzeczywistym: "
             f"{realtime['state']} · "
             f"przeskanowano {counts.get('scanned', 0)}"
         )
@@ -1216,6 +1218,7 @@ class AegisApp:
 
     def _refresh_progress(self) -> None:
         progress = self.controller.scan_progress()
+        files = count_pl(progress.get("done", 0), "plik", "pliki", "plików")
         if progress["running"]:
             total = progress.get("total")
             done = progress.get("done", 0)
@@ -1225,14 +1228,13 @@ class AegisApp:
                 self.var_scan_current.set(f"{done}/{total} — {current}")
             else:
                 self._set_progress(None)
-                self.var_scan_current.set(f"{done} plików — {current}")
+                self.var_scan_current.set(f"{files} — {current}")
         else:
             self._set_progress(progress.get("percent", 0.0) if progress.get("finished_at") else 0.0)
             if progress.get("finished_at"):
                 verb = "przerwane" if progress.get("cancelled") else "zakończone"
                 self.var_scan_current.set(
-                    f"Skanowanie {verb}: {progress.get('done', 0)} plików, "
-                    f"zagrożeń {progress.get('threats', 0)}."
+                    f"Skanowanie {verb}: {files}, zagrożeń: {progress.get('threats', 0)}."
                 )
             else:
                 self.var_scan_current.set("Bezczynny.")
@@ -1537,7 +1539,10 @@ class AegisApp:
         self.log_text.configure(state="disabled")
 
     def _replay_history(self) -> None:
-        self._guard("history", self._append_log, self.controller.log_history(200))
+        wanted = dict(LEVEL_FILTERS).get(self.var_log_filter.get())
+        self._guard(
+            "history", self._append_log, self.controller.log_history(MAX_LOG_LINES, wanted)
+        )
 
     # ==================================================================
     # Commands - dashboard / scanning

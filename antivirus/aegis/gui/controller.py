@@ -488,8 +488,7 @@ class AegisController:
             "running": False,
             "current": "",
             "done": 0,
-            "total": None,
-            "estimated": False,
+            "total": None,                    # as long as nobody knows
             "percent": 0.0,
             "threats": 0,
             "started_at": None,
@@ -704,10 +703,11 @@ class AegisController:
                     self._progress["current"] = row.get("path", self._progress["current"])
                     if etype is EventType.SCAN_FILE_DONE:
                         self._remember_row(row)
-                total = self._progress.get("total")
-                done = self._progress.get("done", 0)
-                if isinstance(total, int) and total > 0:
-                    self._progress["percent"] = min(100.0, 100.0 * done / total)
+                total, done = self._progress["total"], self._progress["done"]
+                if total and done > total:
+                    self._progress["total"] = None    # there are more now than were counted
+                elif total:
+                    self._progress["percent"] = 100.0 * done / total
             return
 
         if etype not in SIGNALS:
@@ -1208,8 +1208,7 @@ class AegisController:
         try:
             total, truncated = self._estimate_total(paths, recursive, token)
             with self._lock:
-                self._progress["total"] = total
-                self._progress["estimated"] = truncated or total is None
+                self._progress["total"] = None if truncated else total
             scanner = self.scanner
             if scanner is None:  # pragma: no cover - guarded by start_scan
                 return
@@ -1262,14 +1261,11 @@ class AegisController:
             self._progress["cancelled"] = bool(
                 getattr(result, "cancelled", False) or _safe_bool(getattr(token, "cancelled", False))
             )
-            total = self._progress.get("total")
-            if isinstance(total, int) and total > 0:
-                self._progress["percent"] = min(100.0, 100.0 * self._progress["done"] / total)
-            else:
-                self._progress["percent"] = 100.0 if result is not None else 0.0
             done = self._progress["done"]
             found = self._progress["threats"]
             cancelled = self._progress["cancelled"]
+            if result is not None and not cancelled:
+                self._progress["percent"] = 100.0         # with whatever was left out on the way
             self._scan_thread = None
 
         if result is not None:
@@ -1277,7 +1273,7 @@ class AegisController:
             level = "warning" if found or unread else "success"
             self.bus.publish(
                 EventType.LOG,
-                f"Skanowanie {verb}: przeskanowano {done} plików, "
+                f"Skanowanie {verb}: przeskanowano {count_pl(done, 'plik', 'pliki', 'plików')}, "
                 f"wykryto zagrożeń: {found}."
                 + (f" Nie udało się odczytać: {len(unread)}." if unread else ""),
                 level=level,
@@ -1298,7 +1294,7 @@ class AegisController:
         """Cheap bounded pre-count so the progress bar can be determinate.
 
         Returns ``(total, truncated)``.  ``truncated`` means the walk hit its
-        time/entry budget, so the UI should show an indeterminate bar.
+        time/entry budget, so *total* is no total and there can be no such bar.
         """
         deadline = time.monotonic() + budget
         excluded = set(self.config.excluded_names or ())
@@ -1571,7 +1567,7 @@ class AegisController:
                     self._settle(path, ActionKind.DELETE.value)
         self.bus.publish(
             EventType.QUARANTINE_CHANGED,
-            f"Kwarantanna wyczyszczona — usunięto {removed} wpisów.",
+            f"Kwarantanna wyczyszczona — usunięto {count_pl(removed, 'wpis', 'wpisy', 'wpisów')}.",
             level="success",
             removed=removed,
         )
@@ -2521,7 +2517,7 @@ class AegisController:
             self._warn(f"Eksport bazy do {path} nie udał się: {_reason(exc)}.")
             return None
         self.bus.publish(
-            EventType.LOG, f"Wyeksportowano {count} wskaźników do {path}.", level="success"
+            EventType.LOG, f"Wyeksportowano wskaźników: {count}, do {path}.", level="success"
         )
         return count
 
