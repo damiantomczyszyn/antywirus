@@ -1369,6 +1369,11 @@ def program(tmp_path):
         process = subprocess.Popen(command or [sys.executable, str(script)], stdout=subprocess.PIPE)
         if command is None:
             process.stdout.readline()                  # it is Python by now, and not our copy
+        else:
+            end = time.monotonic() + 5                 # the kernel takes a moment to write it down
+            while not getattr(describe_process(process.pid), "argv", True):
+                assert time.monotonic() < end, "program bez polecenia"
+                time.sleep(0.001)
         process.script = script
         started.append(process)
         return process
@@ -1531,6 +1536,7 @@ def got_away(ctrl, program):
 def look_around(*controllers: AegisController) -> None:
     """What the thread of realtime protection does all the time."""
     for controller in controllers:
+        controller.monitor._polled_at = time.time()                    # noqa: SLF001
         controller.monitor._check_process_threats()                    # noqa: SLF001
 
 
