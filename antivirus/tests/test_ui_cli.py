@@ -13,6 +13,7 @@ import io
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -571,7 +572,7 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
 
     code, out, _err = run_cli("scan", str(folder), "--quarantine")
-    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 3" in out
+    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 2" in out
     assert os.listdir(folder) == ["instalator.exe"]
     stored = json.loads(run_cli("quarantine", "list", "--json")[1])
     assert {os.path.basename(entry["original_path"]) for entry in stored} == set(harmful)
@@ -579,6 +580,36 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     done = {line.split()[1]: line for line in table if "/" in line}
     assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
     assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
+
+
+@requires_scanner
+@pytest.mark.parametrize("with_a_virus", [False, True])
+def test_the_terminal_and_the_window_count_alike(run_cli, tmp_path, eicar_bytes, with_a_virus):
+    """Weak hints are worth a look, not an alarm.  Here the same scan had found six threats
+    that the window and the log knew nothing about."""
+    folder = tmp_path / "pobrane"
+    folder.mkdir()
+    (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
+    if with_a_virus:
+        (folder / "eicar.com").write_bytes(eicar_bytes)
+    code, out, _err = run_cli("scan", str(folder))
+    data = json.loads(run_cli("scan", str(folder), "--json")[1])
+    window = AegisController(Config(data_dir=tmp_path / "okno"))
+    try:
+        assert window.start_scan([str(folder)]) and window.wait_for_scan(20)
+        found = window.scan_progress()["threats"]
+        labels = {row["name"]: row["result"] for row in window.scan_rows()}
+    finally:
+        window.shutdown()
+    assert (found, labels["instalator.exe"]) == (int(with_a_virus), "podejrzany")
+    assert re.search(rf"wykryte zagrożenia +{found}$", out, re.M)
+    assert re.search(r"podejrzane pliki +1$", out, re.M)
+    assert len(data["threats"]) == found == data["stats"]["threats_found"]
+    assert [os.path.basename(one["path"]) for one in data["suspicious"]] == ["instalator.exe"]
+    assert code == data["exit_code"] == (cli.EXIT_THREATS if with_a_virus else cli.EXIT_CLEAN)
+    # It is named, with the reasons, and not called clean.
+    assert "Podejrzane pliki, poziom niski: 1" in out and "Obiekty czyste" not in out
+    assert f"=== {folder / 'instalator.exe'} ===" in out
 
 
 @requires_scanner

@@ -262,18 +262,6 @@ def _severity_label(value: Any) -> str:
         return str(value)
 
 
-def _threats_of(result: Any) -> list[FileVerdict]:
-    """``ScanResult.threats`` when present, otherwise filter by hand."""
-    threats = getattr(result, "threats", None)
-    if isinstance(threats, list):
-        return [v for v in threats if isinstance(v, FileVerdict)]
-    return [
-        v
-        for v in (getattr(result, "verdicts", []) or [])
-        if isinstance(v, FileVerdict) and v.is_threat
-    ]
-
-
 # --------------------------------------------------------------------------
 # Argument parser
 # --------------------------------------------------------------------------
@@ -486,8 +474,10 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         _err("Skanowanie nie zwróciło wyniku (zobacz dziennik).")
         return EXIT_ERROR
 
-    threats = _threats_of(result)
     verdicts = [v for v in getattr(result, "verdicts", None) or [] if isinstance(v, FileVerdict)]
+    threats = [v for v in verdicts if v.is_threat and v.severity is not Severity.LOW]
+    # Weak hints alone: worth a look, not worth an alarm.  The window sees it like that.
+    suspicious = [v for v in verdicts if v.severity is Severity.LOW]
     unread = [v for v in verdicts if v.error]
     # What is left out on the way does not matter to the exit code, as long as it is named.
     # But 0 must not be the answer to whoever has asked about just this file.
@@ -497,8 +487,10 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
     incomplete = bool(unread or unchecked or missing or cancelled)
     exit_code = EXIT_THREATS if threats else EXIT_ERROR if incomplete else EXIT_CLEAN
     actions: list[Any] = []
-    if args.quarantine and threats:
-        actions = controller.handle_threats(threats, action=ActionKind.QUARANTINE)
+    if args.quarantine and (threats or suspicious):
+        actions = controller.handle_threats(
+            [*threats, *suspicious], action=ActionKind.QUARANTINE
+        )
 
     if args.json:
         _dump_json(
@@ -506,8 +498,12 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                 "paths": paths,
                 "recursive": bool(args.recursive),
                 "cancelled": cancelled,
-                "stats": getattr(getattr(result, "stats", None), "to_dict", dict)(),
+                "stats": {
+                    **getattr(getattr(result, "stats", None), "to_dict", dict)(),
+                    "threats_found": len(threats),
+                },
                 "threats": [v.to_dict() for v in threats],
+                "suspicious": [v.to_dict() for v in suspicious],
                 "verdicts": [v.to_dict() for v in verdicts],
                 "actions": [a.to_dict() for a in actions if hasattr(a, "to_dict")],
                 "exit_code": exit_code,
@@ -517,15 +513,28 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         if cancelled:
             _out("Przerwano skanowanie na żądanie użytkownika.")
         _print_scan_summary(
-            result, threats, unread, unchecked, actions, controller.config.max_file_size
+            result, threats, suspicious, unread, unchecked, actions,
+            controller.config.max_file_size,
         )
 
     return exit_code
 
 
+def _what_was_found(verdict: FileVerdict) -> list[Any]:
+    layers = sorted({d.layer for d in verdict.detections}, key=lambda layer: layer.value)
+    return [
+        verdict.path,
+        verdict.threat_name or "nieznane",
+        "+".join(LAYER_LABELS_PL.get(layer, layer.value) for layer in layers) or "-",
+        f"{verdict.score:.1f}",
+        _severity_label(verdict.severity),
+    ]
+
+
 def _print_scan_summary(
     result: Any,
     threats: Sequence[FileVerdict],
+    suspicious: Sequence[FileVerdict],
     unread: Sequence[FileVerdict],
     unchecked: Sequence[FileVerdict],
     actions: Sequence[Any],
@@ -542,6 +551,7 @@ def _print_scan_summary(
                 ["sprawdzone częściowo", int(getattr(stats, "files_incomplete", 0) or 0)],
                 ["przeczytane dane", _fmt_size(getattr(stats, "bytes_scanned", 0))],
                 ["wykryte zagrożenia", len(threats)],
+                ["podejrzane pliki", len(suspicious)],
                 ["błędy", int(getattr(stats, "errors", 0) or 0)],
                 ["czas", f"{float(getattr(stats, 'duration', 0.0) or 0.0):.2f} s"],
                 ["przerwane", "tak" if getattr(result, "cancelled", False) else "nie"],
@@ -573,45 +583,26 @@ def _print_scan_summary(
             _out(_table(["ścieżka", "powód"], reasons))
             _out()
 
-    if not threats:
-        if not int(getattr(stats, "files_scanned", 0) or 0):
-            _out("Nie sprawdzono żadnego pliku.")
-        elif getattr(result, "cancelled", False):
-            _out("W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono.")
-        elif unread:
-            _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
-        elif too_big:
-            _out("W sprawdzonych plikach nie znaleziono zagrożeń.")
-        elif partly:
-            _out("Nie znaleziono zagrożeń, ale nie wszystko dało się sprawdzić.")
-        elif left_out:
-            _out("Nie znaleziono zagrożeń w tym, czego nie wykluczają ustawienia.")
-        else:
-            _out("Nie znaleziono zagrożeń. Obiekty czyste.")
-        return
+    for heading, found in (
+        ("Wykryte zagrożenia", threats), ("Podejrzane pliki, poziom niski", suspicious)
+    ):
+        if found:
+            _out(f"{heading}: {len(found)}")
+            _out(
+                _table(
+                    ["ścieżka", "zagrożenie", "warstwa", "wynik", "poziom"],
+                    [_what_was_found(verdict) for verdict in found],
+                )
+            )
+            _out()
 
-    _out(f"Wykryte zagrożenia: {len(threats)}")
-    rows = []
-    for verdict in threats:
-        layers = sorted({d.layer for d in verdict.detections}, key=lambda layer: layer.value)
-        rows.append(
-            [
-                verdict.path,
-                verdict.threat_name or "nieznane",
-                "+".join(LAYER_LABELS_PL.get(layer, layer.value) for layer in layers) or "-",
-                f"{verdict.score:.1f}",
-                _severity_label(verdict.severity),
-            ]
-        )
-    _out(_table(["ścieżka", "zagrożenie", "warstwa", "wynik", "poziom"], rows))
-    _out()
-
-    _out("Dlaczego — rozbicie analizy hybrydowej")
-    for verdict in threats:
-        _out(f"  === {_shown(verdict.path)} ===")
-        for line in explain(verdict.detections).splitlines():
-            _out(f"    {_shown(line)}")
-        _out()
+    if threats or suspicious:
+        _out("Dlaczego — rozbicie analizy hybrydowej")
+        for verdict in [*threats, *suspicious]:
+            _out(f"  === {_shown(verdict.path)} ===")
+            for line in explain(verdict.detections).splitlines():
+                _out(f"    {_shown(line)}")
+            _out()
 
     if actions:
         _out("Wykonane akcje")
@@ -629,6 +620,25 @@ def _print_scan_summary(
                 ],
             )
         )
+        _out()
+
+    if not threats:
+        if not int(getattr(stats, "files_scanned", 0) or 0):
+            _out("Nie sprawdzono żadnego pliku.")
+        elif getattr(result, "cancelled", False):
+            _out("W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono.")
+        elif unread:
+            _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
+        elif too_big:
+            _out("W sprawdzonych plikach nie znaleziono zagrożeń.")
+        elif partly:
+            _out("Nie znaleziono zagrożeń, ale nie wszystko dało się sprawdzić.")
+        elif left_out:
+            _out("Nie znaleziono zagrożeń w tym, czego nie wykluczają ustawienia.")
+        elif suspicious:
+            _out("Nie znaleziono zagrożeń, a tylko poszlaki w wymienionych plikach.")
+        else:
+            _out("Nie znaleziono zagrożeń. Obiekty czyste.")
 
 
 # --------------------------------------------------------------------------
