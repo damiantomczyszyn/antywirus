@@ -478,6 +478,18 @@ def test_scan_lifecycle_events(scanner: Scanner, samples, bus) -> None:
     assert finished.payload["files_scanned"] == 3
 
 
+def test_a_clean_file_has_hints_but_no_threat_name(scanner: Scanner, bus, tmp_path) -> None:
+    tool = tmp_path / "narzedzie.sh"
+    tool.write_text("#!/bin/sh\ncrontab -l > kopia\n", encoding="utf-8")
+    verdict = scanner.scan_file(tool)
+    assert verdict.detections and not verdict.is_threat
+    assert verdict.threat_name == "" == verdict.to_dict()["threat_name"]
+    told = bus.history()[-1].payload
+    assert told["threat_name"] == "" and [hint["rule"] for hint in told["hints"]] == [
+        detection.rule for detection in verdict.detections
+    ]
+
+
 def test_progress_events_are_throttled(db, config, tmp_path) -> None:
     """A 20k-file scan must not push 20k progress events into the GUI queue."""
     from aegis.events import EventBus

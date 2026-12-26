@@ -94,7 +94,7 @@ def test_entry_metadata(vault: Quarantine, victim, eicar_bytes) -> None:
 def test_threat_name_falls_back_to_the_verdict(vault: Quarantine, victim) -> None:
     from aegis.models import Detection, DetectionLayer
 
-    verdict = FileVerdict(path=str(victim))
+    verdict = FileVerdict(path=str(victim), severity=Severity.HIGH)
     verdict.detections = [
         Detection(
             layer=DetectionLayer.SIGNATURE,

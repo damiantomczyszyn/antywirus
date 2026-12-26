@@ -352,6 +352,25 @@ def test_explain_path_shows_every_layer(ctrl, samples):
     assert ctrl.explain_path("/nie/ma/takiego") .startswith("Brak szczegółów")
 
 
+def test_a_clean_file_is_shown_without_the_name_of_a_threat(ctrl, tmp_path):
+    """git and bash mention crontab.  The table called that a threat, and the details said
+    in the same breath that there was nothing to be found in them."""
+    _needs_scanner(ctrl)
+    mentions, plain = tmp_path / "narzedzie.sh", tmp_path / "zwykly.sh"
+    mentions.write_text("#!/bin/sh\ncrontab -l > kopia\n", encoding="utf-8")
+    plain.write_text("#!/bin/sh\necho kopia\n", encoding="utf-8")
+    ctrl.start_scan([str(tmp_path)])
+    assert ctrl.wait_for_scan(60)
+    rows = {row["name"]: row for row in ctrl.scan_rows()}
+    hinted, clean = rows["narzedzie.sh"], rows["zwykly.sh"]
+    assert hinted["score"] > 0 and not hinted["is_threat"]
+    assert (hinted["threat"], hinted["layers"], hinted["result"]) == ("-", "-", "czysty")
+    text = ctrl.explain_path(str(mentions))
+    assert "Nic podejrzanego" not in text
+    assert "za mało, żeby uznać go za podejrzany" in text and "crontab -" in text
+    assert clean["score"] == 0 and "Nic podejrzanego" in ctrl.explain_path(str(plain))
+
+
 def test_quick_and_full_scan_paths(ctrl, config):
     quick = ctrl.quick_scan_paths()
     assert quick == [p for p in config.realtime_paths if Path(p).is_dir()]

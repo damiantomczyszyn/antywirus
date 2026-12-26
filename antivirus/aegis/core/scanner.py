@@ -391,6 +391,8 @@ class Scanner:
             severity=verdict.severity.value,
             score=verdict.score,
             threat_name=verdict.threat_name,
+            # What was not enough to call it a threat.  Nobody else hears of that.
+            hints=[] if verdict.is_threat else [d.to_dict() for d in verdict.detections],
             incomplete=verdict.incomplete,
             trusted=verdict.trusted,
             size=verdict.size,
