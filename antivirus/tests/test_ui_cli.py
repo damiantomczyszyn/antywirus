@@ -27,6 +27,7 @@ from aegis.config import Config
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
 from aegis.models import FeedResult
+from conftest import EICAR
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -394,6 +395,61 @@ def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clea
     assert "Sprawdzono tylko częściowo: 25" in out
     assert "kopia00.7z" in out and "w formacie 7z" in out and "i jeszcze 5" in out
     assert "Obiekty czyste" not in out
+
+
+@pytest.fixture()
+def big(run_cli, clean_dir) -> Path:
+    """A downloaded installer above the limit, with a virus at the beginning."""
+    run_cli.data_dir.mkdir(parents=True)
+    (run_cli.data_dir / "config.json").write_text(json.dumps({"max_file_size": 2 * 1024 * 1024}))
+    installer = clean_dir / "instalator.exe"
+    installer.write_bytes(EICAR + bytes(3 * 1024 * 1024))
+    return installer
+
+
+@requires_scanner
+def test_a_file_that_is_too_big_to_be_checked_is_not_called_clean(run_cli, clean_dir, big):
+    """"Nie znaleziono zagrożeń. Obiekty czyste.", and only --json knew that it had not been
+    looked at.  Many installers are above the limit."""
+    code, out, _err = run_cli("scan", str(clean_dir))
+    assert "Nie sprawdzono, bo są za duże: 1" in out
+    [row] = [line for line in out.splitlines() if str(big) in line]
+    assert "3.0 MB" in row and "limit 2.0 MB" in row
+    assert "Obiekty czyste" not in out and "W sprawdzonych plikach nie znaleziono" in out
+    # Whoever has films in his home folder does not want to hear about them every night.
+    assert code == cli.EXIT_CLEAN
+
+
+@requires_scanner
+@pytest.mark.parametrize("what", ["za duży", "dowiązanie", "wykluczony"])
+def test_what_was_asked_for_and_not_checked_is_no_success(run_cli, big, tmp_path, what):
+    """``aegis scan PLIK && ./PLIK`` in a script: 0 means that it is clean."""
+    target, reason = big, "limit 2.0 MB"
+    if what == "dowiązanie":
+        target, reason = tmp_path / "skrot.exe", "link symboliczny"
+        target.symlink_to(big)
+    elif what == "wykluczony":
+        reason = "wykluczony ze skanowania"
+        (run_cli.data_dir / "config.json").write_text(json.dumps({"excluded_paths": [str(big)]}))
+    code, out, _err = run_cli("scan", str(target))
+    assert code == cli.EXIT_ERROR
+    assert "Nie sprawdzono żadnego pliku." in out
+    assert any(str(target) in line and reason in line for line in out.splitlines()), out
+    assert json.loads(run_cli("scan", str(target), "--json")[1])["exit_code"] == cli.EXIT_ERROR
+
+
+@requires_scanner
+def test_a_folder_the_user_has_excluded_does_not_spoil_every_quick_scan(run_cli, clean_dir):
+    """He has not asked for it by name, but has said that he does not want it checked."""
+    left_out = clean_dir / "maszyny"
+    left_out.mkdir()
+    run_cli.data_dir.mkdir(parents=True)
+    (run_cli.data_dir / "config.json").write_text(json.dumps({
+        "realtime_paths": [str(clean_dir), str(left_out)], "excluded_paths": [str(left_out)],
+    }))
+    code, out, _err = run_cli("scan", "--quick")
+    assert code == cli.EXIT_CLEAN
+    assert "Pominięto zgodnie z ustawieniami" in out and str(left_out) in out
 
 
 @requires_scanner

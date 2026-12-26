@@ -148,6 +148,11 @@ class ScanResult:
         """What nobody has looked at because the settings say so."""
         return [v for v in self.verdicts if v.skipped in (_SKIP_EXCLUDED, _SKIP_FOLDER)]
 
+    @property
+    def too_big(self) -> list[FileVerdict]:
+        """What nobody has looked at because of its size."""
+        return [v for v in self.verdicts if v.skipped == _SKIP_TOO_BIG]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "stats": self.stats.to_dict(),

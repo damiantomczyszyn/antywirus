@@ -444,12 +444,14 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     threats = _threats_of(result)
-    unread = [
-        v for v in (getattr(result, "verdicts", []) or [])
-        if isinstance(v, FileVerdict) and v.error
-    ]
+    verdicts = [v for v in getattr(result, "verdicts", None) or [] if isinstance(v, FileVerdict)]
+    unread = [v for v in verdicts if v.error]
+    # What is left out on the way does not matter to the exit code, as long as it is named.
+    # But 0 must not be the answer to whoever has asked about just this file.
+    by_name = [] if args.quick or args.full else [os.path.abspath(path) for path in paths]
+    unchecked = [v for v in verdicts if v.skipped and os.path.abspath(v.path) in by_name]
     cancelled = bool(getattr(result, "cancelled", False))
-    incomplete = bool(unread or missing or cancelled)
+    incomplete = bool(unread or unchecked or missing or cancelled)
     exit_code = EXIT_THREATS if threats else EXIT_ERROR if incomplete else EXIT_CLEAN
     actions: list[Any] = []
     if args.quarantine and threats:
@@ -463,11 +465,7 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
                 "cancelled": cancelled,
                 "stats": getattr(getattr(result, "stats", None), "to_dict", dict)(),
                 "threats": [v.to_dict() for v in threats],
-                "verdicts": [
-                    v.to_dict()
-                    for v in (getattr(result, "verdicts", []) or [])
-                    if isinstance(v, FileVerdict)
-                ],
+                "verdicts": [v.to_dict() for v in verdicts],
                 "actions": [a.to_dict() for a in actions if hasattr(a, "to_dict")],
                 "exit_code": exit_code,
             }
@@ -475,7 +473,9 @@ def _cmd_scan(controller: AegisController, args: argparse.Namespace) -> int:
     else:
         if cancelled:
             _out("Przerwano skanowanie na żądanie użytkownika.")
-        _print_scan_summary(result, threats, unread, actions)
+        _print_scan_summary(
+            result, threats, unread, unchecked, actions, controller.config.max_file_size
+        )
 
     return exit_code
 
@@ -484,7 +484,9 @@ def _print_scan_summary(
     result: Any,
     threats: Sequence[FileVerdict],
     unread: Sequence[FileVerdict],
+    unchecked: Sequence[FileVerdict],
     actions: Sequence[Any],
+    limit: int,
 ) -> None:
     stats = getattr(result, "stats", None)
     _out("Podsumowanie skanowania")
@@ -509,9 +511,15 @@ def _print_scan_summary(
         v for v in getattr(result, "verdicts", None) or []
         if isinstance(v, FileVerdict) and v.incomplete
     ]
-    left_out = getattr(result, "left_out", [])
+    left_out, too_big = getattr(result, "left_out", []), getattr(result, "too_big", [])
+    others = [v for v in unchecked if not (v.error or v in left_out or v in too_big)]
     for heading, reasons in (
         ("Nie sprawdzono, bo nie dało się odczytać", [[v.path, v.error] for v in unread]),
+        (
+            "Nie sprawdzono, bo są za duże",
+            [[v.path, f"{_fmt_size(v.size)}, limit {_fmt_size(limit)}"] for v in too_big],
+        ),
+        ("Nie sprawdzono", [[v.path, v.skipped] for v in others]),
         ("Pominięto zgodnie z ustawieniami", [[v.path, v.skipped] for v in left_out]),
         ("Sprawdzono tylko częściowo", [[v.path, v.incomplete] for v in partly]),
     ):
@@ -529,6 +537,8 @@ def _print_scan_summary(
             _out("W sprawdzonej części nie znaleziono zagrożeń; reszty nie sprawdzono.")
         elif unread:
             _out("W plikach, które udało się odczytać, nie znaleziono zagrożeń.")
+        elif too_big:
+            _out("W sprawdzonych plikach nie znaleziono zagrożeń.")
         elif partly:
             _out("Nie znaleziono zagrożeń, ale nie wszystko dało się sprawdzić.")
         elif left_out:
