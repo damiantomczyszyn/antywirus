@@ -173,6 +173,13 @@ Zniszczyć dokument można też bez szumu. Stracony jest więc również ten,
   albo do jego folderu;
 * po którym zostało tylko archiwum ZIP z hasłem, zrobione z niego jednego.
 
+Dokument uaktualniany powoli, na przykład przez słabe łącze, przez chwilę wygląda jak
+ucięty. Dopóki jakiś program ma go otwartego do zapisu, Aegis nie ocenia więc tego, czego
+w nim jeszcze brakuje (`unfinished.py`): czeka, aż plik zostanie zamknięty albo przez
+minutę nic w nim nie przybędzie. Szum liczy się od razu, a gdy takich plików jest naraz
+więcej niż 50, nikt na nie nie czeka. Kto ma otwarty plik, wiadomo tylko w Linuksie; gdzie
+indziej wystarczy 0,3 s bez zapisu.
+
 Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
 samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś przekonującym;
 kilka słabych poszlak nie poręcza za siebie nawzajem.

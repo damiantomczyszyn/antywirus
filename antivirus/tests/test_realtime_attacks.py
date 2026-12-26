@@ -664,6 +664,27 @@ for n in range(80):
 """
 
 
+#: Brings documents up to date over a slow line, all at once and right where they are.
+UPDATING = """
+import pathlib, sys, time
+folder, news = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+files = [(open(folder / new.name, 'wb'), new.read_bytes()) for new in news.iterdir()]
+for file, data in files:
+    file.write(data[:9000]); file.flush()
+time.sleep(1.1)
+for file, data in files:
+    file.write(data[9000:]); file.close()
+"""
+
+
+def _reports(folder: Path, edition: str) -> None:
+    folder.mkdir(exist_ok=True)
+    for number in range(12):
+        with zipfile.ZipFile(folder / f"raport{number}.docx", "w") as archive:
+            archive.writestr("word/document.xml", f"<w:t>{edition}</w:t>")
+            archive.writestr("word/media/image1.jpeg", photo(14_000))
+
+
 def _home(folder: Path) -> None:
     """The backup of somebody who writes programs."""
     folder.mkdir()
@@ -718,6 +739,12 @@ EVERYDAY = {
     "pobieranie-kopii-z-serwera": (
         lambda folder, outside: None,
         lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "aktualizacja-dokumentow-w-miejscu": (
+        lambda folder, outside: (_reports(folder, "stare"), _reports(outside / "nowe", "nowe")),
+        lambda folder, outside: [
+            sys.executable, "-c", UPDATING, str(folder), str(outside / "nowe"),
+        ],
     ),
     "porzadki-w-trakcie-kopii-zapasowej": (
         lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare", 12)),
