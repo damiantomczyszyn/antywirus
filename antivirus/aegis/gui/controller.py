@@ -95,6 +95,9 @@ SETTLED_PL: dict[str, str] = {
     ActionKind.NONE.value: "ignorowany",
 }
 
+#: To whoever wants to switch off what comes with the program.
+ALWAYS_ON_PL = "Wbudowanych wskaźników nie da się wyłączyć, bo są częścią programu."
+
 #: Meant for the window rather than for the log: one per file, or something that is
 #: also announced in more detail.
 SIGNALS = frozenset(
@@ -2278,7 +2281,7 @@ class AegisController:
         elif strangers := [feed_id for feed_id in feed_ids if feed_id not in known]:
             problem = f"Nie ma źródła „{strangers[0]}”, a tylko: {', '.join(known)}."
         elif not on and "builtin" in feed_ids:
-            problem = "Wbudowanych wskaźników nie da się wyłączyć, bo są częścią programu."
+            problem = ALWAYS_ON_PL
         elif self.config.notice:
             # What applies now are the defaults.  Saved, they would switch off all the others.
             problem = (

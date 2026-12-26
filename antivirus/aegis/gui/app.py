@@ -40,7 +40,7 @@ from ..config import Config
 from ..engine.verdict import count_pl
 from ..events import Event, EventType
 from ..models import ActionResult
-from .controller import SIGNALS, AegisController, one_line
+from .controller import ALWAYS_ON_PL, SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
 try:  # pragma: no cover - exercised by whichever branch the host supports
@@ -1738,6 +1738,9 @@ class AegisApp:
     def _toggle_feed(self, feed_id: str) -> None:
         current = {feed["id"]: feed["enabled"] for feed in self.controller.feeds()}
         on = not current.get(feed_id, False)
+        if feed_id == "builtin" and not on:
+            messagebox.showinfo("Baza wirusów", ALWAYS_ON_PL)
+            return
         self.controller.set_feed_enabled(feed_id, on)
         if on:
             self.controller.fetch_soon([feed_id])

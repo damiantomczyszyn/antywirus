@@ -279,6 +279,14 @@ def test_a_source_switched_on_in_the_table_is_fetched_at_once(window, published)
     assert not window.controller.db.count_of("feodo_ipblocklist"), "o resztę nikt nie prosił"
 
 
+def test_what_comes_with_the_product_cannot_be_switched_off(window):
+    """The table and the status bar said it was, but it went on being used."""
+    window._toggle_feed("builtin")                                   # noqa: SLF001
+    assert len(window.answers) == 1 and "są częścią programu" in window.answers[0]
+    assert window.feeds_tree.set("builtin", "enabled") == "✓"
+    assert "builtin" in window.controller.config.feeds_enabled
+
+
 @pytest.fixture()
 def damaged(config) -> Path:
     spoil_an_index_page(database(config.db_path))
