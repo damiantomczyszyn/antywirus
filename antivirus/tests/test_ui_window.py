@@ -352,6 +352,19 @@ def test_a_result_says_what_has_been_done_about_it(window, scanned):
     settle(window, lambda: results(window)["0.com"] == "przywrócony")
 
 
+def test_no_more_is_promised_than_is_kept(window, scanned, monkeypatch):
+    """"Nie będzie jej więcej zgłaszać", and the next time the program was run, it was stopped
+    and asked about once more: for what it does, not for what is in the file."""
+    scanned("Kwarantanna", "0.com")
+    settle(window, lambda: window.controller.quarantine_items())
+    window._refresh_quarantine()                                     # noqa: SLF001
+    window.quarantine_tree.selection_set(window.quarantine_tree.get_children()[0])
+    monkeypatch.setattr(app_mod.messagebox, "askyesno", lambda title, text: window.answers.append(text))
+    window.on_quarantine_restore()
+    [said] = window.answers
+    assert "zaufan" in said and "zacznie niszczyć dokumenty" in said
+
+
 def test_the_user_is_told_when_nothing_came_of_it(window, scanned, monkeypatch):
     """Only the log knew: "Przywróć" for a file that exists again simply did nothing."""
     controller = window.controller

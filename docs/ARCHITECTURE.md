@@ -97,7 +97,8 @@ nie zapchała pamięci.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie. Spakowany jest wciąż tym samym plikiem, więc
-  archiwum nie trafia przez niego do kwarantanny.
+  archiwum nie trafia przez niego do kwarantanny. Zaufanie dotyczy zawartości, a nie
+  zachowania: na program, który niszczy dokumenty, ochrona i tak zareaguje.
 * **Własny program zostaje w całości.** Pliki działającego Aegis są pełne tego, czego
   szuka, więc poszlaki w ich budowie się nie liczą; sygnatury tak. Do kwarantanny ani do
   usunięcia i tak nie trafią, bo bez nich nie byłoby czym ich przywrócić.

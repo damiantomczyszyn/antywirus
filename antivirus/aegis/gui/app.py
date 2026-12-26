@@ -1822,7 +1822,9 @@ class AegisApp:
             "Przywracanie",
             "Przywrócić plik na pierwotne miejsce?\n\n"
             "Zrób to tylko, jeśli wiesz, że jest nieszkodliwy. Aegis zapamięta tę zawartość "
-            "jako zaufaną i nie będzie jej więcej zgłaszać (zmienisz to w Ustawieniach).",
+            "jako zaufaną i nie zabierze jej więcej (zmienisz to w Ustawieniach).\n\n"
+            "Nie dotyczy to zachowania: jeśli ten program zacznie niszczyć dokumenty, "
+            "ochrona i tak zareaguje.",
         ):
             return
         self._status("Przywracanie pliku z kwarantanny...")
