@@ -374,9 +374,10 @@ odbiera je z kolejki.
 Plik, w którym coś znaleziono, a nikt nic z nim nie zrobił, czeka na pulpicie pod
 nagłówkiem *Potrzebna Twoja decyzja*, obok wstrzymanych programów. Nieważne, czy
 znalazło go skanowanie, czy ochrona, także ta w terminalu. Znika stamtąd po decyzji,
-a także wtedy, gdy zniknie z dysku, zostanie wykluczony albo następne skanowanie sprawdzi
-go w całości i uzna za czysty. Każdy proces pamięta o swoich plikach do końca pracy,
-a `aegis realtime` wymienia je na pożegnanie.
+a także wtedy, gdy zniknie z dysku, zostanie wykluczony, trafi do zaufanych (choćby
+jako inna kopia) albo następne skanowanie sprawdzi go w całości i uzna za czysty. Każdy
+proces pamięta o swoich plikach do końca pracy, a `aegis realtime` wymienia je na
+pożegnanie.
 
 ## Fałszywe alarmy
 
