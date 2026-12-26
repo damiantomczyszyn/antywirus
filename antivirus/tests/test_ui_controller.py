@@ -34,6 +34,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.realtime.attribution import boot_id, describe_process
+from conftest import process_state
 from test_core_signatures import spoil_an_index_page
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
@@ -2549,22 +2550,140 @@ def test_a_culprit_that_has_ended_by_itself_is_news(ctrl, config, got_away, reac
         look_around(ctrl)
 
 
-@needs_proc
-def test_a_culprit_that_was_only_reported_is_not_forgotten_when_it_ends(ctrl, config, program):
-    """All of 60 documents destroyed, and as soon as the program was over: all is well."""
-    config.behavior_action = ActionKind.REPORT
-    culprit = program()
-    destroy(ctrl, culprit, BILLS)
-    look_around(ctrl)
-    assert f"Działa niebezpieczny program zly.py (PID {culprit.pid})" in news(ctrl)
-    assert names_in(told(ctrl)) == set(BILLS), "spisane, choć nikogo nie zatrzymano"
-    culprit.kill()
-    culprit.wait(5)
-    for _ in range(2):                       # before protection has noticed, and after
-        assert "zly.py prawdopodobnie zniszczył 23 dokumenty i już nie działa" in news(ctrl)
+#: Why nobody has stopped it, and how to get there.
+NOT_STOPPED = {"ustawienia": "zgodnie z ustawieniami", "przodek": "jest przodkiem procesu Aegis"}
+
+
+@pytest.fixture()
+def at_large(ctrl, config, program, monkeypatch):
+    """``at_large(why)``: a program destroys 23 documents, and nobody is there to stop it."""
+    def run(why: str = "ustawienia") -> subprocess.Popen:
+        process = program()
+        if why == "ustawienia":
+            config.behavior_action = ActionKind.REPORT
+        else:                                # the shell that Aegis has been started from
+            monkeypatch.setattr(ctrl.responder, "_own_ancestors", lambda: {process.pid})
+        destroy(ctrl, process, BILLS)
+        ctrl.behavior.adopt(ctrl.monitor._tracker.info(process.pid))   # noqa: SLF001
+        assert f"Działa niebezpieczny program zly.py (PID {process.pid})" in news(ctrl)
         look_around(ctrl)
+        return process
+
+    return run
+
+
+@needs_proc
+@pytest.mark.parametrize("why", NOT_STOPPED)
+def test_a_culprit_that_goes_on_is_not_forgotten_before_it_is_decided(
+    ctrl, config, monkeypatch, capsys, at_large, why
+):
+    """All of 60 documents destroyed, and the program was only to be reported.  Ten minutes
+    later all was well again, while it was still running."""
+    from aegis import cli
+
+    culprit = at_large(why)
+    assert names_in(told(ctrl)) == set(BILLS), "spisane, choć nikogo nie zatrzymano"
+    monkeypatch.setattr("aegis.realtime.behavior.EVIDENCE_TTL", 0.0)
+    look_around(ctrl)
+    with AegisController(Config(data_dir=config.data_dir)) as later:
+        for one in (ctrl, later):
+            assert (
+                "zly.py prawdopodobnie zniszczył 23 dokumenty i nadal działa "
+                f"(PID {culprit.pid}). Zdecyduj" in news(one)
+            )
+            [row] = one.suspended_rows()
+            assert NOT_STOPPED[why] in one.advise_suspended(row) and row["state"] == "nadal działa"
+            assert "nadal działa" in one.choices(row)["title"] and one.choices(row)["end"]
+            assert "już się skończył" not in one.explain_suspended(row)
+    assert cli.main(["--data-dir", str(config.data_dir), "suspended"]) == cli.EXIT_THREATS
+    out = capsys.readouterr().out
+    assert f"Nie zatrzymano go: {'zgodnie' if why == 'ustawienia' else 'PID'}" in out
+    assert "już nie działa" not in out and ctrl.dashboard()["counts"]["threats"] == 1
+
+    culprit.kill()                           # by itself, or by the user in a terminal
+    culprit.wait(5)
+    look_around(ctrl)
+    assert "zly.py prawdopodobnie zniszczył 23 dokumenty i już nie działa" in news(ctrl)
     [row] = ctrl.suspended_rows()
     assert row["lost_in_all"] == 23 and told(ctrl).count(BILLS[0]) == 1
+
+
+@needs_proc
+@pytest.mark.parametrize("decision", ["koniec", "zostaje"])
+def test_it_is_the_user_who_ends_what_was_only_reported(ctrl, at_large, decision):
+    culprit = at_large()
+    if decision == "koniec":
+        assert all(result.ok for result in ctrl.end_suspended(culprit.pid))
+        assert culprit.wait(5) is not None and not culprit.script.exists()
+    else:
+        assert ctrl.resume_suspended(culprit.pid).ok
+        destroy(ctrl, culprit, ["umowa.docx"])                         # what he has it for
+        assert culprit.poll() is None and culprit.script.exists()
+    for _ in range(2):
+        assert ctrl.suspended_rows() == [] and "zly.py" not in news(ctrl)
+        look_around(ctrl)
+
+
+@needs_proc
+def test_one_that_must_not_be_ended_stays_on_the_list(ctrl, at_large):
+    culprit = at_large("przodek")
+    for _ in range(2):
+        [refused] = ctrl.end_suspended(culprit.pid)
+        assert not refused.ok and "przodkiem" in refused.detail and culprit.poll() is None
+        assert culprit.script.exists(), "działa dalej, więc zabranie pliku niczego nie zmienia"
+        [row] = ctrl.suspended_rows()
+        assert row["pid"] == culprit.pid and row["lost_in_all"] == 23
+        look_around(ctrl)
+
+
+@needs_proc
+def test_all_of_a_program_that_was_only_reported_is_ended(ctrl, tmp_path, at_large):
+    """The first one takes the other along, and that it is gone by then is no failure."""
+    (tmp_path / "zly.py").write_text(
+        "import subprocess, sys, time\n"
+        "if len(sys.argv) < 2: subprocess.Popen([sys.executable, __file__, 'pomocnik'], stdout=2)\n"
+        "print(flush=True); time.sleep(60)\n"
+    )
+    culprit = at_large()
+    for _ in range(500):
+        [row] = ctrl.suspended_rows()
+        if len(row["again"]) == 2:
+            break
+        time.sleep(0.01)
+    assert culprit.pid in row["again"] and len(row["again"]) == 2
+    results = ctrl.end_suspended(culprit.pid)
+    assert all(result.ok for result in results), [result.detail for result in results]
+    assert all(process_state(pid) in ("", "Z") for pid in row["again"])
+
+
+@needs_proc
+def test_whoever_only_passes_things_on_to_a_drive_is_not_the_culprit(
+    ctrl, config, monkeypatch, program
+):
+    """Whoever encrypts what is on a drive in the cloud has the program write that serves the
+    drive.  That one is not to blame, and still the documents are gone."""
+    server = program("chmura.py")
+    monkeypatch.setattr("aegis.realtime.drives.serves_a_drive", lambda pid: pid == server.pid)
+    monkeypatch.setattr("aegis.realtime.drives.drives_of", lambda pid: ["/mnt/chmura"])
+
+    def attack(bills: list[str]) -> None:
+        destroy(ctrl, server, bills)
+        ctrl.behavior.adopt(ctrl.monitor._tracker.info(server.pid))    # noqa: SLF001
+        look_around(ctrl)
+
+    attack(BILLS)
+    assert "sprawca nieznany" in told(ctrl) and names_in(told(ctrl)) == set(BILLS)
+    assert "go nie wstrzymano: obsługuje dysk /mnt/chmura" in told(ctrl)
+    [row] = ctrl.suspended_rows()
+    assert (row["pid"], row["lost_in_all"]) == (0, 23) and server.poll() is None
+    assert ctrl.resume_suspended(0).ok
+    for _ in range(3):                       # the evidence counts for ten minutes
+        look_around(ctrl)
+        assert ctrl.suspended_rows() == [] and "dokument" not in news(ctrl)
+        assert "chmura.py" not in news(ctrl)
+    attack([f"umowa{number}.pdf" for number in range(12)])
+    [row] = ctrl.suspended_rows()
+    assert (row["pid"], row["lost_in_all"]) == (0, 12)
 
 
 @needs_proc

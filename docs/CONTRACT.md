@@ -115,7 +115,9 @@ Responder(config, bus, quarantine)
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
     .ended() -> list[(SuspendedProcess, list[int])]   # winni, którzy już nie działają: został
                                            # plik albo nikt nie zdążył ich zatrzymać (got_away),
-                                           # i procesy, jeśli ktoś uruchomił ich od nowa
+                                           # i procesy, jeśli ktoś uruchomił ich od nowa; także
+                                           # ci, którzy działają dalej, bo nikt ich nie zatrzymał
+                                           # (at_large mówi czemu)
     .end_suspended(pid) / .resume_process(pid)
     .postpone(pid) -> str | None           # nie kończ sam, choć tak mówią ustawienia;
                                            # napis mówi, czemu jest już na to za późno

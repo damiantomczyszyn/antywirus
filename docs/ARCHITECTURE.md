@@ -343,7 +343,7 @@ niczego by nie rozstrzygnęła, bo razem z nim staje każdy, kto z tego dysku ko
 sprawca, a cisza świadczyłaby przeciw niewłaściwemu, i stanąłby sam Aegis, czekając na kogoś,
 kogo sam zatrzymał. Podejrzani są więc ci, którzy z dysku korzystają. Jeśli nikogo takiego
 nie widać, a dokumenty giną dalej, Aegis wskazuje program obsługujący dysk i mówi, jak go
-zakończyć. Taki, który nie pozwala do siebie zajrzeć, zdradza się w krótkiej próbie: Aegis
+zakończyć. Straty spisuje wtedy na konto nieznanego sprawcy. Taki, który nie pozwala do siebie zajrzeć, zdradza się w krótkiej próbie: Aegis
 zatrzymuje go na ułamek sekundy i sprawdza, czy dysk wtedy milknie. Gdyby przy tym stanął
 też cały Aegis, program wznowi osobny proces.
 
@@ -454,6 +454,10 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   o stracie trzeba się dowiedzieć. Nie ma tam programów zainstalowanych, które nie mają
   powodu niszczyć plików (sprawca jest wtedy nieznany), ani tych, za które użytkownik
   ręczył. Program uruchamiany wiele razy to jeden wpis, a gdy działa znowu, wpis to mówi.
+* **Kogo Aegis nie zatrzymał, choć go znalazł**, ten zostaje na liście z powodem i dopiskiem
+  „nadal działa”. Tak jest, gdy ustawienia każą tylko zgłaszać, gdy zabrakło uprawnień albo
+  gdy to powłoka, z której uruchomiono samego Aegisa. Użytkownik może go stąd zakończyć albo
+  zostawić, a wpis nie znika po 10 minutach, jak poszlaki.
 * **Gdy sprawcy nie udało się ustalić**, na liście zostaje „nieznany program” z numerem 0
   i spisem zniszczonych dokumentów, aż użytkownik przyjmie to do wiadomości. Poszlaki
   ważne są 10 minut, a strata nie mija. Jeśli winny znajdzie się później, jego dokumenty

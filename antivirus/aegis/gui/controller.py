@@ -2015,7 +2015,11 @@ class AegisController:
             f"zniszczył {number}" if row["lost_in_all"] else f"szkodził ({row['threat']})"
         )
         if row["again"]:
-            said += f", a teraz znowu działa (PID {', '.join(map(str, row['again']))})"
+            numbers = ", ".join(map(str, row["again"]))
+            said += (
+                f" i nadal działa (PID {numbers})" if row["at_large"]
+                else f", a teraz znowu działa (PID {numbers})"
+            )
         else:
             said += " i już nie działa" + (", ale został jego plik" if row["file_left"] else "")
         return f"{said}. Zdecyduj, co z nim zrobić." if row["again"] or row["file_left"] else (
@@ -2034,8 +2038,9 @@ class AegisController:
         """Programs waiting for a decision, oldest first, ready for display.
 
         Also those that have ended before there was one.  Their files may still be there, and
-        *again* lists the processes of whoever has been started once more.  If nobody knows who
-        has destroyed some documents, *pid* is 0, and it is for the user to take note of that.
+        *again* lists the processes of whoever has been started once more - or goes on, as
+        nobody has stopped it, and *at_large* says why.  If nobody knows who has destroyed some
+        documents, *pid* is 0, and it is for the user to take note of that.
         """
         if self.responder is None:
             return []
@@ -2066,6 +2071,9 @@ class AegisController:
                 "on_trial": record.presumed,
                 "running": running,
                 "again": again,
+                "at_large": (
+                    at_large := record.at_large if any(pid in record.tree for pid in again) else ""
+                ),
                 "got_away": record.got_away,
                 "certain": record.is_certain,
                 "formerly": list(record.formerly),
@@ -2073,6 +2081,7 @@ class AegisController:
                 "file_left": bool(left := self.responder.files_left(record)),
                 "state": (
                     "nie wiadomo, kto to był" if not record.pid
+                    else "nadal działa" if at_large
                     else "znowu działa" if again
                     else "już nie działa, został plik" if not running and left
                     else "już nie działa" if not running
@@ -2102,7 +2111,7 @@ class AegisController:
         else:
             title, end = f"Zatrzymałem program „{name}”", "Zakończ program"
             if over:
-                title = f"Program „{name}” znowu działa"
+                title = f"Program „{name}” {'nadal' if row['at_large'] else 'znowu'} działa"
             elif row["on_trial"]:
                 title = f"Sprawdzam program „{name}”"
         return {
@@ -2159,6 +2168,13 @@ class AegisController:
                 "stoi, zostanie wznowiony sam."
             )
         if not row["running"]:
+            if row["at_large"]:
+                return ("" if row["certain"] else "Wskazują na niego tylko poszlaki. ") + (
+                    f"Program działa dalej. Nie zatrzymałem go: {row['at_large']}. Jeśli go nie "
+                    "znasz, zakończ go" + (
+                        ", a jego plik trafi do kwarantanny." if row["file_left"] else "."
+                    )
+                )
             doubt = "" if row["certain"] else (
                 "Skończył się, zanim dało się go zatrzymać i sprawdzić, więc wskazują na niego "
                 "tylko poszlaki. "
@@ -2195,8 +2211,8 @@ class AegisController:
             f"Program: {one_line(row['program'] or row['process'] or '?')}",
             f"Polecenie: {one_line(row['cmdline'] or '-')}",
             f"PID: {row['pid']}, " + (
-                f"zauważony o {row['since']}, gdy już się skończył" if row["got_away"]
-                else f"wstrzymany o {row['since']}"
+                f"zauważony o {row['since']}" + ("" if row["at_large"] else ", gdy już się skończył")
+                if row["got_away"] else f"wstrzymany o {row['since']}"
             ),
         ] if row["pid"] else [f"Zauważono: {row['since']}"]
         lines += [
@@ -2946,7 +2962,7 @@ class AegisController:
             else:                            # in a moment there will be a record of that
                 reasons.append(self._describe_away({
                     "pid": verdict.pid, "name": name, "certain": False, "again": [],
-                    "file_left": False,
+                    "at_large": "", "file_left": False,
                     "lost_in_all": len(self.lost_files(verdict.pid)), "threat": threat,
                 }))
         if reasons:

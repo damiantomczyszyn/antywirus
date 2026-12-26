@@ -848,6 +848,8 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _out()
         for line in row["reasons"]:
             _out(f"  [{row['pid']}] {_shown(line)}")
+        if row["at_large"]:
+            _out(f"  [{row['pid']}] Nie zatrzymano go: {_shown(row['at_large'])}")
         lost, number, rest = controller.lost_to(row)
         if lost:
             _out(f"  [{row['pid']}] Zniszczone pliki ({number}):")
@@ -858,12 +860,12 @@ def _print_suspended(controller: AegisController, rows: Sequence[dict[str, Any]]
         _out()
         _out(f"  Zakończ:  {PROG} suspended end PID")
         _out(f"  Wznów:    {PROG} suspended resume PID")
-        if not all(row["running"] for row in known):
+        if not all(row["running"] or row["again"] for row in known):
             _out("  Program, który już nie działa, straci plik (end) albo go zachowa (resume).")
         if any(row["ends"] for row in known):
             _out("  Przy kim stoi godzina, tego Aegis wtedy sam zakończy, chyba że go wznowisz.")
         if not all(row["certain"] for row in known):
-            _out("  Kto skończył się, zanim dało się go sprawdzić, jest tylko podejrzany.")
+            _out("  Kogo nie dało się zatrzymać i sprawdzić, ten jest tylko podejrzany.")
     if len(known) < len(rows):
         _out()
         _out("  Pod numerem 0 jest sprawca, którego nie udało się ustalić. Może dalej działać, więc")
