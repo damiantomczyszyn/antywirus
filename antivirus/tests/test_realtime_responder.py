@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import pty
 import shutil
 import signal
 import subprocess
@@ -985,6 +987,162 @@ def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
     assert [r.kind for r in results][0] is ActionKind.KILL_PROCESS and all(r.ok for r in results)
     assert sorted(path for path, _threat in vault.calls) == [str(copy), str(launcher)]
     assert other.exists()
+
+
+def eventually(what, within: float = 5.0) -> None:
+    end = time.monotonic() + within
+    while not what():
+        assert time.monotonic() < end, "nie doczekano się"
+        time.sleep(0.01)
+
+
+@pytest.fixture()
+def terminal(tmp_path):
+    """An interactive shell in a terminal of its own, and somebody typing."""
+    pid, screen = pty.fork()
+    if pid == 0:
+        os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+    shown = []
+
+    def read_along() -> None:
+        with contextlib.suppress(OSError):
+            while data := os.read(screen, 4096):
+                shown.append(data)
+
+    threading.Thread(target=read_along, daemon=True).start()
+
+    class Terminal:
+        shell = pid
+
+        @staticmethod
+        def types(line: str) -> None:
+            os.write(screen, line.encode() + b"\n")
+
+        @staticmethod
+        def job(word: str) -> int:
+            """The number of the one that was started with that."""
+            found: list[int] = []
+
+            def there() -> bool:
+                found[:] = [
+                    other for other in _children_of(pid)
+                    if (who := describe_process(other)) and word in who.argv
+                ]
+                return bool(found)
+
+            eventually(there)
+            return found[0]
+
+        @staticmethod
+        def foreground() -> int:
+            return os.tcgetpgrp(screen)
+
+        @staticmethod
+        def text() -> str:
+            return b"".join(shown).decode(errors="replace")
+
+    yield Terminal()
+    for other in [*(_children_of(pid) if process_state(pid) not in ("", "Z") else ()), pid]:
+        with contextlib.suppress(OSError):
+            os.kill(other, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):         # ending it has collected it as well
+        os.waitpid(pid, 0)
+    os.close(screen)
+
+
+def presumably(pid: int) -> ProcessVerdict:
+    verdict = process_threat(pid)
+    verdict.circumstantial = True
+    return verdict
+
+
+@needs_proc
+@pytest.mark.parametrize("found", ["w śledztwie", "na gorącym uczynku"])
+def test_ending_a_terminal_leaves_the_other_jobs_alone(config, bus, terminal, found):
+    """Something bad was pasted into it.  The editor started from there was ended along
+    with it, although it had been cleared by name."""
+    terminal.types("sleep 91 &")
+    editor = terminal.job("91")
+    responder = Responder(config, bus, FakeQuarantine(config))
+    if found == "w śledztwie":
+        responder.handle_process_threat(presumably(terminal.shell))
+        assert {record.pid for record in responder.suspended()} == {terminal.shell, editor}
+        responder.release(editor, "sam niczego nie zapisał")
+        responder.confirm(terminal.shell)
+    else:
+        responder.handle_process_threat(process_threat(terminal.shell))
+    assert [record.pid for record in responder.suspended()] == [terminal.shell]
+    eventually(lambda: state(editor) == "S")
+    # Decided in the window or in another terminal, all the same.
+    kill, *_ = Responder(config, bus, FakeQuarantine(config)).end_suspended(terminal.shell)
+    assert kill.ok and process_state(terminal.shell) in ("", "Z")
+    assert process_state(editor) == "S"
+    os.kill(editor, signal.SIGKILL)
+
+
+@needs_proc
+def test_whoever_stood_still_before_does_so_afterwards(config, bus, terminal):
+    """Ctrl+Z was the user's decision, and has nothing to do with any of this."""
+    terminal.types("sleep 92 &")
+    paused = terminal.job("92")
+    os.kill(paused, signal.SIGSTOP)
+    eventually(lambda: state(paused) == "T")
+    terminal.types("sleep 93 &")
+    working = terminal.job("93")
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(presumably(terminal.shell))
+    for pid in (paused, working, terminal.shell):
+        assert responder.release(pid, "to nie on").ok
+    eventually(lambda: state(working) == "S" and state(terminal.shell) == "S")
+    assert state(paused) == "T"
+
+
+@needs_proc
+@pytest.mark.parametrize("guilty", [False, True], ids=["niewinny", "winny"])
+def test_the_shell_does_not_notice_that_its_job_stands_still(config, bus, terminal, guilty):
+    """It takes the terminal back at once, and waking the job does not undo that.  The next
+    time it wants to ask the user something, it stops by itself, and nobody knows why."""
+    terminal.types("sleep 94")
+    job = terminal.job("94")
+    eventually(lambda: terminal.foreground() == job)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(presumably(job))
+    assert [record.pid for record in responder.suspended()] == [job]
+    eventually(lambda: state(job) == "T" and state(terminal.shell) == "T")
+    time.sleep(0.1)
+    if guilty:
+        responder.confirm(job, beyond_doubt=False)
+        # Now it may know, and the user can go on working there.
+        eventually(lambda: terminal.foreground() == terminal.shell and "Stopped" in terminal.text())
+        assert state(job) == "T"
+    else:
+        # Somebody else may have to clean up, should we be ended in the middle of this.
+        assert Responder(config, bus, FakeQuarantine(config)).release(job, "to nie on").ok
+        eventually(lambda: state(job) == "S" and state(terminal.shell) == "S")
+        time.sleep(0.1)
+        assert terminal.foreground() == job and "Stopped" not in terminal.text()
+
+
+@needs_proc
+def test_typing_fg_ends_nobody(config, bus, spawn, monkeypatch):
+    """In the default mode the user is asked first.  Five times ``fg`` for a program of
+    one's own, and it was gone, and its file as well."""
+    monkeypatch.setattr("aegis.realtime.responder._FASTER_THAN_TYPED", 0.02)
+    process = spawn(("sleep", "60"))
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(process.pid))
+    time.sleep(0.05)
+    for _ in range(7):
+        os.kill(process.pid, signal.SIGCONT)
+        time.sleep(0.03)
+        assert responder.enforce() == []
+    assert state(process.pid) == "T" and responder.suspended()[0].woken >= 5
+    said = [e.message for e in bus.history(types={EventType.LOG}) if "wciąż wznawia" in e.message]
+    assert len(said) == 1 and "zdecyduj w Aegis" in said[0]
+    # Who wants dangerous programs ended without being asked gets just that.
+    config.behavior_action = ActionKind.KILL_PROCESS.value
+    results = responder.enforce()
+    assert [r.kind for r in results][:1] == [ActionKind.KILL_PROCESS]
 
 
 @needs_proc

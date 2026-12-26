@@ -35,7 +35,7 @@ import os
 import signal
 import time
 from dataclasses import asdict, dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Sequence
 
 from ..config import Config
 from ..core.helpers import is_helper
@@ -56,7 +56,7 @@ from .attribution import (
 from .behavior import EVIDENCE_TTL, parse_severity, severity_at_least
 from .grip import Grip, find_waker
 from .programs import (
-    copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, name_of,
+    copies_in, could_ruin_files, fingerprint, is_installed, is_system_file, is_terminal, name_of,
     program_of, script_not_found, title_of,
 )
 
@@ -112,8 +112,11 @@ _WOKEN_TOO_OFTEN = 5
 #: It takes a tenth of a second or two, so take a break before trying again.
 _SEARCH_AGAIN_SEC = 0.3
 _WOKEN_FORGET_SEC = 60.0
-#: Held down for this long after the last attempt to wake it.
+#: Held down for this long after the last attempt to wake it, and twice as long each time.
 _HOLD_DOWN_SEC = 1.0
+_HOLD_DOWN_LONGEST = 30.0
+#: Nobody types a command more often than this.
+_FASTER_THAN_TYPED = 0.5
 #: Two that see the same turn on somebody at the same moment.  The second one leaves it.
 _JUST_NOW = 0.5
 #: Of culprits that have ended before anybody had decided, so many are remembered.
@@ -155,6 +158,11 @@ class SuspendedProcess:
     proven: bool = False             # there is no doubt left; only then ended unasked
     woken: int = 0                   # how many times somebody else has woken it lately
     woken_at: float = 0.0
+    rushed: int = 0                  # how many of these came faster than anybody can type
+    # Those among them who stood still before, and whoever waits for it in the terminal it
+    # was started from and must not notice that it stands still.
+    asleep: list[tuple[int, float]] = field(default_factory=list)
+    waiting: list[tuple[int, float]] = field(default_factory=list)
     # What it was known by before: pid and start time of processes that have ended.
     formerly: list[tuple[int, float]] = field(default_factory=list)
     # Whom it kept waking up, or would, given the chance: the same two of each.
@@ -188,6 +196,13 @@ class SuspendedProcess:
     def restless(self) -> bool:
         """Is somebody waking it up?  Then there is no telling what it gets done meanwhile."""
         return 0.0 <= time.time() - self.woken_at < _HOLD_DOWN_SEC
+
+    @property
+    def held_down(self) -> bool:
+        """The more often somebody has done so, the longer we are prepared for the next time."""
+        return 0.0 <= time.time() - self.woken_at < min(
+            _HOLD_DOWN_SEC * 2 ** max(0, self.woken - 1), _HOLD_DOWN_LONGEST
+        )
 
     def is_known_as(self, pid: int) -> bool:
         return pid == self.pid or any(pid == former for former, _created in self.formerly)
@@ -223,6 +238,8 @@ class SuspendedProcess:
         record.tree = {int(pid): float(created) for pid, created in dict(record.tree).items()}
         record.formerly = [(int(pid), float(created)) for pid, created in record.formerly]
         record.wakes = [(int(pid), float(created)) for pid, created in record.wakes]
+        record.asleep = [(int(pid), float(created)) for pid, created in record.asleep]
+        record.waiting = [(int(pid), float(created)) for pid, created in record.waiting]
         if record.examiner is not None:
             record.examiner = (int(record.examiner[0]), float(record.examiner[1]))
         record.lost, record.lost_in_all = [*map(str, record.lost)], int(record.lost_in_all)
@@ -667,29 +684,40 @@ class Responder:
                 return self._report(
                     target, "sprawdza to właśnie inny Aegis", threat=verdict.threat_name
                 )
+            asleep = self._asleep_already(pid)
+            if record.presumed:
+                record.waiting = self._waiting_for(pid)
             # On record first: should Aegis be ended this very moment, it would be frozen
             # without anybody knowing.
             self._suspended[pid] = record
             self._save_suspended()
+            for shell, _created in record.waiting:
+                self._signal(shell, "suspend")
             stopped = self._freeze(pid)
             record.tree = stopped
             if pid not in record.tree:
                 del self._suspended[pid]
                 self._save_suspended()
+                self._let_them_know(record)
                 return self._refuse(
                     target,
                     "nie udało się wstrzymać procesu (brak uprawnień albo już się zakończył)",
                     kind=ActionKind.SUSPEND_PROCESS,
                 )
             companions: list[SuspendedProcess] = []
-            if record.presumed:
+            if record.presumed or info is not None and is_terminal(info):
                 record.tree, *others = self._by_program(stopped, first=pid)
-                companions = self._try_as_well(
-                    others, record, f"uruchomił go {record.label}, na którego wskazują poszlaki"
-                )
+                if record.presumed:
+                    companions = self._try_as_well(
+                        others, record, f"uruchomił go {record.label}, na którego wskazują poszlaki"
+                    )
+                else:                        # what else the user is doing there
+                    self._wake(member for tree in others for member in tree.items()
+                               if member not in asleep)
             self._beyond_reach |= set(self._members(pid)) - record.tree.keys()
             for stopped_now in (record, *companions):
                 stopped_now.since = time.time()
+                stopped_now.asleep = [who for who in stopped_now.tree.items() if who in asleep]
                 self._note_copies(stopped_now)
             self._save_suspended()
         started = f", a z nim: {', '.join(c.label for c in companions)}" if companions else ""
@@ -783,7 +811,57 @@ class Responder:
                     return member
         return None
 
-    def _freeze(self, pid: int) -> dict[int, float]:
+    def _asleep_already(self, pid: int) -> set[tuple[int, float]]:
+        """Who of them has been stopped by the user, with Ctrl+Z say, and is to stay so."""
+        if not _HAVE_PROC:
+            return set()
+        ours = {member for record in self._suspended.values() for member in record.tree}
+        return {
+            (member, self._start_time(member))
+            for member in self._collect_tree(pid, forbidden=self._untouchable())
+            if member not in ours and self._is_stopped(member) and self._process_exists(member)
+        }
+
+    def _waiting_for(self, pid: int) -> list[tuple[int, float]]:
+        """The shell in whose foreground it is running, and whoever has started that one.
+
+        As soon as a shell sees that its foreground job stands still, it takes the terminal
+        back.  Waking the job up again does not undo that: it goes on in the background, and
+        cannot ask the user anything any more.  So whoever is waiting for it has to stand
+        still as well, from before it is stopped until after it goes on.
+        """
+        found: list[tuple[int, float]] = []
+        try:
+            _name, fields = _stat(pid)
+            session, terminal = fields[3], int(fields[4])
+            if not terminal or fields[2] != fields[5]:
+                return []                    # not in the foreground of any
+            own = self._untouchable() | {
+                member for record in self._suspended.values() for member in record.tree
+            }
+            while len(found) < 16:
+                boss = int(fields[1])
+                _name, fields = _stat(boss)
+                if fields[3] != session:
+                    break
+                if boss in own or boss <= 1 or self._is_protected(boss):
+                    return []
+                found.append((boss, self._start_time(boss)))
+        except (OSError, ValueError, IndexError):
+            pass
+        return found[::-1]                   # whoever is waiting for the others comes first
+
+    def _let_them_know(self, record: SuspendedProcess) -> None:
+        """Whoever was kept from noticing may look at it now."""
+        self._wake(reversed(record.waiting))
+        record.waiting = []
+
+    def _wake(self, those: Iterable[tuple[int, float]]) -> bool:
+        return all([
+            self._signal(pid, "resume") for pid, created in those if self._is_there(pid, created)
+        ])
+
+    def _freeze(self, pid: int, but: Collection[int] = ()) -> dict[int, float]:
         """Stop a whole program: *pid* first, so that it cannot start anybody else.
 
         Returns everybody who has been stopped, and when they were started.
@@ -793,7 +871,9 @@ class Responder:
         frozen = {pid: self._start_time(pid)}
         for _ in range(5):
             pending = [
-                p for p in reversed(self._collect_tree(pid, forbidden=self._untouchable()))
+                p for p in reversed(
+                    self._collect_tree(pid, forbidden=self._untouchable() | set(but))
+                )
                 if p not in frozen
             ]
             if not pending:
@@ -1056,6 +1136,9 @@ class Responder:
                 if now - record.woken_at > _WOKEN_FORGET_SEC:
                     record.woken = 0
                     mention.append(record.label)
+                record.rushed = record.rushed + 1 if (
+                    0.0 <= now - record.woken_at < _FASTER_THAN_TYPED
+                ) else 0
                 record.woken += 1
                 record.woken_at = now
         self._save_suspended()
@@ -1066,7 +1149,7 @@ class Responder:
     def _hold_down(self) -> None:
         """Those who are being woken up stand still all the same, as long as that goes on."""
         no_longer = self._grip.hold({
-            member for record in self._suspended.values() if record.restless
+            member for record in self._suspended.values() if record.held_down
             for member in record.tree
         })
         still = {member for record in self._suspended.values() for member in record.tree}
@@ -1150,13 +1233,25 @@ class Responder:
     def enforce(self) -> list[ActionResult]:
         """Deal with programs that somebody keeps waking up, and nobody knows who.
 
-        A proven culprit is ended: there is no point in holding it down until the user
-        has time.  Anybody else is up to the user - it could be an innocent program that
-        is woken along with the culprit.
+        A proven culprit is ended if it goes too fast to hold it down until the user has
+        time.  Anybody else is up to the user - it could be an innocent program that is
+        woken along with the culprit.  And if it goes slowly, it may well be the user who
+        does so, by typing ``fg``: nobody has been asked yet then.
         """
         results: list[ActionResult] = []
+        wanted = self._config.behavior_action == ActionKind.KILL_PROCESS.value
         for record in self.suspended():
             if record.woken < _WOKEN_TOO_OFTEN:
+                continue
+            if record.rushed < _WOKEN_TOO_OFTEN - 1 and not (record.proven and wanted):
+                if record.woken == _WOKEN_TOO_OFTEN:
+                    record.woken += 1        # said once
+                    self._say(
+                        f"Ktoś wciąż wznawia program {record.label}, a ja go zatrzymuję. Jeśli to "
+                        "Ty (na przykład poleceniem fg), zdecyduj w Aegis: zakończyć go albo "
+                        "wznowić.",
+                        level="error",
+                    )
                 continue
             if not record.proven:
                 if record.woken == _WOKEN_TOO_OFTEN:
@@ -1209,6 +1304,7 @@ class Responder:
                 record.severity = evidence.severity.value
             lost = self._note_losses(record)
             wrongly = self._clear_names(record)
+            self._let_them_know(record)
             self._save_suspended()
         for name in wrongly:
             self._say(
@@ -1292,11 +1388,11 @@ class Responder:
             self._save_suspended()
             self._hold_down()
             # Children first: the parent may be waiting for them.
-            tree = [
-                p for p, created in reversed(record.tree.items())
-                if p != pid and self._is_there(p, created)
-            ]
-            ok = all([self._signal(p, "resume") for p in [*tree, pid]])
+            ok = self._wake(
+                who for who in sorted(reversed(record.tree.items()), key=lambda who: who[0] == pid)
+                if who not in record.asleep
+            )
+            self._let_them_know(record)
             if not ok and self._process_exists(pid) and self._is_stopped(pid):
                 self._suspended[pid] = record
                 for who in ((pid, record.created), *record.tree.items(), *record.formerly):
@@ -1353,8 +1449,10 @@ class Responder:
             pid, dry=self.dry_run, force=True, created=record.created,
             also=[member for member, created in record.tree.items()
                   if self._is_there(member, created)],
+            but=self._others_it_has_started(record),
         )
         with self._lock:
+            self._let_them_know(record)
             self._read_decisions()           # others may have been suspended meanwhile
             if kill.ok and not self.dry_run:
                 self._suspended.pop(pid, None)
@@ -1370,6 +1468,18 @@ class Responder:
         for result in results:
             self._publish(result, record.threat_name, pid=pid)
         return results
+
+    def _others_it_has_started(self, record: SuspendedProcess) -> set[int]:
+        """Whoever was running before and is not part of the program.
+
+        They were stopped along with it and have been cleared: the user's other jobs in the
+        same terminal, or an editor with something in it that has not been saved.
+        """
+        own = {*record.tree, *self._members(record.pid)}
+        return {
+            member for member in self._descendants(list(own)) if member not in own
+            and wall_clock(self._start_time(member)) < record.since
+        }
 
     def _end_what_is_over(self, pid: int) -> list[ActionResult]:
         """It has ended by itself, but its file is still there - or it is running again."""
@@ -1838,11 +1948,12 @@ class Responder:
 
     def _kill_tree(
         self, pid: int, *, dry: bool, force: bool = False, created: float = 0.0,
-        also: Iterable[int] = (),
+        also: Iterable[int] = (), but: Collection[int] = (),
     ) -> ActionResult:
         """Implementation of :meth:`kill_process_tree` without publishing.
 
-        *also* names processes known to belong to it that can no longer be found that way.
+        *also* names processes known to belong to it that can no longer be found that way,
+        and *but* those that do not, although it has started them.
 
         With *force* the tree is frozen and killed outright.  Asking a program
         politely and waiting is right for one that merely misbehaves; one that is
@@ -1862,8 +1973,8 @@ class Responder:
             return self._refuse(target, reason)
 
         if force and not dry:
-            self._freeze(pid)
-        tree = self._collect_tree(pid, forbidden=self._untouchable())
+            self._freeze(pid, but)
+        tree = self._collect_tree(pid, forbidden=self._untouchable() | set(but))
         tree = [*(member for member in also if member not in tree), *tree]
         if not tree:
             return self._refuse(target, f"proces o PID {pid} nie istnieje")

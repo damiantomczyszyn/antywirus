@@ -296,12 +296,20 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Nie da się wstrzymać ani zakończyć PID 1, samego Aegis, jego przodków, wątków
   jądra ani programów, na których opiera się pulpit.
 * Numery procesów wracają do obiegu, więc każdy jest sprawdzany z czasem startu.
-* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią.
+* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią. Kogo
+  śledztwo oczyściło, tego „Zakończ” już nie rusza, choćby uruchomił go winny: edytor
+  z tego samego terminala działa dalej. Co wstrzymał sam użytkownik (Ctrl+Z), zostaje
+  wstrzymane.
+* Gdy na próbę staje program z pierwszego planu terminala, na chwilę staje też jego
+  powłoka. Inaczej zabrałaby mu terminal, a po wznowieniu nie umiałby już o nic zapytać.
 * Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu
   terminala), jest zatrzymywany ponownie. Gdy ktoś budzi go uporczywie, Aegis
   przytrzymuje go siłą i doświadczeniem ustala, kto to: zatrzymuje na chwilę
   podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik winnego
-  dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym.
+  dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym. Bez pytania
+  kończony jest tylko taki winny, którego ktoś budzi szybciej, niż da się pisać na
+  klawiaturze: kilka razy wpisane `fg` to nie atak, tylko użytkownik, który jeszcze nie
+  zdecydował.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
   samej treści: te, z których był uruchamiany, i te, które leżą obok, oraz jego własne

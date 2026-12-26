@@ -19,7 +19,7 @@ from .attribution import ProcessInfo
 
 __all__ = [
     "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_installed",
-    "is_interpreter", "is_system_file", "is_tool", "name_of", "program_of",
+    "is_interpreter", "is_system_file", "is_terminal", "is_tool", "name_of", "program_of",
     "script_not_found", "title_of",
 ]
 
@@ -152,6 +152,11 @@ def title_of(path: str) -> str:
     """What to call the program in that file.  With ``python3 -m`` its folder has the name."""
     folder, name = os.path.split(path)
     return os.path.basename(folder) or name if name == "__main__.py" else name
+
+
+def is_terminal(info: ProcessInfo) -> bool:
+    """An interpreter without a script or code: somebody is typing, or did so once."""
+    return is_interpreter(info.exe) and _file_or_code(info) == (None, "")
 
 
 def script_not_found(info: ProcessInfo) -> str:
