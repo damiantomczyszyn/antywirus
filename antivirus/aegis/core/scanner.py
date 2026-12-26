@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
+from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, count_pl, fuse
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -73,7 +73,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 5
+CACHE_REVISION = 6
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -228,7 +228,8 @@ class Scanner:
             self._last_progress = now
         self._publish(
             EventType.SCAN_PROGRESS,
-            f"Przeskanowano {stats.files_scanned} plików, zagrożeń: {stats.threats_found}",
+            f"Przeskanowano {count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
+            f"zagrożeń: {stats.threats_found}",
             current=current,
             files_scanned=stats.files_scanned,
             files_skipped=stats.files_skipped,
@@ -391,6 +392,8 @@ class Scanner:
             severity=verdict.severity.value,
             score=verdict.score,
             threat_name=verdict.threat_name,
+            # What was not enough to call it a threat.  Nobody else hears of that.
+            hints=[] if verdict.is_threat else [d.to_dict() for d in verdict.detections],
             incomplete=verdict.incomplete,
             trusted=verdict.trusted,
             size=verdict.size,
@@ -851,14 +854,16 @@ class Scanner:
             if cancelled:
                 self._publish(
                     EventType.SCAN_CANCELLED,
-                    f"Skanowanie przerwane po {stats.files_scanned} plikach.",
+                    "Skanowanie przerwane po "
+                    f"{count_pl(stats.files_scanned, 'pliku', 'plikach', 'plikach')}.",
                     level="warning",
                     **stats.to_dict(),
                 )
             else:
                 self._publish(
                     EventType.SCAN_FINISHED,
-                    f"Skanowanie zakończone: {stats.files_scanned} plików, "
+                    "Skanowanie zakończone: "
+                    f"{count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
                     f"znalezisk: {stats.threats_found}, czas: {stats.duration:.1f} s",
                     level="warning" if stats.threats_found else "success",
                     **stats.to_dict(),
@@ -1043,13 +1048,17 @@ class Scanner:
 
 #: First bytes of programs for Windows, Linux and macOS, and of scripts.
 _PROGRAM_BEGINS = (
-    b"MZ", b"#!", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
+    b"MZ", b"#!", b"<?php", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
 )
 
-#: Names under which a text is run as it is.
+#: Names under which a file is run although its first bytes do not say so: by a double click,
+#: by its interpreter, while a package is being installed, or by every terminal that opens.
 _SCRIPT_NAMES = (
-    ".bat", ".cmd", ".hta", ".js", ".jse", ".lnk", ".msi", ".ps1", ".psm1", ".sh", ".vbe",
-    ".vbs", ".wsf", ".wsh",
+    ".bat", ".cmd", ".hta", ".lnk", ".msi", ".ps1", ".psm1", ".vbe", ".vbs", ".wsf", ".wsh",
+    ".js", ".jse", ".cjs", ".mjs", ".php", ".phtml", ".pl", ".pm", ".rb", "rakefile",
+    ".py", ".pyc", ".pyw", ".pth", ".sh", ".bash", ".zsh", ".command", ".desktop", ".service",
+    ".mk", "makefile", "pkgbuild",
+    ".bashrc", ".bash_profile", ".profile", ".xprofile", ".zshenv", ".zprofile", ".zshrc",
 )
 
 

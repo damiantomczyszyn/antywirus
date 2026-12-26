@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import io
 import json
 import os
+import shutil
+import signal
 import stat
+import struct
+import subprocess
 import sys
 import tarfile
 import threading
@@ -89,7 +94,7 @@ def test_entry_metadata(vault: Quarantine, victim, eicar_bytes) -> None:
 def test_threat_name_falls_back_to_the_verdict(vault: Quarantine, victim) -> None:
     from aegis.models import Detection, DetectionLayer
 
-    verdict = FileVerdict(path=str(victim))
+    verdict = FileVerdict(path=str(victim), severity=Severity.HIGH)
     verdict.detections = [
         Detection(
             layer=DetectionLayer.SIGNATURE,
@@ -371,7 +376,7 @@ def test_restore_reports_a_missing_vault_file(vault: Quarantine, victim) -> None
 
 def test_restore_works_without_hard_links(vault, victim, eicar_bytes, monkeypatch) -> None:
     """FAT drives and some network shares do not support them."""
-    if getattr(os, "geteuid", lambda: 1)() == 0:
+    with contextlib.suppress(AttributeError, OSError):          # only root may give files away
         os.chown(victim, 54321, 54321)
     owner = os.stat(victim).st_uid
     entry_id = quarantine_one(vault, victim)
@@ -442,6 +447,363 @@ def test_restore_brings_back_the_modification_time(vault, victim) -> None:
     os.utime(victim, ns=(10**18, 10**18))
     assert vault.restore(quarantine_one(vault, victim)).ok
     assert os.stat(victim).st_mtime_ns == 10**18
+
+
+# --------------------------------------------------------------------------
+# who may do what with a restored file
+# --------------------------------------------------------------------------
+ACL, DEFAULT_ACL = "system.posix_acl_access", "system.posix_acl_default"
+has_modes = pytest.mark.skipif(os.name == "nt", reason="nie ma tam takich praw")
+
+
+def access_list(**rights: int) -> bytes:
+    """As Linux keeps it: for the owner, one more person, the group, the most of these, others."""
+    kinds = {"user": 1, "friend": 2, "group": 4, "mask": 16, "other": 32}
+    return struct.pack("<L", 2) + b"".join(
+        struct.pack("<HHL", kinds[who], what, os.geteuid() if who == "friend" else 0xFFFFFFFF)
+        for who, what in rights.items()
+    )
+
+
+def attach(path, name: str, value: bytes) -> None:
+    try:
+        os.setxattr(path, name, value)
+    except (AttributeError, OSError) as exc:
+        pytest.skip(f"system plików nie ma takich atrybutów: {exc}")
+
+
+def described(path) -> tuple[int, dict[str, bytes]]:
+    names = os.listxattr(path) if hasattr(os, "listxattr") else []
+    return stat.S_IMODE(os.stat(path).st_mode), {name: os.getxattr(path, name) for name in names}
+
+
+def refuse(number: int, when=lambda *_: True):
+    """In place of a function of ``os`` that is not allowed or not there."""
+    def instead(*arguments, **_kwargs):
+        if when(*arguments):
+            raise OSError(number, os.strerror(number))
+
+    return instead
+
+
+def rewrite(vault: Quarantine, entry_id: str, change) -> Quarantine:
+    """Alter a description, and a vault that has not read it yet."""
+    meta = vault.vault_dir / f"{entry_id}{META_SUFFIX}"
+    saved = json.loads(meta.read_text(encoding="utf-8"))
+    change(saved)
+    meta.write_text(json.dumps(saved), encoding="utf-8")
+    return Quarantine(vault.config)
+
+
+@pytest.mark.parametrize("links", [True, False], ids=["dowiązania", "bez-dowiązań"])
+@pytest.mark.parametrize("rights", [
+    {"user": 6, "friend": 6, "group": 0, "mask": 6, "other": 0},
+    {"user": 4, "friend": 4, "group": 0, "mask": 4, "other": 4},   # no attributes after this
+], ids=["0660", "0444"])
+def test_a_file_that_was_shared_is_shared_again(vault, victim, monkeypatch, links, rights) -> None:
+    """The other person was locked out, and the group, which had no rights, could write to it."""
+    attach(victim, "user.xdg.origin.url", b"https://example.org/\xff\x00")
+    attach(victim, ACL, access_list(**rights))
+    before = described(victim)
+    assert before[1].keys() == {"user.xdg.origin.url", ACL}
+    if not links:
+        monkeypatch.setattr(module.os, "link", refuse(errno.EPERM))
+    result = vault.restore(quarantine_one(vault, victim))
+    assert (result.ok, result.note) == (True, "") and described(victim) == before
+
+
+@pytest.mark.parametrize("rights, after", [
+    ({"user": 6, "friend": 6, "group": 0, "mask": 6, "other": 0}, 0o600),
+    ({"user": 6, "friend": 0, "group": 4, "mask": 4, "other": 4}, 0o600),
+    ({"user": 7, "friend": 7, "group": 5, "mask": 7, "other": 5}, 0o755),
+], ids=["dla-jednej-osoby", "prócz-jednej-osoby", "dla-wszystkich"])
+def test_a_lost_access_list_opens_the_file_to_nobody(
+    vault, victim, monkeypatch, rights, after
+) -> None:
+    """The bits of the group stand for the most that is in the list, and so they came back."""
+    attach(victim, "user.a", b"1")
+    attach(victim, ACL, access_list(**rights))
+    entry_id, genuine = quarantine_one(vault, victim), os.setxattr
+
+    def only_ordinary_ones(path, name, value) -> None:
+        refuse(errno.EOPNOTSUPP)() if name == ACL else genuine(path, name, value)
+
+    monkeypatch.setattr(module.os, "setxattr", only_ordinary_ones)
+    result = vault.restore(entry_id)
+    assert result.ok and "ACL" in result.describe() and "mniej praw" in result.note
+    assert described(victim) == (after, {"user.a": b"1"})
+
+
+def test_attributes_that_do_not_come_back_are_named(vault, victim, monkeypatch) -> None:
+    for name in ("user.a", "user.\x1b[2J", "user.b", "user.c", "user.d", "user.e"):
+        attach(victim, name, b"1")
+    entry_id = quarantine_one(vault, victim)
+    monkeypatch.setattr(module.os, "setxattr", refuse(errno.EOPNOTSUPP))
+    result = vault.restore(entry_id)
+    assert result.ok and "user.a" in result.note and "i innych" in result.note
+    assert result.note.isprintable() and "praw" not in result.note
+    assert described(victim) == (0o644, {})
+
+
+def test_nobody_gets_rights_from_the_folder_the_file_did_not_give(vault, victim) -> None:
+    """New files in a shared folder inherit its access list.  This one is not new."""
+    attach(victim.parent, DEFAULT_ACL, access_list(user=7, friend=7, group=7, mask=7, other=0))
+    victim.chmod(0o640)
+    assert vault.restore(quarantine_one(vault, victim)).ok
+    assert described(victim) == (0o640, {})
+
+
+@has_modes
+@pytest.mark.parametrize("before, after", [
+    (0o664, 0o644), (0o640, 0o600), (0o604, 0o600), (0o4755, 0o755), (0o600, 0o600),
+], ids=oct)
+def test_another_group_does_not_get_the_rights_of_the_former(
+    vault, victim, monkeypatch, before, after
+) -> None:
+    """Who is not a member any more cannot give the file back to the group.  On some systems
+    all users share the one that it belongs to then."""
+    victim.chmod(before)
+    entry_id = quarantine_one(vault, victim)
+    vault = rewrite(vault, entry_id, lambda saved: saved.update(owner=[saved["owner"][0], 54321]))
+    monkeypatch.setattr(module.os, "chown", refuse(errno.EPERM))
+    result = vault.restore(entry_id)
+    assert result.ok and "grupy" in result.note and "właściciela" not in result.note
+    assert ("mniej praw" in result.note) == (before != after)
+    assert stat.S_IMODE(victim.stat().st_mode) == after
+
+
+@has_modes
+@pytest.mark.parametrize("before, after", [(0o664, 0o664), (0o4775, 0o775)], ids=oct)
+def test_a_new_owner_is_no_reason_to_shut_out_the_group(
+    vault, victim, monkeypatch, before, after
+) -> None:
+    """In a folder that people share, whoever restores a file is not always the one it was
+    of.  But a program must not run with the rights of a new owner instead of the old one's."""
+    victim.chmod(before)
+    entry_id = quarantine_one(vault, victim)
+    vault = rewrite(vault, entry_id, lambda saved: saved.update(owner=[54321, saved["owner"][1]]))
+    monkeypatch.setattr(module.os, "chown", refuse(errno.EPERM, lambda _file, user, _group: user != -1))
+    result = vault.restore(entry_id)
+    assert result.ok and "właściciela" in result.note and "grupy" not in result.note
+    assert stat.S_IMODE(victim.stat().st_mode) == after
+
+
+@has_modes
+@pytest.mark.parametrize("links", [True, False], ids=["dowiązania", "bez-dowiązań"])
+@pytest.mark.parametrize("mode", [0o000, 0o200, 0o1600, 0o6755], ids=oct)
+def test_unusual_rights_come_back_as_they_were(vault, victim, monkeypatch, mode, links) -> None:
+    """Also those with which only root can have taken the file away."""
+    entry_id = quarantine_one(vault, victim)
+    vault = rewrite(vault, entry_id, lambda saved: saved["entry"].update(original_mode=mode))
+    if not links:
+        monkeypatch.setattr(module.os, "link", refuse(errno.EPERM))
+    result = vault.restore(entry_id)
+    assert (result.ok, result.note) == (True, ""), result.detail
+    assert stat.S_IMODE(victim.stat().st_mode) == mode
+
+
+@has_modes
+@pytest.mark.parametrize("holding", [True, False], ids=["Linux", "macOS"])
+def test_a_private_folder_is_private_again(vault, tmp_path, eicar_bytes, monkeypatch, holding) -> None:
+    """When it had to be made anew, everybody could look into it."""
+    monkeypatch.setattr(module, "_CAN_HOLD", holding and module._CAN_HOLD)
+    modes = {"tajne": 0o700, "tajne/a": 0o750, "tajne/a/b": 0o500}
+    target = tmp_path / "tajne" / "a" / "b" / "e.com"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(eicar_bytes)
+    for name, mode in modes.items():
+        (tmp_path / name).chmod(mode | 0o200)                  # or it could not be taken away
+    entry_id = quarantine_one(vault, target)
+    vault = rewrite(vault, entry_id, lambda saved: saved["folders"][-1].update(mode=modes["tajne/a/b"]))
+    shutil.rmtree(tmp_path / "tajne")
+    seen, genuine = [], module._place_new
+
+    def look(*arguments) -> None:
+        seen.extend(stat.S_IMODE((tmp_path / name).stat().st_mode) & 0o077 for name in modes)
+        genuine(*arguments)
+
+    monkeypatch.setattr(module, "_place_new", look)
+    result = vault.restore(entry_id)
+    assert (result.ok, result.note) == (True, "") and target.read_bytes() == eicar_bytes
+    assert seen == [0, 0, 0], "dopóki nie jest gotowe, nikt inny nie może tam zajrzeć"
+    assert {name: stat.S_IMODE((tmp_path / name).stat().st_mode) for name in modes} == modes
+    target.parent.chmod(0o700)
+
+
+def test_a_shared_folder_is_shared_again(vault, victim) -> None:
+    both = access_list(user=7, friend=7, group=0, mask=7, other=0)
+    attach(victim.parent, DEFAULT_ACL, both)
+    attach(victim.parent, ACL, both)
+    entry_id, before = quarantine_one(vault, victim), described(victim.parent)
+    victim.parent.rmdir()
+    result = vault.restore(entry_id)
+    assert (result.ok, result.note) == (True, "") and described(victim.parent) == before
+
+
+@has_modes
+def test_a_folder_that_cannot_be_the_same_is_mentioned(vault, victim, monkeypatch) -> None:
+    victim.parent.chmod(0o770)
+    entry_id = quarantine_one(vault, victim)
+    vault = rewrite(vault, entry_id, lambda saved: saved["folders"][-1].update(owner=[54321, 54321]))
+    victim.parent.rmdir()
+    monkeypatch.setattr(module.os, "chown", refuse(errno.EPERM))
+    result = vault.restore(entry_id)
+    assert result.ok and str(victim.parent) in result.note and "mniej praw" in result.note
+    assert stat.S_IMODE(victim.parent.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(not module._CAN_HOLD, reason="system nie pozwala trzymać folderu")
+def test_a_folder_put_in_place_of_the_new_one_keeps_its_rights(vault, victim, monkeypatch) -> None:
+    """Whoever owns the folder above can do that.  Aegis run by root would give it away."""
+    entry_id, genuine = quarantine_one(vault, victim), os.mkdir
+    vault = rewrite(vault, entry_id, lambda saved: saved["folders"][-1].update(mode=0o777))
+    victim.parent.rmdir()
+    private = victim.parent.with_name("cudze")
+    private.mkdir(0o700)
+    (private / "klucz").write_text("tajne")
+
+    def swapped(name, *arguments, **keywords) -> None:
+        genuine(name, *arguments, **keywords)
+        if name == victim.parent.name:
+            victim.parent.rmdir()
+            private.rename(victim.parent)
+
+    monkeypatch.setattr(module.os, "mkdir", swapped)
+    assert vault.restore(entry_id).ok
+    assert (victim.parent / "klucz").exists()
+    assert stat.S_IMODE(victim.parent.stat().st_mode) == 0o700
+
+
+def test_entries_without_these_details_are_restored_all_the_same(vault, victim) -> None:
+    """Those of the version before."""
+    entry_id = quarantine_one(vault, victim)
+
+    def as_before(saved) -> None:
+        for name in ("mode", "attributes", "folders"):
+            del saved[name]
+
+    vault = rewrite(vault, entry_id, as_before)
+    victim.parent.rmdir()
+    result = vault.restore(entry_id)
+    assert (result.ok, result.note) == (True, "") and described(victim)[0] == 0o644
+
+
+@pytest.mark.parametrize("damage", [{"attributes": [1]}, {"folders": "abc"}, {"owner": 7}])
+def test_damaged_details_affect_only_their_own_entry(vault, victim, tmp_path, damage) -> None:
+    other = tmp_path / "drugi.bin"
+    other.write_bytes(b"x")
+    entry_id, sound = quarantine_one(vault, victim), quarantine_one(vault, other)
+    vault = rewrite(vault, entry_id, lambda saved: saved.update(damage))
+    assert [entry.entry_id for entry in vault.list()] == [sound]
+
+
+def test_a_system_without_attributes_is_no_obstacle(vault, victim, monkeypatch) -> None:
+    for name in ("listxattr", "getxattr", "setxattr", "removexattr"):
+        monkeypatch.delattr(module.os, name, raising=False)
+    result = vault.restore(quarantine_one(vault, victim))
+    assert (result.ok, result.note) == (True, "") and victim.exists()
+
+
+# --------------------------------------------------------------------------
+# runs that were interrupted
+# --------------------------------------------------------------------------
+def test_what_an_interrupted_run_has_left_is_removed(config, victim, monkeypatch) -> None:
+    """Twenty of them took up 174 MB, and neither the list nor "purge" knew about them."""
+    entry_id = quarantine_one(Quarantine(config), victim)
+    vault, home = config.quarantine_dir, victim.parent
+    left = [
+        vault / ".q-0123456789abcdef.tmp", vault / ".q-ab_1x9.tmp", vault / ".meta-ab_1x9.tmp",
+        home / ".restore-0123456789abcdef",
+    ]
+    others = [
+        vault / "moje.tmp", vault / ".q-notatki", vault / f"0123456789abcdef{ENTRY_SUFFIX}",
+        # Anybody may call a file that in a folder that is not ours.
+        home / ".restore-moje", home / ".q-moje.tmp", home / ".meta-moje.tmp",
+    ]
+    for path in (*left, *others):
+        path.write_bytes(b"x" * 100)
+    vault = Quarantine(config)
+    assert len(vault) == 1 and all(path.exists() for path in left)      # it may still go on
+    monkeypatch.setattr(module, "_ABANDONED", -1.0)
+    assert vault.restore(entry_id).ok
+    assert [path.name for path in left if path.exists()] == []
+    assert [path.name for path in others if not path.exists()] == []
+
+
+def kill_in_the_middle(config, action: str, what: object, function: str, call: int = 1) -> None:
+    """Of what?  Of the *call*-th use of ``os.<function>`` by another process."""
+    killed = subprocess.run([sys.executable, "-c", (
+        "import os, signal, sys; from pathlib import Path; from aegis.config import Config\n"
+        "from aegis.core.quarantine import Quarantine\n"
+        "home, action, what, name, left = *sys.argv[1:5], [int(sys.argv[5])]\n"
+        "genuine = getattr(os, name)\n"
+        "def deadly(*arguments, **keywords):\n"
+        "    left[0] -= 1\n"
+        "    return genuine(*arguments, **keywords) if left[0] else os.kill(os.getpid(), signal.SIGKILL)\n"
+        "setattr(os, name, deadly); getattr(Quarantine(Config(data_dir=Path(home))), action)(what)\n"
+    ), str(config.data_dir), action, str(what), function, str(call)], timeout=30)
+    assert killed.returncode == -signal.SIGKILL
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="wymaga SIGKILL")
+@pytest.mark.parametrize("function, call", [("fsync", 1), ("fsync", 2), ("replace", 1), ("unlink", 1)])
+def test_whoever_is_killed_loses_nothing_and_leaves_nothing_for_good(
+    config, victim, eicar_bytes, monkeypatch, function, call
+) -> None:
+    kill_in_the_middle(config, "quarantine", victim, function, call)
+    assert victim.read_bytes() == eicar_bytes
+    monkeypatch.setattr(module, "_ABANDONED", -1.0)
+    vault = Quarantine(config)
+    listed = 1 if function == "unlink" else 0                  # in both places, which shows
+    assert len(vault) == listed and len(list(vault.vault_dir.iterdir())) == 2 * listed
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="wymaga SIGKILL")
+@pytest.mark.parametrize("function", ["fsync", "link"])
+def test_a_restore_that_was_killed_is_simply_repeated(config, victim, eicar_bytes, function) -> None:
+    """Nobody waits for an hour with that, and nobody would ever look for the first copy."""
+    entry_id = quarantine_one(Quarantine(config), victim)
+    kill_in_the_middle(config, "restore", entry_id, function)
+    assert not victim.exists() and len(list(victim.parent.iterdir())) == 1
+    assert Quarantine(config).restore(entry_id).ok
+    assert list(victim.parent.iterdir()) == [victim] and victim.read_bytes() == eicar_bytes
+
+
+@pytest.mark.parametrize("too_late", [False, True], ids=["przed", "po"])
+def test_whoever_loses_the_unfinished_copy_still_has_the_file(
+    vault, victim, eicar_bytes, monkeypatch, too_late
+) -> None:
+    """Somebody else restores the same file, takes our copy for a leftover, and is killed."""
+    entry_id = quarantine_one(vault, victim)
+    genuine = os.link
+
+    def link(*arguments, **keywords):
+        if too_late:
+            genuine(*arguments, **keywords)
+        for copy in victim.parent.glob(".restore-*"):
+            copy.unlink()
+        if not too_late:
+            genuine(*arguments, **keywords)
+
+    monkeypatch.setattr(os, "link", link)
+    result = vault.restore(entry_id)
+    assert result.ok and not result.note, result.detail
+    assert victim.read_bytes() == eicar_bytes and vault.list() == []
+
+
+def test_who_takes_too_long_loses_no_file(vault, victim, monkeypatch) -> None:
+    """A computer may sleep for a night in the middle, and another window wake up first."""
+    genuine = vault._store
+
+    def slowly(*arguments):
+        stored = genuine(*arguments)
+        monkeypatch.setattr(module, "_ABANDONED", -1.0)
+        assert Quarantine(vault.config).list() == []
+        return stored
+
+    monkeypatch.setattr(vault, "_store", slowly)
+    assert vault.quarantine(victim).ok is False
+    assert victim.exists() and vault.list() == [] and list(vault.vault_dir.iterdir()) == []
 
 
 def test_restore_rejects_a_target_inside_the_product(config, victim) -> None:
@@ -601,8 +963,8 @@ def meanwhile(vault, monkeypatch, action, times: int = 1) -> None:
     """Have *action* happen between the copy to the vault and the end of the original."""
     describe, left = vault._write_meta, [times]
 
-    def busy(record):
-        describe(record)
+    def busy(*arguments):
+        describe(*arguments)
         if left[0]:
             left[0] -= 1
             action()
@@ -768,10 +1130,13 @@ def link_by_somebody_else(monkeypatch):
     """Makes a link that belongs neither to us nor to the system."""
     def make(link, target) -> None:
         link.symlink_to(target)
-        if os.geteuid() == 0:
-            os.lchown(link, 54321, 54321)
-        else:
+        if os.geteuid() != 0:
             monkeypatch.setattr(module.os, "geteuid", lambda: 54321)
+            return
+        try:
+            os.lchown(link, 54321, 54321)
+        except OSError as exc:            # "root" in a container that an ordinary user has started
+            pytest.skip(f"nie ma tu nikogo innego: {exc}")
 
     if not hasattr(os, "geteuid"):
         pytest.skip("wymaga właścicieli plików")
@@ -900,7 +1265,8 @@ def test_a_file_in_another_container_is_not_mistaken_for_one_here(
     vault, victim, monkeypatch
 ) -> None:
     """``/proc/PID/root/home/ja/x`` says that it leads to /home/ja/x."""
-    theirs, known_as, genuine = victim.with_name("ich.com"), f"/proc/self/root{victim}", os.stat
+    known_as, genuine = f"/proc/{os.getpid()}/root{victim}", os.stat
+    theirs = victim.with_name("ich.com")
     theirs.write_bytes(b"co innego pod ta sama nazwa")
     monkeypatch.setattr(
         module.os, "stat",

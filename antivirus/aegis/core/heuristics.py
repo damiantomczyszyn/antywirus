@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
+from ..engine.verdict import count_pl
 from ..models import (
     SCORE_HEURISTIC_STRONG,
     SCORE_HEURISTIC_WEAK,
@@ -77,6 +78,7 @@ _EXEC_EXTENSIONS = frozenset(
         "exe", "dll", "sys", "scr", "com", "pif", "cpl", "ocx", "drv", "msi",
         "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
         "hta", "jar", "lnk", "apk", "sh", "elf", "so", "run", "bin", "app",
+        "desktop", "service",
     }
 )
 
@@ -770,8 +772,11 @@ def _rule_high_entropy(facts: _FileFacts) -> list[Detection]:
             "Heur.Packed.EncryptedBlob",
             22.0,
             0.6,
-            f"Spokojny plik (entropia {whole:.2f}) zawiera {len(hot)} "
-            f"wysokoentropijnych fragmentów, pierwszy na pozycji {first[0]} "
+            f"Spokojny plik (entropia {whole:.2f}) zawiera "
+            + count_pl(
+                len(hot), "wysokoentropijny fragment", "wysokoentropijne fragmenty",
+                "wysokoentropijnych fragmentów",
+            ) + f", pierwszy na pozycji {first[0]} "
             f"(entropia {first[1]:.2f}) - możliwy ukryty, zaszyfrowany ładunek.",
         )
     ]
@@ -873,7 +878,8 @@ def _rule_suspicious_api_strings(facts: _FileFacts) -> list[Detection]:
             "Heur.Suspicious.ApiStrings",
             score,
             confidence,
-            f"Podejrzane ciągi znaków w {len(hits)} kategoriach - {summary}.",
+            "Podejrzane ciągi znaków w "
+            f"{count_pl(len(hits), 'kategorii', 'kategoriach', 'kategoriach')} - {summary}.",
         )
     ]
 
@@ -961,7 +967,8 @@ def _rule_script_obfuscation(facts: _FileFacts) -> list[Detection]:
             "Heur.Script.Obfuscated",
             score,
             confidence,
-            f"Skrypt wygląda na zaciemniony ({len(signals)} przesłanek): "
+            "Skrypt wygląda na zaciemniony "
+            f"({count_pl(len(signals), 'przesłanka', 'przesłanki', 'przesłanek')}): "
             + "; ".join(signals)
             + ".",
         )
@@ -1159,7 +1166,8 @@ def _rule_archive_bomb(facts: _FileFacts) -> list[Detection]:
     reasons: list[str] = []
     if uncompressed > 10 * 1024 * 1024 and ratio >= 100:
         reasons.append(
-            f"{len(entries)} wpisów rozpakuje się do {uncompressed / 1048576:.1f} MiB "
+            count_pl(len(entries), "wpis rozpakuje", "wpisy rozpakują", "wpisów rozpakuje")
+            + f" się do {uncompressed / 1048576:.1f} MiB "
             f"z {compressed / 1024:.1f} KiB (współczynnik {ratio:.0f}:1)"
         )
     if uncompressed > limit:

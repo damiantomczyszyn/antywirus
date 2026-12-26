@@ -284,7 +284,7 @@ class AegisApp:
             for result in outcome if isinstance(outcome, list) else [outcome]:
                 if isinstance(result, ActionResult):
                     if result.ok and result.note:
-                        remarks.append(f"{one_line(result.target)}\n{result.note}")
+                        remarks.append(f"{one_line(result.target)}\n{one_line(result.note)}")
                     result = None if result.ok else result.describe()
                 if isinstance(result, str):
                     self._failures.put((label, result))

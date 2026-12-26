@@ -914,6 +914,7 @@ class AegisController:
         named = str(data.get("threat_name") or data.get("threat") or "")
         if named:
             row["threat"] = named
+        row["hints"] = data.get("hints") or []
         return row
 
     def scan_rows(self) -> list[dict[str, Any]]:
@@ -955,8 +956,15 @@ class AegisController:
         verdict = self.verdict_for_path(path)
         if verdict is None:
             with self._lock:
-                known = path in self._row_index
-            if known:
+                index = self._row_index.get(path)
+                hints = self._rows[index].get("hints") if index is not None else None
+            if hints:
+                return (
+                    f"Plik: {one_line(path)}\n\n"
+                    "Są w nim słabe poszlaki, ale za mało, żeby uznać go za podejrzany.\n\n"
+                    + self.explain_detections(hints)
+                )
+            if index is not None:
                 return (
                     f"Plik: {one_line(path)}\n\n"
                     "Nic podejrzanego nie znaleziono: ani w bazie sygnatur, ani w budowie pliku."

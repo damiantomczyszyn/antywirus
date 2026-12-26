@@ -369,7 +369,8 @@ class FileVerdict:
 
     @property
     def threat_name(self) -> str:
-        if not self.detections:
+        """Empty for a clean file.  A hint or two may speak even against that."""
+        if not self.is_threat or not self.detections:
             return ""
         worst = max(self.detections, key=lambda d: d.weighted)
         return worst.threat_name

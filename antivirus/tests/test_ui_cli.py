@@ -13,6 +13,7 @@ import io
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -359,8 +360,10 @@ def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clea
     code, out, _err = run_cli("scan", str(clean_dir))
     assert code == cli.EXIT_CLEAN
     assert "Sprawdzono tylko częściowo: 25" in out
-    assert "kopia00.7z" in out and "w formacie 7z" in out and "i jeszcze 5" in out
+    assert "w formacie 7z" in out and "i jeszcze 5" in out
     assert "Obiekty czyste" not in out
+    # Folders are read, and files done, in any order.  The list is to be the same every time.
+    assert re.findall(r"kopia(\d\d)\.7z", out) == [f"{number:02}" for number in range(20)]
 
 
 @requires_scanner
@@ -571,6 +574,18 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@requires_scanner
+def test_what_has_not_come_back_with_the_file_is_said(run_cli, eicar_dir, monkeypatch):
+    """It used to stand in the log alone."""
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    entry_id = json.loads(run_cli("quarantine", "list", "--json")[1])[0]["entry_id"]
+    monkeypatch.setattr(
+        "aegis.core.quarantine._Rights.give_to", lambda *_: "Nie udało się odtworzyć: grupy."
+    )
+    code, out, _err = run_cli("quarantine", "restore", entry_id)
+    assert code == cli.EXIT_CLEAN and "Przywrócono" in out and "odtworzyć: grupy." in out
 
 
 class Keyboard(io.StringIO):

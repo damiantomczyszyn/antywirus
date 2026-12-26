@@ -507,6 +507,7 @@ def _print_scan_summary(
     ):
         if reasons:
             _out(f"{heading}: {len(reasons)}")
+            reasons.sort()                       # they come in the order they were done
             if len(reasons) > 20:
                 reasons[20:] = [["...", f"i jeszcze {len(reasons) - 20}"]]
             _out(_table(["ścieżka", "powód"], reasons))
@@ -930,6 +931,8 @@ def _cmd_quarantine(controller: AegisController, args: argparse.Namespace) -> in
             verb = "Przywrócono" if command == "restore" else "Usunięto"
             if result.ok:
                 _out(f"{verb}: {_shown(result.target)} ({result.detail})")
+                if result.note:
+                    _out(_shown(result.note))
             else:
                 _err(f"Nie udało się: {result.detail}")
         return EXIT_CLEAN if result.ok else EXIT_ERROR
