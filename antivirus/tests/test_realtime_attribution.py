@@ -1150,7 +1150,9 @@ def test_what_a_closed_program_says_about_itself(tmp_path, claim, believed):
     own.write_text("#!/bin/sh\n")
     own.chmod(0o755)
     claim = str(own) if claim == "own" else claim
-    with running(claim, "-c", CLOSED, executable=sys.executable) as process:
+    # Some builds of Python find the rest of themselves by the name they were started under.
+    home = {**os.environ, "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}"}
+    with running(claim, "-c", CLOSED, executable=sys.executable, env=home) as process:
         process.stdout.readline()
         assert is_closed(process.pid) and not is_closed(os.getpid())
         who = describe_process(process.pid)

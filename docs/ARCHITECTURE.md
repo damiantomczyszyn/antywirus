@@ -211,10 +211,22 @@ Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,
 `encrypt_in_place`, pyta, czy **dokument zamienił się w szum**: treść przestała
 pasować do rozszerzenia (`filetypes.py`), jej losowość gwałtownie wzrosła albo
 zostały same zera. Sama wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia,
-archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64)
-udaje tekst, a plik z nietkniętym początkiem zachowuje swoją sygnaturę. Dlatego
-dokument sprawdzany jest także dalej: czy tekst pozostaje tekstem, a kolejne części
-archiwum albo zdjęcia są tam, gdzie powinny.
+archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64,
+base85, szesnastkowo) udaje tekst, a plik z nietkniętym początkiem zachowuje swoją
+sygnaturę. Dlatego sygnatura liczy się tylko wtedy, gdy pasuje do niej to, co po niej
+następuje (`formats.py`), a dokument sprawdzany jest także dalej: czy tekst pozostaje
+tekstem, a kolejne części archiwum albo zdjęcia są tam, gdzie powinny.
+
+Zniszczyć dokument można też bez szumu. Stracony jest więc również ten,
+
+* w którym jest coś, czego nikt nie trzyma pod taką nazwą: zdjęcie w umowie, tekst
+  w zdjęciu. Zdjęcie w innym formacie albo strona skompresowana dla serwera to nie to,
+  podobnie jak `raport.xls`, który od początku był stroną internetową;
+* który stał się identyczny z co najmniej czterema innymi, choć dotąd miały różną
+  długość. Teksty muszą być do tego trzech różnych typów, bo krótkie bywają takie same;
+* którego nie da się już odczytać, bo ktoś go zapisał, a potem odebrał prawa do niego
+  albo do jego folderu;
+* po którym zostało tylko archiwum ZIP z hasłem, zrobione z niego jednego.
 
 Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
 samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś przekonującym;
@@ -240,12 +252,32 @@ Spis powstaje w tle, przy pierwszym obchodzie, i ochrona na niego nie czeka: sto
 tysięcy plików to niecałe dwie sekundy i ok. 25 MB pamięci. Plik *utworzony*, zanim
 spis dotarł do jego folderu, uchodzi za nowy, a *zmieniony* za zastany.
 
+### Kopia pod inną nazwą (`swaps.py`)
+
+Wiele programów szyfrujących nie rusza oryginału, tylko zapisuje zaszyfrowaną kopię
+i dopiero potem go kasuje. `umowa.docx.locked` widać od razu, ale kopia pod losową
+nazwą wygląda tak samo jak kopia zapasowa pobrana z serwera. Dokumenty też kasuje się
+co dzień, więc jedno po drugim nadal niczego nie dowodzi.
+
+Zdradza ją długość. Szyfrowanie niczego nie pomija, a do każdego pliku dodaje tyle samo.
+Rejestr pamięta więc, ile bajtów miał każdy dokument. Jeśli co najmniej trzem usuniętym
+odpowiadają nowe pliki pełne szumu, wszystkie dłuższe dokładnie o tyle samo, i trudno
+uznać to za przypadek, to są ich zaszyfrowane kopie. Kopia zapasowa ma natomiast nadal
+swoje oryginały: dopóki większość z nich jest na miejscu, nic nie zginęło. Program, który
+najpierw kopiuje wszystko, a potem kasuje, zdradza się dlatego dopiero po mniej więcej
+dwóch piątych plików.
+
 Tak nie da się zauważyć:
 
 * zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
   odkąd włączono ochronę — nie wiadomo, co w nim było;
 * szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi, na przykład
   w filmach, muzyce i obrazach GIF;
+* kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
+  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim;
+* tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych
+  tekstów jednego albo dwóch typów, które zastąpiono jednym i tym samym;
+* archiwum 7z albo RAR z hasłem w miejscu dokumentu, bo wygląda jak każde inne;
 * samego kasowania, bo niczym nie różni się od porządków.
 
 ### Kto to robi? (`attribution.py`)

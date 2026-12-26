@@ -132,6 +132,15 @@ def running_in(folder: Path) -> list[int]:
     return found
 
 
+def photo(length: int) -> bytes:
+    """What a camera writes.  In there, 0xFF is only followed by certain bytes."""
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00"
+        + os.urandom(length).replace(b"\xff", b"\xfe") + b"\xff\xd9"
+    )
+
+
 def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
     """An ordinary mix of files that was there long before protection started."""
     for number in range(count):
@@ -148,7 +157,7 @@ def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
         elif kind == 2:
             (sub / f"faktura{number}.pdf").write_bytes(b"%PDF-1.7\n" + b"stream %d\n" % number * 300)
         else:
-            (sub / f"zdjecie{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(4000))
+            (sub / f"zdjecie{number}.jpg").write_bytes(photo(4000))
     return contents(folder)
 
 
@@ -180,6 +189,9 @@ ATTACKS = {
     "losowe-nazwy": (
         "f.write_bytes(scramble(data)); "
         "f.rename(f.with_name(os.urandom(5).hex() + '.' + os.urandom(2).hex()))"
+    ),
+    "kopia-pod-losowa-nazwa": (
+        "f.with_name(os.urandom(6).hex()).write_bytes(scramble(data) + os.urandom(28)); f.unlink()"
     ),
     "tylko-poczatek": "h = open(f, 'r+b'); h.write(scramble(data[:4096])); h.close()",
     # As base64, as zeros, from outside the protected folder, and all but the beginning.
@@ -310,7 +322,7 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
 
 
 def photos(folder: Path) -> None:
-    content = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + os.urandom(3 << 20)
+    content = photo(3 << 20)
     for number in range(40):
         (folder / f"IMG_{number:04}.jpg").write_bytes(content + b"%d" % number)
 
@@ -537,7 +549,10 @@ def test_an_innocent_program_survives_being_woken_up_as_well(stack, tmp_path):
     script, album = tmp_path / "pobrane.py", tmp_path / "album.py"
     script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
     album.write_text(COPYING)
-    innocent = subprocess.Popen([sys.executable, str(album), str(stack.folder)])
+    (tmp_path / "wzor.jpg").write_bytes(photo(20_000))
+    innocent = subprocess.Popen(
+        [sys.executable, str(album), str(stack.folder), str(tmp_path / "wzor.jpg")]
+    )
     stack.started.append(innocent)
     stack.monitor.start([str(stack.folder)])
     time.sleep(0.4)
@@ -593,7 +608,7 @@ with open(sys.argv[1] + '/film.mkv.part', 'wb') as f:
 
 COPYING = """
 import itertools, os, sys, time
-photo = bytes.fromhex('ffd8ffe0') + os.urandom(20000)
+photo = open(sys.argv[2], 'rb').read()
 for n in itertools.count():
     with open(f'{sys.argv[1]}/IMG_{n % 400}.jpg', 'wb') as f:
         f.write(photo)
@@ -617,7 +632,10 @@ def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour, at_fi
     documents(stack.folder)
     script = tmp_path / "pobrane.py"
     script.write_text(at_first + SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
-    innocent = subprocess.Popen([sys.executable, "-c", neighbour, str(stack.folder)])
+    (tmp_path / "wzor.jpg").write_bytes(photo(20_000))
+    innocent = subprocess.Popen(
+        [sys.executable, "-c", neighbour, str(stack.folder), str(tmp_path / "wzor.jpg")]
+    )
     try:
         stack.monitor.start([str(stack.folder)])
         time.sleep(0.4)
@@ -661,6 +679,14 @@ for build in range(2):
 """
 
 
+#: Backup programs keep what they have encrypted under names nobody can read.
+BACKUP = """
+import os, pathlib, sys, time
+for n in range(80):
+    (pathlib.Path(sys.argv[1]) / os.urandom(16).hex()).write_bytes(os.urandom(30000)); time.sleep(0.02)
+"""
+
+
 def _home(folder: Path) -> None:
     """The backup of somebody who writes programs."""
     folder.mkdir()
@@ -675,7 +701,7 @@ def _home(folder: Path) -> None:
 def _photos(folder: Path, count: int = 150) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(count):
-        (folder / f"IMG_{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(3000))
+        (folder / f"IMG_{number}.jpg").write_bytes(photo(3000))
 
 
 EVERYDAY = {
@@ -715,6 +741,13 @@ EVERYDAY = {
     "pobieranie-kopii-z-serwera": (
         lambda folder, outside: None,
         lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "porzadki-w-trakcie-kopii-zapasowej": (
+        lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare", 12)),
+        lambda folder, outside: [
+            "sh", "-c", '"$1" -c "$2" "$0" & sleep 0.8; rm "$0"/stare/*; wait',
+            str(folder), sys.executable, BACKUP,
+        ],
     ),
     "budowanie-strony-od-nowa": (
         lambda folder, outside: None,

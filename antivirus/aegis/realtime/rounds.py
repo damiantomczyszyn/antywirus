@@ -105,8 +105,9 @@ class News:
     """What is different now, and has not been before that moment."""
 
     since: float = 0.0
-    #: Folders that were there before us or are on a new drive, with the names of their files.
-    listed: list[tuple[str, list[str]]] = field(default_factory=list)
+    #: Folders that were there before us or are on a new drive, with the files in them and how
+    #: long these are.
+    listed: list[tuple[str, dict[str, int]]] = field(default_factory=list)
     #: Folders that have been moved with everything in them: from where, to where.
     folders: list[tuple[str, str]] = field(default_factory=list)
     #: On a drive that has just been plugged in.
@@ -267,6 +268,12 @@ class Rounds:
     def in_parts(self) -> bool:
         """Does it take too long to look at everything each time?"""
         return self._known is None and self.took > _NEXT_TO_NOTHING
+
+    @property
+    def undecided(self) -> bool:
+        """Are there files of which nobody could tell so far whether anything is new about
+        them?"""
+        return bool(self._soon)
 
     @property
     def pause(self) -> float:
@@ -632,7 +639,7 @@ class Rounds:
         if kind == NEW:
             self._note_busy(folder, time.time())
         else:
-            news.listed.append((folder, list(files)))
+            news.listed.append((folder, {name: stamp[0] for name, stamp in files.items()}))
 
     def _compare(self, folder: str, inside: str, before: _Listing, now: _Listing) -> None:
         news, old, files, latest, waiting = self._news, before.files(), now.files(), 0, False

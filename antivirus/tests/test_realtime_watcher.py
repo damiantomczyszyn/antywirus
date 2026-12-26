@@ -982,7 +982,9 @@ class Queue(Harness):
 
     def __init__(self, config, bus, documents: int) -> None:
         super().__init__(config, bus, "polling")
-        self.documents = [self.write(f"umowa{number}.txt", TEXT) for number in range(documents)]
+        self.documents = [
+            self.write(f"umowa{number}.txt", TEXT + b"." * number) for number in range(documents)
+        ]
         self.monitor.start(background=False)
         self.monitor._poll_filesystem = lambda *_: 0                 # noqa: SLF001
         #: What was known to be lost each time that anybody asked about the culprits,
@@ -1080,7 +1082,7 @@ def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
     queue = Queue(config, bus, documents=2 * _BATCH)
     try:
         for number, path in enumerate(queue.documents):
-            copy = queue.write(f"inny/{number:04d}", os.urandom(3000))
+            copy = queue.write(f"inny/{number:04d}", os.urandom(os.path.getsize(path) + 28))
             queue.monitor.submit(copy, BehaviorKind.FILE_CREATE)
             os.remove(path)
             queue.monitor.submit(path, BehaviorKind.FILE_DELETE)
@@ -1191,6 +1193,15 @@ def test_integration_with_the_real_scanner(config, bus):
         db.close()
 
 
+def photo(length: int) -> bytes:
+    """What a camera writes.  In there, 0xFF is only followed by certain bytes."""
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00"
+        + os.urandom(length).replace(b"\xff", b"\xfe") + b"\xff\xd9"
+    )
+
+
 def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
     """A program saving photos wrote over some that had just been encrypted.  Each of them
     was held against it once more, so it was found guilty when the culprit was long gone."""
@@ -1199,8 +1210,7 @@ def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
     harness = Harness(config, bus, "polling", tracker=tracker)
     harm: list[str] = []
     try:
-        photo = b"\xff\xd8\xff\xe0" + os.urandom(3000)
-        path = harness.write("IMG_1.jpg", photo)
+        path = harness.write("IMG_1.jpg", photo(3000))
         harness.monitor.start(background=False)
         monkeypatch.setattr(
             harness.monitor._trial, "harm", lambda path, *_, **__: harm.append(path)       # noqa: SLF001
@@ -1209,9 +1219,94 @@ def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):
         harness.monitor.drain_once()
         assert harm == [path] and harness.behavior.spoiled(path, os.getppid())
         for size in (3100, 3200):
-            harness.write("IMG_1.jpg", b"\xff\xd8\xff\xe0" + os.urandom(size))
+            harness.write("IMG_1.jpg", photo(size))
             harness.monitor.drain_once()
         assert harm == [path]
+    finally:
+        harness.stop()
+
+
+@pytest.fixture(params=BACKENDS)
+def backed_up(request, config, bus, monkeypatch):
+    """Eight documents, a program that makes encrypted copies of them, and what the trial
+    has been told: which document was lost, and when."""
+    tracker = FakeTracker()
+    tracker.busy = ProcessInfo(os.getppid(), "kopia", created=1.0)
+    harness = Harness(config, bus, request.param, tracker=tracker)
+    harness.harm = []
+    monkeypatch.setattr(
+        harness.monitor._trial, "harm",                              # noqa: SLF001
+        lambda path, when, by, *, seen=False: harness.harm.append((os.path.basename(path), when, by)),
+    )
+    for number in range(8):
+        harness.write(f"umowa{number}.docx", b"PK\x03\x04" + bytes(3000 + 777 * number))
+    harness.monitor.start(background=False)
+
+    def look(last: str) -> None:
+        """Until the news that comes last has been dealt with."""
+        path = harness.write(last, b"tekst")
+        drain_until(harness.monitor, lambda: path in harness.scanner.scanned)
+
+    harness.look = look
+    for number in range(8):
+        harness.write(f"{number:016x}", os.urandom(3004 + 777 * number + 28))
+    look("1.txt")
+    yield harness
+    harness.stop()
+
+
+def test_encrypted_copies_are_no_harm(backed_up):
+    """Each new file of noise was held against whoever was on trial, as if a document had
+    been destroyed.  So a backup program was found guilty of having done its job."""
+    assert backed_up.harm == []
+    for number in range(3):                              # somebody tidies up
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+    backed_up.look("2.txt")
+    assert backed_up.harm == [], "pozostałe pięć nadal ma swoje oryginały"
+    assert backed_up.behavior.lost_files(os.getppid()) == []
+
+
+def test_the_trial_hears_of_it_when_only_the_copies_are_left(backed_up):
+    before = time.time()
+    for number in range(8):
+        os.unlink(os.path.join(backed_up.watched, f"umowa{number}.docx"))
+    after = time.time()
+    backed_up.look("2.txt")
+    assert sorted(name for name, _when, _by in backed_up.harm) == [
+        f"umowa{number}.docx" for number in range(8)
+    ], "każdy raz"
+    # Whoever was suspended after that may have done it, so it must not seem any later.
+    assert all(before - 5 < when <= after for _name, when, _by in backed_up.harm)
+    backed_up.look("3.txt")
+    assert len(backed_up.harm) == 8
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_trial_hears_of_photos_that_are_all_the_same_now(config, bus, monkeypatch, backend):
+    """There is nothing wrong with any of them, so it takes a few to tell."""
+    tracker = FakeTracker()
+    tracker.busy = ProcessInfo(os.getppid(), "podmiana", created=1.0)
+    harness, harm = Harness(config, bus, backend, tracker=tracker), []
+    monkeypatch.setattr(
+        harness.monitor._trial, "harm",                                  # noqa: SLF001
+        lambda path, when, by, *, seen=False: harm.append((os.path.basename(path), when, by)),
+    )
+    for number in range(8):
+        harness.write(f"IMG_{number}.jpg", photo(1000 + 100 * number))
+    kitten = photo(2500)
+    try:
+        harness.monitor.start(background=False)
+        for number in range(8):
+            if number == 4:
+                time.sleep(0.05)
+                late = time.time() - 0.02
+            path = harness.write(f"IMG_{number}.jpg", kitten)
+            drain_until(harness.monitor, lambda: path in harness.scanner.scanned)
+            assert len(harm) == (number + 1 if number >= 4 else 0)
+            assert harness.behavior.spoiled(path, os.getppid()) is (number >= 4)
+        assert sorted(name for name, *_ in harm) == [f"IMG_{number}.jpg" for number in range(8)]
+        assert all(when < late for _name, when, _by in harm[:4]), "wtedy, a nie gdy to zauważono"
+        assert {by for *_, by in harm} == {os.getppid()}
     finally:
         harness.stop()
 

@@ -26,7 +26,7 @@ from aegis.models import (
 )
 from aegis.events import EventType
 from aegis.realtime import behavior
-from aegis.realtime.attribution import describe_process
+from aegis.realtime.attribution import ProcessInfo, describe_process
 from aegis.realtime.behavior import (
     BEHAVIOR_RULES,
     BehaviorEngine,
@@ -1265,6 +1265,68 @@ def test_noise_makes_up_only_for_what_disappears_later(config):
         assert len(engine.lost_files(84)) == (12 if noise_first else 0)
 
 
+def delete(engine: BehaviorEngine, number: int, when: float, pid=None) -> None:
+    engine.observe(
+        BehaviorEvent(
+            kind=BehaviorKind.FILE_DELETE, timestamp=when, path=f"/d/umowa{number}.docx", pid=pid,
+            size=4000 + 321 * number,
+        )
+    )
+
+
+def encrypted_copy(engine: BehaviorEngine, number: int, when: float, pid=None, more: int = 28) -> None:
+    """Of the document with that *number*, under a name that does not tell."""
+    engine.observe(
+        BehaviorEvent(
+            kind=BehaviorKind.FILE_CREATE, timestamp=when, path=f"/kopia/{number:08x}", pid=pid,
+            size=4000 + 321 * number + more, entropy=7.95,
+            extra={"noise": True, "copy": False, "recognised": False},
+        )
+    )
+
+
+def test_a_copy_belongs_to_the_document_that_is_as_long(config):
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        encrypted_copy(engine, number, 1e6 + number / 10, 84)
+    for number in range(20, 32):                     # nobody has made a copy of these
+        delete(engine, number, 1e6 + 5 + number / 10, 84)
+    assert engine.lost_files(84) == [] and not alarm(engine, 84) and engine.losses() == []
+    for number in range(12):
+        delete(engine, number, 1e6 + 60 + number / 10, 84)
+    assert sorted(engine.lost_files(84)) == sorted(f"/d/umowa{n}.docx" for n in range(12))
+    assert alarm(engine, 84)
+    losses = engine.losses()
+    assert sorted(path for path, *_ in losses) == sorted(engine.lost_files(84))
+    assert {pid for _path, _when, pid, _seen in losses} == {84} and engine.losses() == []
+
+
+def test_the_alarm_is_taken_back_when_more_speaks_against_it(config):
+    """Three deleted, and a copy of each.  Then it turns out that everything has one, and
+    most of the originals are where they were: somebody is making a backup."""
+    engine = BehaviorEngine(config)
+    for number in range(5):
+        encrypted_copy(engine, number, 1e6 + number / 10)
+    for number in range(3):
+        delete(engine, number, 1e6 + 1 + number / 10)
+    assert alarm(engine) and len(engine.lost_files(None)) == 3
+    for number in range(100, 110):
+        encrypted_copy(engine, number, 1e6 + 1.2)
+    assert not alarm(engine) and engine.lost_files(None) == []
+
+
+def test_whose_work_it_was_becomes_clear_later(config):
+    """Until somebody has been found, everything is on the account of nobody."""
+    engine = BehaviorEngine(config)
+    for number in range(6):
+        encrypted_copy(engine, number, 1e6 + number / 10)
+        delete(engine, number, 1e6 + 1 + number / 10)
+    assert len(engine.lost_files(None)) == 6 and len(engine.losses()) == 6
+    engine.adopt(ProcessInfo(91, "zly", created=5.0), since=1e6)
+    assert len(engine.lost_files(91)) == 6 and engine.lost_files(None) == []
+    assert alarm(engine, 91) and engine.losses() == [], "o tym już wiadomo"
+
+
 @pytest.mark.parametrize("writer", [85, None], ids=["wiadomo-kto", "nie-wiadomo-kto"])
 def test_the_old_version_put_aside_is_not_a_new_type(config, writer):
     """exiftool keeps ``zdjecie.jpg_original`` and writes ``zdjecie.jpg`` anew.  It is often
@@ -1304,6 +1366,90 @@ def test_repairing_the_damage_does_not_clear_who_did_it(config):
     for number in range(12):
         changed(engine, "modify", f"/d/umowa{number}.docx", 1e6 + 40 + number, 87)
     assert not alarm(engine, 87)
+
+
+def rewritten(engine: BehaviorEngine, path: str, when: float, before: int, what: str = "to samo",
+              pid: int | None = 90, kind: str = "picture") -> None:
+    """A document that is in order.  Only what it holds may be the same as elsewhere."""
+    engine.observe(
+        BehaviorEvent(
+            kind=BehaviorKind.FILE_MODIFY, timestamp=when, path=path, pid=pid, size=5000,
+            entropy=7.9, extra={
+                "document": True, "sound": True, "noise": False, "recognised": True,
+                "fits_name": True, "kind": kind, "begins": what, "length_before": before,
+            },
+        )
+    )
+
+
+def test_many_documents_have_become_one_and_the_same(config):
+    engine = BehaviorEngine(config)
+    for number in range(8):
+        rewritten(engine, f"/z/IMG_{number}.jpg", 1e6 + number, 4000 + 100 * number)
+        assert len(engine.lost_files(90)) == (number + 1 if number >= 4 else 0)
+    assert [path for path, *_ in engine.losses()] == [f"/z/IMG_{n}.jpg" for n in range(8)]
+    detail = next(d.detail for d in engine.verdict_for(90).detections if d.rule == ENCRYPT)
+    assert detail == "8 dokumentów zastąpionych tą samą treścią"
+    rewritten(engine, "/z/IMG_3.jpg", 1e6 + 9, 5000, "z kopii")
+    rewritten(engine, "/z/IMG_5.jpg", 1e6 + 9, 5000)                 # the same once more
+    assert sorted(engine.lost_files(90)) == [f"/z/IMG_{n}.jpg" for n in range(8) if n != 3]
+    assert engine.losses() == []
+
+
+def test_documents_that_were_alike_before(config):
+    """Forms, icons and empty files: what is the same everywhere was the same before."""
+    engine = BehaviorEngine(config)
+    for number in range(20):
+        rewritten(engine, f"/z/ikona{number}.png", 1e6 + number, 3000)        # a new version
+        rewritten(engine, f"/z/{number}.png", 1e6 + number, 5000, "logo")     # merely saved
+        rewritten(engine, f"/z/puste{number}.png", 1e6 + number, 0, "nowe")   # had been empty
+        rewritten(engine, f"/z/zdjecie{number}.jpg", 1e6 + number, 4000 + number, str(number))
+    assert engine.lost_files(90) == [] and engine.losses() == []
+
+
+def test_short_texts_are_often_alike(config):
+    """Solutions are taken out of the exercises.  A page in the place of everything else,
+    whatever that was, is something different."""
+    engine = BehaviorEngine(config)
+    for number in range(12):
+        name = f"/kurs/{number}/" + ("test.py" if number % 2 else "zadanie.py")
+        rewritten(engine, name, 1e6 + number, 900 + number, kind="text")
+    assert engine.lost_files(90) == []
+    for number, extension in enumerate((".txt", ".csv", ".html", ".py", ".md")):
+        rewritten(engine, f"/d/plik{extension}", 1e6 + 20 + number, 7000 + number, "strona",
+                  kind="text")
+    assert len(engine.lost_files(90)) == 5
+
+
+def test_every_end_of_a_document_has_a_name(config):
+    engine = BehaviorEngine(config)
+    ends = {"wiped": 1, "replaced": 5, "locked": 2, "": 4}
+    for end, count in ends.items():
+        for number in range(count):
+            changed(engine, "modify", f"/d/{end}{number}.docx", 1e6 + number, 92, noise=True,
+                    fits_name=False, **({end: True} if end else {}))
+    detail = next(d.detail for d in engine.verdict_for(92).detections if d.rule == ENCRYPT)
+    assert detail == (
+        "4 dokumenty zamienione w szum, 1 dokument wymazany, "
+        "5 dokumentów zastąpionych czymś innym, 2 dokumenty, których nie da się już odczytać"
+    )
+    assert len(engine.lost_files(92)) == 12
+
+
+def test_an_archive_with_a_password_takes_the_place_of_a_document(config):
+    """By itself it is the most ordinary thing, and so is one with many documents in it."""
+    engine = BehaviorEngine(config)
+    for number in range(8):
+        path, now = f"/d/umowa{number}.docx", 1e6 + number
+        changed(engine, "create", f"/d/umowa{number}.zip", now, 93, noise=False, recognised=True,
+                sound=True, fits_name=True, locked_up=f"umowa{number}.docx", copy=True, original=path)
+        assert engine.lost_files(93) == []
+    changed(engine, "create", "/d/wszystko.zip", 1e6 + 20, 93, noise=False, recognised=True,
+            sound=True, fits_name=True, locked_up="d/umowa0.docx", copy=False, original="/d/umowa0")
+    assert not engine.encrypted_copy("/d/wszystko.zip") and engine.lost_files(93) == []
+    for number in range(8):
+        changed(engine, "delete", f"/d/umowa{number}.docx", 1e6 + 30 + number, 93)
+    assert len(engine.lost_files(93)) == 8 and alarm(engine, 93)
 
 
 def test_a_document_is_lost_only_once(config):

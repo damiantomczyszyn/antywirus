@@ -88,11 +88,16 @@ BehaviorEngine(config, bus=None, db=None)
     .is_circumstantial(verdict)            # czy wina sprawcy jest tylko wywnioskowana
     .lost_files(pid)                       # dokumenty zniszczone przez ten program
     .encrypted_copy(path)                  # plik uznany za zaszyfrowaną kopię tego
+    .losses() -> list[(path, when, pid, seen)]   # od ostatniego pytania: po których została
+                                           # już tylko zaszyfrowana kopia albo to samo
+                                           # zdjęcie co po wszystkich innych
 
 Documents()                                # co jest do stracenia? prowadzi go RealtimeMonitor
     .created(path) / .changed(path) / .deleted(path) / .moved(old, new) -> bool
                                            # True: przed tą zmianą był tu dokument
-    .seen(path, fine)                      # ktoś obejrzał treść
+    .seen(path, fine, length=0, odd=False) # ktoś obejrzał treść; odd: nie to, co mówi nazwa
+    .length(path) -> int                   # ile ma bajtów, także krótko po usunięciu; 0: nie wiadomo
+    .is_odd(path) -> bool                  # strona internetowa jako .xls, i to od początku
 
 WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]

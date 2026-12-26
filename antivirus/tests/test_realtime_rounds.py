@@ -115,8 +115,9 @@ def test_what_was_there_before_is_no_news(tree):
     tree.fill("a.txt", "x/b.txt")
     news = tree.rounds.look()
     assert tree.plain(news) == {}
-    assert sorted((os.path.basename(folder), names) for folder, names in news.listed) == [
-        ("pilnowany", ["a.txt"]), ("x", ["b.txt"]),
+    assert sorted((os.path.basename(folder), files) for folder, files in news.listed) == [
+        ("pilnowany", {"a.txt": (tree.top / "a.txt").stat().st_size}),
+        ("x", {"b.txt": (tree.top / "x" / "b.txt").stat().st_size}),
     ]
     assert tree.look() == {}
 
@@ -249,7 +250,7 @@ def test_what_is_on_a_drive_need_not_be_new(tree, monkeypatch):
     tree.fill("dysk/b.gpg", "dysk/x/c.gpg", "nowy.txt")
     news = tree.rounds.look()
     assert tree.plain(news) == {"found": ["dysk/b.gpg", "dysk/x/c.gpg"], "new": ["nowy.txt"]}
-    assert [names for _folder, names in news.listed] == [["b.gpg"], ["c.gpg"]]
+    assert [list(files) for _folder, files in news.listed] == [["b.gpg"], ["c.gpg"]]
     monkeypatch.undo()
     shutil.rmtree(tree.top / "dysk")
     (tree.top / "dysk").mkdir()

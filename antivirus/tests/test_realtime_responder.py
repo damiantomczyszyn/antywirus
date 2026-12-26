@@ -1378,16 +1378,23 @@ IN_DISGUISE = (
 )
 
 
+def in_disguise(claim: str, name: str) -> subprocess.Popen:
+    """A program that nobody may look into, and what it says about itself."""
+    # Some builds of Python find the rest of themselves by the name they were started under.
+    home = {**os.environ, "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}"}
+    return subprocess.Popen(
+        [claim, "-c", IN_DISGUISE, name], executable=sys.executable, stdout=subprocess.PIPE,
+        env=home,
+    )
+
+
 @needs_proc
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie")
 @pytest.mark.parametrize("name", ["systemd", "sshd", "gnome-shell"])
 def test_one_that_nobody_may_look_into_has_to_prove_it(config, bus, name):
     """It used to be enough that nobody could see who it was."""
     responder = Responder(config, bus, FakeQuarantine(config))
-    process = subprocess.Popen(
-        [f"/usr/bin/{name}", "-c", IN_DISGUISE, name], executable=sys.executable,
-        stdout=subprocess.PIPE,
-    )
+    process = in_disguise(f"/usr/bin/{name}", name)
     try:
         process.stdout.readline()
         assert responder._process_name(process.pid) == name          # noqa: SLF001
@@ -1537,9 +1544,7 @@ def test_he_may_be_serving_a_drive_in_secret(
     monkeypatch.setattr(drives, "drives_of", lambda pid: found or None)
     bus.subscribe(said.append)
     responder = Responder(config, bus, FakeQuarantine(config))
-    process = subprocess.Popen(
-        ["tajny", "-c", IN_DISGUISE, "tajny"], executable=sys.executable, stdout=subprocess.PIPE
-    )
+    process = in_disguise("tajny", "tajny")
     try:
         process.stdout.readline()
         verdict = process_threat(process.pid)

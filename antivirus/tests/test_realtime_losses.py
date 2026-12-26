@@ -9,15 +9,18 @@ has to be exact.  The other half are things that ordinary programs do all day.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import io
 import math
 import mmap
 import os
 import shutil
+import struct
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -55,7 +58,7 @@ def document(name: str) -> bytes:
             + picture + b"\xff\xd9"
         )
     signatures = {
-        "kdbx": b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5", "mkv": b"\x1aE\xdf\xa3",
+        "kdbx": b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5", "mkv": b"\x1aE\xdf\xa3\x9f\x42\x82\x88matroska",
         "blend": b"BLENDER-v405", "xcf": b"gimp xcf v011\x00",
     }
     if kind in signatures:
@@ -186,27 +189,136 @@ def by_a_copy_and_emptied(path: Path, folder: Folder) -> None:
     path.write_bytes(b"")
 
 
+def written(how: Callable[[bytes], bytes]) -> Callable[[Path, Folder], None]:
+    """Overwritten with what *how* makes of so much noise."""
+    def attack(path: Path, folder: Folder) -> None:
+        path.write_bytes(how(noise(path.stat().st_size, path.name)))
+    return attack
+
+
+def out_of_reach(path: Path, folder: Folder) -> None:
+    path.write_bytes(noise(path.stat().st_size))
+    path.chmod(0)
+
+
+def out_of_reach_from_outside(path: Path, folder: Folder) -> None:
+    temporary = folder.outside / "x"
+    temporary.write_bytes(noise(path.stat().st_size))
+    temporary.chmod(0)
+    os.replace(temporary, path)
+
+
+def locked_up(path: Path, folder: Folder) -> None:
+    """What "zip -m -P haslo" does: the archive is in order, and so is every bit in it."""
+    path.with_name(path.name + ".zip").write_bytes(password_zip(path))
+    path.unlink()
+
+
+def locked_up_under_a_short_name(path: Path, folder: Folder) -> None:
+    path.with_suffix(".zip" if path.suffix != ".zip" else ".zip.zip").write_bytes(password_zip(path))
+    path.unlink()
+
+
+def password_zip(path: Path) -> bytes:
+    content = noise(path.stat().st_size + 12, path.name)
+    name = path.name.encode()
+    return (
+        struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 9, 8, 0, 33, 0, 0, 0, len(name), 0) + name
+        + content + b"PK\x01\x02" + bytes(42) + name + b"PK\x05\x06" + bytes(18)
+    )
+
+
 DESTROYED = {
     "w-base64": in_letters, "podmiana-z-zewnatrz": from_outside,
     "podmiana-ze-stara-data": from_outside_with_its_date, "tam-i-z-powrotem": out_and_back,
     "bez-poczatku": but_the_beginning, "zerami": with_zeros, "z-cofnietym-czasem": time_put_back,
     "przez-pamiec": through_memory, "kopia-i-kasowanie": by_a_copy,
     "kopia-i-oproznienie": by_a_copy_and_emptied,
+    "nie-do-odczytania": out_of_reach, "nie-do-odczytania-z-zewnatrz": out_of_reach_from_outside,
+    "za-naglowkiem-jpeg": written(lambda data: b"\xff\xd8\xff" + data),
+    "za-naglowkiem-gzip": written(lambda data: b"\x1f\x8b\x08\x00" + data),
+    "za-naglowkiem-7z": written(lambda data: b"7z\xbc\xaf\x27\x1c\x00\x04" + data),
+    "ten-sam-obrazek": written(lambda data: document("obrazek.jpg")),
+    "ten-sam-tekst": written(lambda data: b"Twoje pliki sa nasze.\n" * 50),
+    "deadbeef": written(lambda data: (b"\xde\xad\xbe\xef" * len(data))[:len(data)]),
+    "base85": written(base64.b85encode), "base32": written(base64.b32encode),
+    "hex-ze-spacjami": written(lambda data: data.hex(" ").encode()),
+    "zip-z-haslem": locked_up, "zip-z-haslem-pod-krotka-nazwa": locked_up_under_a_short_name,
+}
+
+#: What the user is told about most of them.  Of the rest: that there is only noise left.
+TOLD = {
+    "zerami": "10 dokumentów wymazanych", "deadbeef": "10 dokumentów wymazanych",
+    "nie-do-odczytania": "10 dokumentów, których nie da się już odczytać",
+    "nie-do-odczytania-z-zewnatrz": "10 dokumentów, których nie da się już odczytać",
+    "ten-sam-obrazek": "9 dokumentów zastąpionych czymś innym, 1 dokument zastąpiony tą samą treścią",
+    "ten-sam-tekst": "6 dokumentów zastąpionych czymś innym, 4 dokumenty zastąpione tą samą treścią",
 }
 
 
-@pytest.mark.parametrize("how", DESTROYED.values(), ids=DESTROYED.keys())
+@pytest.mark.parametrize("how", DESTROYED)
 def test_a_document_is_missed_however_it_was_destroyed(folder, how):
+    if how.startswith("nie-do-odczytania") and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("tu wszystko da się odczytać")
     paths = folder.fill()
     folder.fill(["zostaje.docx"], below="inne")
     folder.monitor.start(background=False)
     for path in paths:
-        how(path, folder)
+        DESTROYED[how](path, folder)
     folder.look()
     assert sorted(folder.lost) == sorted(NAMES), "wszystkie, i każdy raz"
-    assert folder.alarm.startswith(
-        "10 dokumentów wymazanych" if how is with_zeros else "10 dokumentów zamienionych w szum"
-    )
+    assert folder.alarm == TOLD.get(how, "10 dokumentów zamienionych w szum")
+
+
+def encrypted(path: Path) -> bytes:
+    """What a cipher makes of it: noise, and a few bytes more."""
+    return noise(path.stat().st_size + 28, path.name)
+
+
+def secret(path: Path) -> str:
+    return hashlib.sha256(path.name.encode()).hexdigest()[:16]
+
+
+def one_by_one(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        path.with_name(secret(path)).write_bytes(encrypted(path))
+        path.unlink()
+
+
+def elsewhere_and_as_text(paths: list[Path], folder: Folder) -> None:
+    (folder.path / "x").mkdir()
+    for path in paths:
+        (folder.path / "x" / secret(path)).write_bytes(base64.b64encode(encrypted(path)))
+        path.unlink()
+
+
+def everything_first(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        (folder.path / f"{secret(path)}.dat").write_bytes(encrypted(path))
+    folder.look()
+    assert folder.lost == [], "na razie wszystko jest na swoim miejscu"
+    for path in paths:
+        path.unlink()
+
+
+def deleted_before_the_copy(paths: list[Path], folder: Folder) -> None:
+    for path in paths:
+        content = encrypted(path)
+        path.unlink()
+        path.with_name(secret(path)).write_bytes(content)
+
+
+@pytest.mark.parametrize("attack", [
+    one_by_one, elsewhere_and_as_text, everything_first, deleted_before_the_copy,
+], ids=["obok", "gdzie-indziej-w-base64", "najpierw-wszystkie-kopie", "najpierw-kasuje"])
+def test_only_a_copy_under_a_random_name_is_left(folder, attack):
+    paths = folder.fill()
+    folder.fill(["zostaje.docx"], below="inne")
+    folder.monitor.start(background=False)
+    attack(paths, folder)
+    folder.look()
+    assert sorted(folder.lost) == sorted(NAMES)
+    assert folder.alarm.startswith("10 dokumentów zamienionych w szum")
 
 
 def test_types_that_are_not_so_common(folder):
@@ -229,6 +341,72 @@ def test_notes_of_one_line_count_as_well(folder):
         (folder.path / name).write_bytes(noise(70, name))
     folder.look()
     assert sorted(folder.lost) == sorted(names) and folder.alarm
+
+
+@pytest.mark.skipif(
+    not HAVE_WATCHDOG or os.name != "posix" or os.geteuid() == 0, reason="tu wszystko widać"
+)
+def test_a_folder_that_is_shut_after_everything_in_it_was_ruined(config, bus):
+    folder = Folder(config, bus, "watchdog")
+    paths = folder.fill()
+    closed = folder.path / "rok"
+    folder.monitor.start(background=False)
+    try:
+        closed.chmod(0)                      # only that: nothing has been written
+        folder.look()
+        closed.chmod(0o700)
+        folder.look()
+        assert folder.lost == []
+        for path in paths:
+            path.write_bytes(noise(path.stat().st_size, path.name))
+        closed.chmod(0)
+        folder.look()
+        assert sorted(folder.lost) == sorted(NAMES)
+        assert folder.alarm == "10 dokumentów, których nie da się już odczytać"
+    finally:
+        closed.chmod(0o700)
+        folder.monitor.stop()
+
+
+def test_photos_that_are_all_the_same_now(folder):
+    """There is nothing wrong with any of them."""
+    names = [f"IMG_{number}.jpg" for number in range(6)]
+    for number, path in enumerate(folder.fill(names)):
+        path.write_bytes(path.read_bytes() + bytes(100 * number))      # cameras do that
+    folder.monitor.start(background=False)
+    for count, name in enumerate(names, 1):
+        (folder.path / "rok" / name).write_bytes(document("kotek.jpg"))
+        folder.look()
+        assert len(folder.lost) == (count if count >= 5 else 0)
+    assert folder.alarm == "6 dokumentów zastąpionych tą samą treścią"
+    # Looked at once more, they are still the same.
+    folder.monitor._last_handled.clear()                                  # noqa: SLF001
+    os.utime(folder.path / "rok" / names[0])
+    folder.look()
+    assert len(folder.lost) == 6
+    (folder.path / "rok" / names[0]).write_bytes(document(names[0]))
+    folder.look()
+    assert sorted(folder.lost) == names[1:], "ta wróciła z kopii"
+
+
+def test_content_that_no_program_knows(folder):
+    """Drawings, databases and older documents have little entropy, before and after."""
+    paths = folder.fill(["plan.bmp", "baza.sqlite", "stare.xls"])
+    plain = b"Zakupy, plany i adresy na nowy rok. " * 300
+    paths[0].write_bytes(b"BM" + struct.pack("<IIIIiiHHII", 10854, 0, 54, 40, 90, 40, 1, 24, 0, 0)
+                         + bytes(16) + plain)
+    paths[1].write_bytes(b"SQLite format 3\x00\x10\x00\x01\x01\x00\x40\x20\x20" + bytes(76) + plain)
+    paths[2].write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(16) + b">\x00\x03\x00\xfe\xff"
+                         + bytes(482) + plain)
+    folder.monitor.start(background=False)
+    for path in paths:
+        path.write_bytes(path.read_bytes() + plain)
+    folder.look()
+    assert folder.lost == [], "zapisane przez swój program"
+    for path in paths:
+        path.write_bytes(bytes(byte ^ 0xA5 for byte in path.read_bytes()))
+    folder.look()
+    assert sorted(folder.lost) == ["baza.sqlite", "plan.bmp", "stare.xls"] and folder.alarm
 
 
 def test_the_rest_of_a_long_text(folder):
@@ -371,6 +549,35 @@ def a_folder_emptied_and_filled(folder: Folder) -> None:
     backups_from_a_server(folder)
 
 
+def copies_from_a_stick(folder: Folder) -> None:
+    """Somebody brings encrypted backups, and then tidies up."""
+    for number in range(12):
+        (folder.path / f"kopia{number}.tar.gpg").write_bytes(noise(20_000 + 977 * number))
+    folder.look()
+    for path in sorted((folder.path / "rok").iterdir())[:12]:
+        path.unlink()
+
+
+def a_backup_of_everything(folder: Folder) -> None:
+    """The programs for that store what they have encrypted under names nobody can read."""
+    (folder.path / "kopia").mkdir()
+    documents = sorted((folder.path / "rok").iterdir())
+    for path in documents:
+        (folder.path / "kopia" / secret(path)).write_bytes(encrypted(path))
+        if path.name.startswith("wakacje"):
+            folder.look()
+    for path in documents[:5]:               # of eighteen: those are not needed any more
+        path.unlink()
+
+
+def tidying_up_during_a_backup(folder: Folder) -> None:
+    """It takes everything in pieces of its own, so nothing is as long as it was."""
+    (folder.path / "kopia").mkdir()
+    for number, path in enumerate(sorted((folder.path / "rok").iterdir())):
+        (folder.path / "kopia" / f"{number:08x}").write_bytes(noise(30_000 + 1231 * number))
+        path.unlink()
+
+
 def exiftool(folder: Folder) -> None:
     for path in sorted((folder.path / "rok").glob("*.jpg")):
         changed = path.with_name(path.name + "_exiftool_tmp")
@@ -418,13 +625,85 @@ def the_same_rights_again(folder: Folder) -> None:
         path.chmod(path.stat().st_mode & 0o777)
 
 
+def locked_away(folder: Folder) -> None:
+    """Somebody does not want his little brother to read them, nor himself."""
+    for path in sorted((folder.path / "rok").iterdir()):
+        path.chmod(0)
+    folder.look()
+    for path in sorted((folder.path / "rok").iterdir()):
+        path.chmod(0o400)
+
+
+def saved_by_another_program(folder: Folder) -> None:
+    """Another type of picture, a password for the contract, a web page for the server."""
+    rok = folder.path / "rok"
+    picture = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(17)
+    for path in rok.glob("*.jpg"):
+        size = path.stat().st_size
+        path.write_bytes(
+            picture + struct.pack(">I", size) + b"IDAT" + noise(size + 4, path.name)
+            + bytes(4) + b"IEND" + bytes(4)
+        )
+    for path in rok.glob("*.docx"):
+        path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(16) + b">\x00\x03\x00\xfe\xff"
+                         + noise(9000, path.name))
+    for path in (*rok.glob("*.html"), *rok.glob("*.csv")):
+        path.write_bytes(gzip.compress(path.read_bytes()))
+
+
+def git_puts_them_back(folder: Folder) -> None:
+    """Lessons without the answers, and pictures that are too big for a repository."""
+    for number in range(12):
+        (folder.path / f"zadanie{number}.py").write_text(f"def odpowiedz():\n    return {number}\n" * (
+            number + 1))
+    folder.look()
+    for number in range(12):
+        (folder.path / f"zadanie{number}.py").write_text("# Tu wpisz rozwiązanie.\n")
+    for path in (folder.path / "rok").glob("*.jpg"):
+        path.write_text(f"version https://git-lfs.github.com/spec/v1\noid sha256:{secret(path)}\n")
+
+
+def from_a_template(folder: Folder) -> None:
+    """Four forms are filled in anew, and one is filled in many times."""
+    for path in sorted((folder.path / "rok").glob("wakacje*.jpg"))[:4]:
+        path.write_bytes(document("pusta.jpg"))
+    form = folder.path / "rok" / "umowa.docx"
+    for number in range(8):
+        form.write_bytes(document("szablon.docx"))
+        folder.look()
+        form.write_bytes(document(f"{number}.docx"))
+        folder.look()
+
+
+def only_other_names(folder: Folder) -> None:
+    """That takes nothing away, not even from what nobody could open in the first place."""
+    for path in sorted((folder.path / "rok").iterdir()):
+        path.rename(path.with_suffix(".pdf" if path.suffix in (".txt", ".html") else path.suffix.upper()))
+    for path in sorted((folder.path / "stare").iterdir()):
+        path.rename(path.with_stem("wakacje_" + path.stem))
+
+
+def never_what_the_name_says(folder: Folder) -> None:
+    """A shop's web server calls a table ``.xlsx`` that has always been a web page."""
+    for day in range(3):
+        for number in range(6):
+            page = f"<html><table><tr><td>{day * number}</td></tr></table></html>" * 40
+            (folder.path / f"sprzedaz{number}.xlsx").write_text(page)
+        folder.look()
+
+
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
     "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
     "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
+    "kopie-z-pendrivea": copies_from_a_stick, "kopia-wszystkiego": a_backup_of_everything,
+    "porzadki-w-trakcie-kopii": tidying_up_during_a_backup,
     "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
     "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
+    "zamkniete": locked_away, "inny-program": saved_by_another_program, "git": git_puts_them_back,
+    "z-szablonu": from_a_template, "inne-nazwy": only_other_names,
+    "strona-jako-arkusz": never_what_the_name_says,
 }
 
 
@@ -435,6 +714,9 @@ def test_ordinary_work_loses_nothing(folder, work):
     for path in (folder.path / "kopie").iterdir():
         path.write_bytes(noise(5000, path.name))
     (folder.path / "zaszyfrowany.txt").write_bytes(noise(5000))
+    for path in (*folder.fill([f"IMG_{number}.jpg" for number in range(8)], below="stare"),):
+        path.write_bytes(noise(5000, path.name))
+        os.utime(path, (1e9, 1e9))
     os.utime(folder.path / "zaszyfrowany.txt", (1e9, 1e9))          # nor is that anything new
     folder.monitor.start(background=False)
     work(folder)
@@ -523,6 +805,49 @@ def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, mo
             (folder.outside / name).write_bytes(noise(5000, name))
         wait_for(lambda: len(folder.lost) == len(NAMES))
         assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
+    finally:
+        folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_the_news_come_later_than_the_list(config, bus, monkeypatch):
+    """Somebody is copying encrypted files while protection starts.  The list of what was
+    there finds some of them before anybody has reported that they are new."""
+    monkeypatch.setattr("aegis.realtime.rounds._SOON_SEC", 0.5)
+    folder = Folder(config, bus, "watchdog")
+    old, *others = folder.fill()
+    listed, monitor = threading.Event(), folder.monitor
+    read, take_in, submit = monitor._read_folder, monitor._take_in_secrets, monitor.submit  # noqa: SLF001
+
+    def with_a_download(where):
+        if not (folder.path / "kopia0.docx").exists():
+            time.sleep(0.05)                 # the times of files are not that exact
+            for number in range(6):
+                (folder.path / f"kopia{number}.docx").write_bytes(noise(5000, str(number)))
+            old.write_bytes(noise(5000))
+        return read(where)
+
+    def once_all_have_been_seen(*args):
+        take_in(*args)
+        listed.set()
+
+    def later(*args, **kwargs):
+        listed.wait(10)
+        time.sleep(0.002)
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(monitor, "_read_folder", with_a_download)
+    monkeypatch.setattr(monitor, "_take_in_secrets", once_all_have_been_seen)
+    monkeypatch.setattr(monitor, "submit", later)
+    config.realtime_debounce_ms = 20
+    try:
+        monitor.start()
+        wait_for(lambda: len(folder.looked_at) >= 7)
+        assert folder.lost == [old.name], "a nie to, co dopiero przybyło"
+        others[0].write_bytes(noise(5000))
+        wait_for(lambda: len(folder.lost) == 2)
+        # From then on, whatever is not on the list was not there before.
+        wait_for(lambda: not monitor._documents._listing)                     # noqa: SLF001
     finally:
         folder.monitor.stop()
 
