@@ -95,6 +95,9 @@ SETTLED_PL: dict[str, str] = {
     ActionKind.NONE.value: "ignorowany",
 }
 
+#: To whoever wants to switch off what comes with the program.
+ALWAYS_ON_PL = "Wbudowanych wskaźników nie da się wyłączyć, bo są częścią programu."
+
 #: Meant for the window rather than for the log: one per file, or something that is
 #: also announced in more detail.
 SIGNALS = frozenset(
@@ -298,6 +301,22 @@ def _fmt_timestamp(value: float | None) -> str:
         return "nieznana"
 
 
+def _fmt_age(since: float) -> str:
+    """How long ago that is: "5 dni", or "7 godzin" if it is less than two of them."""
+    hours = max(0, int((time.time() - since) // 3600))
+    if hours < 48:
+        return count_pl(hours, "godzina", "godziny", "godzin")
+    return count_pl(hours // 24, "dzień", "dni", "dni")
+
+
+def _name_of(source: dict[str, Any]) -> str:
+    return str(source.get("short_name") or source["name"])
+
+
+def _names_of(sources: Iterable[dict[str, Any]]) -> str:
+    return ", ".join(map(_name_of, sources))
+
+
 def _fmt_size(size: int | float | None) -> str:
     try:
         value = float(size or 0)
@@ -401,7 +420,7 @@ class AegisController:
         }
         self._progress: dict[str, Any] = self._blank_progress()
         self._update_results: list[Any] = []
-        self._last_auto_update = 0.0
+        self._fetch_next: list[str] = []              # as soon as the running update is done
         self._marked_running = False
         self._found_out: set[int | None] = set()      # programs; None is somebody unknown
         self._quarantine_cache: list[QuarantineEntry] | None = None
@@ -2046,6 +2065,11 @@ class AegisController:
         notices = (self.config.notice, self.db_notice(), self.quarantine_notice())
         return [notice for notice in notices if notice]
 
+    def notices_seen(self) -> None:
+        """The user has read them.  What has happened once need not be told by others, too."""
+        if seen := getattr(self.db, "notice_seen", None):
+            seen()
+
     def db_notice(self) -> str:
         """What the user has to know about the file with the database, if anything."""
         if self.db is None:
@@ -2098,6 +2122,13 @@ class AegisController:
         except Exception:  # noqa: BLE001
             return None
 
+    def db_last_update_text(self, feeds: Sequence[dict[str, Any]] | None = None) -> str:
+        """With lists in the database, "never" cannot be the answer."""
+        last = self.db_last_update()
+        rows = self.feeds() if feeds is None else feeds
+        undated = not last and any(row["indicators"] and row["id"] != "builtin" for row in rows)
+        return "nieznana" if undated else _fmt_timestamp(last)
+
     def feeds(self) -> list[dict[str, Any]]:
         """Rows for the virus-database tab."""
         if self.updater is None:
@@ -2119,7 +2150,10 @@ class AegisController:
             row["status"], row["tag"] = self._feed_status(row, last)
             row["source"] = "część programu" if builtin else row.get("homepage") or row.get("url", "")
             row["last_update"] = last
-            row["last_update_text"] = "-" if builtin else _fmt_timestamp(last)
+            row["last_update_text"] = (
+                "-" if builtin else
+                "nieznana" if row["indicators"] and not last else _fmt_timestamp(last)
+            )
             rows.append(row)
         return rows
 
@@ -2132,47 +2166,218 @@ class AegisController:
             if row.get("indicators"):
                 return "wyłączone, wskaźniki zostały", "unchecked"
             return ("wyłączone, wymaga klucza" if no_key else "wyłączone"), "unchecked"
-        if no_key:
+        old = not last or self._is_old(last)
+        if no_key and old:                 # otherwise another process has one, and uses it
             return "wymaga klucza", "medium"
         if row.get("last_error"):
-            return f"błąd: {row['last_error']}", "high"
+            return f"błąd: {row.get('why') or row['last_error']}", "high"
         if not last:
             return ("nieaktualne" if row.get("indicators") else "jeszcze nie pobrane"), "low"
-        if time.time() - last > max(1.0, float(self.config.update_interval_hours)) * 2 * 3600:
-            return "nieaktualne", "low"
-        return "aktualne", "clean"
+        return ("nieaktualne", "low") if old else ("aktualne", "clean")
+
+    def _is_old(self, last: float) -> bool:
+        """Has an update that should have happened since then failed to appear?"""
+        return time.time() - last > max(1.0, float(self.config.update_interval_hours)) * 2 * 3600
+
+    def _about_sources(self, feeds: Sequence[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        """What the main page has to say about them: ``(warnings, remarks)``.
+
+        One that could not be reached today still has the list of yesterday.  That is worth
+        a remark, but no alarm.
+        """
+        on = [row for row in feeds if row.get("enabled") and row["id"] != "builtin"]
+        never = [row for row in on if not row["last_update"] and not row.get("indicators")]
+        # From a damaged database, or with a clock that was wrong.
+        undated = [row for row in on if not row["last_update"] and row.get("indicators")]
+        old = [row for row in on if row["last_update"] and self._is_old(row["last_update"])]
+        failed = [
+            row for row in on
+            if row.get("last_error") and not any(row in rows for rows in (never, undated, old))
+        ]
+        warnings: list[str] = []
+        if never:
+            warnings.append(
+                f"Baza wirusów nie była jeszcze aktualizowana{self._reasons(never, alone=True)}."
+                if len(never) == len(on) else
+                f"Baza wirusów jest niepełna, nie pobrano{self._reasons(never)}."
+            )
+        if undated:
+            warnings.append(f"Nie wiadomo, z kiedy są listy w bazie{self._reasons(undated)}.")
+        if old:
+            whole = len(old) + len(never) == len(on)
+            warnings.append(
+                f"{'Baza' if whole else 'Część bazy'} wirusów jest przestarzała"
+                f"{self._reasons(old, ages=True)}."
+            )
+        remarks: list[str] = []
+        if failed:
+            remarks.append(
+                f"Nie udało się ostatnio odświeżyć{self._reasons(failed)}. "
+                "Nadal działa poprzednia lista."
+            )
+        if shut := self.unused_key(feeds):
+            remarks.append(
+                "Masz klucz abuse.ch, ale źródła, które otwiera, są wyłączone: "
+                f"{_names_of(shut)}."
+            )
+        return warnings, remarks
+
+    def unused_key(self, feeds: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Sources that are off although there is the key they need, and nobody wanted that.
+
+        Whoever has switched one of them on, or off, knows how to, and has made a choice.
+        """
+        opened = [
+            row for row in (self.feeds() if feeds is None else feeds)
+            if row.get("requires_key") and row.get("has_key")
+        ]
+        if any(row.get("enabled") for row in opened):
+            return []
+        return [row for row in opened if row["id"] not in self.config.feeds_declined]
+
+    @staticmethod
+    def _reasons(
+        rows: Sequence[dict[str, Any]], *, ages: bool = False, alone: bool = False
+    ) -> str:
+        """``: URLhaus, ThreatFox (30 dni, awaria serwera, HTTP 503); GitHub (3 dni)``.
+
+        Named together if it is the same with all of them.  If they are all there are, the
+        reason *alone* will do.
+        """
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            reason = "wymaga klucza" if row["status"] == "wymaga klucza" else (
+                (row.get("why") or row["last_error"]) if row.get("last_error") else ""
+            )
+            age = _fmt_age(row["last_update"]) if ages else ""
+            groups.setdefault(", ".join(filter(None, (age, reason))), []).append(row)
+        if alone and len(groups) == 1:
+            [reason] = groups
+            return f": {reason}" if reason else ""
+        return ": " + "; ".join(
+            _names_of(group) + (f" ({reason})" if reason else "") for reason, group in groups.items()
+        )
 
     def set_feed_enabled(self, feed_id: str, enabled: bool) -> None:
-        feeds = self.config.feeds_enabled
-        if enabled and feed_id not in feeds:
-            feeds.append(feed_id)
-        elif not enabled and feed_id in feeds:
-            feeds.remove(feed_id)
-            self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
+        changed = self._decide_on_sources([feed_id], enabled)
         self._persist()
+        if changed and not enabled:
+            self.run_background(self._feed_switched_off, feed_id, label="wyłączanie źródła")
 
-    def _feed_switched_off(self, feed_id: str) -> None:
+    def _decide_on_sources(self, feed_ids: Sequence[str], on: bool) -> bool:
+        """Switch them, without saving that yet; False if that is how they already were."""
+        if on:
+            self.config.decide("feeds_declined", drop=feed_ids)
+            return self.config.decide("feeds_enabled", add=feed_ids)
+        # As long as there is no key they are of no use anyway, so that decides nothing.
+        self.config.decide("feeds_declined", add=[
+            row["id"] for row in self.feeds()
+            if row["id"] in feed_ids and row["requires_key"] and row["has_key"]
+        ])
+        return self.config.decide("feeds_enabled", drop=feed_ids)
+
+    def switch_sources(self, feed_ids: Sequence[str], on: bool) -> list[str] | None:
+        """The same from the terminal: done when it returns, or not at all.
+
+        Returns what there is to say about it.  None means that nothing was changed, and the
+        log says why.
+        """
+        known = [row["id"] for row in self.feeds()]
+        problem = ""
+        if self.updater is None:
+            problem = self._unavailable("updater", "przełączyć źródeł")
+        elif strangers := [feed_id for feed_id in feed_ids if feed_id not in known]:
+            problem = f"Nie ma źródła „{strangers[0]}”, a tylko: {', '.join(known)}."
+        elif not on and "builtin" in feed_ids:
+            problem = ALWAYS_ON_PL
+        elif self.config.notice:
+            # What applies now are the defaults.  Saved, they would switch off all the others.
+            problem = (
+                "Źródła zostają, jakie były, bo nie da się odczytać ustawień z pliku "
+                f"{self.config.config_path}. Popraw go i spróbuj ponownie."
+            )
+        else:
+            self._decide_on_sources(feed_ids, on)
+            try:
+                self.config.save()
+            except OSError as exc:
+                problem = f"Nie udało się zapisać ustawień: {exc}"
+        if problem:
+            self._warn(problem)
+            return None
+        said = [] if on else [self._feed_switched_off(feed_id) for feed_id in feed_ids]
+        return [message for message in said if message]
+
+    def put_key_to_use(self, former: str) -> str:
+        """A key of abuse.ch has just been saved in place of *former*: fetch what it opens.
+
+        The first one switches the sources on that have been waiting for it.  Until then they
+        are off, and nobody would look for another switch after having entered it.  Returns a
+        sentence about that for the user.
+        """
+        if self.updater is None or self.config.abuse_ch_key in ("", former):
+            return ""
+        opened = [row for row in self.feeds() if row["requires_key"] and row["has_key"]]
+        waiting = [] if former else [
+            row for row in opened
+            if not row["enabled"] and row["id"] not in self.config.feeds_declined
+        ]
+        if waiting:
+            self._decide_on_sources([row["id"] for row in waiting], True)
+            self._persist()
+            self.bus.publish(
+                EventType.LOG,
+                f"Wpisany klucz otwiera źródła: {_names_of(waiting)}. Zostały włączone, a wyłącza "
+                "się je w zakładce „Baza wirusów”.",
+            )
+        using = [row for row in opened if row["enabled"] or row in waiting]
+        if not using:
+            return "Źródła, które otwiera ten klucz, są wyłączone."
+        self.fetch_soon([row["id"] for row in using])
+        return (                                       # still true in an hour, if it stays there
+            f"{'Klucz włączył' if waiting else 'Klucza używają'}: {_names_of(waiting or using)}. "
+            "Ich stan pokazuje zakładka „Baza wirusów”."
+        )
+
+    def fetch_soon(self, feed_ids: Sequence[str]) -> None:
+        """Fetch sources that have just been switched on: now, or right after the update that
+        is under way.  One that needs a key has to wait until there is one."""
+        within_reach = [
+            row["id"] for row in self.feeds()
+            if row["id"] in feed_ids and (row["has_key"] or not row["requires_key"])
+        ]
+        with self._lock:
+            if self.update_running:
+                self._fetch_next += [i for i in within_reach if i not in self._fetch_next]
+            elif within_reach:
+                self.update_database(within_reach, by_name=False)
+
+    def _feed_switched_off(self, feed_id: str) -> str:
         """Whoever switches off a list because of its false alarms wants to be rid of them,
         and nobody would keep it up to date any more.  Hashes that have been collected
-        day by day are another matter: they cannot be downloaded a second time."""
+        day by day are another matter: they cannot be downloaded a second time.  Returns
+        which of the two it was."""
         spec = getattr(self._feeds_mod, "AVAILABLE_FEEDS", {}).get(feed_id)
         if spec is None or feed_id == "builtin" or self.updater is None:
-            return
+            return ""
         if spec.snapshot:
+            self.config.refresh()
             if feed_id in self.config.feeds_enabled:
-                return                                   # and on again, just as quickly
+                return ""                                # and on again, just as quickly
             gone = self.updater.forget(feed_id)
             message = f"Usunięte wskaźniki, których nie podaje nikt inny: {gone}."
         else:
             kept = self.db.count_of(feed_id)
             if not kept:
-                return
+                return ""
             message = (
                 f"Zebrane wskaźniki ({kept}) zostają w bazie, bo nie da się ich pobrać drugi "
                 f"raz. Usuwa je polecenie: python3 -m aegis db remove {feed_id}"
             )
         self._expire_db_stats()
-        self.bus.publish(EventType.LOG, f"Źródło „{spec.name}” wyłączone. {message}")
+        message = f"Źródło „{spec.name}” wyłączone. {message}"
+        self.bus.publish(EventType.LOG, message)
+        return message
 
     def remove_source(self, source: str) -> int | None:
         """Take everything *source* has provided out of the database, be it a feed or an
@@ -2195,6 +2400,7 @@ class AegisController:
             return None
         self._expire_db_stats()
         message = f"Usunięto z bazy źródło „{source}”. Ubyło wskaźników: {gone}."
+        self.config.refresh()
         if source in self.config.feeds_enabled:
             message += " Jest wciąż włączone, więc najbliższa aktualizacja pobierze je znowu."
         self.bus.publish(EventType.LOG, message, level="success")
@@ -2206,11 +2412,12 @@ class AegisController:
             thread = self._update_thread
         return thread is not None and thread.is_alive()
 
-    def update_database(self, feed_ids: Sequence[str] | None = None, *, force: bool = False) -> bool:
+    def update_database(
+        self, feed_ids: Sequence[str] | None = None, *, force: bool = False, by_name: bool = True
+    ) -> bool:
         """Pull threat-intel feeds on a worker thread.
 
-        ``force`` is a controller-level extension used by ``aegis update
-        --force``; it is forwarded to :meth:`IntelUpdater.update`.
+        For ``force`` and ``by_name`` see :meth:`IntelUpdater.update`.
         """
         if self.updater is None:
             self._warn(self._unavailable("updater", "zaktualizować bazy wirusów"))
@@ -2224,7 +2431,7 @@ class AegisController:
             ids = list(feed_ids) if feed_ids else None
             thread = threading.Thread(
                 target=self._update_worker,
-                args=(ids, bool(force)),
+                args=(ids, bool(force), by_name),
                 name="aegis-update",
                 daemon=True,
             )
@@ -2233,28 +2440,24 @@ class AegisController:
         return True
 
     def update_if_due(self) -> bool:
-        """Start an update if the database is older than the user wants it to be.
+        """Update whatever source is older than the user wants it to be.
 
         Called now and then by whatever keeps running: the window, or realtime
         protection on the command line.
         """
+        self.config.refresh()
         if not self.config.auto_update_on_start or self.updater is None or self.update_running:
             return False
-        interval = max(0.5, float(self.config.update_interval_hours)) * 3600.0
-        now = time.time()
-        if now - (self.db_last_update() or 0.0) < interval:
-            return False
-        # Without a connection, trying every few minutes would only fill the log.  (Less
-        # than nothing means that the clock has been put back since.)
-        if 0 <= now - self._last_auto_update < min(interval, 3600.0):
-            return False
-        self._last_auto_update = now
-        return self.update_database()
+        due = self.updater.due()
+        return bool(due) and self.update_database(due, by_name=False)
 
-    def _update_worker(self, feed_ids: list[str] | None, force: bool = False) -> None:
+    def _update_worker(
+        self, feed_ids: list[str] | None, force: bool = False, by_name: bool = True
+    ) -> None:
         results: list[Any] = []
+        options = {"force": force} if by_name else {"force": force, "by_name": False}
         try:
-            results = list(self.updater.update(feed_ids, force=force) or [])
+            results = list(self.updater.update(feed_ids, **options) or [])
         except Exception as exc:  # noqa: BLE001
             self.bus.publish(
                 EventType.LOG,
@@ -2268,6 +2471,7 @@ class AegisController:
             with self._lock:
                 self._update_results = results
                 self._update_thread = None
+                following, self._fetch_next = self._fetch_next, []
                 self._db_stats_cache = None           # whoever waited wants the new numbers
             removed = sum(int(getattr(r, "removed", 0) or 0) for r in results)
             message = (
@@ -2284,6 +2488,8 @@ class AegisController:
                 updated=updated,
                 failed=failed,
             )
+            if following:
+                self.fetch_soon(following)
 
     def wait_for_update(self, timeout: float | None = None) -> bool:
         with self._lock:
@@ -2308,9 +2514,8 @@ class AegisController:
         except Exception as exc:  # noqa: BLE001
             self._warn(f"Eksport bazy do {path} nie udał się: {_reason(exc)}.")
             return None
-        self.bus.publish(
-            EventType.LOG, f"Wyeksportowano {count} wskaźników do {path}.", level="success"
-        )
+        number = count_pl(count, "wskaźnik", "wskaźniki", "wskaźników")
+        self.bus.publish(EventType.LOG, f"Wyeksportowano {number} do {path}.", level="success")
         return count
 
     def import_database(self, path: str) -> tuple[int, int, int] | None:
@@ -2352,6 +2557,7 @@ class AegisController:
         realtime = self.realtime_status()
         behavior = self.behavior_status()
         last_update = self.db_last_update()
+        feeds = self.feeds()
         progress = self.scan_progress()
         suspended = self.suspended_rows()
         with self._lock:
@@ -2406,6 +2612,7 @@ class AegisController:
             status = STATUS_THREAT
 
         warnings: list[str] = []
+        remarks: list[str] = []                  # nothing to worry about
         if len(waiting) < len(suspended):
             warnings.append("Sprawdzam, który program niszczy pliki — podejrzane na chwilę stoją.")
         gone = realtime.get("missing") or []
@@ -2422,14 +2629,9 @@ class AegisController:
             pass                                 # nothing else to be said about it
         elif not stats.get("total"):
             warnings.append("Baza wirusów jest pusta — zaktualizuj ją.")
-        elif last_update is None:
-            warnings.append("Baza wirusów nie była jeszcze aktualizowana.")
         else:
-            age_hours = max(0.0, (time.time() - last_update) / 3600.0)
-            if age_hours > max(1.0, float(self.config.update_interval_hours) * 2):
-                warnings.append(
-                    f"Baza wirusów jest przestarzała (ostatnia aktualizacja {age_hours / 24:.1f} dni temu)."
-                )
+            about_sources, remarks = self._about_sources(feeds)
+            warnings.extend(about_sources)
         if not behavior["enabled"] or not behavior["available"]:
             warnings.append("Analiza behawioralna jest nieaktywna.")
 
@@ -2438,6 +2640,7 @@ class AegisController:
         reasons.extend(warnings)
         if status is STATUS_PROTECTED:
             reasons.append("Wszystkie moduły ochrony działają poprawnie.")
+        reasons.extend(remarks)
 
         last_scan_info: dict[str, Any] | None = None
         if last_scan is not None:
@@ -2467,7 +2670,13 @@ class AegisController:
             "db_indicators": int(stats.get("total") or 0),
             "db_stats": stats,
             "db_last_update": last_update,
-            "db_last_update_text": _fmt_timestamp(last_update),
+            "db_last_update_text": self.db_last_update_text(feeds),
+            "feeds": [
+                {key: row.get(key) for key in (
+                    "id", "name", "enabled", "status", "indicators", "last_update", "last_error"
+                )}
+                for row in feeds
+            ],
             "counts": counts,
             "last_scan": last_scan_info,
             "scan": progress,

@@ -19,6 +19,7 @@ __all__ = [
     "is_named_everywhere",
     "is_number",
     "is_shared_host",
+    "is_shared_suffix",
     "is_somebodys_host",
     "normalise_host",
     "normalise_url",
@@ -79,8 +80,42 @@ _NAMED_EVERYWHERE = frozenset(
         "ipify.org", "ip-api.com", "ipinfo.io", "icanhazip.com", "ifconfig.me", "ifconfig.co",
         "ident.me", "checkip.dyndns.org", "myexternalip.com", "wtfismyip.com", "ipecho.net",
         "ipwho.is", "geoplugin.net", "freegeoip.app", "whatismyipaddress.com",
+        # Name servers for everybody.  A browser that asks in private talks to one all day.
+        "dns.google", "cloudflare-dns.com", "one.one.one.one", "quad9.net", "opendns.com",
+        "nextdns.io", "cleanbrowsing.org",
+        "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+        "208.67.222.222", "208.67.220.220",
+        "2001:4860:4860::8888", "2001:4860:4860::8844", "2606:4700:4700::1111",
+        "2606:4700:4700::1001", "2620:fe::fe", "2620:fe::9",
     }
 )
+
+#: Below these anybody can have a name, and somebody in particular has each of them.  Most of
+#: the names on the lists are of that kind, but the ending alone is nobody's.
+_SHARED_SUFFIXES = frozenset(
+    {
+        # what services keep for their customers, or pass on for them
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "r2.dev", "web.app",
+        "firebaseapp.com", "appspot.com", "netlify.app", "vercel.app", "herokuapp.com",
+        "onrender.com", "fly.dev", "glitch.me", "repl.co", "surge.sh", "blogspot.com",
+        "wordpress.com", "weebly.com", "wixsite.com", "000webhostapp.com", "sharepoint.com",
+        "home.pl", "cba.pl", "prv.pl", "azurewebsites.net", "cloudapp.net", "windows.net",
+        "core.windows.net", "blob.core.windows.net", "azureedge.net", "cloudfront.net",
+        "akamaihd.net", "akamaized.net", "akamaiedge.net", "edgekey.net", "edgesuite.net",
+        "fastly.net", "b-cdn.net",
+        # computers at home, and tunnels to them
+        "duckdns.org", "ddns.net", "dyndns.org", "no-ip.org", "no-ip.biz", "hopto.org",
+        "zapto.org", "sytes.net", "myftp.biz", "mooo.com", "ngrok.io", "ngrok-free.app",
+        "trycloudflare.com",
+        # trades and towns
+        "biz.pl", "info.pl", "sklep.pl", "szkola.pl", "waw.pl", "warszawa.pl", "krakow.pl",
+        "lodz.pl", "wroclaw.pl", "poznan.pl", "gda.pl", "gdansk.pl", "szczecin.pl", "lublin.pl",
+        "katowice.pl", "slask.pl",
+    }
+)
+
+#: Most countries have some that look like this: com.pl, co.uk.
+_OF_A_COUNTRY = re.compile(r"(?:com|net|org|edu|gov|mil|ac|co)\.[a-z]{2}")
 
 #: Everything an address may consist of, short of the quotes that usually end it.
 _ALLOWED = rb"[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]"
@@ -99,7 +134,7 @@ _MAX_READINGS = 8
 
 def _belongs_to(host: str, known: frozenset[str]) -> bool:
     labels = host.split(".")
-    return any(".".join(labels[at:]) in known for at in range(len(labels) - 1))
+    return host in known or any(".".join(labels[at:]) in known for at in range(1, len(labels) - 1))
 
 
 def is_shared_host(host: str) -> bool:
@@ -110,6 +145,11 @@ def is_shared_host(host: str) -> bool:
 def is_named_everywhere(host: str) -> bool:
     """Is it one of those that half of all programs name, for good reasons?"""
     return _belongs_to(host, _NAMED_EVERYWHERE)
+
+
+def is_shared_suffix(host: str) -> bool:
+    """Is it no more than the ending of everybody's names, like ``com.pl`` or ``github.io``?"""
+    return host in _SHARED_SUFFIXES or _OF_A_COUNTRY.fullmatch(host) is not None
 
 
 def is_number(host: str) -> bool:

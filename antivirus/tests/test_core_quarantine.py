@@ -468,8 +468,9 @@ def test_restore_refuses_damaged_content(vault, victim) -> None:
     """The vault holds the only copy, so garbage must not count as a success."""
     entry_id = quarantine_one(vault, victim)
     stored = vault.vault_dir / f"{entry_id}{ENTRY_SUFFIX}"
-    stored.write_bytes(b"\x00" + stored.read_bytes()[1:])
-    result = vault.restore(entry_id)
+    content = stored.read_bytes()
+    stored.write_bytes(bytes([content[0] ^ 0xFF]) + content[1:])      # the key is random, so a
+    result = vault.restore(entry_id)                                  # zero may be there anyway
     assert result.ok is False
     assert not os.path.exists(victim)
     assert stored.is_file() and vault.get(entry_id) is not None

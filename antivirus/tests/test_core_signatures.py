@@ -6,10 +6,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -436,9 +438,13 @@ def no_beginning(path: Path) -> None:
     path.write_bytes(bytes(4096) + path.read_bytes()[4096:])
 
 
-def spoil_pages(path: Path, concerned: Callable[[bytes], bool]) -> None:
+def pages_of(path: Path) -> list[bytes]:
     raw = path.read_bytes()
-    pages = [raw[at : at + 4096] for at in range(0, len(raw), 4096)]
+    return [raw[at : at + 4096] for at in range(0, len(raw), 4096)]
+
+
+def spoil_pages(path: Path, concerned: Callable[[bytes], bool]) -> None:
+    pages = pages_of(path)
     spoiled = [b"\xa5" * 4096 if n and concerned(page) else page for n, page in enumerate(pages)]
     assert spoiled != pages
     path.write_bytes(b"".join(spoiled))
@@ -453,8 +459,32 @@ def spoiled_row(path: Path) -> None:
     spoil_pages(path, lambda page: page[0] == 0x0D and KNOWN.encode() in page)
 
 
-@pytest.mark.parametrize("damage", [garbage, cut_in_half, no_beginning, spoiled_index])
-def test_a_damaged_database_is_put_aside(tmp_path, bus, damage) -> None:
+def odd_column(path: Path) -> None:
+    path.write_bytes(path.read_bytes().replace(b"description", b"descr\xffption", 1))
+
+
+def odd_format(path: Path) -> None:
+    """One wrong byte in the header, for which SQLite has a different kind of error."""
+    raw = path.read_bytes()
+    path.write_bytes(raw[:47] + b"\x24" + raw[48:])
+
+
+NOTHING_LEFT, NOT_ALL = "Nie dało się z niej niczego odczytać", "najlepiej zaimportować ponownie"
+ALL_OF_IT = "wszystko, co w niej było: 900 wskaźników."
+
+
+@pytest.mark.parametrize(
+    "damage, least, most, said",
+    [
+        (garbage, 0, 0, NOTHING_LEFT),
+        (no_beginning, 0, 0, NOTHING_LEFT),
+        (cut_in_half, 100, 800, NOT_ALL),
+        (spoiled_index, 900, 900, ALL_OF_IT),
+        (odd_column, 900, 900, ALL_OF_IT),
+        (odd_format, 0, 0, NOTHING_LEFT),
+    ],
+)
+def test_a_damaged_database_is_put_aside(tmp_path, bus, damage, least, most, said) -> None:
     """It used to switch off scanning, protection and updates until somebody had the idea
     to delete the file, whose name nobody told them."""
     path = database(tmp_path / "signatures.db")
@@ -463,11 +493,12 @@ def test_a_damaged_database_is_put_aside(tmp_path, bus, damage) -> None:
     with SignatureDB(path, bus) as db:
         assert db.set_aside == tmp_path / "signatures.uszkodzona.db"
         assert db.set_aside.read_bytes() == wreck
-        assert len(db) == 0 and db.lookup_hash(md5=KNOWN) is None
+        assert least <= len(db) <= most and bool(db.lookup_hash(md5=f"{0:032x}")) == bool(least)
         assert db.add(ind(IndicatorKind.MD5, MD5))
-        assert str(db.set_aside) in db.notice
+        assert str(db.set_aside) in db.notice and said in db.notice
         warnings = [event.message for event in bus.history() if event.level == "warning"]
         assert warnings == [db.notice]
+        db.notice_seen()
     with SignatureDB(path) as db:
         assert db.lookup_hash(md5=MD5) and not db.notice, "drugi raz nie ma o czym mówić"
 
@@ -488,9 +519,10 @@ def test_damage_that_shows_later_is_dealt_with_on_the_spot(tmp_path, bus, first:
             # Half of the rows must not pass for all of them.
             with pytest.raises(sqlite3.DatabaseError):
                 list(db.iter_indicators())
-            assert len(list(db.iter_indicators())) == shipped
+            assert 850 < len(list(db.iter_indicators())) == len(db) < 900 + shipped
         elif first == "list":
-            assert db.sync_source("feed", [ind(IndicatorKind.MD5, KNOWN)]) == (1, 0, 0)
+            added, _updated, removed = db.sync_source("feed", [ind(IndicatorKind.MD5, KNOWN)])
+            assert added == 1 and removed > 850, "co się dało, było już przeniesione"
             assert db.lookup_hash(md5=KNOWN).source == "feed"
         else:
             assert db.add(ind(IndicatorKind.MD5, KNOWN, source="feed")) is True
@@ -556,7 +588,7 @@ def test_the_journal_of_a_damaged_database_goes_with_it(tmp_path) -> None:
     crashed = tmp_path / "crashed"
     crashed.mkdir()
     with SignatureDB(path) as db:
-        db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}") for n in range(300)])
+        db.add_many([ind(IndicatorKind.SHA256, f"{n:064x}", source="feed") for n in range(300)])
         for part in tmp_path.glob("s.db*"):
             (crashed / part.name).write_bytes(part.read_bytes())
     raw = (crashed / "s.db").read_bytes()
@@ -564,10 +596,332 @@ def test_the_journal_of_a_damaged_database_goes_with_it(tmp_path) -> None:
     other = sqlite3.connect(crashed / "s.db")          # so that it is not merged on closing
     assert other.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
     with SignatureDB(crashed / "s.db") as db:
-        assert len(db) == 0 and db.add(ind(IndicatorKind.MD5, MD5))
+        assert db.count_of("builtin") == 0 and db.lookup_hash(sha256=f"{299:064x}"), "z dziennika"
+        assert db.add(ind(IndicatorKind.MD5, MD5))
         assert db._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"     # noqa: SLF001
         assert (crashed / "s.uszkodzona.db-wal").stat().st_size > 0
     other.close()
+
+
+def spoil_an_index_page(path: Path) -> None:
+    """One page, and it is noticed on opening, but nothing that is in the table is lost."""
+    first = next(page for page in pages_of(path) if page[0] in (0x02, 0x0A))
+    spoil_pages(path, lambda page: page == first)
+
+
+def everything_in(db: SignatureDB) -> set[tuple]:
+    return set(db._rows())                                             # noqa: SLF001
+
+
+@pytest.mark.parametrize("form", ["present", "former"])
+def test_what_can_be_read_of_a_damaged_database_is_taken_over(tmp_path, form: str) -> None:
+    """Hashes collected day by day cannot be downloaded again, nor can the user's own list."""
+    path = tmp_path / "s.db"
+    if form == "former":
+        former_database(path)
+        before = {(*row,) for row in FORMER_ROWS}
+    else:
+        with SignatureDB(path) as db:
+            db.add_many([
+                *many(600, "malwarebazaar_recent"), *many(5, "threatfox_recent"),
+                ind(IndicatorKind.SHA256, SHA, name="Zażółć.Gęślą", severity=Severity.CRITICAL,
+                    source="import", tags=("moje", "exe"), description="z poczty", added_at=12.5),
+                listed("feodo_ipblocklist", added_at=3.0),
+            ])
+            before = everything_in(db)
+            db.add(ind(IndicatorKind.PATTERN, NEEDLE, name="Dawny.Wbudowany"))
+    spoil_an_index_page(path)
+    with SignatureDB(path) as db:
+        assert db.set_aside and everything_in(db) == before, "a wbudowane przychodzą z programem"
+        assert db.lookup_hash(sha256=SHA).name == "Zażółć.Gęślą"
+        number = "1203 wskaźniki" if form == "former" else "602 wskaźniki"
+        assert f"Udało się przenieść wszystko, co w niej było: {number}." in db.notice
+    left = {place.name for place in tmp_path.iterdir()}
+    assert left == {"s.db", "s.db.lock", "s.uszkodzona.db"}
+
+
+BAD_PAGES = [{0}, {5}, {-1}, {3, 5}, {3, 4, 5, 9}, {0, 7, -1}, {-3, -2, -1}]
+MOST_PAGES = set(range(2, 40)) - {20}
+
+
+@pytest.mark.parametrize(
+    "bad, gap",
+    [*((bad, gap) for bad in BAD_PAGES for gap in (0, 1_000_000)), (MOST_PAGES, 0), (MOST_PAGES, 1_000)],
+)
+def test_a_bad_page_costs_no_more_than_what_is_on_it(tmp_path, bad: set[int], gap: int) -> None:
+    """Wherever it is, and also where most of the rows there used to be are long gone."""
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db:
+        db._conn.executemany(                                          # noqa: SLF001
+            "INSERT INTO indicators(rowid, kind, value, name, source, description, added_at) "
+            "VALUES (?, 'md5', ?, 'X', 'malwarebazaar_recent', ?, 1.0)",
+            ((n + 1 + n // 300 * gap, f"{n:032x}", "opis " * 10) for n in range(2000)),
+        )
+    pages = pages_of(path)
+    on_page = {
+        n: set(re.findall(rb"md5([0-9a-f]{32})X", page)) for n, page in enumerate(pages) if page[0] == 0x0D
+    }
+    in_turn = sorted((n for n, rows in on_page.items() if rows), key=lambda n: min(on_page[n]))
+    assert len(in_turn) > 45 and sum(map(len, on_page.values())) == 2000
+    spoiled = {in_turn[n] for n in bad}
+    path.write_bytes(b"".join(b"\xa5" * 4096 if n in spoiled else page for n, page in enumerate(pages)))
+
+    lost = {value.decode() for n in spoiled for value in on_page[n]}
+    with SignatureDB(path) as db:
+        with contextlib.suppress(sqlite3.DatabaseError):
+            list(db.iter_indicators())
+        left = {row.value for row in db.iter_indicators()}
+        assert db.set_aside and left == {f"{n:032x}" for n in range(2000)} - lost
+        assert NOT_ALL in db.notice and f"przenieść {len(left)} " in db.notice
+
+
+def test_nonsense_is_not_taken_over(tmp_path) -> None:
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db:
+        db.add_many(many(300, "malwarebazaar_recent"))
+        db.add_many([ind(IndicatorKind.MD5, f"{n:032x}", source="import") for n in range(5)])
+        for n, wrong in enumerate((
+            "value = CAST(x'61ff' AS TEXT)", "value = x'0011'", "value = 'krótki'", "kind = 'md6'",
+            "source = CAST(x'6dff' AS TEXT)",
+        )):
+            db._conn.execute(f"UPDATE indicators SET {wrong} WHERE value = ?", (f"{n:032x}",))   # noqa: SLF001
+    spoil_an_index_page(path)
+    with SignatureDB(path) as db:
+        assert len(db) == 300 == len(list(db.iter_indicators())) and db.count_of("import") == 0
+        assert NOT_ALL in db.notice
+
+
+def test_a_database_with_nothing_of_its_own_is_no_loss(tmp_path) -> None:
+    from aegis.intel.baseline import ensure_baseline
+
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db:
+        ensure_baseline(db)
+    spoil_an_index_page(path)
+    with SignatureDB(path) as db:
+        assert db.set_aside and "tylko wskaźniki wbudowane, więc nic nie przepadło" in db.notice
+
+
+def test_what_has_not_been_taken_over_yet_is_left_to_the_next_one(tmp_path, monkeypatch) -> None:
+    """Ended in the middle of it, or switched off."""
+    monkeypatch.setattr(signatures, "_PORTION", 200)
+    path = database(tmp_path / "s.db")
+    spoil_an_index_page(path)
+    genuine, turns = signatures._made_out, iter(range(500))            # noqa: SLF001
+
+    def interrupted(row):
+        if next(turns, None) is None:
+            raise KeyboardInterrupt
+        return genuine(row)
+
+    monkeypatch.setattr(signatures, "_made_out", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        SignatureDB(path)
+    monkeypatch.setattr(signatures, "_made_out", genuine)
+    with SignatureDB(path) as db:
+        assert db.set_aside is None and len(db) == 900
+        assert ALL_OF_IT in db.notice
+        db.clear_source("feed")
+    with SignatureDB(path) as db:
+        assert len(db) == 0, "i na tym koniec"
+
+
+def test_trouble_with_what_is_left_does_not_cost_the_new_database(tmp_path, monkeypatch) -> None:
+    """There can be anything in a damaged file.  The program would not start any more, neither
+    this time nor the next."""
+    path = database(tmp_path / "s.db")
+    spoil_an_index_page(path)
+
+    def surprised(aside: Path) -> None:
+        raise RuntimeError("tego nikt nie przewidział")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(signatures, "_legible", surprised)
+        with SignatureDB(path) as db:
+            assert db.set_aside and db.add(ind(IndicatorKind.MD5, MD5)) and db.lookup_hash(md5=MD5)
+            assert "nie udało się jeszcze przenieść (tego nikt nie przewidział)" in db.notice
+    with SignatureDB(path) as db:
+        assert len(db) == 901 and ALL_OF_IT in db.notice
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows nie zna takich nazw")
+def test_a_damaged_database_in_a_place_with_odd_letters(tmp_path) -> None:
+    """Where it has gone is written down for the next one, and is no valid UTF-8."""
+    path = database(tmp_path / os.fsdecode(b"\xb3\xb1cza") / "s.db")
+    spoil_an_index_page(path)
+    for _turn in range(2):
+        with SignatureDB(path) as db:
+            assert len(db) == 900 and ALL_OF_IT in db.notice
+            assert "/\\udcb3\\udcb1cza/s.uszkodzona.db i zaczęto" in db.notice
+
+
+def test_a_single_wrong_letter_does_not_put_an_end_to_everything(tmp_path) -> None:
+    """What SQLite found was a "pattSrn".  Not one file was checked any more, nor could the
+    database be exported, ever."""
+    path, content = tmp_path / "s.db", b"IGLA-W-STOGU \xc0\xff\xee\x00\x11\xff"
+    with SignatureDB(path) as db:
+        db.add_many(
+            [ind(IndicatorKind.PATTERN, value, source="import") for value in (NEEDLE, "c0ffee00??ff")]
+        )
+        found = db.match_bytes(content)
+        assert len(found) == 2
+    pages = pages_of(path)
+    [concerned] = [n for n, page in enumerate(pages) if page[0] == 0x0A and b"pattern" in page]
+    pages[concerned] = pages[concerned].replace(b"pattern", b"pattSrn", 1)
+    damaged, copy = b"".join(pages), tmp_path / "kopia.json"
+    path.write_bytes(damaged)
+    with SignatureDB(path) as db:
+        assert db.match_bytes(content) == found
+        assert db.set_aside and "wszystko, co w niej było: 2 wskaźniki." in db.notice
+    path.write_bytes(damaged)
+    copy.write_text("dawna")
+    with SignatureDB(path) as db:
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            db.export_json(copy)
+        assert copy.read_text() == "dawna" and db.set_aside
+        assert db.export_json(copy) == 2, "ale za drugim razem"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    ["name = CAST(name AS BLOB)", "tags = x'00ff'", "description = x'0011'", "added_at = 'wczoraj'"],
+)
+def test_a_cell_that_makes_no_sense_costs_no_more_than_itself(tmp_path, wrong: str) -> None:
+    """A single wrong bit makes something else of a text, and every export failed."""
+    path, name = tmp_path / "s.db", "Moje.Wlasne"
+    with SignatureDB(path) as db:
+        db.add_many([ind(IndicatorKind.SHA256, SHA, name=name, source=s) for s in ("feed", "import")])
+        db._conn.execute(f"UPDATE indicators SET {wrong}")                             # noqa: SLF001
+        assert db.lookup_hash(sha256=SHA).name == name
+        assert db.export_json(tmp_path / "kopia.json") == 1
+        assert [found.name for found in db.iter_indicators()] == [name]
+    spoil_an_index_page(path)
+    with SignatureDB(path) as db:
+        assert db.set_aside and db.lookup_hash(sha256=SHA).name == name and db.count_of("import") == 1
+
+
+def test_two_at_a_time_take_it_over_without_harm(tmp_path, monkeypatch) -> None:
+    """A command in the terminal while the window is at it.  Neither says that there was nothing."""
+    monkeypatch.setattr(signatures, "_PORTION", 200)
+    path, legible, told = database(tmp_path / "s.db"), signatures._legible, []     # noqa: SLF001
+
+    def slowly(aside):
+        for n, row in enumerate(legible(aside)):
+            if n == 450 and not told:
+                told.append("")
+                with SignatureDB(path) as terminal:
+                    told[0] = terminal.notice
+                    assert len(terminal) == 900
+            yield row
+
+    spoil_an_index_page(path)
+    monkeypatch.setattr(signatures, "_legible", slowly)
+    with SignatureDB(path) as window:
+        assert len(window) == 900 and window.notice == told[0]
+        assert "900 wskaźników" in window.notice
+
+
+def test_without_room_for_it_what_can_be_read_stays_where_it_is(tmp_path, room) -> None:
+    path = tmp_path / "s.db"
+    with SignatureDB(path) as db:
+        db.add_many(many(3_000, "malwarebazaar_recent"))
+    spoil_an_index_page(path)
+    room.free = 1100 << 10
+    for _attempt in range(2):
+        with SignatureDB(path) as db:
+            assert len(db) == 0 and "za mało miejsca na dysku" in db.notice
+            assert "przy następnym uruchomieniu" in db.notice and "przepadł" not in db.notice
+            db.notice_seen()
+    room.free = 1 << 30
+    with SignatureDB(path) as db:
+        assert len(db) == 3_000 and "3000 wskaźników" in db.notice
+
+
+@pytest.mark.parametrize("found", ["on opening", "later"])
+def test_a_damaged_database_on_a_full_disk_is_seen_to_when_there_is_room(
+    tmp_path, bus, room, monkeypatch, found: str
+) -> None:
+    """There was no scanner and no protection until then, and afterwards everything was gone."""
+    from aegis.intel.baseline import SIM_MARKERS, ensure_baseline
+
+    monkeypatch.setattr(signatures, "_LOOK_AGAIN", 0.0)
+    path = database(tmp_path / "s.db")
+    (spoil_an_index_page if found == "on opening" else spoiled_row)(path)
+    wreck = path.read_bytes()
+    room.free = 0
+    with SignatureDB(path, bus) as db:
+        ensure_baseline(db)
+        assert db.lookup_hash(md5=KNOWN) is None
+        assert db.match_bytes(next(iter(SIM_MARKERS)).encode()) and db.count_of("builtin") == 18
+        assert "uszkodzona, a dysk pełny" in db.notice and db.notice in [e.message for e in bus.history()]
+        assert not list(tmp_path.glob("*uszkodzona*")) and path.read_bytes() == wreck
+        with pytest.raises(NoRoomError):
+            db.add(ind(IndicatorKind.MD5, MD5, source="moje"))
+        room.free = 1 << 30
+        assert db.add(ind(IndicatorKind.MD5, MD5, source="moje"))
+        assert bool(db.lookup_hash(md5=KNOWN)) == (found == "on opening")
+        assert len(db) > 880 and db.count_of("builtin") == 18 and "pełny" not in db.notice
+        assert db.set_aside and str(db.set_aside) in db.notice
+    with SignatureDB(path) as db:
+        assert len(db) > 880 and db.lookup_hash(md5=MD5)
+
+
+def test_if_no_new_database_can_be_begun_the_damaged_one_stays(tmp_path, monkeypatch) -> None:
+    """Moved away for good, nobody would ever look again for what is left in it."""
+    path = database(tmp_path / "s.db")
+    spoil_an_index_page(path)
+    wreck, genuine = path.read_bytes(), SignatureDB._prepare           # noqa: SLF001
+    troubles = iter([None, sqlite3.OperationalError("database or disk is full")])
+
+    def in_need_of_room(self):
+        if trouble := next(troubles, None):
+            raise trouble
+        genuine(self)
+
+    monkeypatch.setattr(SignatureDB, "_prepare", in_need_of_room)
+    with pytest.raises(sqlite3.DatabaseError, match="full"):
+        SignatureDB(path)
+    assert path.exists() and path.read_bytes() == wreck
+    with SignatureDB(path) as db:
+        assert len(db) == 900 and db.set_aside.read_bytes() == wreck
+
+
+def test_what_became_of_a_damaged_database_is_told_until_somebody_has_read_it(tmp_path) -> None:
+    """The first to find out may be a job whose output nobody reads.  Only it knew."""
+    path = database(tmp_path / "s.db")
+    with SignatureDB(path) as window:
+        assert window.version() and not window.notice
+        spoil_an_index_page(path)
+        with SignatureDB(path) as job:
+            told = job.notice
+            assert str(job.set_aside) in told
+        if os.name != "nt":
+            assert window.version() and window.notice == told, "okno dowiaduje się w trakcie pracy"
+    with SignatureDB(path) as window, SignatureDB(path) as terminal:
+        assert window.notice == terminal.notice == told
+        window.notice_seen()
+        assert window.version() and window.notice == told, "samo mówi o tym dalej"
+        with SignatureDB(path) as later:
+            assert later.version() and later.notice == ""
+        terminal.notice_seen()
+    with SignatureDB(path) as db:
+        assert db.notice == "" and len(db) == 900
+
+
+def test_that_it_has_been_read_is_not_waited_for(tmp_path) -> None:
+    """The window says so in passing, and must not freeze because an update is being stored."""
+    path = database(tmp_path / "s.db")
+    spoil_an_index_page(path)
+    with SignatureDB(path) as window, SignatureDB(path) as other:
+        with other._write():                                           # noqa: SLF001
+            begun = time.monotonic()
+            window.notice_seen()
+            assert time.monotonic() - begun < 1
+        with SignatureDB(path) as later:
+            assert later.notice, "nie udało się tego zapisać"
+        window.notice_seen()
+        with SignatureDB(path) as later:
+            assert later.notice == ""
 
 
 TROUBLES = {
@@ -1287,6 +1641,17 @@ def test_import_rejects_patterns_that_match_everything(tmp_path, db: SignatureDB
     """One row like that would send the user's own files to quarantine."""
     rows = [{"kind": "pattern", "value": v} for v in ("00", "4d5a", "??00??", "4d5a????0003")]
     assert imported(db, tmp_path, rows) == (1, 0, 3)
+
+
+@pytest.mark.parametrize("value", ["FAKTURA-2026-ABCDEF-BACKDOOR", "4d5a90000", "4d5a9000 zz 0004"])
+def test_a_pattern_that_can_never_be_found_is_no_success(tmp_path, db: SignatureDB, value: str) -> None:
+    """"1 new", it said about a line of plain text, and a file with that very line was clean."""
+    row = {"kind": "pattern", "value": value}
+    assert imported(db, tmp_path, [GOOD, row]) == (1, 0, 1)
+    with pytest.raises(ValueError, match="szesnastkowo"):
+        imported(db, tmp_path, [row])
+    assert imported(db, tmp_path, [{**row, "value": Indicator.pattern_from_text(value)}]) == (1, 0, 0)
+    assert db.match_bytes(f"to jest {value} w pliku".encode())
 
 
 @pytest.mark.parametrize(

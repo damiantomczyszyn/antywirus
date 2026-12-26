@@ -37,9 +37,10 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import Config
+from ..engine.verdict import count_pl
 from ..events import Event, EventType
 from ..models import ActionResult
-from .controller import SIGNALS, AegisController, one_line
+from .controller import ALWAYS_ON_PL, SIGNALS, AegisController, one_line
 
 _TK_IMPORT_ERROR: Exception | None = None
 try:  # pragma: no cover - exercised by whichever branch the host supports
@@ -917,8 +918,8 @@ class AegisApp:
             side="left"
         )
         self.var_settings_hint = tk.StringVar(value="")
-        ttk.Label(buttons, textvariable=self.var_settings_hint, font=FONT_BODY).pack(
-            side="left", padx=16
+        self._wrapped(buttons, textvariable=self.var_settings_hint).pack(
+            side="left", fill="x", expand=True, padx=16
         )
 
     def _build_setting_widget(self, parent: Any, field: dict[str, Any]) -> Any:
@@ -974,7 +975,7 @@ class AegisApp:
 
     def _refresh_dashboard(self) -> None:
         data = self.controller.dashboard()
-        self._dashboard = data
+        before, self._dashboard = self._dashboard, data
         self.banner.configure(
             text=data["status_label"].upper(),
             bg=STATUS_COLORS.get(data["status"], STATUS_COLORS["warning"]),
@@ -982,6 +983,8 @@ class AegisApp:
         self.var_banner_detail.set(
             "\n".join(f"• {one_line(line)}" for line in data["status_reasons"])
         )
+        if self.banner.winfo_viewable():             # the main page is in front of the user
+            self.controller.notices_seen()
 
         self._refresh_suspended(data["suspended"])
 
@@ -998,8 +1001,8 @@ class AegisApp:
             detail = "wyłączona — pliki nie są sprawdzane w tle"
         self.var_realtime_detail.set(detail)
 
-        if data["db_version"] != self.var_db_version.get():
-            self._refresh_feeds()                    # the numbers there have changed, too
+        if data["db_version"] != self.var_db_version.get() or data["feeds"] != before.get("feeds"):
+            self._refresh_feeds()                    # or it was another process that did something
         self.var_db_version.set(str(data["db_version"]))
         self.var_db_count.set(f"{data['db_indicators']:,}".replace(",", " "))
         self.var_db_updated.set(str(data["db_last_update_text"]))
@@ -1026,8 +1029,8 @@ class AegisApp:
 
         self._status(
             f"Stan: {data['status_label']} · baza {data['db_version']} "
-            f"({data['db_indicators']} wskaźników) · ochrona w czasie rzeczywistym: "
-            f"{realtime['state']} · "
+            f"({count_pl(data['db_indicators'], 'wskaźnik', 'wskaźniki', 'wskaźników')}) · "
+            f"ochrona w czasie rzeczywistym: {realtime['state']} · "
             f"przeskanowano {counts.get('scanned', 0)}"
         )
 
@@ -1734,29 +1737,35 @@ class AegisApp:
 
     def _toggle_feed(self, feed_id: str) -> None:
         current = {feed["id"]: feed["enabled"] for feed in self.controller.feeds()}
-        self.controller.set_feed_enabled(feed_id, not current.get(feed_id, False))
+        on = not current.get(feed_id, False)
+        if feed_id == "builtin" and not on:
+            messagebox.showinfo("Baza wirusów", ALWAYS_ON_PL)
+            return
+        self.controller.set_feed_enabled(feed_id, on)
+        if on:
+            self.controller.fetch_soon([feed_id])
         self._refresh_feeds()
-        self._status(f"Źródło {feed_id}: {'włączone' if not current.get(feed_id, False) else 'wyłączone'}")
+        self._status(f"Źródło {feed_id}: {'włączone' if on else 'wyłączone'}")
 
     def on_update_selected(self) -> None:
         feed_id = self._selected(self.feeds_tree)
         if feed_id is None:
             messagebox.showinfo("Baza wirusów", "Zaznacz źródło w tabeli.")
             return
-        if not self.controller.update_database([feed_id]):
-            messagebox.showwarning(
-                "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
-            )
-            return
-        self._status(f"Aktualizacja źródła {feed_id}...")
+        self._update([feed_id], f"Aktualizacja źródła {feed_id}...")
 
     def on_update_all(self) -> None:
-        if not self.controller.update_database():
+        self._update(None, "Aktualizacja bazy wirusów...")
+
+    def _update(self, feed_ids: list[str] | None, saying: str) -> None:
+        if self.controller.update_running:           # one that has started by itself, perhaps
+            messagebox.showinfo("Baza wirusów", "Aktualizacja już trwa.")
+        elif self.controller.update_database(feed_ids):
+            self._status(saying)
+        else:
             messagebox.showwarning(
                 "Baza wirusów", "Nie udało się rozpocząć aktualizacji (zobacz Dziennik)."
             )
-            return
-        self._status("Aktualizacja bazy wirusów...")
 
     def on_export_db(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1781,7 +1790,10 @@ class AegisApp:
 
     def _copy_database(self, copy: Callable[[str], Any], path: str) -> str | None:
         """Export or import, off the UI thread.  ``None`` means that nothing came of it."""
-        return self._last_warning() if copy(path) is None else None
+        outcome = copy(path)
+        if isinstance(outcome, tuple) and outcome[-1]:        # (new, changed, left out)
+            self._remarks.put(("import bazy", [self._last_warning()]))
+        return self._last_warning() if outcome is None else None
 
     # ==================================================================
     # Commands - log / settings
@@ -1822,7 +1834,8 @@ class AegisApp:
             return
         self._guard("theme", self._apply_theme)
         if self.controller.save_config():
-            self.var_settings_hint.set("Zapisano.")
+            news = self.controller.put_key_to_use(self._settings_shown.get("abuse_ch_key", ""))
+            self.var_settings_hint.set(f"Zapisano. {news}".rstrip())
             self._status("Ustawienia zapisane.")
         else:
             self.var_settings_hint.set("Nie udało się zapisać pliku konfiguracyjnego.")

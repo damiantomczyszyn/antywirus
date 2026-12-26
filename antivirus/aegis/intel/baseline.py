@@ -36,6 +36,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..engine.verdict import count_pl
 from ..models import Indicator, IndicatorKind, Severity
 
 __all__ = [
@@ -338,7 +339,8 @@ def main() -> int:  # pragma: no cover - developer entry point
     """Regenerate the shipped JSON dump."""
     written = generate_baseline_file()
     document = baseline_document()
-    print(f"{written}: {len(document['indicators'])} wskaźników, wersja {document['version']}")
+    number = count_pl(len(document["indicators"]), "wskaźnik", "wskaźniki", "wskaźników")
+    print(f"{written}: {number}, wersja {document['version']}")
     return 0
 
 

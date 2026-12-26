@@ -15,8 +15,10 @@ import gzip
 import hashlib
 import io
 import json
+import pickle
 import socket
 import sqlite3
+import ssl
 import tarfile
 import threading
 import time
@@ -907,8 +909,7 @@ def test_feed_max_indicators_truncates_with_a_warning(
 
     result = IntelUpdater(db, config, bus).update_feed("feodo_aggressive")
     assert result.ok is True
-    assert len(result.indicators) == 10, "must truncate, not fill the disk"
-    assert len(db.rows) == 10
+    assert result.count == len(db.rows) == 10, "must truncate, not fill the disk"
     warnings = [e for e in bus.history() if e.level == "warning"]
     assert any("limit" in e.message for e in warnings)
 
@@ -924,6 +925,28 @@ def test_budget_is_shared_across_feeds_in_one_update(
     assert sum(r.added + r.updated for r in results) <= 3
 
 
+def test_a_reason_with_an_odd_name_in_it_does_not_stop_the_update(monkeypatch, db, config) -> None:
+    """A home folder from a system without UTF-8, and the disk is full."""
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (FEODO_JSON, {"status": "200"}))
+
+    def full(*args: Any) -> None:
+        raise sqlite3.OperationalError("/home/ma\udcb3gosia/.aegis/signatures.db: disk is full")
+
+    monkeypatch.setattr(db, "sync_source", full)
+    [result] = IntelUpdater(db, config).update(["feodo_ipblocklist"])
+    row = next(row for row in IntelUpdater(db, config).available() if row["id"] == "feodo_ipblocklist")
+    assert not result.ok and "ma\udcb3gosia" in row["last_error"] == result.error
+
+
+def test_a_result_does_not_hold_on_to_the_list(monkeypatch, real_db, config) -> None:
+    """The window keeps the last results, and with them it kept some 200 MB."""
+    many = b"\n".join(f"45.10.{n >> 8}.{n & 255}".encode() for n in range(1, 2001))
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (many, {"status": "200"}))
+    results = IntelUpdater(real_db, config).update(["feodo_aggressive", "builtin"])
+    assert [result.to_dict()["count"] for result in results] == [2000, len(baseline.builtin_indicators())]
+    assert len(pickle.dumps(results)) < 2000
+
+
 def test_unknown_feed_id_is_a_result_not_an_exception(db: FakeDB, config: Any) -> None:
     result = IntelUpdater(db, config).update_feed("does_not_exist")
     assert result.ok is False
@@ -934,8 +957,8 @@ def test_builtin_pseudo_feed_needs_no_network(db: FakeDB, config: Any, bus: Any)
     """``builtin`` is in the default config: it must work with no HTTP at all."""
     result = IntelUpdater(db, config, bus).update_feed("builtin")
     assert result.ok is True
-    assert result.added == len(baseline.builtin_indicators())
-    assert all(i.source == "builtin" for i in result.indicators)
+    assert result.added == result.count == len(baseline.builtin_indicators())
+    assert {i.source for i in db.rows.values()} == {"builtin"}
 
 
 def test_available_describes_feeds_for_the_gui(db: FakeDB, config: Any) -> None:
@@ -1123,7 +1146,6 @@ GOOD_LISTS = {
 def aged(config: Any, days: float) -> None:
     """As if everything the updater remembers had happened *days* ago."""
     state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
-    state["last_update"] -= days * 86400
     for entry in state["feeds"].values():
         entry["last_success"] -= days * 86400
     config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -1143,6 +1165,7 @@ def test_an_answer_that_is_no_list_is_an_error(
 ) -> None:
     """A stale database passed for fresh, and the next update waited another day."""
     config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id]
     lists(monkeypatch, GOOD_LISTS[feed_id], answer)
     IntelUpdater(real_db, config).update([feed_id])
     before = real_db.stats()["by_source"]
@@ -1167,6 +1190,7 @@ def test_an_answer_that_is_no_list_is_an_error(
 @pytest.mark.parametrize("feed_id", GOOD_LISTS)
 def test_an_empty_list_is_fine(monkeypatch, real_db, config, feed_id: str, answer: bytes) -> None:
     config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id]
     lists(monkeypatch, GOOD_LISTS[feed_id], answer)
     updater = IntelUpdater(real_db, config)
     updater.update([feed_id])
@@ -1458,6 +1482,68 @@ def test_an_update_by_another_process_is_noticed(
     assert row["last_count"] == 2
 
 
+def test_an_update_next_to_ours_is_not_forgotten(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    """Whoever was finished last wrote down only what it knew itself, so the other source
+    seemed never to have been fetched."""
+    window, cron = IntelUpdater(db, config), IntelUpdater(db, config)
+
+    def fetch(url: str, **kwargs: Any) -> tuple[bytes, dict[str, str]]:
+        if "aggressive" in url:
+            return FEODO_TXT, {"status": "200"}
+        cron.update(["feodo_aggressive"])                    # while the window is downloading
+        return FEODO_JSON, {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", fetch)
+    window.update(["feodo_ipblocklist"])
+    fetched = {row["id"] for row in IntelUpdater(db, config).available() if row["last_success"]}
+    assert fetched == {"feodo_ipblocklist", "feodo_aggressive"}
+
+
+@pytest.mark.parametrize("feed_id", ["urlhaus_online", "feodo_ipblocklist"])
+def test_the_key_is_only_blamed_where_one_is_needed(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, feed_id: str
+) -> None:
+    def refused(url: str, **kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(url, 403, "Forbidden", _Headers({}), None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(feeds, "fetch", refused)
+    config.abuse_ch_key = "k"
+    updater = IntelUpdater(db, config)
+    needed = feed_id == "urlhaus_online"
+    error = updater.update_feed(feed_id).error
+    assert "403" in error and ("klucz" in error) is needed
+    why = next(row["why"] for row in updater.available() if row["id"] == feed_id)
+    assert "403" in why and ("klucz" in why) is needed
+
+
+@pytest.mark.parametrize(
+    "trouble, said",
+    [
+        (urllib.error.HTTPError("u", 503, "x", None, None), "awaria serwera, HTTP 503"),  # type: ignore[arg-type]
+        (urllib.error.HTTPError("u", 410, "x", None, None), "nie ma listy"),  # type: ignore[arg-type]
+        (urllib.error.HTTPError("u", 429, "x", None, None), "zbyt wiele zapytań"),  # type: ignore[arg-type]
+        (urllib.error.URLError(socket.gaierror(-3, "Temporary failure")), "brak połączenia"),
+        (urllib.error.URLError(ssl.SSLCertVerificationError(1, "expired")), "certyfikat"),
+        (urllib.error.URLError(TimeoutError("timed out")), "nie odpowiada"),
+        (ConnectionResetError(104, "reset"), "brak połączenia"),
+        (ValueError("nieczytelny strumień gzip"), "nieczytelna odpowiedź"),
+    ],
+)
+def test_the_reason_for_a_failure_fits_into_a_few_words(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, trouble: Exception, said: str
+) -> None:
+    def failing(url: str, **kwargs: Any) -> Any:
+        raise trouble
+
+    monkeypatch.setattr(feeds, "fetch", failing)
+    updater = IntelUpdater(db, config)
+    assert not updater.update_feed("github_curated").ok
+    why = next(row["why"] for row in updater.available() if row["id"] == "github_curated")
+    assert said in why and len(why) < 60 and "http" not in why
+
+
 def test_switching_every_source_off_is_respected(db: FakeDB, config: Any) -> None:
     config.feeds_enabled = []
     assert IntelUpdater(db, config).update() == []
@@ -1658,9 +1744,15 @@ def test_rows_that_went_missing_are_fetched_again(real_db, config, publisher) ->
     assert real_db.lookup_network(ip="45.99.0.1")
 
 
-@pytest.mark.parametrize("junk", ['{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7"])
+@pytest.mark.parametrize(
+    "junk",
+    [
+        '{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7",
+        json.dumps({"database": "ours", "feeds": {"feodo_ipblocklist": {"last_success": 10**400}}}),
+    ],
+)
 def test_a_state_file_of_nonsense_is_no_obstacle(real_db, config, publisher, junk: str) -> None:
-    config.feed_state_path.write_text(junk, encoding="utf-8")
+    config.feed_state_path.write_text(junk.replace("ours", real_db.identity), encoding="utf-8")
     updater = IntelUpdater(real_db, config)
     assert updater.available() and updater.last_update() is None
     assert all(result.ok for result in updater.update(BOTH))

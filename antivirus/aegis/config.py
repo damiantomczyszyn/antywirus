@@ -7,8 +7,9 @@ is asked to protect.
 The window, ``aegis realtime`` and a command in a terminal each have a
 :class:`Config` of their own, read from the same file.  Two rules keep them from
 working against each other: :meth:`Config.save` writes down only what was changed
-here, and what the user has decided about files (:data:`DECISIONS`) counts in all
-of them at once, not after the next start.
+here, and what the user has decided about files (:data:`DECISIONS`) and about the
+sources of the virus database (:data:`SOURCES`) counts in all of them at once, not
+after the next start.
 """
 
 from __future__ import annotations
@@ -29,11 +30,19 @@ from .locking import SharedLock
 from .models import ActionKind
 
 __all__ = [
-    "Config", "DECISIONS", "default_data_dir", "default_scan_roots", "is_own_program",
+    "Config", "DECISIONS", "SOURCES", "default_data_dir", "default_scan_roots",
+    "is_own_program",
 ]
 
 #: Settings that are decisions about files: "Przywróć" and "Ignoruj".
 DECISIONS = ("trusted_files", "excluded_paths")
+
+#: Settings about where the virus database comes from.  Whichever process updates it does
+#: so for all of them.
+SOURCES = (
+    "feeds_enabled", "feeds_declined", "feed_api_keys", "auto_update_on_start",
+    "update_interval_hours",
+)
 
 #: Guards what a Config remembers about its file.  One for all of them will do: it is
 #: only ever held for a moment, and never while waiting for another process.
@@ -273,7 +282,7 @@ class Config:
     #     One click in Settings turns it on; the description states the trade.
     #   malwarebazaar_recent / urlhaus_online / threatfox_recent - need a free
     #     key, so enabling them by default would only produce warnings on a fresh
-    #     install.
+    #     install.  Entering the key in the window switches them on.
     #   sslbl_ipblocklist - upstream deprecated it on 2025-01-03; it still
     #     answers 200 but the body is a header and zero addresses.
     #   sslbl_certs - TLS certificate fingerprints, not file hashes. They can
@@ -286,6 +295,9 @@ class Config:
             "feodo_ipblocklist",
         ]
     )
+    #: Sources behind a key that the user has switched off although there was one.  Entering
+    #: a key switches on what it opens, but not these.
+    feeds_declined: list[str] = field(default_factory=list)
     feed_api_keys: dict[str, str] = field(default_factory=dict)
     feed_timeout_sec: float = 30.0
     feed_max_indicators: int = 400_000
@@ -321,6 +333,7 @@ class Config:
         # here from what has been changed there.
         self._known: dict[str, Any] | None = None
         self._stamp: tuple[int, ...] | None = None
+        self._said: frozenset[str] = frozenset()       # settings this version of it gives
         #: What the user has to know about the file, if anything.
         self.notice = ""
 
@@ -446,13 +459,23 @@ class Config:
     # ------------------------------------------------------------------
     # Decisions shared with other Aegis processes
     # ------------------------------------------------------------------
+    def says(self, name: str) -> bool:
+        """Is setting *name* in the file, and can it be used, at this very moment?
+
+        If not, we go on with a default, or with what it was before the file was damaged.
+        That is as good as we can do, but nobody has decided it, so nothing that belongs to
+        the user may be deleted because of it.
+        """
+        self.refresh()
+        return name in self._said
+
     def is_trusted(self, sha256: str) -> bool:
         """Has the user vouched for exactly this content, in whichever process?"""
         self.refresh()
         return bool(sha256) and sha256 in self.trusted_files
 
     def decide(self, name: str, *, add: Iterable[str] = (), drop: Iterable[str] = ()) -> bool:
-        """Change one of :data:`DECISIONS`; False if that is how it already was.
+        """Change a list that all processes go by; False if that is how it already was.
 
         The others hear about it with the next :meth:`save`.
         """
@@ -463,10 +486,10 @@ class Config:
             return getattr(self, name) != before
 
     def refresh(self) -> None:
-        """Take over what another process has decided about files since we last looked.
+        """Take over what another process has decided since we last looked.
 
-        The scanner asks about every single file, so this costs one ``stat`` as long as
-        nothing has changed.
+        That is, :data:`DECISIONS` and :data:`SOURCES`.  The scanner asks about every single
+        file, so this costs one ``stat`` as long as nothing has changed.
         """
         try:
             stamp = _stamp(os.stat(self.config_path))
@@ -475,6 +498,7 @@ class Config:
         if stamp == self._stamp:
             return
         with _MEMORY:
+            self._said = frozenset()
             if stamp is not None:
                 # Not being able to read it does not mean that anything was withdrawn.
                 try:
@@ -485,12 +509,13 @@ class Config:
                     stored = None         # not before it changes again
                 if stored is not None:
                     theirs = self.from_dict(stored).to_dict()
+                    ours = self.to_dict()
                     known = self._known or self._defaults()
-                    for name in DECISIONS:
-                        mine = list(getattr(self, name))
-                        self._follow(name, mine, _merge(known[name], mine, theirs[name]))
+                    for name in (*DECISIONS, *SOURCES):
+                        self._follow(name, ours[name], _merge(known[name], ours[name], theirs[name]))
                         known[name] = theirs[name]
                     self._known = known
+                    self._said = frozenset(self._usable(stored))
             # Last, or somebody else asking right now would think that we are done.
             self._stamp = stamp
 
@@ -537,16 +562,20 @@ class Config:
         What cannot be used is replaced by its default, and nothing else is: a slip in a
         file edited by hand must neither break every scan nor cost the user the rest.
         """
+        return cls(**cls._usable(data))
+
+    @classmethod
+    def _usable(cls, data: dict[str, Any]) -> dict[str, Any]:
         usable: dict[str, Any] = {}
         for f in fields(cls):
             read = _READERS.get(str(f.type))
             try:
                 usable[f.name] = read(data[f.name]) if read is not None else data[f.name]
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         if usable.get("excluded_names") == _FORMER_EXCLUDED_NAMES:
             del usable["excluded_names"]
-        return cls(**usable)
+        return usable
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
@@ -560,13 +589,15 @@ class Config:
             cfg = cls(data_dir=cfg_path.parent)
             cfg.notice = (
                 f"Nie da się odczytać ustawień z pliku {cfg_path}, więc obowiązują domyślne. "
-                "Zaufane pliki, wykluczenia i lista pilnowanych folderów wymagają sprawdzenia."
+                "Zaufane pliki, wykluczenia, źródła bazy wirusów i lista pilnowanych folderów "
+                "wymagają sprawdzenia."
             )
             return cfg
         if not path or not isinstance(stored.get("data_dir"), str):
             stored["data_dir"] = str(cfg_path.parent)
         cfg = cls.from_dict(stored)
         cfg._known, cfg._stamp = cfg.to_dict(), stamp
+        cfg._said = frozenset(cls._usable(stored))
         return cfg
 
     def save(self, path: str | os.PathLike[str] | None = None) -> Path:
@@ -595,9 +626,18 @@ class Config:
                         name: _merge(known[name], value, theirs[name]) for name, value in mine.items()
                     }
                     settings["data_dir"] = mine["data_dir"]     # the same place, spelt differently
-            # With escapes, because an excluded name need not be valid UTF-8.  What a newer
-            # version may have added is kept.
-            payload = json.dumps({**stored, **settings}, indent=2)
+            # A default that nobody has decided on would pass for a decision as soon as it stood
+            # there, and lists would be deleted because of it: see says().
+            undecided = {"feeds_enabled"} if (
+                shared and "feeds_enabled" not in self._usable(stored)
+                and settings["feeds_enabled"] == self._defaults()["feeds_enabled"]
+            ) else set()
+            # What a newer version may have added is kept.
+            written = {
+                **stored, **{name: settings[name] for name in settings if name not in undecided}
+            }
+            # With escapes, because an excluded name need not be valid UTF-8.
+            payload = json.dumps(written, indent=2)
             fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".cfg-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -615,5 +655,6 @@ class Config:
                 for name, value in settings.items():
                     self._follow(name, mine[name], value)
                 self._known, self._stamp = settings, stamp
+                self._said = frozenset(self._usable(written))
                 self.notice = ""
         return target

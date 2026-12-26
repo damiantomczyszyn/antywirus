@@ -8,6 +8,7 @@ Skipped on a machine without Tk or without a screen.  To run it there anyway::
 from __future__ import annotations
 
 import gc
+import json
 import os
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from aegis.config import Config
+from aegis.core.signatures import SignatureDB
 from aegis.events import EventType
 from aegis.gui import app as app_mod
 from aegis.gui.controller import AegisController
@@ -31,7 +33,10 @@ from aegis.models import (
 )
 from aegis.realtime.attribution import describe_process
 from aegis.realtime.responder import Responder, SuspendedProcess
-from test_ui_controller import BILLS, destroy, look_around
+from test_core_signatures import database, spoil_an_index_page
+from test_ui_controller import (  # noqa: F401 - published is a fixture
+    BILLS, KEY_PAGES, WITH_A_KEY, destroy, look_around, published,
+)
 
 tk = pytest.importorskip("tkinter")
 
@@ -230,6 +235,103 @@ def test_nothing_in_the_settings_applies_before_it_is_saved(window):
     assert "od razu" not in texts(window.tab_settings)
 
 
+def test_a_key_entered_in_the_settings_brings_in_what_it_opens(window, published):
+    """It was saved, and that was all.  The sources it is for stayed off, and nobody said so."""
+    published.update(KEY_PAGES)
+    controller = window.controller
+    field(window, "abuse_ch_key").set("k")
+    window.on_save_settings()
+    settle(window, lambda: all(controller.db.count_of(feed_id) for feed_id in WITH_A_KEY))
+    settle(window, lambda: not controller.update_running)
+    assert "MalwareBazaar, URLhaus, ThreatFox" in window.var_settings_hint.get()
+    saved = Config.load(controller.config.config_path)
+    assert set(WITH_A_KEY) < set(saved.feeds_enabled)
+    # Somewhere else they are switched off again, and that is final.
+    for feed_id in WITH_A_KEY:
+        window.feeds_tree.selection_set(feed_id)
+        window.on_feed_toggle()
+    for key in ("", "k2"):
+        field(window, "abuse_ch_key").set(key)
+        window.on_save_settings()
+    assert "wyłączone" in window.var_settings_hint.get()
+    assert set(WITH_A_KEY).isdisjoint(controller.config.feeds_enabled)
+    assert window.answers == []
+
+
+def test_what_the_settings_say_about_a_key_fits_into_the_window(window, published):
+    published.update(KEY_PAGES)
+    window.root.geometry("{}x{}".format(*window.root.minsize()))
+    window.notebook.select(window.tab_settings)
+    field(window, "abuse_ch_key").set("k")
+    window.on_save_settings()
+    settle(window)
+    settle(window)
+    assert "URLhaus" in window.var_settings_hint.get()
+    assert out_of_sight(window.tab_settings) == []
+
+
+def test_a_source_switched_on_in_the_table_is_fetched_at_once(window, published):
+    """It stayed "jeszcze nie pobrane" until the next daily update."""
+    window.feeds_tree.selection_set("feodo_aggressive")
+    window.on_feed_toggle()
+    settle(window, lambda: window.feeds_tree.set("feodo_aggressive", "status") == "aktualne")
+    assert window.controller.db.count_of("feodo_aggressive") == 3
+    assert not window.controller.db.count_of("feodo_ipblocklist"), "o resztę nikt nie prosił"
+
+
+def test_what_comes_with_the_product_cannot_be_switched_off(window):
+    """The table and the status bar said it was, but it went on being used."""
+    window._toggle_feed("builtin")                                   # noqa: SLF001
+    assert len(window.answers) == 1 and "są częścią programu" in window.answers[0]
+    assert window.feeds_tree.set("builtin", "enabled") == "✓"
+    assert "builtin" in window.controller.config.feeds_enabled
+
+
+@pytest.fixture()
+def damaged(config) -> Path:
+    spoil_an_index_page(database(config.db_path))
+    return config.db_path
+
+
+def test_what_became_of_a_damaged_database_is_told_on_the_main_page(damaged, window):
+    """Until it has been in front.  Whoever has not seen it is told the next time as well."""
+    def told_to_others() -> str:
+        with SignatureDB(damaged) as another:
+            return another.notice
+
+    told = told_to_others()
+    assert "signatures.uszkodzona.db" in told and "900 wskaźników" in told
+    first = window.notebook.select()
+    window.notebook.select(window.notebook.index("end") - 1)
+    settle(window)
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert told in window.var_banner_detail.get() and told_to_others() == told
+    window.notebook.select(first)
+    settle(window, lambda: told_to_others() == "")
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert told in window.var_banner_detail.get()
+
+
+def test_an_update_under_way_is_no_failure(window, monkeypatch):
+    """Now that some start by themselves, a click on "Aktualizuj" can easily come too late."""
+    from aegis.intel import feeds
+
+    go_on = threading.Event()
+
+    def slow(url, **kwargs):
+        assert go_on.wait(10)
+        raise OSError("koniec testu")
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    window.on_update_all()
+    window.on_update_all()
+    window.feeds_tree.selection_set("github_curated")
+    window.on_update_selected()
+    go_on.set()
+    assert len(window.answers) == 2 and all("już trwa" in answer for answer in window.answers)
+    settle(window, lambda: not window.controller.update_running)
+
+
 def test_a_damaged_setting_is_not_an_error_every_second(window):
     """``config.json`` edited by hand: the form stays empty, but the log must not fill up."""
     window.controller.config.max_file_size = "duzo"
@@ -408,6 +510,27 @@ def test_the_user_is_told_why_the_database_could_not_be_copied(
     settle(window, lambda: not window._under_way)                    # noqa: SLF001
     settle(window)
     assert window.answers == []
+
+
+def test_an_import_that_leaves_something_out_says_so(window, monkeypatch, tmp_path):
+    """Two of the five rows were not taken over, and only the log knew."""
+    own = tmp_path / "moje.json"
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **options: str(own))
+    good = [{"kind": "md5", "value": f"{number:032x}"} for number in range(1, 5)]
+
+    def bring_in(rows: list) -> list[str]:
+        own.write_text(json.dumps(rows), encoding="utf-8")
+        del window.answers[:]
+        buttons(window.tab_database)["Import bazy..."].invoke()
+        settle(window, lambda: not window._under_way)                # noqa: SLF001
+        settle(window)
+        return window.answers
+
+    [said] = bring_in([*good[:3], {"kind": "domain", "value": "github.com"}, 7])
+    assert "moje.json" in said and "nowych 3" in said and "Pominięto 2" in said
+    assert bring_in(good) == [], "co się udało, widać po liczbach"
+    window._refresh_dashboard()                                      # noqa: SLF001
+    assert "(22 wskaźniki)" in window.var_status.get()
 
 
 def test_a_file_that_has_another_name_is_not_gone(window, tmp_path, eicar_bytes):

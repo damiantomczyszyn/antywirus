@@ -8,6 +8,7 @@ network either (the intel updater is monkeypatched).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -25,9 +26,11 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.core.signatures import SignatureDB
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
-from aegis.models import FeedResult
+from aegis.models import FeedResult, Indicator, IndicatorKind
+from test_core_signatures import database, spoil_an_index_page, spoil_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -210,7 +213,14 @@ def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
     assert config.notice == "" and "ustawień" not in run_cli("status")[2]
 
 
-def test_status_tells_about_a_damaged_database_once(run_cli):
+@pytest.fixture()
+def terminal(monkeypatch):
+    """Somebody reads what the command writes, unlike the output of a job."""
+    genuine = cli._interactive                                       # noqa: SLF001
+    monkeypatch.setattr(cli, "_interactive", lambda *stream: bool(stream) or genuine())
+
+
+def test_status_tells_about_a_damaged_database_once(run_cli, terminal):
     run_cli("status")
     (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)
     code, out, err = run_cli("status")
@@ -219,6 +229,45 @@ def test_status_tells_about_a_damaged_database_once(run_cli):
     assert str(aside) in err and str(aside) in out
     code, out, err = run_cli("status")
     assert (code, err) == (cli.EXIT_CLEAN, "") and str(aside) not in out
+
+
+@pytest.mark.parametrize("job", ["scan", "update"])
+def test_a_job_does_not_keep_to_itself_that_the_database_was_damaged(run_cli, terminal, clean_dir, job):
+    """Nobody read what it wrote, and from then on everybody else was silent about it."""
+    command = [job, str(clean_dir)] if job == "scan" else [job, "--feed", "builtin"]
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    aside = str(run_cli.data_dir / "signatures.uszkodzona.db")
+    for _night in range(2):
+        code, out, err = run_cli(*command, "--json")
+        [said] = json.loads(out)["notices"]
+        assert aside in said and "900 wskaźników" in said and (code, err) == (cli.EXIT_CLEAN, "")
+    code, out, err = run_cli("status")
+    assert said in err and said in out
+    assert not any(aside in text for text in run_cli("status")[1:])
+    assert json.loads(run_cli(*command, "--json")[1])["notices"] == []
+
+
+def test_what_ends_up_in_a_file_has_not_been_read(run_cli):
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    first, second = run_cli("db", "stats")[2], run_cli("db", "stats")[2]
+    assert "signatures.uszkodzona.db" in first and second == first
+
+
+@requires_scanner
+def test_damage_that_a_command_comes_upon_is_told_at_its_end(run_cli, terminal, clean_dir):
+    """It shows when that very page is needed, which may be never."""
+    run_cli.data_dir.mkdir()
+    path = database(run_cli.data_dir / "signatures.db")
+    digest = hashlib.sha256((clean_dir / "notatka.txt").read_bytes()).hexdigest()
+    with SignatureDB(path) as db:
+        db.add(Indicator(IndicatorKind.SHA256, digest, source="import"))
+    spoil_pages(path, lambda page: page[0] == 0x0D and digest.encode() in page)
+    assert run_cli("status")[2] == ""
+    code, _out, err = run_cli("scan", str(clean_dir))
+    assert code == cli.EXIT_CLEAN and err.count("signatures.uszkodzona.db") == 1
+    assert "własne listy najlepiej zaimportować ponownie" in err and run_cli("status")[2] == ""
 
 
 @pytest.mark.parametrize("extra", [(), ("--json",)])
@@ -748,6 +797,82 @@ def test_db_remove_says_what_it_cannot_do(run_cli, source, reason):
     assert code == cli.EXIT_ERROR and reason in json.loads(out)["error"]
 
 
+def sources(run_cli) -> dict[str, dict]:
+    code, out, _err = run_cli("db", "sources", "--json")
+    assert code == cli.EXIT_CLEAN
+    return {row["id"]: row for row in json.loads(out)}
+
+
+def test_sources_can_be_switched_in_the_terminal(run_cli, monkeypatch):
+    """There was no way short of editing config.json."""
+    code, out, _err = run_cli("db", "sources")
+    assert code == cli.EXIT_CLEAN and "urlhaus_online" in out and "wymaga klucza" in out
+    assert not sources(run_cli)["urlhaus_online"]["enabled"]
+
+    code, out, _err = run_cli("db", "enable", "urlhaus_online", "feodo_aggressive")
+    assert code == cli.EXIT_CLEAN and "URLhaus" in out
+    assert "aegis update" in out, "nic się jeszcze nie pobrało"
+    assert "auth.abuse.ch" in out, "bez klucza się nie pobierze"
+    rows = sources(run_cli)
+    assert rows["urlhaus_online"]["enabled"] and rows["feodo_aggressive"]["enabled"]
+    assert rows["github_curated"]["enabled"], "reszta zostaje, jaka była"
+
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    code, out, _err = run_cli("db", "enable", "urlhaus_online", "--json")
+    assert (code, json.loads(out)) == (
+        cli.EXIT_CLEAN, {"sources": ["urlhaus_online"], "enabled": True, "notes": []}
+    )
+    code, out, _err = run_cli("db", "disable", "urlhaus_online")
+    assert code == cli.EXIT_CLEAN and "URLhaus" in out and "aegis update" not in out
+    rows = sources(run_cli)
+    assert not rows["urlhaus_online"]["enabled"] and rows["feodo_aggressive"]["enabled"]
+
+
+def test_a_list_switched_off_in_the_terminal_is_gone_at_once(run_cli):
+    """The process is about to end, so nothing may be left to a thread of its own."""
+    from aegis.core.signatures import SignatureDB
+    from aegis.models import Indicator, IndicatorKind
+
+    run_cli("db", "enable", "feodo_aggressive", "malwarebazaar_recent")
+    with SignatureDB(run_cli.data_dir / "signatures.db") as db:
+        db.sync_source("feodo_aggressive", [Indicator(IndicatorKind.IPV4, "45.99.0.1", source="x")])
+        db.add_many([Indicator(IndicatorKind.SHA256, "ab" * 32, source="malwarebazaar_recent")])
+    code, out, _err = run_cli("db", "disable", "feodo_aggressive", "malwarebazaar_recent")
+    assert code == cli.EXIT_CLEAN
+    assert "nie podaje nikt inny: 1" in out and "db remove malwarebazaar_recent" in out
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert set(json.loads(out)["by_source"]) == {"builtin", "malwarebazaar_recent"}
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        (("enable", "urlhaus"), "urlhaus_online"),                    # that is what it is called
+        (("disable", "feodo_ipblocklist", "import"), "import"),       # then not the first either
+        (("disable", "builtin"), "częścią programu"),
+    ],
+)
+def test_sources_that_cannot_be_switched(run_cli, command, reason, extra):
+    before = sources(run_cli)
+    code, out, err = run_cli("db", *command, *extra)
+    assert code == cli.EXIT_ERROR and reason in err
+    assert out == "" if not extra else reason in json.loads(out)["error"]
+    assert sources(run_cli) == before
+
+
+def test_sources_are_not_switched_on_top_of_settings_nobody_can_read(run_cli):
+    """The settings would have been replaced by the defaults and this one source, and the next
+    update would have deleted the lists of all the others the user has switched on."""
+    run_cli("db", "enable", "feodo_aggressive")
+    settings = run_cli.data_dir / "config.json"
+    damaged = settings.read_text(encoding="utf-8")[:-1] + ",}"
+    settings.write_text(damaged, encoding="utf-8")
+    code, _out, err = run_cli("db", "enable", "sslbl_certs")
+    assert code == cli.EXIT_ERROR and str(settings) in err
+    assert settings.read_text(encoding="utf-8") == damaged
+
+
 def test_db_import_of_a_missing_file_fails(run_cli, tmp_path):
     code, _out, err = run_cli("db", "import", str(tmp_path / "nie-ma.json"))
     assert code == cli.EXIT_ERROR
@@ -766,7 +891,7 @@ def fake_feeds(monkeypatch):
         pytest.skip("aegis.intel.feeds jest niedostępny")
 
     calls: list[dict[str, object]] = []
-    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, added=7, updated=2)]}
+    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, count=18, added=7, updated=2)]}
 
     def fake_update(self, feed_ids=None, *, force=False):
         calls.append({"feed_ids": list(feed_ids) if feed_ids else None, "force": force})
@@ -781,7 +906,8 @@ def test_update_all_feeds(run_cli, fake_feeds):
     code, out, _err = run_cli("update")
     assert code == cli.EXIT_CLEAN
     assert calls == [{"feed_ids": None, "force": False}]
-    assert "źródło" in out and "builtin" in out
+    assert re.search(r"^ *źródło +status +wskaźniki +nowe +zmienione ", out, re.MULTILINE)
+    assert re.search(r"^ *builtin +ok +18 +7 +2 ", out, re.MULTILINE)
     assert "Baza wirusów: wersja" in out
 
 
@@ -798,8 +924,28 @@ def test_update_json_output(run_cli, fake_feeds):
     assert code == cli.EXIT_CLEAN
     data = json.loads(out)
     assert data["ok"] is True
-    assert data["feeds"][0]["added"] == 7
+    assert (data["feeds"][0]["count"], data["feeds"][0]["added"]) == (18, 7)
     assert "db" in data
+
+
+def test_update_tells_that_the_key_opens_nothing(run_cli, fake_feeds, monkeypatch):
+    """``AEGIS_ABUSE_CH_KEY=... aegis update``, as the README advises, updated the sources
+    that need no key, and did not mention the others."""
+    assert "db enable" not in run_cli("update")[1]
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    code, out, _err = run_cli("update")
+    [hint] = [line for line in out.splitlines() if "db enable" in line]
+    assert code == cli.EXIT_CLEAN and "MalwareBazaar, URLhaus, ThreatFox" in out
+    for quiet in (("--json",), ("--feed", "builtin")):
+        assert "db enable" not in "".join(run_cli("update", *quiet)[1:])
+
+    # The advice is meant to be copied.
+    code, _out, _err = run_cli(*hint.partition(f"{cli.PROG} ")[2].split())
+    assert code == cli.EXIT_CLEAN
+    assert "db enable" not in run_cli("update")[1]
+    for feed_id in ("malwarebazaar_recent", "urlhaus_online", "threatfox_recent"):
+        run_cli("db", "disable", feed_id)
+    assert "db enable" not in run_cli("update")[1], "sam je wyłączył, więc wie"
 
 
 def test_update_reports_a_failing_feed(run_cli, fake_feeds):

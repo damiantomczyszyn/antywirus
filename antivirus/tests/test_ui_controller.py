@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,7 @@ from aegis.models import (
     Severity,
 )
 from aegis.realtime.attribution import describe_process
+from test_core_signatures import spoil_an_index_page
 
 pytestmark = pytest.mark.filterwarnings("ignore::ResourceWarning")
 
@@ -769,6 +771,124 @@ def test_a_source_asked_for_by_name_need_not_be_switched_on(ctrl, published):
     assert row["indicators"] == 3 and "wskaźniki zostały" in row["status"]
 
 
+# --------------------------------------------------------------------------
+# Sources are switched in one process, and another one does the updating
+# --------------------------------------------------------------------------
+URLHAUS = b'"1","2026-12-24","http://zly.example/a.exe","online","","malware_download","exe"\n'
+
+
+@pytest.fixture()
+def service(config, published):
+    """``aegis realtime``, running since before the window was opened."""
+    published["urlhaus_online"] = URLHAUS
+    config.save()
+    with AegisController(Config.load(config.config_path)) as controller:
+        updated(controller)
+        yield controller
+
+
+def test_a_list_switched_on_in_the_window_survives_the_next_update_elsewhere(ctrl, service):
+    """The other process went by the settings of the day it had been started, and took 90,000
+    addresses for a list that was switched off."""
+    ctrl.config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    assert ctrl.db.lookup_network(url="http://zly.example/a.exe")
+
+    row = updated(service)["urlhaus_online"]
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+    assert (row["enabled"], row["status"], row["indicators"]) == (True, "aktualne", 2)
+    assert "jest wyłączone" not in told(service)
+
+
+def test_a_list_switched_off_in_the_window_does_not_come_back(ctrl, service):
+    """Whoever has got rid of the false alarms of a list had them again on the next day."""
+    ctrl.set_feed_enabled("feodo_aggressive", True)
+    assert updated(service)["feodo_aggressive"]["indicators"] == 3
+    switch(ctrl, "feodo_aggressive", False)
+    updated(service)
+    assert service.db.lookup_network(ip="45.99.0.1") is None
+    assert not ctrl.db.count_of("feodo_aggressive")
+
+
+def test_a_key_entered_in_the_window_is_used_by_whoever_updates(ctrl, service, published):
+    """The process without a key used up the daily update, and the window claimed that the
+    source needs one."""
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    assert ctrl.apply_settings({"abuse_ch_key": "k"})[0] and ctrl.save_config()
+    published["urlhaus_online"] = URLHAUS.replace(b"a.exe", b"b.exe")
+    assert updated(service)["urlhaus_online"]["status"] == "aktualne"
+    assert ctrl.db.lookup_network(url="http://zly.example/b.exe")
+    assert not next(row for row in ctrl.feeds() if row["id"] == "urlhaus_online")["last_error"]
+
+
+@pytest.mark.parametrize("told_when", ["at the start", "meanwhile"])
+@pytest.mark.parametrize(
+    "slip",
+    ["comma", "no such setting", "a word instead of a list", "file gone", "a folder in its place"],
+)
+def test_no_list_is_deleted_on_the_strength_of_defaults(ctrl, service, config, slip, told_when):
+    """One comma too many in config.json, and the next update deleted what the default
+    settings know nothing about."""
+    ctrl.config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+    settings = json.loads(config.config_path.read_text(encoding="utf-8"))
+    config.config_path.unlink()
+    if slip == "comma":
+        config.config_path.write_text(json.dumps(settings)[:-1] + ",}", encoding="utf-8")
+    elif slip == "no such setting":
+        del settings["feeds_enabled"]
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+    elif slip == "a word instead of a list":
+        settings["feeds_enabled"] = "urlhaus_online"
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+    elif slip == "a folder in its place":
+        config.config_path.mkdir()
+
+    if told_when == "meanwhile":
+        updated(service)
+    else:
+        with AegisController(Config.load(config.config_path)) as later:
+            updated(later)
+    assert service.db.lookup_network(url="http://zly.example/a.exe")
+
+    if slip == "comma":                      # put right, it says what the user wants
+        settings["feeds_enabled"].remove("urlhaus_online")
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+        updated(service)
+        assert service.db.lookup_network(url="http://zly.example/a.exe") is None
+        assert "„URLhaus" in told(service) and "jest wyłączone" in told(service)
+
+
+@pytest.mark.parametrize("slip", ["comma", "a word instead of a list"])
+def test_defaults_written_down_in_passing_are_no_decision(ctrl, config, published, slip):
+    """The settings cannot be read, so the defaults apply.  Saving anything at all, a restored
+    file for instance, turned them into what the user wants: URLhaus off, and its list gone."""
+    published["urlhaus_online"] = URLHAUS
+    config.abuse_ch_key = "k"
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    updated(ctrl)
+    settings = json.loads(config.config_path.read_text(encoding="utf-8"))
+    if slip == "comma":
+        config.config_path.write_text(json.dumps(settings)[:-1] + ",}", encoding="utf-8")
+    else:
+        settings["feeds_enabled"] = "urlhaus_online"
+        config.config_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    with AegisController(Config.load(config.config_path)) as window:
+        assert window.apply_settings({"theme": "light"})[0] and window.save_config()
+    with AegisController(Config.load(config.config_path)) as later:
+        assert later.config.theme == "light"
+        row = updated(later)["urlhaus_online"]
+        assert later.db.lookup_network(url="http://zly.example/a.exe")
+        assert (row["enabled"], row["indicators"]) == (False, 2)
+        later.set_feed_enabled("feodo_aggressive", True)     # this is one, made in the table
+        updated(later)
+        assert later.db.lookup_network(url="http://zly.example/a.exe") is None
+
+
 def test_the_built_in_rows_cannot_be_removed(ctrl, published):
     shipped = ctrl.db.count_of("builtin")
     switch(ctrl, "builtin", False)
@@ -796,6 +916,7 @@ def test_a_damaged_database_does_not_switch_off_protection(
         assert after.scanner.scan_bytes(eicar_bytes).is_threat
         aside = str(config.data_dir / "signatures.uszkodzona.db")
         assert any(aside in reason for reason in after.dashboard()["status_reasons"])
+        after.notices_seen()
         # With 18 rows in it, it must not pass for up to date for another day.
         assert after.db_last_update() is None and after.update_if_due() is True
         assert after.wait_for_update(30)
@@ -804,6 +925,25 @@ def test_a_damaged_database_does_not_switch_off_protection(
     with AegisController(config) as later:
         assert not any(aside in reason for reason in later.dashboard()["status_reasons"])
         assert later.db_last_update()
+
+
+def test_lists_out_of_a_damaged_database_are_there_but_have_no_date(config, bus, published):
+    """Everything has been taken over, it said, and below that it had never been updated."""
+    with AegisController(config, bus) as before:
+        updated(before)
+    spoil_an_index_page(config.db_path)
+    with AegisController(config, bus) as after:
+        page = after.dashboard()
+        said = "\n".join(page["status_reasons"])
+        assert "Udało się przenieść wszystko" in said and after.db.lookup_network(ip="45.10.0.1")
+        assert "Nie wiadomo, z kiedy są listy w bazie: " in said and "Feodo Tracker" in said
+        assert "nie była jeszcze aktualizowana" not in said and "nie pobrano" not in said
+        row = next(row for row in after.feeds() if row["id"] == "feodo_ipblocklist")
+        assert page["db_last_update_text"] == row["last_update_text"] == "nieznana"
+        row = updated(after)["feodo_ipblocklist"]
+        page = after.dashboard()
+        assert "Nie wiadomo" not in "\n".join(page["status_reasons"])
+        assert page["db_last_update_text"] == row["last_update_text"] > "2"
 
 
 def test_a_database_out_of_reach_is_named(config, bus):
@@ -859,7 +999,8 @@ def test_database_export_import_round_trip(ctrl, tmp_path):
         pytest.skip("aegis.core.signatures jest niedostępna")
     target = tmp_path / "wskazniki.json"
     exported = ctrl.export_database(str(target))
-    assert target.is_file() and exported == ctrl.db_stats()["total"]
+    assert target.is_file() and exported == ctrl.db_stats()["total"] == 18
+    assert "Wyeksportowano 18 wskaźników do" in ctrl.log_history(1)[-1].message
     assert ctrl.import_database(str(target)) == (0, 0, 0)
 
 
@@ -1284,39 +1425,326 @@ def test_protection_running_elsewhere_honours_a_decision_made_here(
 # --------------------------------------------------------------------------
 # Keeping the database fresh
 # --------------------------------------------------------------------------
-class IdleUpdater:
-    """Only knows when the last update was, and counts requests."""
+def later(controller: AegisController, hours: float) -> None:
+    """As if everything known about the sources had happened *hours* earlier."""
+    path = controller.config.feed_state_path
+    if not path.exists():
+        return
+    state = json.loads(path.read_text(encoding="utf-8"))
+    for entry in state["feeds"].values():
+        for key in ("last_success", "last_attempt"):
+            if entry.get(key):
+                entry[key] -= hours * 3600
+    path.write_text(json.dumps(state), encoding="utf-8")
 
-    def __init__(self, last: float | None) -> None:
-        self.last = last
-        self.calls = 0
 
-    def last_update(self) -> float | None:
-        return self.last
+@pytest.fixture()
+def asked(monkeypatch, published) -> list[str]:
+    """What is downloaded, one after the other.  ``None`` as a page stands for a failure."""
+    from aegis.intel import feeds
 
-    def update(self, feed_ids=None, *, force=False) -> list:
-        self.calls += 1
-        return []
+    serve, seen = feeds.fetch, []
 
-    def available(self) -> list:
-        return []
+    def fetch(url, **kwargs):
+        feed_id = next(i for i in published if feeds.AVAILABLE_FEEDS[i].url.split("{key}")[0] in url)
+        seen.append(feed_id)
+        if published[feed_id] is None:
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, None)
+        if published[feed_id] == b"403":
+            raise urllib.error.HTTPError(url, 403, "Forbidden", None, None)
+        return serve(url, **kwargs)
+
+    monkeypatch.setattr(feeds, "fetch", fetch)
+    return seen
+
+
+def updates_itself(controller: AegisController) -> bool:
+    """What the window and ``aegis realtime`` do every ten minutes."""
+    started = controller.update_if_due()
+    assert controller.wait_for_update(30)
+    return started
 
 
 @pytest.mark.parametrize(
     "age_hours, enabled, expected",
-    [(None, True, 1), (25, True, 1), (23, True, 0), (None, False, 0)],
+    [(None, True, True), (25, True, True), (22, True, False), (None, False, False)],
     ids=["nigdy", "stara", "świeża", "wyłączone"],
 )
-def test_the_database_updates_itself_when_due(ctrl, config, age_hours, enabled, expected):
+def test_the_database_updates_itself_when_due(ctrl, config, asked, published, age_hours, enabled,
+                                              expected):
     config.auto_update_on_start = enabled
     config.update_interval_hours = 24.0
-    ctrl.updater = IdleUpdater(None if age_hours is None else time.time() - age_hours * 3600)
-    assert ctrl.update_if_due() is bool(expected)
-    ctrl.wait_for_update(5)
-    # Without a connection the date stays old.  That is no reason to try every minute.
-    assert ctrl.update_if_due() is False
-    ctrl.wait_for_update(5)
-    assert ctrl.updater.calls == expected
+    if age_hours is not None:
+        updated(ctrl)
+        later(ctrl, age_hours)
+    published.update(github_curated=None, feodo_ipblocklist=None)
+    asked.clear()
+    assert updates_itself(ctrl) is expected
+    assert asked == (["github_curated", "feodo_ipblocklist"] if expected else [])
+    # Without a connection the date stays old.  That is no reason to try every few minutes.
+    assert updates_itself(ctrl) is False
+    later(ctrl, 0.9)
+    assert updates_itself(ctrl) is False
+    later(ctrl, 0.2)
+    assert updates_itself(ctrl) is expected
+
+
+def test_one_source_does_not_stand_for_the_others(ctrl, config, published, asked):
+    """``aegis update --feed feodo_aggressive`` every day from cron, and the window never
+    updated anything else: all that was switched on got two weeks old, and "today" was what
+    the main page said."""
+    assert updates_itself(ctrl)
+    first = ctrl.db_last_update()
+    later(ctrl, 25)
+    with AegisController(Config(data_dir=config.data_dir)) as cron:
+        updated(cron, feed_ids=["feodo_aggressive"])
+    assert ctrl.db_last_update() == pytest.approx(first - 25 * 3600, abs=5)
+    asked.clear()
+    assert updates_itself(ctrl)
+    assert asked == ["github_curated", "feodo_ipblocklist"]
+    assert ctrl.db_last_update() == pytest.approx(time.time(), abs=60)
+
+
+def test_rows_that_come_with_the_product_are_no_update(ctrl, published, asked):
+    """No connection, and then "Aktualizuj wybrane" on the built-in rows: the last update was
+    just now, and for a day nobody tried again."""
+    published.update(github_curated=None, feodo_ipblocklist=None)
+    assert updates_itself(ctrl) and ctrl.db_last_update() is None
+    updated(ctrl, feed_ids=["builtin"])
+    assert ctrl.db_last_update() is None
+    assert any("nie była jeszcze" in reason for reason in ctrl.dashboard()["status_reasons"])
+    later(ctrl, 1.1)
+    assert updates_itself(ctrl)
+
+
+def test_a_source_that_failed_is_tried_again_soon(ctrl, config, published, asked):
+    """Out of order for a minute, it was asked again a day later."""
+    page, published["feodo_ipblocklist"] = published["feodo_ipblocklist"], None
+    assert updates_itself(ctrl)
+    published["feodo_ipblocklist"] = page
+    asked.clear()
+    assert updates_itself(ctrl) is False
+    later(ctrl, 1.1)
+    assert updates_itself(ctrl) and asked == ["feodo_ipblocklist"], "i tylko o nie"
+    assert updates_itself(ctrl) is False
+    later(ctrl, 23)                          # now the others are due, and this one is not
+    asked.clear()
+    assert updates_itself(ctrl) and asked == ["github_curated"]
+
+
+@pytest.fixture()
+def main_page(ctrl, monkeypatch):
+    """What the main page says, as if protection were running: its colour, and the text."""
+    status = {**ctrl.realtime_status(), "running": True}
+    monkeypatch.setattr(ctrl, "realtime_status", lambda: status)
+
+    def look() -> tuple[str, str]:
+        data = ctrl.dashboard()
+        return data["status"], "\n".join(data["status_reasons"])
+
+    return look
+
+
+#: What the sources behind a key have to offer.
+KEY_PAGES = {
+    "malwarebazaar_recent": f'"2026-12-24","{"ab" * 32}","","","r","x","exe"\n'.encode(),
+    "urlhaus_online": URLHAUS,
+    "threatfox_recent":
+        b'"2026-12-24","1","zla.example","domain","botnet_cc","win.x","","X","","100"\n',
+}
+WITH_A_KEY = list(KEY_PAGES)
+
+
+@pytest.fixture()
+def with_key(ctrl, config, published):
+    """The three sources that need a key are switched on, and have something to offer."""
+    published.update(KEY_PAGES)
+    config.abuse_ch_key = "k"
+    config.feeds_enabled += WITH_A_KEY
+    config.save()
+
+
+def test_sources_that_have_failed_for_a_month_are_named(ctrl, published, asked, with_key, main_page):
+    """The key was refused from the second day on.  99.99% of the database were a month old,
+    and the main page said that everything worked as it should."""
+    assert updates_itself(ctrl)
+    assert main_page() == ("protected", "Wszystkie moduły ochrony działają poprawnie.")
+    published.update(dict.fromkeys(WITH_A_KEY, b"403"))
+    for _day in range(30):
+        later(ctrl, 24.5)
+        assert updates_itself(ctrl)
+    status, said = main_page()
+    assert status == "warning" and "Wszystkie moduły" not in said
+    assert "MalwareBazaar, URLhaus, ThreatFox" in said and "30 dni" in said
+    assert "klucz" in said and "403" in said
+    assert "GitHub" not in said and "Feodo" not in said, "te działają"
+
+
+def test_a_failure_of_today_is_mentioned_without_an_alarm(ctrl, published, asked, main_page):
+    """The list of yesterday is still good, and the next attempt will follow in an hour."""
+    updates_itself(ctrl)
+    published["feodo_ipblocklist"] = None
+    later(ctrl, 25)
+    updates_itself(ctrl)
+    status, said = main_page()
+    assert status == "protected" and "Wszystkie moduły" in said
+    assert "Feodo Tracker" in said and "503" in said and "GitHub" not in said
+    later(ctrl, 25)
+    updates_itself(ctrl)
+    status, said = main_page()
+    assert status == "warning" and "Feodo Tracker" in said and "503" in said and "2 dni" in said
+
+
+def test_a_source_that_never_arrived_is_named(ctrl, published, asked, with_key, main_page):
+    published["urlhaus_online"] = b"403"
+    updates_itself(ctrl)
+    status, said = main_page()
+    assert status == "warning" and "URLhaus" in said and "klucz" in said
+    assert "MalwareBazaar" not in said and "nie była jeszcze aktualizowana" not in said
+
+
+def test_without_a_connection_the_reason_is_given(ctrl, published, main_page, monkeypatch):
+    from aegis.intel import feeds
+
+    def offline(url, **kwargs):
+        raise urllib.error.URLError(OSError(-3, "Temporary failure in name resolution"))
+
+    monkeypatch.setattr(feeds, "fetch", offline)
+    assert updates_itself(ctrl)
+    status, said = main_page()
+    assert status == "warning" and said.count("\n") == 0
+    assert "nie była jeszcze aktualizowana" in said and "brak połączenia" in said
+
+
+def test_a_key_that_only_another_process_has(ctrl, config, published, main_page, monkeypatch):
+    """cron has the key in its environment, and the window has none.  The list is up to date
+    all the same, and trying it here must not make it look like a failure there."""
+    published["urlhaus_online"] = URLHAUS
+    ctrl.set_feed_enabled("urlhaus_online", True)
+    row = updated(ctrl)["urlhaus_online"]
+    status, said = main_page()
+    assert row["status"] == "wymaga klucza"
+    assert status == "warning" and "URLhaus" in said and "klucza" in said
+
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    with AegisController(Config.load(config.config_path)) as cron:
+        updated(cron)
+    monkeypatch.delenv("AEGIS_ABUSE_CH_KEY")
+    row = updated(ctrl)["urlhaus_online"]
+    assert (row["status"], row["indicators"], row["last_error"]) == ("aktualne", 2, "")
+    assert main_page()[0] == "protected"
+    later(ctrl, 25)
+    assert updates_itself(ctrl)
+    assert "urlhaus_online" not in [result.feed_id for result in ctrl.last_update_results()]
+
+
+@pytest.mark.parametrize("feeds", [["builtin"], []])
+def test_whoever_wants_no_list_from_outside_is_not_nagged(ctrl, config, asked, main_page, feeds):
+    config.feeds_enabled = feeds
+    updated(ctrl)
+    assert main_page() == ("protected", "Wszystkie moduły ochrony działają poprawnie.")
+    assert asked == []
+
+
+# --------------------------------------------------------------------------
+# A key, and what it opens
+# --------------------------------------------------------------------------
+def enter_key(controller: AegisController, key: str) -> str:
+    """Type it into the settings and save them; what the window has to say about it."""
+    former = controller.form_values()["abuse_ch_key"]
+    assert controller.apply_settings({"abuse_ch_key": key})[0] and controller.save_config()
+    said = controller.put_key_to_use(former)
+    assert controller.wait_for_update(30)
+    return said
+
+
+def opened(controller: AegisController) -> list[str]:
+    """Those of the three that are switched on, also after the next start."""
+    saved = Config.load(controller.config.config_path).feeds_enabled
+    return [feed_id for feed_id in WITH_A_KEY if feed_id in saved]
+
+
+def test_what_was_switched_off_in_spite_of_a_key_stays_off(ctrl, published, asked):
+    """A key switches on the sources that have been waiting for it, but nobody wants the false
+    alarms back that he got rid of last year."""
+    published.update(KEY_PAGES)
+    # Tried without a key, and given up: that is no decision against it.
+    ctrl.set_feed_enabled("threatfox_recent", True)
+    ctrl.set_feed_enabled("threatfox_recent", False)
+    said = enter_key(ctrl, "k")
+    assert opened(ctrl) == asked == WITH_A_KEY and "ThreatFox" in said
+
+    switch(ctrl, "urlhaus_online", False)
+    enter_key(ctrl, "")
+    said = enter_key(ctrl, "k2")
+    assert opened(ctrl) == ["malwarebazaar_recent", "threatfox_recent"] and "URLhaus" not in said
+
+    switch(ctrl, "urlhaus_online", True)                 # he has thought better of it
+    ctrl.config.decide("feeds_enabled", drop=WITH_A_KEY)
+    enter_key(ctrl, "")
+    enter_key(ctrl, "k3")
+    assert opened(ctrl) == WITH_A_KEY
+
+
+def test_a_new_key_is_tried_at_once(ctrl, published, asked, with_key):
+    """The old one was refused.  Whoever has corrected it wants to see whether it works, and
+    not in an hour.  What is switched off is none of its business."""
+    switch(ctrl, "malwarebazaar_recent", False)
+    published.update(dict.fromkeys(WITH_A_KEY, b"403"))
+    updates_itself(ctrl)
+    published.update(KEY_PAGES)
+    asked.clear()
+    said = enter_key(ctrl, "poprawiony")
+    assert asked == ["urlhaus_online", "threatfox_recent"]
+    assert "URLhaus, ThreatFox" in said and "MalwareBazaar" not in said
+    asked.clear()
+    assert enter_key(ctrl, "poprawiony") == enter_key(ctrl, "") == "" and asked == []
+
+
+def test_a_source_switched_on_during_an_update_has_its_turn_afterwards(ctrl, monkeypatch, published):
+    from aegis.intel import feeds
+
+    serve, seen = feeds.fetch, []
+    downloading, go_on = threading.Event(), threading.Event()
+
+    def slow(url, **kwargs):
+        seen.append(url)
+        downloading.set()
+        assert go_on.wait(10)
+        return serve(url, **kwargs)
+
+    monkeypatch.setattr(feeds, "fetch", slow)
+    assert ctrl.update_database(["github_curated"]) and downloading.wait(10)
+    for feed_id in ("feodo_aggressive", "feodo_ipblocklist", "feodo_aggressive", "urlhaus_online"):
+        ctrl.set_feed_enabled(feed_id, True)
+        ctrl.fetch_soon([feed_id])
+    go_on.set()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (
+        ctrl.db.count_of("feodo_aggressive") and ctrl.db.count_of("feodo_ipblocklist")
+    ):
+        time.sleep(0.02)
+    assert ctrl.wait_for_update(10)
+    assert (ctrl.db.count_of("feodo_aggressive"), ctrl.db.count_of("feodo_ipblocklist")) == (3, 2)
+    assert len(seen) == 3, "każde raz, a to, które wymaga klucza, wcale"
+
+
+def test_a_key_without_its_sources_is_mentioned(ctrl, config, published, main_page, monkeypatch):
+    """The key was in the environment, where the README says it may be, and the sources it is
+    for were off.  The main page only said that everything worked as it should."""
+    published.update(KEY_PAGES)
+    updated(ctrl)
+    assert "klucz" not in main_page()[1]
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    status, said = main_page()
+    assert status == "protected" and "MalwareBazaar, URLhaus, ThreatFox" in said and "klucz" in said
+
+    ctrl.set_feed_enabled("urlhaus_online", True)        # he knows how, so he has chosen
+    updated(ctrl)
+    assert "klucz" not in main_page()[1]
+    for feed_id in WITH_A_KEY:
+        switch(ctrl, feed_id, False)                     # and this has been decided as well
+    assert "klucz" not in main_page()[1]
 
 
 @pytest.mark.parametrize("restarted", [False, True])
@@ -1329,11 +1757,9 @@ def test_an_update_from_the_future_does_not_count(config, bus, published, restar
         assert controller.update_if_due() and controller.wait_for_update(30)
         assert controller.db_last_update() and controller.update_if_due() is False
         state = json.loads(config.feed_state_path.read_text())
-        state["last_update"] += ahead
         for entry in state["feeds"].values():
             entry.update({key: entry[key] + ahead for key in ("last_success", "last_attempt")})
         config.feed_state_path.write_text(json.dumps(state))
-        controller._last_auto_update += ahead                          # noqa: SLF001
         if restarted:
             controller.shutdown()
             controller = AegisController(config, bus)
@@ -1341,7 +1767,7 @@ def test_an_update_from_the_future_does_not_count(config, bus, published, restar
         assert controller.db_last_update() is None
         row = next(row for row in controller.feeds() if row["id"] == "feodo_ipblocklist")
         assert (row["status"], row["indicators"], row["last_update"]) == ("nieaktualne", 2, None)
-        assert any("nie była jeszcze" in reason for reason in controller.dashboard()["status_reasons"])
+        assert any("Nie wiadomo, z kiedy" in reason for reason in controller.dashboard()["status_reasons"])
         assert controller.update_if_due() is True and controller.wait_for_update(30)
         assert abs(controller.db_last_update() - time.time()) < 60
         assert controller.update_if_due() is False
@@ -1386,10 +1812,14 @@ def program(tmp_path):
         if command is None and not script.exists():
             script.write_text(f"# {name}\nimport time\nprint(flush=True)\ntime.sleep(60)\n")
         process = subprocess.Popen(command or [sys.executable, str(script)], stdout=subprocess.PIPE)
-        if command is None:
-            process.stdout.readline()                  # it is Python by now, and not our copy
         process.script = script
         started.append(process)
+        if command is None:
+            process.stdout.readline()                  # it is Python by now, and not our copy
+        for _ in range(2000):                          # a name comes first, and then the arguments
+            if getattr(describe_process(process.pid), "argv", True):
+                break
+            time.sleep(0.001)
         return process
 
     yield start
@@ -1551,7 +1981,8 @@ def look_around(*controllers: AegisController) -> None:
     """What the thread of realtime protection does all the time."""
     for controller in controllers:
         # Without watchdog nothing counts as known until the folders have been gone through.
-        controller.monitor._polled_at = time.time()                    # noqa: SLF001
+        if controller.monitor._backend == "polling":                   # noqa: SLF001
+            controller.monitor._poll_filesystem()                      # noqa: SLF001
         controller.monitor._check_process_threats()                    # noqa: SLF001
 
 

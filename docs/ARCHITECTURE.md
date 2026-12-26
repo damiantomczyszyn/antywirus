@@ -122,33 +122,53 @@ nie zapchała pamięci.
 
 ## Baza wirusów — `aegis/intel/`
 
-Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy,
-która jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej
-adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźnik zostaje,
-dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
-ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
-w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
-strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
-odrzucane, skądkolwiek przyszły.
+Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy, która
+jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej adres
+oddany komuś uczciwemu zgłaszałby się w nieskończoność. Tylko lista całkiem pusta
+niczego nie wycofuje, bo częściej świadczy o kłopotach serwera niż o końcu zagrożeń. Sam
+wskaźnik zostaje, dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co
+innego, liczy się ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o
+tym, co jest w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, publiczne
+serwery DNS, wielkie wspólne hosty, strony, które wymienia co drugi program, zbyt ogólne
+wzorce i skrót pustego pliku są odrzucane, skądkolwiek przyszły. Tak samo końcówki,
+które należą do wszystkich, jak `com.pl` czy `github.io`, bo domena na liście obejmuje
+wszystkie nazwy pod nią. Same te nazwy przechodzą: `zly.github.io` ma swojego
+właściciela.
 
 Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o coś pyta
 — ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu
 widzi jej poprzedni stan.
 
+Każde źródło ma własną datę. To, że jedno odpowiada, nic nie mówi o pozostałych: mogą od
+miesiąca nie przyjmować klucza. Samoczynna aktualizacja pobiera więc te z włączonych,
+których ostatnie udane pobranie jest starsze niż ustawiony odstęp, a te, z którymi się nie
+udało, próbuje pobrać ponownie po godzinie. *Pulpit* wymienia z nazwy źródła
+przestarzałe i nigdy niepobrane i mówi dlaczego. Jeśli serwer zawiódł dopiero dziś, a lista
+z wczoraj nadal działa, jest to uwaga, a nie ostrzeżenie.
+
+Źródła, które wymagają klucza, są wyłączone, dopóki go nie ma. Wpisanie go w oknie włącza
+je i pobiera, z wyjątkiem tych, które użytkownik wyłączył mimo klucza (`feeds_declined`).
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
 
-Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baza
-zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
-Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
-miejscu.
+Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db` i zaczyna się nowa
+baza. Przechodzi do niej wszystko, co da się jeszcze odczytać, bo skrótów z MalwareBazaar
+i ClamAV ani własnych list nikt nie pobierze drugi raz. Jedna zepsuta strona pliku
+kosztuje zwykle najwyżej kilkadziesiąt wskaźników. Tylko bez pierwszej, z opisem całego
+pliku, nie da się odczytać niczego. Listy z internetu pobiera od nowa najbliższa
+aktualizacja. Co się stało, mówi *Pulpit* i każde polecenie, dopóki ktoś tego nie
+przeczyta, bo pierwsze mogło się na to natknąć zadanie, którego wyniku nikt nie ogląda.
+Wyniki `scan --json` i `update --json` mają to w polu `notices`. Baza zajęta, niedostępna
+albo na pełnym dysku nie jest uszkodzona i zostaje na miejscu.
 
 To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
 Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,
 która jest. Na dysku pełnym do ostatniego bajtu nie da się bazy nawet otworzyć do
 odczytu, więc skanowanie i ochrona pracują wtedy na jej kopii w pamięci, dopóki nie
-zwolni się miejsce.
+zwolni się miejsce. Jeśli jest przy tym uszkodzona, zostają im do tego czasu tylko
+wskaźniki wbudowane.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
@@ -408,6 +428,12 @@ To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoru
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
 więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
 Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
+
+Od razu wszędzie obowiązują też ustawienia źródeł bazy wirusów: które są włączone, klucz
+i jak często aktualizować. Bazę odświeża bowiem ten proces, który pierwszy zauważy, że
+pora, a służy ona wszystkim. Listę usuwa tylko wtedy, gdy plik ustawień mówi wprost, że
+jej źródło jest wyłączone. Gdy pliku nie da się odczytać, obowiązują ustawienia domyślne,
+a te nic nie wiedzą o tym, co włączył użytkownik, więc nic nie jest kasowane.
 
 ## Okno — `aegis/gui/`
 

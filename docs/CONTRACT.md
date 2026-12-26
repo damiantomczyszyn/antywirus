@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie; `says(name)`, czy ustawienie naprawdę stoi w pliku, czy tylko zastępuje je wartość domyślna |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -29,6 +29,7 @@ SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
     .listed_addresses(blocks, *, hosts=False) -> [(adres, wskaźnik)]    # w treści programu
+    .notice / .notice_seen()                           # co użytkownik ma wiedzieć o samym pliku
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
@@ -56,7 +57,9 @@ Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmie
 
 ```python
 IntelUpdater(db, config, bus=None)
-    .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .update(feed_ids=None, *, force=False, by_name=True) -> list[FeedResult]
+                                                                    # nigdy nie rzuca
+    .due() -> list[str]                                             # co pora pobrać
     .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]
