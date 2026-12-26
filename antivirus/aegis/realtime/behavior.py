@@ -55,9 +55,9 @@ import re
 import statistics
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..config import Config
 from ..engine.verdict import apply_to_process_verdict, count_pl
@@ -76,6 +76,7 @@ from ..models import (
 )
 from .attribution import ProcessInfo, wall_clock
 from .filetypes import known_extension
+from .formats import TEXT
 from .swaps import JUST_MADE, Swaps
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / optional dependency
@@ -137,8 +138,9 @@ BEHAVIOR_RULES: list[dict[str, Any]] = [
         "description": (
             "Dokumenty zamieniają się w szum: treść przestaje pasować do typu "
             "pliku albo jej losowość gwałtownie rośnie. Tak samo liczy się "
-            "nadpisanie ich zerami. Najsilniejsza przesłanka ransomware; wymaga "
-            "kilku różnych plików."
+            "zastąpienie ich zerami, czymś zupełnie innym albo jedną i tą samą "
+            "treścią, a także odebranie prawa do odczytu po zapisaniu. "
+            "Najsilniejsza przesłanka ransomware; wymaga kilku różnych plików."
         ),
         "score": SCORE_BEHAVIOR_STRONG,
     },
@@ -314,6 +316,8 @@ _ALLOWLISTABLE = frozenset(
 EVIDENCE_TTL = 600.0
 ENCRYPT_MIN_HITS = 3            # different documents turned into noise before firing
 ENCRYPT_IS_MASS = 10            # this many are "mass" whatever the pace
+ALIKE_MIN = 5                   # documents of different lengths that are one and the same now
+ALIKE_TEXT_MIN_TYPES = 3        # types among those, if it is a text
 RENAME_EXT_MIN = 5              # renames converging on one extension
 RENAME_EXT_SHARE = 0.75         # share of renames that must agree
 RENAMED_ONLY = 0.5              # new names on files that are otherwise fine are odd at most
@@ -576,6 +580,29 @@ _FILE_RULES = frozenset(
     }
 )
 
+#: What becomes of documents, and how the user is told.
+NOISE, WIPED, REPLACED, ALIKE, LOCKED = "noise", "wiped", "replaced", "alike", "locked"
+_ENDS: dict[str, tuple[str, str, str]] = {
+    NOISE: (
+        "dokument zamieniony w szum", "dokumenty zamienione w szum",
+        "dokumentów zamienionych w szum",
+    ),
+    WIPED: ("dokument wymazany", "dokumenty wymazane", "dokumentów wymazanych"),
+    REPLACED: (
+        "dokument zastąpiony czymś innym", "dokumenty zastąpione czymś innym",
+        "dokumentów zastąpionych czymś innym",
+    ),
+    ALIKE: (
+        "dokument zastąpiony tą samą treścią", "dokumenty zastąpione tą samą treścią",
+        "dokumentów zastąpionych tą samą treścią",
+    ),
+    LOCKED: (
+        "dokument, którego nie da się już odczytać",
+        "dokumenty, których nie da się już odczytać",
+        "dokumentów, których nie da się już odczytać",
+    ),
+}
+
 #: Event kinds that count as "this actor wrote a file".
 _FILE_WRITE_KINDS = frozenset(
     {
@@ -720,8 +747,8 @@ class _ActorState:
     connects: dict[str, deque[float]] = field(default_factory=dict)
 
     # evidence: pruned to EVIDENCE_TTL.  Files, since when, and in some cases what else.
-    sealed: dict[str, float] = field(default_factory=dict)          # documents that became noise
-    wiped: dict[str, float] = field(default_factory=dict)           # documents that became zeros
+    ruined: dict[str, tuple[float, str]] = field(default_factory=dict)    # and what they became
+    contents: dict[str, _Content] = field(default_factory=dict)     # documents written anew
     copies: dict[str, tuple[float, str]] = field(default_factory=dict)    # with encrypted copies
     replaced: dict[str, tuple[float, str]] = field(default_factory=dict)  # ... and nothing else
     renames: dict[str, tuple[float, str]] = field(default_factory=dict)   # with unknown extensions
@@ -742,7 +769,7 @@ class _ActorState:
         return len(self.lost())
 
     def lost(self) -> list[str]:
-        everything = [*self.sealed, *self.wiped, *self.replaced, *self.swaps.lost()]
+        everything = [*self.ruined, *self.replaced, *self.swaps.lost()]
         return list(dict.fromkeys(everything))              # copied, wiped and deleted: still one
 
     def touch(self, path: str | None) -> None:
@@ -756,7 +783,17 @@ class _ActorState:
 
 
 #: What an actor has done to files, by path.
-_TABLES = ("sealed", "wiped", "copies", "replaced", "renames")
+_TABLES = ("ruined", "contents", "copies", "replaced", "renames")
+
+
+class _Content(NamedTuple):
+    """What a document holds since it was last written."""
+
+    noted: float
+    what: str
+    length_before: int
+    changed: float
+    seen: bool                      # was whoever did it seen with it?
 
 
 @dataclass(slots=True)
@@ -798,6 +835,7 @@ class BehaviorEngine:
         self._path_order: deque[str] = deque()
         self._made: dict[str, _Made] = {}
         self._copy_of: dict[str, str] = {}                      # encrypted copy -> original
+        self._contents: dict[str, None] = {}                    # that documents were given lately
         self._cleared = 0.0           # when an encrypted copy was last seen being deleted
         self._losses: list[tuple[str, float, int | None, bool]] = []         # see losses()
         self._observed = 0
@@ -1021,8 +1059,8 @@ class BehaviorEngine:
         with self._lock:
             state = self._actors.get(pid)
             return state is not None and (
-                path in state.sealed or path in state.wiped
-                or _without_extension(path) in state.sealed             # renamed since then
+                path in state.ruined
+                or _without_extension(path) in state.ruined             # renamed since then
             )
 
     def losses(self) -> list[tuple[str, float, int | None, bool]]:
@@ -1030,6 +1068,7 @@ class BehaviorEngine:
         one, when, by whom, and was that one seen with the copy?
 
         A copy by itself harms nobody, so this is not known before the original is gone.
+        Nor is it before the fifth that all photos are being replaced by the same one.
         """
         with self._lock:
             found, self._losses = self._losses, []
@@ -1187,11 +1226,15 @@ class BehaviorEngine:
                     self._follow_rename(state, event, now)
                 self._note_making(state, event, now)
                 if self._is_sound(event):
-                    self._is_back(state, path)
+                    if not self._check_alike(state, event, now):
+                        self._is_back(state, path)
+                    if event.extra.get("locked_up"):     # nothing wrong with that by itself
+                        concerned = self._check_copy(state, event, now)
                 elif event.extra.get("emptied"):
                     concerned = self._check_deleted(state, event, now)     # as good as gone
                 elif self._is_noise(event):
                     self._check_sealed(state, event, now)
+                    self._check_alike(state, event, now)
                     concerned = self._check_copy(state, event, now)
             self._check_propagation(state, event, now)
             self._check_note(state, event, now)
@@ -1271,8 +1314,9 @@ class BehaviorEngine:
         """Record a document whose content has just turned into noise."""
         if not event.extra.get("document", event.kind is not BehaviorKind.FILE_CREATE):
             return                       # nothing was lost by adding a file, or finishing it
-        path, wiped = event.path or "", bool(event.extra.get("wiped"))
-        if event.extra.get("fits_name") is not False and not wiped:
+        path = event.path or ""
+        became = next((end for end in (WIPED, REPLACED, LOCKED) if event.extra.get(end)), NOISE)
+        if event.extra.get("fits_name") is not False and became is NOISE:
             # Nothing wrong with the content as such, so it takes a comparison
             # with what was there before.
             known = self._path_info.get(path, (None, None))
@@ -1288,9 +1332,46 @@ class BehaviorEngine:
                 return
         for actor in self._actors.values():
             actor.swaps.back(path)            # it had been moved away in between
-        for table in (state.sealed, state.wiped):
-            table.pop(path, None)
-        (state.wiped if wiped else state.sealed)[path] = now
+        state.ruined.pop(path, None)
+        state.ruined[path] = (now, became)
+
+    def _check_alike(self, state: _ActorState, event: BehaviorEvent, now: float) -> bool:
+        """Has this document become the same as many others that it used to differ from?
+
+        If every photo has become the same photo, there is nothing wrong with any of them,
+        and still they have all been destroyed.  With texts more is needed: in a repository
+        dozens of short ones are alike, or are all put back to what they were at first.
+        """
+        path, what = event.path or "", f"{event.extra.get('begins')}/{event.size}"
+        known = state.contents.pop(path, None)
+        if known is not None and known.what == what:
+            state.contents[path] = known._replace(noted=now)
+            return state.ruined.get(path, (0.0, ""))[1] == ALIKE
+        before = int(event.extra.get("length_before") or 0)
+        if not event.extra.get("begins") or not event.extra.get("document") or not before:
+            return False
+        state.contents[path] = _Content(
+            now, what, before, self._time_of(event, now), bool(event.extra.get("seen"))
+        )
+        if what not in self._contents:
+            self._contents[what] = None
+            if len(self._contents) > _MAX_PATH_CACHE:
+                del self._contents[next(iter(self._contents))]
+            return False
+        alike = {
+            other: content for other, content in state.contents.items()
+            if content.what == what and content.length_before != event.size
+        }
+        if len({content.length_before for content in alike.values()}) < ALIKE_MIN or (
+            event.extra.get("kind") == TEXT
+            and len(set(map(_extension, alike))) < ALIKE_TEXT_MIN_TYPES
+        ):
+            return False
+        for other, content in alike.items():
+            if other not in state.ruined:
+                state.ruined[other] = (now, ALIKE)
+                self._losses.append((other, content.changed, state.pid, content.seen))
+        return path in alike
 
     def _check_copy(
         self, state: _ActorState, event: BehaviorEvent, now: float
@@ -1298,18 +1379,25 @@ class BehaviorEngine:
         """Watch new files of noise, and pair them with what they replace.
 
         Much ransomware writes an encrypted copy and deletes the original, which
-        amounts to a rename but is never reported as one.
+        amounts to a rename but is never reported as one.  An archive with a password,
+        made of a single document and named after it, is such a copy as well.
         """
         path = event.path or ""
         if not event.extra.get("new", event.kind is BehaviorKind.FILE_CREATE):
             return []
-        if event.extra.get("recognised", True) and event.extra.get("fits_name") is not False:
+        locked_up = event.extra.get("locked_up")         # in an archive with a password
+        if locked_up and not event.extra.get("copy"):
             return []
-        if path in self._copy_of or any(path in actor.sealed for actor in self._actors.values()):
+        if event.extra.get("recognised", True) and event.extra.get("fits_name") is not False and (
+            not locked_up
+        ):
+            return []
+        if path in self._copy_of or any(path in actor.ruined for actor in self._actors.values()):
             return []                        # it is on record already
         # Whoever wrote it counts, not who gave it another name.
         author = next((a for a in self._actors.values() if path in a.swaps), state)
-        original, since = _without_extension(path), float(event.extra.get("since") or now)
+        original = event.extra.get("original") or _without_extension(path)
+        since = float(event.extra.get("since") or now)
         if not event.extra.get(
             "copy", _extension(original) and _extension(path) not in _COMMON_EXTENSIONS
         ):
@@ -1407,8 +1495,10 @@ class BehaviorEngine:
         """
         for actor in self._actors.values():
             tables, swapped = [actor.renames], False
+            if actor is not state:
+                actor.contents.pop(path, None)
             if actor is state or actor.pid is None:
-                tables += [actor.sealed, actor.wiped, actor.replaced]
+                tables += [actor.ruined, actor.replaced]
                 swapped = any([actor.swaps.back(path), actor.swaps.forget(path)])
             if any([table.pop(path, None) is not None for table in tables]) or swapped:
                 self._reconsider(actor)
@@ -1479,7 +1569,7 @@ class BehaviorEngine:
                 RULE_ENCRYPT_IN_PLACE,
                 now,
                 confidence=min(1.0, 0.6 + 0.12 * hits),
-                detail=self._describe_loss(hits - len(state.wiped), len(state.wiped)),
+                detail=self._describe_loss(state, hits),
                 path=lost[-1],
             )
             if det:
@@ -1637,15 +1727,10 @@ class BehaviorEngine:
         return fired
 
     @staticmethod
-    def _describe_loss(noise: int, wiped: int) -> str:
-        parts = []
-        if noise:
-            forms = "dokument zamieniony", "dokumenty zamienione", "dokumentów zamienionych"
-            parts.append(count_pl(noise, *forms) + " w szum")
-        if wiped:
-            forms = "dokument wymazany", "dokumenty wymazane", "dokumentów wymazanych"
-            parts.append(count_pl(wiped, *forms))
-        return ", ".join(parts)
+    def _describe_loss(state: _ActorState, hits: int) -> str:
+        ends = Counter(became for _when, became in state.ruined.values())
+        ends[NOISE] += hits - ends.total()                 # of the others there are only copies
+        return ", ".join(count_pl(ends[end], *forms) for end, forms in _ENDS.items() if ends[end])
 
     def _min_encrypt_hits(self) -> int:
         return max(2, int(getattr(self._config, "behavior_encrypt_min_hits", ENCRYPT_MIN_HITS)))

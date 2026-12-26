@@ -19,7 +19,8 @@ the files, so the register is right even while the news piles up.  Folders are k
 tree: one that is moved takes everything in it along.
 
 How long each document is gets noted down as well.  Once it has been deleted nobody can
-find out any more, and that is what an encrypted copy of it is told by.
+find out any more, and that is what an encrypted copy of it is told by.  Some are **odd**:
+what a website sells as ``raport.xls`` is a web page, and has been from the beginning.
 """
 
 from __future__ import annotations
@@ -41,8 +42,10 @@ __all__ = ["Documents"]
 REMEMBER_SEC = 600.0
 _MAX_REMEMBERED = 8192
 
-#: What stands for a new file where a document has its length.
+#: What stands for a new file where a document has its length.  For an odd one, that is
+#: ``_ODD`` less its length.
 _NEW = -1
+_ODD = -2
 
 
 class _Folder:
@@ -56,7 +59,7 @@ class _Folder:
 
 
 def _is_document(entry: int | None) -> bool:
-    return entry is not None and entry >= 0
+    return entry is not None and entry != _NEW
 
 
 class Documents:
@@ -103,7 +106,13 @@ class Documents:
     def length(self, path: str) -> int:
         """Of that document.  0 if there was none, or nobody knows."""
         with self._lock:
-            return self._before(path) or 0
+            entry = self._before(path) or 0
+            return entry if entry >= 0 else _ODD - entry
+
+    def is_odd(self, path: str) -> bool:
+        """Has that document never been what its name says?"""
+        with self._lock:
+            return (self._before(path) or 0) <= _ODD
 
     # ------------------------------------------------------------------
     # what was there from the start
@@ -179,11 +188,11 @@ class Documents:
         with self._lock:
             self._folder_gone(path)
 
-    def seen(self, path: str, fine: bool, length: int = 0) -> None:
+    def seen(self, path: str, fine: bool, length: int = 0, odd: bool = False) -> None:
         """Somebody has looked at the content.  Unless it is *fine*, nothing is left to lose."""
         with self._lock:
             if fine:
-                self._set(path, length)
+                self._set(path, _ODD - length if odd else length)
                 return
             if _is_document(self._known(path)):
                 self._take_out(path)

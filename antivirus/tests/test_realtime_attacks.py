@@ -132,6 +132,15 @@ def running_in(folder: Path) -> list[int]:
     return found
 
 
+def photo(length: int) -> bytes:
+    """What a camera writes.  In there, 0xFF is only followed by certain bytes."""
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00"
+        + os.urandom(length).replace(b"\xff", b"\xfe") + b"\xff\xd9"
+    )
+
+
 def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
     """An ordinary mix of files that was there long before protection started."""
     for number in range(count):
@@ -148,7 +157,7 @@ def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
         elif kind == 2:
             (sub / f"faktura{number}.pdf").write_bytes(b"%PDF-1.7\n" + b"stream %d\n" % number * 300)
         else:
-            (sub / f"zdjecie{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(4000))
+            (sub / f"zdjecie{number}.jpg").write_bytes(photo(4000))
     return contents(folder)
 
 
@@ -299,7 +308,7 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
 
 
 def photos(folder: Path) -> None:
-    content = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + os.urandom(3 << 20)
+    content = photo(3 << 20)
     for number in range(40):
         (folder / f"IMG_{number:04}.jpg").write_bytes(content + b"%d" % number)
 
@@ -582,7 +591,7 @@ with open(sys.argv[1] + '/film.mkv.part', 'wb') as f:
 
 COPYING = """
 import itertools, os, sys, time
-photo = bytes.fromhex('ffd8ffe0') + os.urandom(20000)
+photo = open(sys.argv[2], 'rb').read()
 for n in itertools.count():
     with open(f'{sys.argv[1]}/IMG_{n % 400}.jpg', 'wb') as f:
         f.write(photo)
@@ -597,7 +606,10 @@ def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
     documents(stack.folder)
     script = tmp_path / "pobrane.py"
     script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
-    innocent = subprocess.Popen([sys.executable, "-c", neighbour, str(stack.folder)])
+    (tmp_path / "wzor.jpg").write_bytes(photo(20_000))
+    innocent = subprocess.Popen(
+        [sys.executable, "-c", neighbour, str(stack.folder), str(tmp_path / "wzor.jpg")]
+    )
     try:
         stack.monitor.start([str(stack.folder)])
         time.sleep(0.4)
@@ -663,7 +675,7 @@ def _home(folder: Path) -> None:
 def _photos(folder: Path, count: int = 150) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(count):
-        (folder / f"IMG_{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(3000))
+        (folder / f"IMG_{number}.jpg").write_bytes(photo(3000))
 
 
 EVERYDAY = {

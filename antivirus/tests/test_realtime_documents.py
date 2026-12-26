@@ -166,6 +166,26 @@ def test_the_length_goes_along_with_the_document(register):
     assert register.length(other) == 4700, "to, co właśnie zastąpiono"
 
 
+def test_what_was_never_what_its_name_says(register):
+    """A table from a website, which is a web page.  It is a document like any other."""
+    table = at("sprzedaz.xls")
+    register.created(table)
+    register.seen(table, True, 700, odd=True)
+    assert table in register and not register.is_new(table)
+    assert register.is_odd(table) and register.length(table) == 700
+    assert not register.is_odd(at("umowa.docx")) and not register.is_odd(at("nieznany.xls"))
+    # That goes along with it, and outlasts it for a while.
+    register.moved(table, at("faktury", "maj.xls"))
+    register.folder_moved(at("faktury"), at("rok"))
+    assert register.is_odd(at("rok", "maj.xls")) and register.length(at("rok", "maj.xls")) == 700
+    assert register.deleted(at("rok", "maj.xls")) and register.is_odd(at("rok", "maj.xls"))
+    # Saved by a proper program, it is one that can be lost to a web page.
+    register.seen(at("rok", "maj.xls"), True, 0)
+    assert at("rok", "maj.xls") in register and not register.is_odd(at("rok", "maj.xls"))
+    register.seen(at("rok", "maj.xls"), True, 0, odd=True)
+    assert register.is_odd(at("rok", "maj.xls")) and register.length(at("rok", "maj.xls")) == 0
+
+
 def test_a_list_made_late_only_fills_in_what_is_missing():
     documents = Documents()
     documents.changed(at("umowa.docx"))
