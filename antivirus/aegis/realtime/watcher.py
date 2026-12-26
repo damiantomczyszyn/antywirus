@@ -18,7 +18,8 @@ Backends
 --------
 ``watchdog``
     Kernel notifications (inotify / FSEvents / ReadDirectoryChangesW).  What they leave out is
-    noticed a little later, see :mod:`aegis.realtime.patrol`.
+    noticed a little later, see :mod:`aegis.realtime.patrol`.  Folders that the kernel has no
+    room for are gone through as with the other one.
 ``polling``
     Going through the watched folders over and over, and comparing sizes and dates
     (:mod:`aegis.realtime.rounds`).  Slower, but it needs nothing but the standard
@@ -46,15 +47,17 @@ Safety properties
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import math
 import os
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from ..config import Config
 from ..core.archives import archive_kind
@@ -85,6 +88,7 @@ from .filetypes import (
     is_wiped,
     noise_level,
 )
+from .mounts import Mounts
 from .patrol import Patrol
 from .programs import program_of
 from .responder import Responder
@@ -97,12 +101,13 @@ if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
 
 try:  # pragma: no cover - presence depends on the environment
     from watchdog.events import FileSystemEventHandler
-    from watchdog.observers import Observer
+
+    from .watches import Watches
 
     HAVE_WATCHDOG = True
 except Exception:  # noqa: BLE001 - watchdog raises more than ImportError
     FileSystemEventHandler = object  # type: ignore[assignment,misc]
-    Observer = None  # type: ignore[assignment]
+    Watches = None  # type: ignore[assignment,misc]
     HAVE_WATCHDOG = False
 
 __all__ = ["RealtimeMonitor", "HAVE_WATCHDOG", "ENTROPY_PREFIX_BYTES"]
@@ -144,6 +149,20 @@ _MOST_PUT_OFF = 200_000
 _MOST_TOLD = 200_000
 _PROCESS_ACTION_COOLDOWN = 60.0
 _ROOT_CHECK_SEC = 2.0
+#: Programs come and go, and there may be room for a protected folder that did not get any.
+_TRY_AGAIN_SEC = 60.0
+#: So many single folders are gone through because the kernel does not watch them.  If there
+#: are more, it is all of the protected folder that they are in.
+_MOST_UNWATCHED = 64
+#: The reasons, and what to do about them.
+_LIMITS = {
+    errno.ENOSPC: "fs.inotify.max_user_watches", errno.EMFILE: "fs.inotify.max_user_instances",
+}
+_NO_ROOM_PL = (
+    "Jądro systemu nie ma już miejsca na pilnowanie kolejnych folderów. Te, dla których go "
+    "zabrakło, przeglądam co chwilę, więc zmiany w nich zauważę trochę później. Pomaga "
+    "podniesienie limitu {limit}."
+)
 _OWN_ACTION_SEC = 30.0
 _ADOPT_SEC = 3.0
 _BATCH = 64                          # files examined between two looks at the culprits
@@ -171,7 +190,7 @@ _ROUND_ALARM_SEC = 0.15
 _ALARM_SEC = 3.0
 #: With many files a round takes longer than what it finds can wait, so there are breaks.
 _SLICE_SEC = 0.1
-#: Usually this is enough to take down what there is before protection is said to be on.
+#: Usually this is enough to go through what there is before protection is said to be on.
 _FIRST_ROUND_SEC = 2.0
 #: No document lost for so long: this is a good moment to take stock.
 _CALM_SEC = 1.0
@@ -241,7 +260,6 @@ class _Root:
 
     path: str
     identity: tuple[int, int] | None = None
-    watch: Any = None
 
 
 def _shannon_entropy(data: bytes) -> float:
@@ -328,6 +346,8 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
         def on_created(self, event: Any) -> None:
             if not event.is_directory:
                 self._monitor.submit(event.src_path, BehaviorKind.FILE_CREATE)
+            else:
+                self._monitor.directory_created(event.src_path)
 
         def on_modified(self, event: Any) -> None:
             if not event.is_directory:
@@ -414,8 +434,13 @@ class RealtimeMonitor:
         self._urgent = threading.Event()             # a document has been changed
         self._rush_at = max(1, int(config.behavior_mass_ops_threshold))
         self._thread: threading.Thread | None = None
-        self._observer: Any = None
-        self._handler: Any = None
+        self._watches: Any = None                    # the kernel's, if it tells us anything
+        #: Folders that it has no room for, each with a slash at the end; and those that have
+        #: turned out to be such since everything was gone through for the last time.
+        self._unwatched: tuple[str, ...] = ()
+        self._no_room: set[str] = set()
+        self._tried = 0.0                             # to find room for a protected folder
+        self._mounts = Mounts()
         self._roots: list[_Root] = []
         self._roots_checked = 0.0
         self._began = 0.0                             # when protection was switched on
@@ -497,7 +522,7 @@ class RealtimeMonitor:
             return thread.is_alive()
         # Manual-pump mode (``start(background=False)``): no drain thread, but
         # the backend is armed and the watched paths are live.
-        return bool(self._roots) and (self._observer is not None or self._backend == "polling")
+        return bool(self._roots) and (self._watches is not None or self._backend == "polling")
 
     @property
     def paths(self) -> list[str]:
@@ -522,6 +547,7 @@ class RealtimeMonitor:
                 "paths": self.paths,
                 "missing": self.missing_paths,
                 "uncovered": list(self._rounds.uncovered),
+                "unwatched": [os.path.dirname(folder) for folder in self._unwatched],
                 "attribution": self._tracker.backend,
                 "pending": len(self._pending),
                 "unchecked": self._checks.waiting + self._checks.given_up,
@@ -565,6 +591,11 @@ class RealtimeMonitor:
                     f"Katalog {path} nie istnieje - zacznę go pilnować, gdy się pojawi.",
                     level="warning",
                 )
+            elif not os.access(path, os.R_OK | os.X_OK):
+                self._log(
+                    f"Nie mam prawa zaglądać do katalogu {path}, więc nie mogę go pilnować.",
+                    level="warning",
+                )
             roots.append(_Root(path, identity))
 
         # Folders that are all missing are no reason to give up: a disk may be plugged in
@@ -584,8 +615,10 @@ class RealtimeMonitor:
             self._pending.clear()
             self._put_off = {}, {}
             self._documents = Documents()
+            self._mounts.changes()                   # these are there already
             self._rounds, self._touched = self._new_rounds(), {}
             self._patrol, self._told, self._heard, self._lag = None, (set(), set()), 0.0, 0.0
+            self._unwatched, self._no_room, self._tried = (), set(), time.monotonic()
             self._rules, self._rules_until = None, 0.0
             self._stop = stop
         self._roots_checked = time.time()
@@ -593,22 +626,24 @@ class RealtimeMonitor:
         self._tracker.watch(root.path for root in roots)
         self._tracker.look()
 
-        if self._backend == "watchdog" and not self._start_watchdog():
+        if self._backend == "watchdog" and not self._start_watching():
             self._backend = "polling"
         # What is there already is no news, but it has to be known: only so a lost document
         # can be told from a new file.
-        rounds = self._rounds if self._backend == "polling" else self._new_rounds(self._is_known)
+        rounds = self._rounds if self._backend == "polling" else self._new_rounds(beside=True)
         for root in roots:
             rounds.add(root.path, THERE_BEFORE if root.identity else FOUND)
         if self._backend == "polling":
             self._poll_filesystem(_FIRST_ROUND_SEC if background else math.inf)
         else:
-            # Watching has begun already and does not wait for this, which takes a second with
-            # 100,000 files, and far longer if the disk is slow.  What is changed meanwhile is
-            # judged by the kind of change, see Documents.
-            self._patrol = Patrol(rounds, self._take_in_secrets, self._survive)
+            # The folders come first.  Making a list of the files takes a second if there are
+            # 100,000, and far longer if the disk is slow, but nothing has to wait for it: what
+            # is changed meanwhile is judged by the kind of change, see Documents.
+            self._patrol = Patrol(
+                rounds, self._take_in_patrol, self._survive, first=self._watch_all()
+            )
             if background:
-                self._patrol.start()
+                self._patrol.start(_FIRST_ROUND_SEC)
             else:
                 self._patrol.step(math.inf)
 
@@ -633,52 +668,115 @@ class RealtimeMonitor:
             paths=[root.path for root in roots],
         )
 
-    def _start_watchdog(self) -> bool:
+    def _start_watching(self) -> bool:
+        """Have the kernel say what happens in the protected folders.  Can it, in any of them?"""
         try:
-            observer = Observer()
-            observer.daemon = True
-            handler = _WatchdogHandler(self)
-            for root in self._roots:
-                if root.identity is not None:
-                    root.watch = self._watch(observer, handler, root.path)
-            observer.start()
+            self._watches = Watches(_WatchdogHandler(self))
         except Exception as exc:  # noqa: BLE001 - inotify limits, permissions, ...
             self._log(
                 f"Backend watchdog niedostępny ({exc}); przechodzę na odpytywanie.",
                 level="warning",
             )
-            self._observer = None
             return False
-        self._observer, self._handler = observer, handler
-        return True
+        armed = [self._arm(root) for root in self._roots if root.identity is not None]
+        if any(armed) or not armed:
+            return True
+        self._watches.stop(1.0)
+        self._watches, self._unwatched = None, ()
+        return False
 
-    @staticmethod
-    def _watch(observer: Any, handler: Any, path: str) -> Any:
-        """Have changes in *path* and everything below reported.
+    def _arm(self, root: _Root) -> bool:
+        """Have the kernel watch a protected folder.  If it does not, we look ourselves."""
+        try:
+            self._watches.add(root.path)
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            root.identity = None                     # that will be noticed in a moment
+        except Exception as exc:  # noqa: BLE001 - every system has reasons of its own
+            self._look_ourselves([root.path])
+            limit = _LIMITS.get(getattr(exc, "errno", None) or 0)
+            if not isinstance(exc, PermissionError):         # that has been said already
+                self._mention(
+                    _NO_ROOM_PL.format(limit=limit) if limit else
+                    f"System nie zawiadamia o zmianach w {root.path} ({exc}), więc przeglądam "
+                    "ten folder co chwilę."
+                )
+        return False
 
-        If it is a link, the slash at the end leads to the folder.  Without it inotify is
-        told to watch the link itself, and nothing ever happens to that.
+    def _watch_all(self) -> Iterator[None]:
+        """Have the kernel watch the folders in the protected ones, beginning at the top.
+
+        The patrol does that as well, wherever it comes by.  But it asks about every file on
+        the way, and until then nobody would hear of what happens in the folders at the end.
         """
-        return observer.schedule(handler, os.path.join(path, ""), recursive=True)
+        watches = self._watches
+        todo = deque(root.path for root in self._roots if root.identity is not None)
+        last: deque[str] = deque()                   # a network drive may take its time
+        far = {path for place in self._mounts.far_places() for path in self._known_as(place)}
+        while (todo or last) and watches.one_by_one:
+            folder = (todo or last).popleft()
+            try:
+                _files, folders = self._read_and_watch(folder)
+            except (OSError, ValueError):
+                continue                             # gone, or not for us to read
+            if not self._is_polled(folder):
+                for name in folders:
+                    path = os.path.join(folder, name)
+                    if not os.path.islink(path):
+                        (last if path in far else todo).append(path)
+            yield
+
+    def _watch_this(self, folder: str) -> None:
+        """Have the kernel say what happens in there from now on, as far as it can."""
+        watches = self._watches
+        if watches is not None and not watches.cover(folder):
+            self._no_room.add(folder)
+            if not self._is_polled(folder):
+                self._look_ourselves([folder])
+                self._mention(_NO_ROOM_PL.format(limit=_LIMITS[errno.ENOSPC]))
+
+    def _look_ourselves(self, folders: Iterable[str], *, only: bool = False) -> None:
+        """Nobody says what happens in these, so we go through them over and over - together
+        with those that we go through already, unless these are the *only* ones."""
+        folders = self._topmost(os.path.join(folder, "") for folder in folders)
+        with self._lock:
+            self._unwatched = folders if only else self._topmost([*self._unwatched, *folders])
+
+    def _topmost(self, folders: Iterable[str]) -> tuple[str, ...]:
+        """Those that the others are in.  If that is still a lot, the protected ones it is."""
+        topmost: list[str] = []
+        for folder in sorted(folders):
+            if not topmost or not folder.startswith(topmost[-1]):
+                topmost.append(folder)
+        protected = {os.path.join(root.path, "") for root in self._roots}
+        if len(topmost) > _MOST_UNWATCHED and not protected.issuperset(topmost):
+            return self._topmost(
+                root for root in protected if any(folder.startswith(root) for folder in topmost)
+            )
+        return tuple(topmost)
+
+    def _is_polled(self, folder: str) -> bool:
+        """Is this one of the folders that we go through over and over next to the news?"""
+        return os.path.join(folder, "").startswith(self._unwatched)
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop watching and release the backend."""
         self._stop.set()
         self._rush.set()                             # wake the loop so it can end
-        observer, self._observer = self._observer, None
-        if observer is not None:
-            try:
-                observer.stop()
-                observer.join(timeout=timeout)
-            except Exception:  # noqa: BLE001 - never let shutdown raise
-                pass
         if self._patrol is not None:
             self._patrol.stop(timeout)
+        if self._watches is not None:
+            try:
+                self._watches.stop(timeout)
+            except Exception:  # noqa: BLE001 - never let shutdown raise
+                pass
         self._tracker.stop()
         thread, self._thread = self._thread, None
         if thread and thread is not threading.current_thread():
             thread.join(timeout=timeout)
-        self._rounds, self._patrol = self._new_rounds(), None        # they remember a lot
+        rounds, self._patrol = self._new_rounds(), None      # the old ones remember a lot
+        rounds.uncovered, self._rounds = self._rounds.uncovered, rounds
+        self._watches, self._unwatched, self._no_room = None, (), set()
         left = self._checks.stop()
         self._scan_apart(False)
         self._checks.join()
@@ -707,7 +805,7 @@ class RealtimeMonitor:
     def _pause(self) -> float:
         """How long to wait for something to happen before looking around again."""
         pause = max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
-        if self._backend != "polling":
+        if self._backend != "polling" and not self._unwatched:
             return pause
         if self._on_trial or time.monotonic() < self._alarm_until:
             pause = _ROUND_ALARM_SEC         # each round comes too late for some documents
@@ -785,54 +883,99 @@ class RealtimeMonitor:
         stays attached to something nobody uses any more.  Comparing inodes is
         not enough: the new directory often gets the number of the old one.
         """
+        self._notice_drives()
+        watches = self._watches
+        try_again = watches is not None and time.monotonic() - self._tried > _TRY_AGAIN_SEC
+        if try_again:
+            self._tried = time.monotonic()
         for root in self._roots:
             now = _identity(root.path)
-            if now == root.identity and not self._watch_is_dead(root):
+            if now == root.identity and not (watches is not None and watches.is_over(root.path)):
+                if (
+                    try_again and now is not None and root.path not in watches
+                    and self._arm(root)
+                ):
+                    self._patrol.look_now()          # those in it are next
                 continue
-            if self._observer is not None and root.watch is not None:
-                try:
-                    self._observer.unschedule(root.watch)
-                except Exception:  # noqa: BLE001 - it may be gone already
-                    pass
-                root.watch = None
+            if watches is not None:
+                watches.remove(root.path)
             root.identity = now
             self._folders_left_out = {}
             self._documents.folder_deleted(root.path)
-            if self._patrol is None:
-                self._rounds.drop(root.path)
-            else:
-                self._patrol.drop(root.path)
-            if now is None:
+            if now is not None and watches is not None:
+                self._arm(root)                      # and only then see what is in there
+            (self._patrol or self._rounds).drop(root.path)
+            if root.identity is None:
                 self._log(
                     f"Pilnowany katalog zniknął: {root.path}. Wznowię ochronę, gdy wróci.",
                     level="error",
                 )
                 continue
-            if self._observer is not None:
-                try:
-                    root.watch = self._watch(self._observer, self._handler, root.path)
-                except Exception as exc:  # noqa: BLE001 - try again on the next check
-                    root.identity = None
-                    self._log(f"Nie udało się wznowić ochrony {root.path}: {exc}", level="error")
-                    continue
-                # Whatever arrived before the new watch was set has not been seen.
-                self._patrol.look_now()
-                if self._thread is None:
-                    self._patrol.step(math.inf)
+            if self._patrol is not None and self._thread is None:
+                self._patrol.step(math.inf)
             self._tracker.watch(item.path for item in self._roots)
             self._log(f"Katalog jest na miejscu, więc go pilnuję: {root.path}", level="success")
 
-    def _watch_is_dead(self, root: _Root) -> bool:
-        if self._observer is None or root.watch is None:
-            return False
-        return not any(
-            emitter.watch == root.watch and emitter.is_alive()
-            for emitter in self._observer.emitters
-        )
+    def _notice_drives(self) -> list[str]:
+        """In which folders of ours is something else than there was, because a drive has been
+        mounted there, or is not any more?  What was on it has not been deleted."""
+        came, gone = self._mounts.changes()
+        places: list[str] = []
+        for mount in (*gone, *came):
+            for folder in self._known_as(mount.place):
+                places.append(os.path.join(folder, ""))
+                self._documents.folder_deleted(folder)
+                if self._watches is not None:
+                    self._watches.replaced(folder)
+                # To look at what used to be a network drive could be enough to get it back.
+                (self._patrol or self._rounds).drop(folder, look=mount in came or not mount.far)
+                if mount not in came:
+                    self._log(f"Dysk {folder} został odłączony.")
+                elif mount.far:
+                    self._log(
+                        f"W pilnowanym folderze pojawił się dysk: {folder}. Pilnuję w nim "
+                        "zmian, ale nie sprawdzam plików, które już na nim są: wygląda na dysk "
+                        "sieciowy i trzeba by je wszystkie pobrać."
+                    )
+                else:
+                    self._log(
+                        f"W pilnowanym folderze pojawił się dysk: {folder}. Pilnuję go i "
+                        "sprawdzam, co na nim jest."
+                    )
+        return places
+
+    def _known_as(self, place: str) -> set[str]:
+        """What it is called for somebody who gets there through a protected folder."""
+        names = set()
+        for root in self._roots:
+            real = os.path.join(os.path.realpath(root.path), "")
+            if root.identity is not None and place.startswith(real):
+                names.add(os.path.join(root.path, place[len(real) :]))
+        self._know_the_rules()
+        return {name for name in names if not self._folder_left_out(name)}
+
+    def directory_created(self, path: str) -> None:
+        """Called by the backend, also when it was moved here from where nobody is watching."""
+        self._make_sure_of(os.path.abspath(path))
+
+    def _make_sure_of(self, folder: str) -> None:
+        """Not every new folder is watched right away, and some of them cannot be.
+
+        If the one above is not watched either, it is that one where we have to go, or have
+        been sent to already.
+        """
+        patrol, watches = self._patrol, self._watches
+        if patrol is None or watches is None or watches.covers(folder):
+            return
+        self._know_the_rules()
+        if watches.covers(os.path.dirname(folder)) and not self._folder_left_out(folder):
+            patrol.visit(folder)
 
     def directory_moved(self, old_path: str, path: str) -> None:
         """Called by the backend, before it reports every single file in there."""
-        self._documents.folder_moved(os.path.abspath(old_path), os.path.abspath(path))
+        old_path, path = os.path.abspath(old_path), os.path.abspath(path)
+        self._documents.folder_moved(old_path, path)
+        self._make_sure_of(path)
 
     def directory_deleted(self, path: str) -> None:
         """Called by the backend, also when it was moved to where nobody is watching."""
@@ -1093,7 +1236,7 @@ class RealtimeMonitor:
         if force or now - self._roots_checked >= _ROOT_CHECK_SEC:
             self._roots_checked = now
             self._check_roots()
-        if self._backend == "polling":
+        if self._backend == "polling" or self._unwatched or self._rounds.roots:
             self._poll_filesystem(math.inf if force or self._thread is None else _SLICE_SEC)
 
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
@@ -1145,8 +1288,11 @@ class RealtimeMonitor:
         latest, patrol = time.time() - _NOTIFY_DELAY, self._patrol
         if self._backend == "polling":
             latest = self._rounds.known_until
-        elif patrol is not None and patrol.in_a_hurry:
-            latest = min(latest, patrol.known_until)     # not everything is reported
+        else:                                            # not everything is reported
+            if self._unwatched:
+                latest = min(latest, self._rounds.known_until)
+            if patrol is not None and patrol.in_a_hurry:
+                latest = min(latest, patrol.known_until)
         with self._lock:
             if self._put_off[0]:
                 latest = min(latest, self._put_off_since)
@@ -1221,10 +1367,14 @@ class RealtimeMonitor:
         if len(looked_at) > _MOST_TOLD:
             self._told = set(), looked_at
 
+    def _was_looked_at(self, path: str, stamp: Stamp) -> bool:
+        """In this very state, that is."""
+        state = _state(path, stamp)
+        return any(state in told for told in self._told)
+
     def _is_known(self, path: str, stamp: Stamp) -> bool | None:
         """Has somebody looked at the file in this very state?  ``None``: he is about to."""
-        state = _state(path, stamp)
-        if any(state in told for told in self._told):
+        if self._was_looked_at(path, stamp):
             return True
         with self._lock:
             if path in self._pending or any(path in files for files in self._put_off):
@@ -1563,7 +1713,7 @@ class RealtimeMonitor:
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
                 self._alarm_until = time.monotonic() + _ALARM_SEC
-                if item.secret and self._patrol is not None:
+                if item.secret and self._patrol is not None and not self._is_polled(path):
                     self._patrol.hurry()
                 self._trial.harm(path, finding.touched, pid, seen=item.seen)
         self._remember(path, finding.size, finding.entropy)
@@ -1806,20 +1956,35 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     # Polling backend
     # ------------------------------------------------------------------
-    def _new_rounds(
-        self, known: Callable[[str, Stamp], bool | None] | None = None
-    ) -> Rounds:
+    def _new_rounds(self, *, beside: bool = False) -> Rounds:
+        """All there is to notice a change, or something *beside* the news from the kernel."""
         return Rounds(
-            self._read_folder, since=time.time(), follow=bool(self._config.follow_symlinks),
-            known=known, limit=MOST_FILES,
+            self._read_and_watch if beside else self._read_folder, since=time.time(),
+            follow=bool(self._config.follow_symlinks), known=self._is_known if beside else None,
+            far=self._mounts.is_far, limit=MOST_FILES,
         )
 
     def _poll_filesystem(self, seconds: float = math.inf) -> None:
-        """Go through the folders, as far as it is time for that and as it can be done in so
-        many *seconds* - or through all of them."""
-        self._take_in(self._rounds.look(seconds))
-        self._note_the_end_of_the_list(self._rounds)
-        for folder in self._rounds.uncovered:
+        """Go through the folders that nobody watches, as far as it is time for that and as it
+        can be done in so many *seconds* - or through all of them."""
+        rounds = self._rounds
+        if self._backend == "polling":
+            news = rounds.look(seconds)
+            elsewhere = tuple(self._notice_drives())
+            news.gone = [path for path in news.gone if not path.startswith(elsewhere)]
+            self._take_in(news)
+            self._note_the_end_of_the_list(rounds)
+        else:
+            wanted = [os.path.dirname(folder) for folder in self._unwatched]
+            for folder in set(rounds.roots).difference(wanted):
+                rounds.remove(folder)
+            for folder in set(wanted).difference(rounds.roots):
+                rounds.add(folder)
+            news = rounds.look(seconds)
+            for changes in (news.found, news.new, news.changed, news.touched):
+                changes[:] = [it for it in changes if not self._was_looked_at(*it)]
+            self._take_in_secrets(news)
+        for folder in rounds.uncovered:
             self._mention(
                 f"W katalogu {folder} jest za dużo plików, żeby pilnować wszystkich. "
                 "Wskaż w ustawieniach tylko te foldery w nim, które są ważne."
@@ -1831,8 +1996,18 @@ class RealtimeMonitor:
         if rounds.known_until and not rounds.uncovered:
             self._documents.all_listed()
 
-    def _take_in_secrets(self, news: News, rounds: Rounds) -> None:
+    def _take_in_patrol(self, news: News, rounds: Rounds) -> None:
+        """What has been noticed next to the news from the kernel."""
+        self._take_in_secrets(news)
+        self._note_the_end_of_the_list(rounds)
+        if rounds.known_until > news.since:              # everything has been compared
+            self._told = set(), self._told[0]
+            no_room, self._no_room = self._no_room, set()
+            self._look_ourselves(no_room, only=not rounds.uncovered)
+
+    def _take_in_secrets(self, news: News) -> None:
         """What has turned out to be different without a word from the kernel."""
+        self._notice_drives()
         # Of most that has been moved or deleted it has told us, and the register is ahead.
         news.folders = [
             (old, path) for old, path in news.folders
@@ -1840,9 +2015,6 @@ class RealtimeMonitor:
         ]
         news.gone = [path for path in news.gone if path in self._documents]
         self._take_in(news, secret=True)
-        self._note_the_end_of_the_list(rounds)
-        if rounds.known_until > news.since:
-            self._told = set(), self._told[0]            # everything has been compared
 
     def _take_in(self, news: News, *, secret: bool = False) -> None:
         """Queue what has turned out to be different."""
@@ -1898,6 +2070,12 @@ class RealtimeMonitor:
         item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
         data, _complete = self._read_prefix(path, size)
         return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
+
+    def _read_and_watch(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
+        """Have it watched first.  So what happens meanwhile is seen twice, but not missed."""
+        with os.scandir(folder):                     # or else it is not for us to read
+            self._watch_this(folder)
+        return self._read_folder(folder)
 
     def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
         """The files in it, and the folders to go on with - which may be more than one step

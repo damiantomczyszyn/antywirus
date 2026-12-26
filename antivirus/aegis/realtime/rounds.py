@@ -185,6 +185,9 @@ class Rounds:
     Next to the news from the kernel, *known* tells whether somebody has looked at a file in
     this very state already, or (``None``) is about to.  Everything is gone through every now
     and then in this case, and that is all.
+
+    What lies on a drive that is *far* away is not news just because the drive is: to look into
+    all of it means to fetch it first.
     """
 
     def __init__(
@@ -194,12 +197,14 @@ class Rounds:
         since: float = math.inf,
         follow: bool = False,
         known: Callable[[str, Stamp], bool | None] | None = None,
+        far: Callable[[int], bool] = lambda device: False,
         limit: int = MOST_FILES,
     ) -> None:
         self._read = read
         self._since = since * 1e9
         self._follow = follow
         self._known = known
+        self._far = far
         self._limit = limit
         #: Every so many seconds, unless that would take too much.
         self.pace = 0.5
@@ -220,6 +225,9 @@ class Rounds:
         # Where there was no telling yet: when to come back, and how long that is.
         self._soon: dict[str, tuple[float, float]] = {}
         self._undecided = False              # is there anything like that in this folder?
+        #: To be looked at before anything else, and what is in them: folders that we have been
+        #: sent to, and those on a drive that has just been plugged in.
+        self._errands: dict[str, int] = {}
         # Not where they were, and since when they are missing.  They may turn up in a folder
         # that has yet to be asked.
         self._gone: dict[str, tuple[Stamp, float]] = {}
@@ -240,19 +248,43 @@ class Rounds:
     # ------------------------------------------------------------------
     # what to go through
     # ------------------------------------------------------------------
+    @property
+    def roots(self) -> list[str]:
+        return list(self._roots)
+
     def add(self, root: str, kind: int = THERE_BEFORE) -> None:
         self._roots[root] = kind
         self.begin_again()
 
-    def drop(self, root: str) -> None:
-        """It is out of reach, which does not say anything about the files in it."""
-        self._forget(root)
-        self._roots[root] = FOUND
+    def remove(self, root: str) -> None:
+        """This one is none of our business any more."""
+        self._never_mind(root)
+        del self._roots[root]
         self.begin_again()
 
-    def visit(self, folder: str) -> None:
-        """Something may have been going on there, so have a look before its turn comes."""
-        self._soon[folder] = -math.inf, _SOON_SEC / 2
+    def drop(self, folder: str, *, look: bool = True) -> None:
+        """It is out of reach, or something else is there now: a drive has been plugged in, or
+        taken away.  That does not say anything about the files that were in it."""
+        self._never_mind(folder)
+        if folder in self._roots:
+            self._roots[folder] = FOUND
+            self.begin_again()
+        elif look:
+            self.visit(folder, FOUND)
+
+    def _never_mind(self, folder: str) -> None:
+        inside = os.path.join(folder, "")
+        self._forget(folder)
+        for waiting in (self._errands, self._gone, self._gone_folders):
+            for path in [path for path in waiting if path == folder or path.startswith(inside)]:
+                del waiting[path]
+
+    def visit(self, folder: str, kind: int = NEW) -> None:
+        """Something may have been going on there, so have a look before its turn comes.
+
+        *kind* is what is in there, if nobody has seen it before.
+        """
+        self._errands[folder] = max(kind, self._errands.get(folder, kind))
 
     def clock_put_back(self, seconds: float) -> None:
         self.known_until -= seconds
@@ -271,6 +303,8 @@ class Rounds:
     @property
     def pause(self) -> float:
         """How long until there is something to do."""
+        if self._errands:
+            return 0.0
         due = [self._next]
         if self.in_parts:
             due += [duty.due(self.pace) for duty in self._parts]
@@ -302,6 +336,7 @@ class Rounds:
         """
         news, began = News(self.known_until), time.time()
         self._news, at_once, all_asked = news, seconds == math.inf, False
+        self._run_errands(seconds)
         if at_once:
             self.begin_again()
         elif self.in_parts:
@@ -315,6 +350,8 @@ class Rounds:
             self._look_again()
         if time.monotonic() >= self._next and self._go_on(seconds):
             all_asked = all_asked or at_once or not self.in_parts
+            self._run_errands(seconds)       # what has turned up belongs to it
+        all_asked = all_asked and not self._errands
 
         # A file or a folder that is not where it was may only have been moved.
         if all_asked:
@@ -331,6 +368,16 @@ class Rounds:
             ) - wait
         self._news = News()                  # that one can be big
         return news
+
+    def _run_errands(self, seconds: float) -> None:
+        """There may be a whole drive to go through, and other things have to be done as well."""
+        started = time.monotonic()
+        while self._errands and time.monotonic() - started < seconds:
+            folder, kind = self._errands.popitem()
+            if self._is_room_for(folder):
+                below: list[tuple[str, int]] = []
+                self._look(folder, kind, below, _UNSEEN_ONES)
+                self._errands.update(below)
 
     def _go_on(self, seconds: float) -> bool:
         """With going through everything.  Is that done?"""
@@ -365,7 +412,7 @@ class Rounds:
         return complete
 
     def _look_again(self) -> None:
-        """Where there was no telling, or we have been asked to look."""
+        """Where there was no telling."""
         now, spent = time.monotonic(), 0.0
         due = [folder for folder, (when, _wait) in self._soon.items() if when <= now]
         if not due or now < self._looking_again.due(0.0):
@@ -417,8 +464,13 @@ class Rounds:
             [(root, kind) for root, kind in self._roots.items() if root not in self._seen]
         )
         for folder in _scattered(everywhere):
-            if folder in self._seen:         # it may have been moved meanwhile
-                yield from self._work_off([(folder, NEW)])
+            listing = self._seen.get(folder)
+            if listing is None:
+                continue                     # it has been moved meanwhile
+            if self._known is not None and self._far(listing.itself[0]):
+                listing.when = time.time()   # the news have to do: nobody is asked about files
+                continue                     # over the network again and again
+            yield from self._work_off([(folder, NEW)])
 
     def _work_off(self, todo: list[tuple[str, int]]) -> Iterator[None]:
         while todo:
@@ -570,6 +622,8 @@ class Rounds:
             elif (before := self._former(folder, now)) is not None:
                 # Nobody would come by those in it this time.
                 todo += [(path, NEW) for path in reversed(self._below(folder)[1:])]
+        if self._far(itself[0]) and (kind == FOUND or self._known is not None):
+            kind = THERE_BEFORE
         self._files += len(now) - (len(before) if before is not None else 0)
         self._seen[folder] = now
         self._places[itself[:2]] = folder
@@ -584,12 +638,18 @@ class Rounds:
         elif self._soon:
             self._soon.pop(folder, None)
         if before is None:
-            todo += [(inside + name, kind) for name in reversed(folders)]
+            below = [(inside + name, kind) for name in reversed(folders)]
+            if kind == NEW or which == _ALL_OF_THEM:
+                todo += below
+            else:                            # a drive, and that can be a big one
+                self._errands.update(below)
             return len(names)
         if which != _NEW_ONES or now.folders != before.folders:
             had = set(before.below())
             for name in reversed(folders):
                 path = inside + name
+                if path in self._errands:
+                    continue                 # we know better what is in there
                 if path in self._beyond:
                     if which == _ALL_OF_THEM:
                         todo.append((path, THERE_BEFORE))

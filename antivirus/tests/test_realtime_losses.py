@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from aegis.models import Severity
+from aegis.realtime import rounds
 from aegis.realtime import watcher as module
 from aegis.realtime.attribution import WriterTracker
 from aegis.realtime.behavior import BehaviorEngine
@@ -473,13 +474,13 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
     folder = Folder(config, bus, "watchdog")
     paths = folder.fill()
     may_go_on = threading.Event()
-    real = folder.monitor._read_folder                                    # noqa: SLF001
+    real = rounds.stamp_of
 
-    def slow(path):
+    def slow(info):
         may_go_on.wait(10)
-        return real(path)
+        return real(info)
 
-    monkeypatch.setattr(folder.monitor, "_read_folder", slow)
+    monkeypatch.setattr(rounds, "stamp_of", slow)
     config.realtime_debounce_ms = 20
     try:
         started = time.monotonic()

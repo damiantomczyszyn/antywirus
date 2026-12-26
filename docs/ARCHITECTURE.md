@@ -168,6 +168,15 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   i daty (`patrol.py`), tylko powoli: przy kilku tysiącach plików co 5 sekund, przy
   stu tysiącach mniej więcej co minutę. To, czego nikt jeszcze nie oglądał, idzie tą
   samą drogą co każda inna zmiana.
+* **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
+  pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
+  zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
+  podnieść. To, co pomijane, na przykład `/proc`, miejsca nie zajmuje (`watches.py`).
+* **Dyski.** O pendrivie podłączonym w pilnowanym folderze jądro nie zawiadamia, więc
+  Aegis co dwie sekundy zagląda do listy dysków (`mounts.py`). Nowy jest odtąd
+  pilnowany, a pliki na nim sprawdzane. Dysku sieciowego Aegis tylko pilnuje: zajrzeć
+  do wszystkich plików to pobrać je wszystkie. Zmian zrobionych na nim z innego
+  komputera jądro nie zgłasza, a obchód go omija, więc tych nie widać.
 * **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
   prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
   dokądkolwiek, także z powrotem do góry.
