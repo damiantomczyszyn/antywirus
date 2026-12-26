@@ -2572,9 +2572,8 @@ class AegisController:
         except Exception as exc:  # noqa: BLE001
             self._warn(f"Eksport bazy do {path} nie udał się: {_reason(exc)}.")
             return None
-        self.bus.publish(
-            EventType.LOG, f"Wyeksportowano wskaźników: {count}, do {path}.", level="success"
-        )
+        number = count_pl(count, "wskaźnik", "wskaźniki", "wskaźników")
+        self.bus.publish(EventType.LOG, f"Wyeksportowano {number} do {path}.", level="success")
         return count
 
     def import_database(self, path: str) -> tuple[int, int, int] | None:
