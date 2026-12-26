@@ -44,7 +44,7 @@ def test_a_settings_file_without_settings_means_defaults(config, content) -> Non
         ("max_file_size", -1), ("scan_threads", "x"), ("scan_threads", True),
         ("use_scan_cache", "false"), ("behavior_entropy_threshold", float("nan")),
         ("realtime_paths", "/dom"), ("feed_api_keys", []), ("realtime_action", "sandbox"),
-        ("theme", 7), ("data_dir", None),
+        ("theme", 7), ("data_dir", None), ("update_interval_hours", 10**400),
     ],
 )
 def test_a_value_that_cannot_be_used_costs_nothing_but_itself(config, name, value) -> None:

@@ -1744,9 +1744,15 @@ def test_rows_that_went_missing_are_fetched_again(real_db, config, publisher) ->
     assert real_db.lookup_network(ip="45.99.0.1")
 
 
-@pytest.mark.parametrize("junk", ['{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7"])
+@pytest.mark.parametrize(
+    "junk",
+    [
+        '{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7",
+        json.dumps({"database": "ours", "feeds": {"feodo_ipblocklist": {"last_success": 10**400}}}),
+    ],
+)
 def test_a_state_file_of_nonsense_is_no_obstacle(real_db, config, publisher, junk: str) -> None:
-    config.feed_state_path.write_text(junk, encoding="utf-8")
+    config.feed_state_path.write_text(junk.replace("ours", real_db.identity), encoding="utf-8")
     updater = IntelUpdater(real_db, config)
     assert updater.available() and updater.last_update() is None
     assert all(result.ok for result in updater.update(BOTH))

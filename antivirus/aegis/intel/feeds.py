@@ -1382,7 +1382,7 @@ def _in_the_past(moment: Any) -> float | None:
     """
     try:
         return float(moment) if 0 < float(moment) <= time.time() else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

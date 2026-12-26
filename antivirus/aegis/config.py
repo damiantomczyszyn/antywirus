@@ -571,7 +571,7 @@ class Config:
             read = _READERS.get(str(f.type))
             try:
                 usable[f.name] = read(data[f.name]) if read is not None else data[f.name]
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         if usable.get("excluded_names") == _FORMER_EXCLUDED_NAMES:
             del usable["excluded_names"]
