@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from aegis.models import Severity
+from aegis.realtime import unfinished
 from aegis.realtime import watcher as module
 from aegis.realtime.attribution import WriterTracker
 from aegis.realtime.behavior import BehaviorEngine
@@ -33,6 +34,11 @@ from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
 
 BOTH = ["polling", pytest.param("watchdog", marks=pytest.mark.skipif(
     not HAVE_WATCHDOG, reason="brak pakietu watchdog"))]
+
+
+needs_procfs = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fdinfo"), reason="nie wiadomo, kto ma otwarty plik"
+)
 
 
 def noise(length: int, seed: str = "") -> bytes:
@@ -1041,6 +1047,94 @@ def test_somebody_is_still_writing(folder, monkeypatch):
     path.write_bytes(newer)
     folder.look()
     assert folder.lost == [], "a jednak: plik jest cały"
+
+
+#: What a document looks like while somebody is bringing it up to date where it is.
+HALF = {
+    "bez-konca": lambda data: data[:-300],
+    "miejsce-na-reszte": lambda data: bytes(len(data)),
+    "sam-poczatek": lambda data: data[:3000],
+}
+
+
+def wait_for_news(folder: Folder) -> None:
+    deadline = time.monotonic() + 8
+    while not folder.monitor.status()["pending"]:
+        assert time.monotonic() < deadline, "zdarzenia nie dotarły"
+        folder.monitor._poll_filesystem() if folder.backend == "polling" else time.sleep(0.005)
+
+
+@pytest.fixture
+def slow(folder, monkeypatch):
+    """Everything has been like that for a while already, and is looked at right away."""
+    monkeypatch.setattr(module, "_SETTLED_SEC", 0.0)
+    folder.monitor._config.realtime_debounce_ms = 0
+    return folder
+
+
+@needs_procfs
+@pytest.mark.parametrize("name", ["umowa.docx", "faktura.pdf"])
+@pytest.mark.parametrize("half", HALF.values(), ids=HALF.keys())
+def test_a_document_is_not_finished_while_somebody_has_it_open(slow, name, half):
+    path, = slow.fill([name])
+    newer = document(f"nowsza.{name[-4:]}")
+    slow.monitor.start(background=False)
+    with open(path, "wb") as handle:
+        handle.write(half(newer))
+        handle.flush()
+        wait_for_news(slow)
+        assert slow.monitor.drain_once(force=False) == 0, "za wcześnie, żeby coś powiedzieć"
+        assert slow.lost == []
+        assert slow.monitor._known_until() > time.time() - 5, "nikt na to nie czeka"
+        handle.seek(0)
+        handle.write(newer)
+    wait_for_news(slow)
+    assert slow.monitor.drain_once(force=False) == 1
+    assert slow.lost == [] and str(path) in slow.monitor._documents
+
+
+@needs_procfs
+def test_a_document_is_cut_off_once_it_has_been_closed(slow):
+    path, = slow.fill(["umowa.docx"])
+    slow.monitor.start(background=False)
+    data = path.read_bytes()
+    with open(path, "wb") as handle:
+        handle.write(data[:-300])
+        handle.flush()
+        wait_for_news(slow)
+        slow.monitor.drain_once(force=False)
+        assert slow.lost == []
+    wait_for(lambda: slow.monitor.drain_once(force=False) or slow.lost)
+    assert slow.lost == ["umowa.docx"]
+
+
+@needs_procfs
+def test_noise_is_noise_even_if_somebody_is_still_at_it(slow):
+    path, = slow.fill(["umowa.docx"])
+    slow.monitor.start(background=False)
+    with open(path, "r+b") as handle:
+        handle.write(noise(3000))
+        handle.flush()
+        wait_for_news(slow)
+        slow.monitor.drain_once(force=False)
+        assert slow.lost == ["umowa.docx"]
+
+
+@needs_procfs
+def test_nobody_gets_away_with_leaving_everything_open(slow, monkeypatch):
+    monkeypatch.setattr(unfinished, "MOST_AT_ONCE", 3)
+    paths = slow.fill([f"umowa{number}.docx" for number in range(8)])
+    slow.monitor.start(background=False)
+    handles = [open(path, "r+b") for path in paths]
+    try:
+        for handle in handles:
+            handle.truncate(4000)
+        wait_for_news(slow)
+        wait_for(lambda: slow.monitor.drain_once(force=False) or len(slow.lost) == 5)
+    finally:
+        for handle in handles:
+            handle.close()
+    wait_for(lambda: slow.monitor.drain_once(force=False) or len(slow.lost) == 8)
 
 
 def test_what_was_restored_is_not_lost(folder):

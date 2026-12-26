@@ -95,6 +95,7 @@ from .programs import file_of
 from .responder import Responder
 from .rounds import FOUND, MOST_FILES, THERE_BEFORE, News, Rounds, Stamp
 from .trial import RUINED, Trial
+from .unfinished import Unfinished
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
     from ..core.quarantine import Quarantine
@@ -133,7 +134,8 @@ _END_BYTES = ENTROPY_PREFIX_BYTES + 22
 HEAD_BYTES = 4096
 
 #: A document that has lost its end, or holds nothing but zeros, may be one that is being
-#: written at this moment.  If nothing more has come for so long, that is all there is.
+#: written at this moment.  If nothing more has come for so long, that is all there is -
+#: unless somebody still has it open, see :mod:`~aegis.realtime.unfinished`.
 _SETTLED_SEC = 0.3
 
 #: Longest text snippet handed to the ransom-note language rule.
@@ -442,6 +444,7 @@ class RealtimeMonitor:
         self._heard = 0.0                             # when the kernel had anything to say
         self._lag = 0.0                               # and how old that was by then
         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
+        self._unfinished = Unfinished()
         self._clock = (time.time(), time.monotonic())
         self._alarm_until = 0.0
         self._file_state: dict[str, tuple[int, float | None]] = {}
@@ -595,6 +598,7 @@ class RealtimeMonitor:
             self._rounds, self._touched = self._new_rounds(), {}
             self._patrol, self._told, self._heard, self._lag = None, (set(), set()), 0.0, 0.0
             self._rules, self._rules_until = None, 0.0
+            self._unfinished = Unfinished()
             self._stop = stop
         self._roots_checked = time.time()
         self._began = time.time() - _CLOCK_LAG
@@ -767,7 +771,7 @@ class RealtimeMonitor:
         if back < _CLOCK_PUT_BACK_SEC:
             return
         with self._lock:
-            for item in self._pending.values():
+            for item in (*self._pending.values(), *self._unfinished.put_off_so_far()):
                 item.first_ts -= back
                 item.last_ts -= back
             self._put_off_since -= back
@@ -1113,6 +1117,8 @@ class RealtimeMonitor:
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
         if self._on_trial:
             debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
+        for item in self._unfinished.due(self._pending):
+            self._look_again(item)
         handled, begun, done = 0, time.time(), set()
         started = time.monotonic()
         while batch := self._take_batch(begun, debounce, force, done):
@@ -1211,7 +1217,8 @@ class RealtimeMonitor:
                 author, item.seen = authors.get(item.path), item.path in self._caught_with
             if finding.unsure:
                 item.asked, item.author = finding.stamp, author
-                self._look_again(item)
+                if not self._unfinished.put_off(item.path, item):
+                    self._look_again(item)
                 continue
             try:
                 self._conclude(finding, author)
@@ -1459,7 +1466,13 @@ class RealtimeMonitor:
             extra["begins"] = hashlib.sha256(data).hexdigest()
             if complete:
                 extra["content_hash"] = extra["begins"]
-        still_written = not force and 0 <= time.time() - _touched(stat) < _SETTLED_SEC
+
+        def still_written() -> bool:
+            return not force and (
+                0 <= time.time() - _touched(stat) < _SETTLED_SEC
+                or self._unfinished.may_be_completed(path, stamp)
+            )
+
         noise, sound = self._judge(item, data, size, entropy or 0.0, still_written, extra)
         if noise is None:
             return _Finding(
@@ -1525,8 +1538,8 @@ class RealtimeMonitor:
         )
 
     def _judge(
-        self, item: _Pending, data: bytes, size: int, entropy: float, still_written: bool,
-        extra: dict[str, Any],
+        self, item: _Pending, data: bytes, size: int, entropy: float,
+        still_written: Callable[[], bool], extra: dict[str, Any],
     ) -> tuple[bool | None, bool | None]:
         """Has the file lost its meaning?  And is it a document now?
 
@@ -1562,7 +1575,7 @@ class RealtimeMonitor:
                 or (locked_up is not None and any(name[-4:].lower() != ".zip" for name in names))
                 or (fits is False and self._noisiest(data) >= enough)   # a part, or a short one
             )
-            if still_written and not spoiled and (unfinished or wiped or emptied or gone):
+            if not spoiled and (unfinished or wiped or emptied or gone) and still_written():
                 return None, None
             spoiled = spoiled or unfinished
         if spoiled:
@@ -2002,7 +2015,9 @@ class RealtimeMonitor:
         """Is there only noise left of this document?"""
         item = _Pending(path, BehaviorKind.FILE_MODIFY, 0.0, 0.0, document=True)
         data, _complete = self._read_prefix(path, size)
-        return bool(self._judge(item, data, size, _shannon_entropy(data), False, {})[0])
+        return bool(
+            self._judge(item, data, size, _shannon_entropy(data), lambda: False, {})[0]
+        )
 
     def _read_folder(self, folder: str) -> tuple[list[os.DirEntry[str]], list[str]]:
         """The files in it, and the folders to go on with - which may be more than one step
