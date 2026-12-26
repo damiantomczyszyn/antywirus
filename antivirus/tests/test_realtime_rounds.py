@@ -599,7 +599,7 @@ def test_what_somebody_is_about_to_look_at_is_left_to_him(notified):
         for kind, names in notified.look(0.02).items():
             news.setdefault(kind, []).extend(names)
     assert news == {"changed": ["a.txt"], "new": ["nowy.txt", "y/nowy.txt"]}
-    assert notified.clock.steady - started <= 21, "a nie dopiero, gdy znów przyjdzie kolej na całość"
+    assert notified.clock.steady - started <= 21, "a nie dopiero przy następnym pełnym obchodzie"
 
 
 def test_news_that_may_still_be_on_their_way_are_waited_for(notified):

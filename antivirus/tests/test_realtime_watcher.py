@@ -1089,6 +1089,62 @@ def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
         queue.stop()
 
 
+def copied_first(document: str, noise: bytes) -> list[tuple[str, BehaviorKind]]:
+    copy = document + ".locked"
+    with open(copy, "wb") as handle:
+        handle.write(noise)
+    os.remove(document)
+    return [(copy, BehaviorKind.FILE_CREATE), (document, BehaviorKind.FILE_DELETE)]
+
+
+def deleted_first(document: str, noise: bytes) -> list[tuple[str, BehaviorKind]]:
+    return copied_first(document, noise)[::-1]
+
+
+@pytest.mark.parametrize("how", [copied_first, deleted_first])
+def test_an_encrypted_copy_next_to_its_document_does_not_wait_either(config, bus, how):
+    """That is how most of those who encrypt documents go about it, and it is no less urgent
+    than doing it in place.  It does not matter then which of the two is looked at first."""
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(300)
+        for number, path in enumerate(queue.documents):
+            for changed, kind in how(path, random.Random(number).randbytes(3000)):
+                queue.monitor.submit(changed, kind)
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 10 and queue.examined[0] <= _BATCH
+        assert queue.lost[-1] == 10 and queue.examined[-1] == 320
+    finally:
+        queue.stop()
+
+
+def test_not_even_these_come_before_what_is_changed_in_place(config, bus):
+    """Building a web site leaves thousands of files that are called after another."""
+    queue = Queue(config, bus, documents=200)
+    try:
+        for path in queue.documents[:190]:
+            queue.monitor.submit(queue.write(path + ".map", TEXT), BehaviorKind.FILE_CREATE)
+        queue.ruin(queue.documents[190:])
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 10
+    finally:
+        queue.stop()
+
+
+def test_nor_is_there_too_little_room_for_it(config, bus):
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(100)
+        for number, path in enumerate(queue.documents):
+            for changed, kind in copied_first(path, random.Random(number).randbytes(3000)):
+                queue.monitor.submit(changed, kind)
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 10
+    finally:
+        queue.stop()
+
+
 def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
     """Scanning dozens of big files takes longer than encrypting them."""
     harness = Harness(config, bus, "polling")

@@ -122,6 +122,9 @@ class News:
     #: Something was done to these, but size and date are what they were.
     touched: list[tuple[str, Stamp]] = field(default_factory=list)
     gone: list[str] = field(default_factory=list)
+    #: These are not where they were, but may only have been moved: that remains to be seen.
+    #: Nobody asks unless we are ahead of the news from the kernel.
+    missing: dict[str, Stamp] = field(default_factory=dict)
 
 
 def _scattered(items: Sequence[str]) -> Iterator[str]:
@@ -436,6 +439,7 @@ class Rounds:
         finally:
             self._news, self._ahead = News(), False
             self._looking_ahead.done(time.monotonic() - started)
+        news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
         return news
 
     def _do(self, duty: _Duty, step: Callable[[], bool]) -> bool:

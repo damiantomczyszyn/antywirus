@@ -170,7 +170,10 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   samą drogą co każda inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy
   rozpakowuje się 30 000 małych plików, te o dokumentach stoją w kolejce za nowymi
   i przychodzą po kilku sekundach. Na ten czas Aegis porównuje znane mu pliki co
-  chwilę i nie czeka, aż jądro o nich powie.
+  chwilę i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż
+  dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`).
+  Kto w tych kilku sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach,
+  ten zdąży.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
@@ -185,6 +188,7 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   dokądkolwiek, także z powrotem do góry.
 * **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
   rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
+  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego.
   Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
   dokumentów jest w niej osobne miejsce.
 * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc

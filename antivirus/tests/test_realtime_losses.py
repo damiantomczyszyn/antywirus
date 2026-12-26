@@ -528,43 +528,123 @@ def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, mo
         folder.monitor.stop()
 
 
-@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
-def test_a_document_is_missed_before_the_kernel_has_told_of_it(config, bus, monkeypatch):
-    """While a big archive is unpacked the news are seconds late, and those about the documents
-    are somewhere behind all the new files.  (Here they never come, because of the hard links.)"""
-    monkeypatch.setattr(module, "_FLOOD", 100.0)     # not every computer is that fast
+def in_place(path: Path, folder: Folder) -> None:
+    path.write_bytes(noise(path.stat().st_size, path.name))
+
+
+def with_a_new_name(path: Path, folder: Folder) -> None:
+    in_place(path, folder)
+    path.rename(path.with_name(path.name + ".locked"))
+
+
+def by_a_copy_afterwards(path: Path, folder: Folder) -> None:
+    content = noise(path.stat().st_size, path.name)
+    path.unlink()
+    path.with_name(path.name + ".locked").write_bytes(content)
+
+
+@pytest.fixture()
+def flooded(config, bus, monkeypatch):
+    """A big archive is being unpacked, so the news of the kernel are seconds late: those about
+    the documents are somewhere behind all the new files."""
+    monkeypatch.setattr(module, "_FLOOD", 100.0)         # not every computer is that fast
     config.realtime_debounce_ms = 20
     folder = Folder(config, bus, "watchdog")
-    paths = folder.fill()
-    for path in paths:
-        os.link(path, folder.outside / path.name)
     unpacked = [folder.outside / f"{number}.txt" for number in range(4000)]
     for path in unpacked:
         path.write_text("z paczki")
-    over = threading.Event()
+    real, late, over = folder.monitor.submit, [], threading.Event()
+
+    def submit(path, kind, **more):
+        if more.get("secret"):
+            return real(path, kind, **more)
+        late.append((path, kind, more))                  # it will come in later on
+        return True
 
     def report() -> None:
         for number, path in enumerate(unpacked):
-            folder.monitor.submit(str(path), BehaviorKind.FILE_CREATE)
-            if number % 10 == 0 and over.wait(0.01):
+            real(str(path), BehaviorKind.FILE_CREATE)
+            if number % 4 == 0 and over.wait(0.01):
                 break
 
-    late_news = threading.Thread(target=report)
-    try:
-        folder.monitor.start()
-        wait_for(lambda: all(str(path) in folder.monitor._documents for path in paths))  # noqa: SLF001
-        late_news.start()
-        for name in NAMES:
-            time.sleep(0.05)
-            (folder.outside / name).write_bytes(noise(5000, name))
-        wait_for(lambda: len(folder.lost) == len(NAMES))
-        assert late_news.is_alive(), "a nie dopiero, gdy wszystko już wiadomo"
-        assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
-        assert not folder.monitor._patrol.in_a_hurry, "jądro milczy? tego jeszcze nikt nie wie"  # noqa: SLF001
-    finally:
+    def go_on() -> None:
+        """Now the rest of the news comes in, too."""
         over.set()
-        late_news.join()
-        folder.monitor.stop()
+        thread.join()
+        folder.monitor.submit = real
+        for path, kind, more in late:
+            real(path, kind, **more)
+
+    thread = threading.Thread(target=report)
+    folder.monitor.submit, folder.late, folder.go_on = submit, thread, go_on
+    yield folder
+    over.set()
+    folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+@pytest.mark.parametrize("how", [in_place, with_a_new_name, by_a_copy, by_a_copy_afterwards])
+def test_a_document_is_missed_before_the_kernel_has_told_of_it(flooded, how, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 30.0)     # that would be too late
+    written = set()
+    monkeypatch.setattr(flooded.monitor._tracker, "authors", lambda changes, topic="": (    # noqa: SLF001
+        written.update(change.path for change in changes if change.written) or {}
+    ))
+    paths = flooded.fill()
+    flooded.monitor.start()
+    wait_for(lambda: all(str(path) in flooded.monitor._documents for path in paths))  # noqa: SLF001
+    flooded.late.start()
+    for path in paths:
+        time.sleep(0.05)
+        how(path, flooded)
+    wait_for(lambda: len(flooded.lost) == len(NAMES))
+    assert flooded.late.is_alive(), "a nie dopiero, gdy wszystko już wiadomo"
+    assert flooded.alarm.startswith("10 dokumentów")
+    assert len([path for path in written if path.startswith(str(flooded.path))]) == 10, (
+        "kto to był, widać po tym, ile zapisał"
+    )
+    assert not flooded.monitor._patrol.in_a_hurry, "jądro milczy? tego jeszcze nikt nie wie"  # noqa: SLF001
+    # In the end everybody has told of all of it.
+    flooded.go_on()
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
+    now, patrol = time.time(), flooded.monitor._patrol                    # noqa: SLF001
+    patrol.look_now()
+    wait_for(lambda: patrol.known_until > now and not flooded.monitor.status()["pending"])
+    flooded.look()
+    assert len(flooded.lost) == len(NAMES), "wszystkie, i każdy raz"
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatch):
+    written = []
+    monkeypatch.setattr(flooded.monitor._tracker, "authors", lambda changes, topic="": (    # noqa: SLF001
+        written.extend(change.path for change in changes if change.written) or {}
+    ))
+    paths = flooded.fill([*NAMES, *(f"wakacje{number}.jpg" for number in range(8))])
+    backups = flooded.fill([f"baza{number}.sql.gpg" for number in range(12)], below="kopie")
+    for path in backups:
+        path.write_bytes(noise(5000, path.name))
+    flooded.monitor.start()
+    wait_for(lambda: str(paths[-1]) in flooded.monitor._documents)        # noqa: SLF001
+    flooded.late.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(flooded, "look", lambda: time.sleep(0.3))           # it comes by meanwhile
+        for path in paths[:4]:
+            path.rename(path.with_name(path.name + ".bak"))
+        flooded.look()
+        assert not [path for path in written if path.endswith(".bak")], "zmieniła się tylko nazwa"
+        for work in (
+            exiftool, saved_in_every_way, a_web_site_built_again, a_dump_encrypted_and_deleted,
+            backups_from_a_server, last_weeks_backups_go,
+        ):
+            work(flooded)
+            flooded.look()
+            assert (flooded.lost, flooded.alarm) == ([], ""), work.__name__
+    assert written and flooded.late.is_alive(), "wieści z jądra jeszcze w drodze"
+    flooded.go_on()
+    wait_for(lambda: not flooded.monitor.status()["pending"])
+    flooded.look()
+    assert (flooded.lost, flooded.alarm) == ([], "")
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
@@ -597,7 +677,8 @@ def test_new_files_are_left_to_a_kernel_that_is_late(config, bus, monkeypatch):
     noticed at once in the meantime does not mean that the news are not late any more."""
     monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
     folder = Folder(config, bus, "watchdog")
-    ruined, told, untold = *folder.fill()[:1], folder.path / "nowy1.docx", folder.path / "nowy2.docx"
+    ruined, told = folder.fill()[0], folder.path / "nowy1.docx"
+    untold = folder.path / "nowy2.docx"
     os.link(ruined, folder.outside / ruined.name)
     try:
         folder.monitor.start(background=False)
