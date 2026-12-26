@@ -71,8 +71,10 @@ def test_who_is_held_down_gets_nothing_done(run, busy):
             time.sleep(0.1)
             held = min(held, progress(0.3))
             grip.has_stirred(grip.held)
-            time.sleep(0.05)
-            assert grip.has_stirred(grip.held), "widać, że ktoś próbuje"
+            deadline = time.monotonic() + 2.0            # the one who is held waits for his turn, too
+            while not (stirred := grip.has_stirred(grip.held)) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert stirred, "widać, że ktoś próbuje"
             assert grip.hold(()) == {process.pid} and grip.held == set()
             if held <= free / 3:
                 break

@@ -546,6 +546,20 @@ def _is_damaged(trouble: Exception) -> bool:
     return type(trouble) is sqlite3.DatabaseError
 
 
+def _is_for_reading_only(path: Path) -> bool:
+    """Does the file say that it is in a format that only a later SQLite may write?
+
+    There is none yet.  This one would answer every question, and refuse every change as if
+    we had no right to it.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(19)
+        return head[:16] == b"SQLite format 3\0" and head[18:] > b"\x02"
+    except OSError:
+        return False
+
+
 def _decode_anything(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
@@ -855,6 +869,8 @@ class SignatureDB:
             except sqlite3.DatabaseError:  # pragma: no cover - exotic filesystems
                 pass
         self._up_to_date = False      # have the tables their present form?
+        if self.path is not None and copy is None and _is_for_reading_only(self.path):
+            raise sqlite3.DatabaseError("unsupported file format")
         try:
             self._prepare()
         except sqlite3.OperationalError as exc:

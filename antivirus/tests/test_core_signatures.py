@@ -469,6 +469,12 @@ def odd_format(path: Path) -> None:
     path.write_bytes(raw[:47] + b"\x24" + raw[48:])
 
 
+def for_a_later_version(path: Path) -> None:
+    """Another one, with which everything can be read and nothing written."""
+    raw = path.read_bytes()
+    path.write_bytes(raw[:18] + b"\x03" + raw[19:])
+
+
 NOTHING_LEFT, NOT_ALL = "Nie dało się z niej niczego odczytać", "najlepiej zaimportować ponownie"
 ALL_OF_IT = "wszystko, co w niej było: 900 wskaźników."
 
@@ -482,6 +488,7 @@ ALL_OF_IT = "wszystko, co w niej było: 900 wskaźników."
         (spoiled_index, 900, 900, ALL_OF_IT),
         (odd_column, 900, 900, ALL_OF_IT),
         (odd_format, 0, 0, NOTHING_LEFT),
+        (for_a_later_version, 900, 900, ALL_OF_IT),
     ],
 )
 def test_a_damaged_database_is_put_aside(tmp_path, bus, damage, least, most, said) -> None:

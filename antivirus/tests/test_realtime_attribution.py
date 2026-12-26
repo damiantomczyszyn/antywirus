@@ -1103,6 +1103,61 @@ def test_when_it_ended(machine):
     assert machine.tracker.when_ended(closed) is None
 
 
+def test_who_is_somebody_else_each_time_has_not_ended(machine, monkeypatch):
+    """By the time everybody has been asked it is another process again.  It used to be
+    taken for one that has ended, and went on with nobody pursuing it."""
+    def attempts(*found: list[int]) -> list[int]:
+        """Those that are left when *found* are the members it has, each time it is asked."""
+        left = [*found]
+        monkeypatch.setattr(
+            machine.tracker, "members", lambda _pid: left.pop(0) if left else []
+        )
+        return left
+
+    plain = machine.start(10, "/dom/zwykly")
+    machine.look()
+    machine.end(plain)
+    machine.look()
+    left = attempts([], [plain])
+    assert machine.tracker.when_ended(plain) is not None and left == [[plain]], "raz wystarczy"
+
+    first = 20
+    for pid in range(first, first + 5):
+        machine.start(pid, PYTHON, "robak.py")
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+    last = machine.start(pid + 1, PYTHON, "robak.py")
+    machine.write(last)
+    machine.look()
+    attempts([], [], [last])
+    assert machine.tracker.when_ended(first) is None
+    machine.end(last)
+    machine.look()
+    attempts()
+    assert machine.tracker.when_ended(first) is not None, "nikogo nie widać, choć pytam i pytam"
+
+
+def test_a_program_met_while_being_loaded_is_looked_at_again(machine):
+    """It had a name already, but not what it was started with, and stayed like that: an
+    interpreter that nobody has given any script."""
+    pid = machine.start(20, PYTHON, "robak.py")
+    whole = machine.running[pid]
+    machine.running[pid] = replace(whole, argv=())
+    machine.look()
+    assert machine.tracker._person(pid).argv == ()
+    machine.running[pid] = whole
+    assert machine.tracker._person(pid) == whole
+    # Some have been started with nothing at all.  No need to ask them for ever.
+    empty = machine.start(21, PYTHON)
+    machine.running[empty] = replace(machine.running[empty], argv=())
+    machine.look()
+    machine.look(5.0)
+    before = machine.tracker._person(empty)
+    machine.running[empty] = replace(before, exe="/usr/bin/cos-innego")
+    assert machine.tracker._person(empty) is before
+
+
 def test_who_else_it_may_have_been(machine):
     """Including one that has ended since."""
     one, other, far_off = (machine.start(pid, f"/dom/p{pid}") for pid in (20, 21, 22))

@@ -126,6 +126,9 @@ _RIGHT_AFTER = 1.5
 #: measured: what each of its processes has written is lost with it.
 _ALL_THE_TIME = 3
 _LATELY_SEC = 2.0
+#: Nor can it be found each time: by the time everybody has been asked it is somebody else
+#: again.  So it takes this many vain attempts to say that it has ended.
+_VAIN_ATTEMPTS = 10
 #: One that cannot be measured and has not been running for this many looks is done.
 _FALLEN_SILENT = 5
 #: Changes too small to say anything are put together with earlier ones this recent.
@@ -824,6 +827,8 @@ class WriterTracker:
             and (
                 known.created != total.created or (total.name and known.name != total.name)
                 or total.image != self._images.get(pid, total.image)
+                # Met at the very moment it was loaded, when it had a name and no arguments yet.
+                or not known.argv and _their_clock() - total.created < _RIGHT_AFTER
             )
         ):
             self._leaders.pop(pid, None)
@@ -1175,7 +1180,11 @@ class WriterTracker:
 
         One that cannot be measured and has not been running since is as good as ended.
         """
-        members = self.members(pid)
+        for _ in range(_VAIN_ATTEMPTS):
+            members = self.members(pid)
+            with self._lock:
+                if members or not self._is_always_changing(self._now_led_by(pid)):
+                    break
         with self._lock:
             pid = self._now_led_by(pid)
             if not members:
@@ -1632,12 +1641,14 @@ class WriterTracker:
 
     def _ever_changing(self) -> list[int]:
         """Programs that have become another process again and again just now."""
-        since = (self._last_look or 0.0) - _LATELY_SEC
         return [
-            pid for pid, times in self._renewed.items()
-            if sum(1 for when in times if when >= since) >= _ALL_THE_TIME
-            and pid not in self._above_suspicion
+            pid for pid in self._renewed
+            if self._is_always_changing(pid) and pid not in self._above_suspicion
         ]
+
+    def _is_always_changing(self, pid: int) -> bool:
+        since = (self._last_look or 0.0) - _LATELY_SEC
+        return sum(1 for when in self._renewed.get(pid, ()) if when >= since) >= _ALL_THE_TIME
 
     @classmethod
     def _able_to_pay(
