@@ -437,7 +437,9 @@ def test_a_double_click_is_no_failure(window, scanned, suspended):
     assert window.controller.config.excluded_paths == []
     details = window.show_details("Analiza", str(scanned.folder / "0.com"), "")
     assert set(buttons(details)) == {"Zamknij"}
-    window._refresh_dashboard()                                      # noqa: SLF001
+    refresh(window)
+    window.suspended_tree.selection_set(window.suspended_tree.get_children()[0])
+    settle(window)                                   # the others are files nobody has touched
     end = buttons(window.tab_dashboard)["Zakończ program"]
     for _ in range(2):
         end.invoke()
@@ -778,6 +780,71 @@ def test_a_question_does_not_push_the_rest_out_of_the_window(window, suspended):
     settle(window)
     settle(window)
     assert out_of_sight(window.tab_dashboard) == []
+
+
+@pytest.fixture()
+def reported(window, tmp_path, eicar_bytes):
+    """Files with a virus in them that have been found by protection, and only reported."""
+    window.controller.config.realtime_action = ActionKind.REPORT
+    paths = []
+    for name in ("wirus.com", "drugi.com"):
+        path = tmp_path / "watched" / name
+        path.write_bytes(eicar_bytes)
+        verdict = window.controller.scanner.scan_file(str(path))
+        window.controller.responder.handle_file_threat(verdict)
+        paths.append(str(path))
+    refresh(window)
+    return paths
+
+
+@pytest.mark.parametrize(
+    "button, result",
+    [("Do kwarantanny", "zabrany"), ("Usuń trwale", "usunięty"),
+     ("Ignoruj — znam ten plik", "ignorowany")],
+)
+def test_an_unhandled_file_can_be_dealt_with_where_it_is_mentioned(
+    window, reported, button, result
+):
+    """The dashboard told the user to do so, and there was nothing to do it with."""
+    first, second = reported
+    assert "wirus.com" in window.var_banner_detail.get()
+    assert {row[-1] for row in rows(window.suspended_tree)} == set(reported)
+    window.suspended_tree.selection_set(first)
+    settle(window)
+    for _ in range(2):                       # a double click is no failure, either
+        buttons(window.tab_dashboard)[button].invoke()
+        settle(window, lambda: not window._under_way)                # noqa: SLF001
+        refresh(window)
+    settle(window, lambda: [row[-1] for row in rows(window.suspended_tree)] == [second])
+    assert os.path.exists(first) is (result == "ignorowany")
+    assert (first in window.controller.config.excluded_paths) is (result == "ignorowany")
+    assert len(window.controller.quarantine_items()) == (result == "zabrany")
+    # Whoever clicks twice, or goes on clicking, has not decided about the next one.
+    assert os.path.exists(second) and window.suspended_tree.selection() == ()
+    assert window.controller.config.excluded_paths == ([first] if result == "ignorowany" else [])
+    assert [text for text in window.answers if "Usunąć trwale" not in text] == []
+
+
+def test_the_dashboard_explains_what_is_wrong_with_a_file(window, reported):
+    window.suspended_tree.selection_set(reported[0])
+    settle(window)
+    buttons(window.tab_dashboard)["Szczegóły"].invoke()
+    [details] = [child for child in window.root.winfo_children() if child.winfo_class() == "Toplevel"]
+    assert "EICAR" in texts(details) and "wirus.com" in texts(details)
+
+
+def test_programs_and_files_fit_into_the_smallest_window(window, suspended, reported):
+    """One list for both, or there would be no room for the rest."""
+    window.root.geometry("{}x{}".format(*window.root.minsize()))
+    refresh(window)
+    settle(window)
+    assert [row[0] for row in rows(window.suspended_tree)] == ["sleep", "wirus.com", "drugi.com"]
+    for chosen, there in (reported[0], "Do kwarantanny"), (None, "Zakończ program"):
+        window.suspended_tree.selection_set(chosen or window.suspended_tree.get_children()[0])
+        settle(window)
+        settle(window)
+        assert there in buttons(window.tab_dashboard)
+        assert out_of_sight(window.tab_dashboard) == []
 
 
 @pytest.mark.parametrize("decision", ["Zakończ program", "Wznów — znam ten program"])

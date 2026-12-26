@@ -36,6 +36,7 @@ from ..config import DECISIONS, Config
 from ..engine.verdict import LAYER_LABELS_PL, SEVERITY_LABELS_PL, count_pl, explain
 from ..events import Event, EventBus, EventType
 from ..models import (
+    SEVERITY_ORDER,
     ActionKind,
     ActionResult,
     Detection,
@@ -141,6 +142,11 @@ _HINTS_ONLY = LAYER_LABELS_PL[DetectionLayer.HEURISTIC]
 _MARK_SEC = 0.5
 #: So many new files waiting to be checked are worth a word.  A few are there all the time.
 MANY_UNCHECKED = 10
+#: So many of the files that nothing has been done about are shown at a time.
+MAX_UNHANDLED = 100
+#: What protection has found it deals with itself.  If nothing has come of it by now, the
+#: user has to.
+_IN_HAND_SEC = 3.0
 _MB = 1024 * 1024
 
 #: Declarative description of the settings the UI exposes.  ``app.py`` renders
@@ -405,7 +411,9 @@ class AegisController:
         self._alerts: deque[dict[str, Any]] = deque(maxlen=self.MAX_ALERTS)
         self._log: deque[Event] = deque(maxlen=self.MAX_LOG)
         self._log_file = self._open_log_file()
-        self._outstanding: dict[str, str] = {}
+        #: Files that something has been found in and nothing has been done about.
+        self._outstanding: dict[str, dict[str, Any]] = {}
+        self._examined = 0                           # how far we are with looking after them
         self._counts: dict[str, int] = {
             "scanned": 0,
             "threats": 0,
@@ -721,7 +729,7 @@ class AegisController:
                     # Protection leaves files alone against which there are only hints in
                     # the way they are built.  Nor are they worth an alarm.
                     if serious and (job or row["layers"] != _HINTS_ONLY):
-                        self._outstanding[row["path"]] = row.get("threat", "")
+                        self._leave_open(row, in_hand=not job)
             return
 
         if etype is EventType.BEHAVIOR_ALERT:
@@ -745,6 +753,8 @@ class AegisController:
                     self._quarantine_cache = None
                 if ok and kind == ActionKind.DELETE.value:
                     self._counts["deleted"] += 1
+                if target in self._outstanding:
+                    self._outstanding[target]["counts_from"] = 0.0     # unless that was it
                 if ok and target:
                     self._settle(target, kind)
             return
@@ -773,6 +783,42 @@ class AegisController:
             "threat": payload.get("threat_name", "") or event.message,
             "severity": str(payload.get("severity", "")),
         }
+
+    def _leave_open(self, row: dict[str, Any], *, in_hand: bool = False) -> None:
+        """Something has to be done about this file (caller holds the lock).
+
+        With *in_hand* protection has found it and is about to do so.
+        """
+        now = time.time()
+        before = self._outstanding.get(row["path"], {})
+        self._outstanding[row["path"]] = {
+            **{key: row[key] for key in ("path", "name", "threat", "severity")},
+            "found_at": before.get("found_at", now),
+            "counts_from": now + _IN_HAND_SEC if in_hand else now,
+        }
+
+    def _unhandled(self) -> list[dict[str, Any]]:
+        """Files somebody has to decide about, the worst first.
+
+        What the user has taken away by hand, or excluded in the settings, is none of them any
+        more.  There may be thousands, so only some are looked at each time.
+        """
+        with self._lock:
+            paths = list(self._outstanding)
+            start = self._examined if self._examined < len(paths) else 0
+            self._examined = start + MAX_UNHANDLED
+            for path in paths[start:self._examined]:
+                if not os.path.lexists(path) or self.config.is_excluded(path):
+                    del self._outstanding[path]
+            now = time.time()
+            rows = [row for row in self._outstanding.values() if row["counts_from"] <= now]
+        return sorted(
+            rows, key=lambda row: (-SEVERITY_ORDER[Severity(row["severity"])], row["found_at"])
+        )
+
+    def is_unhandled(self, path: str) -> bool:
+        with self._lock:
+            return path in self._outstanding
 
     def _settle(self, path: str, kind: str) -> None:
         """Something has been done about *path*: no open threat any more, and the results
@@ -947,12 +993,21 @@ class AegisController:
             return changed + fresh
 
     def whereabouts(self, path: str) -> str:
-        """``"w kwarantannie"`` or ``"usunięty"`` if a result is not in its place any more."""
+        """``"w kwarantannie"`` or ``"usunięty"`` if a file is not in its place any more."""
         gone = (SETTLED_PL[ActionKind.QUARANTINE.value], SETTLED_PL[ActionKind.DELETE.value])
         with self._lock:
             index = self._row_index.get(path)
             result = self._rows[index]["result"] if index is not None else ""
-        return result if result in gone else ""
+            verdict = self._verdicts.get(path)
+        if result in gone:
+            return result
+        # What protection has found has no row among the results.
+        if verdict is not None and not os.path.lexists(path) and any(
+            (entry.original_path, entry.sha256) == (path, verdict.sha256)
+            for entry in self.quarantine_items()
+        ):
+            return gone[0]
+        return ""
 
     def clear_rows(self) -> None:
         with self._lock:
@@ -1099,7 +1154,9 @@ class AegisController:
             self._token = token
             self._rows.clear()
             self._row_index.clear()
-            self._verdicts.clear()
+            # Whoever has not decided yet will want to know what is wrong with a file.
+            for path in self._verdicts.keys() - self._outstanding.keys():
+                del self._verdicts[path]
             self._row_cursor = 0
             self._rows_changed.clear()
             self._progress = self._blank_progress()
@@ -1198,7 +1255,7 @@ class AegisController:
             for verdict in threats:
                 index = self._row_index.get(verdict.path)
                 if index is None or not self._rows[index]["settled"]:
-                    self._outstanding.setdefault(verdict.path, verdict.threat_name)
+                    self._leave_open(self.row_from_verdict(verdict))
             self._last_scan = result
             self._progress["running"] = False
             self._progress["finished_at"] = time.time()
@@ -2509,24 +2566,23 @@ class AegisController:
         last_update = self.db_last_update()
         progress = self.scan_progress()
         suspended = self.suspended_rows()
+        unhandled = self._unhandled()
         with self._lock:
-            # A threat the user has removed by hand is no longer one.
-            for path in [p for p in list(self._outstanding)[:50] if not os.path.lexists(p)]:
-                del self._outstanding[path]
             counts = dict(self._counts)
-            outstanding = dict(self._outstanding)
             last_scan = self._last_scan
             counts["threats"] += len(self._found_out)
         counts["quarantined"] = len(self.quarantine_items())
-        counts["outstanding"] = len(outstanding)
+        counts["outstanding"] = len(unhandled)
 
         reasons: list[str] = []
         status = STATUS_PROTECTED
 
-        if outstanding:
+        if unhandled:
             status = STATUS_THREAT
             reasons.append(
-                f"Nieobsłużone zagrożenia: {len(outstanding)}. Przenieś je do kwarantanny lub usuń."
+                f"Nieobsłużone zagrożenia ({len(unhandled)}): "
+                f"{_the_first([row['name'] for row in unhandled], 3)}. "
+                f"Zdecyduj, co z {'nimi' if len(unhandled) > 1 else 'nim'} zrobić."
             )
         waiting = [row for row in suspended if not row["on_trial"]]
         away = [row for row in waiting if row["got_away"] or row["again"]]
@@ -2633,6 +2689,13 @@ class AegisController:
             "scan": progress,
             "realtime": realtime,
             "suspended": suspended,
+            "unhandled": [
+                {
+                    **{key: row[key] for key in ("path", "name", "threat", "severity")},
+                    "since": _fmt_timestamp(row["found_at"]), "state": "czeka na decyzję",
+                }
+                for row in unhandled[:MAX_UNHANDLED]
+            ],
             "behavior": behavior,
             "procmon": self.procmon_status(),
             "degraded": bool(missing),

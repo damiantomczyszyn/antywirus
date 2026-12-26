@@ -981,7 +981,7 @@ def _cmd_status(controller: AegisController, args: argparse.Namespace) -> int:
 
     _out(f"Stan ochrony: {data['status_label'].upper()}")
     for reason in data["status_reasons"]:
-        _out(f"  • {reason}")
+        _out(f"  • {_shown(reason)}")
     if data["suspended"]:
         _out(f"  Kto czeka na decyzję i co zrobił:  {PROG} suspended list")
     _out()

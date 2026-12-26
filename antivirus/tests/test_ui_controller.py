@@ -172,6 +172,74 @@ def test_a_threat_that_was_only_reported_is_still_there(ctrl, config, samples):
     assert ctrl.dashboard()["counts"]["outstanding"] == 0
 
 
+@pytest.mark.parametrize("found_by", ["ochrona", "wcześniejsze skanowanie"])
+def test_an_unhandled_threat_can_be_found_and_dealt_with(ctrl, config, samples, found_by):
+    """"Nieobsłużone zagrożenia: 1. Przenieś je do kwarantanny lub usuń" - but which?  The
+    results were empty: protection does not write there, and the next scan clears them."""
+    _needs_scanner(ctrl)
+    _needs_quarantine(ctrl)
+    virus = str(samples / "eicar.com")
+    if found_by == "ochrona":
+        config.realtime_action = ActionKind.REPORT
+        verdict = ctrl.scanner.scan_file(virus)
+        ctrl.responder.handle_file_threat(verdict)
+    else:
+        for path in (virus, str(samples / "czysty.txt")):
+            assert ctrl.start_scan([path]) and ctrl.wait_for_scan(30)
+    assert "Nieobsłużone zagrożenia (1): eicar.com." in news(ctrl)
+    [row] = ctrl.dashboard()["unhandled"]
+    assert row["path"] == virus and "EICAR" in row["threat"].upper()
+    assert "sygnatura" in ctrl.explain_path(virus).lower(), "wiadomo też dlaczego"
+    assert ctrl.quarantine_path(virus).ok
+    [entry] = ctrl.quarantine_items()
+    assert entry.threat_name and ctrl.whereabouts(virus) == "w kwarantannie"
+    assert ctrl.dashboard()["unhandled"] == [] and "Nieobsłużone" not in news(ctrl)
+
+
+def test_only_the_first_unhandled_threats_are_named(ctrl, tmp_path):
+    for number in range(controller_mod.MAX_UNHANDLED + 20):
+        path = tmp_path / f"{number:03}.exe"
+        path.touch()
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(str(path)))
+    total = controller_mod.MAX_UNHANDLED + 20
+    said = f"Nieobsłużone zagrożenia ({total}): 000.exe, 001.exe, 002.exe i jeszcze {total - 3}."
+    assert said in news(ctrl)
+    assert len(ctrl.dashboard()["unhandled"]) == controller_mod.MAX_UNHANDLED
+    # The user takes them away with a file manager, beginning at the end.
+    for number in range(100, total):
+        (tmp_path / f"{number:03}.exe").unlink()
+    for _ in range(5):
+        left = ctrl.dashboard()["counts"]["outstanding"]
+    assert left == 100
+
+
+def test_what_has_been_excluded_is_no_threat_any_more(ctrl, samples):
+    """In the settings, say, or by another Aegis."""
+    ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(str(samples / "eicar.com")))
+    assert ctrl.dashboard()["status"] == "threat"
+    assert ctrl.apply_settings({"excluded_paths": str(samples)}) == (True, [])
+    assert ctrl.dashboard()["status"] != "threat"
+
+
+def test_what_protection_is_dealing_with_is_not_left_to_the_user(ctrl, samples, monkeypatch):
+    """The whole window would change for a moment, again and again during an attack."""
+    virus = str(samples / "eicar.com")
+
+    def find() -> None:
+        ctrl.bus.publish(EventType.THREAT_FOUND, "", verdict=_verdict(virus), job=False)
+
+    find()
+    assert ctrl.dashboard()["unhandled"] == []
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target=virus, ok=False)
+    assert [row["path"] for row in ctrl.dashboard()["unhandled"]] == [virus], "nie udało się"
+    ctrl.bus.publish(EventType.ACTION_TAKEN, "", kind="quarantine", target=virus, ok=True)
+    assert ctrl.dashboard()["unhandled"] == []
+    # Nobody has said what came of it.
+    monkeypatch.setattr(controller_mod, "_IN_HAND_SEC", 0.0)
+    find()
+    assert [row["path"] for row in ctrl.dashboard()["unhandled"]] == [virus]
+
+
 def test_what_is_dealt_with_during_a_scan_stays_so(ctrl, samples):
     """At the end of the scan all its findings are gone through once more."""
     from aegis.core.scanner import ScanResult
