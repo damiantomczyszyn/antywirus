@@ -35,6 +35,7 @@ from aegis.models import (
     ProcessVerdict,
 )
 from aegis.engine.verdict import apply_to_file_verdict
+from aegis.realtime import watcher
 from aegis.realtime.attribution import (
     ProcessInfo, WriterTracker, describe_process, wall_clock,
 )
@@ -906,6 +907,29 @@ def photo(length: int) -> bytes:
         b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00"
         + os.urandom(length).replace(b"\xff", b"\xfe") + b"\xff\xd9"
     )
+
+
+def test_what_waits_for_its_turn_is_not_known_yet(harness, monkeypatch):
+    """Hundreds of files are examined in batches, with a look at the suspects after each.
+    One that stands still seems to be the right one if nothing is lost meanwhile - and what
+    had been lost in spite of that was only waiting to be examined."""
+    monitor, count = harness.monitor, watcher._BATCH * 2 + 1                # noqa: SLF001
+    monitor.start(background=False)
+    for number in range(count):
+        harness.write(f"{number}.txt", b"Notatka")
+    deadline = time.monotonic() + 8
+    while monitor.status()["pending"] < count:
+        assert time.monotonic() < deadline, "zdarzenia nie dotarły"
+        monitor._poll_filesystem() if monitor.backend == "polling" else time.sleep(0.005)   # noqa: SLF001
+    for item in monitor._pending.values():                                  # noqa: SLF001
+        item.last_ts -= 10                       # so long has it been waiting
+    known: list[float] = []
+    monkeypatch.setattr(
+        monitor, "_check_process_threats", lambda: known.append(monitor._known_until()),    # noqa: SLF001
+    )
+    began = time.time()
+    monitor.drain_once()
+    assert [began - moment > 5 for moment in known] == [True, True, False]
 
 
 def test_putting_a_document_right_is_no_harm(config, bus, monkeypatch):

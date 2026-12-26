@@ -407,6 +407,7 @@ class RealtimeMonitor:
         self._roots_checked = 0.0
         self._began = 0.0                             # when protection was switched on
         self._pending: dict[str, _Pending] = {}
+        self._waiting: Sequence[_Pending] = ()       # taken out of there, but not examined yet
         self._overflow: dict[str, float] = {}         # directory -> when it first overflowed
         self._missed: list[str] = []                  # files in such directories, not yet queued
         self._documents = Documents()
@@ -1046,10 +1047,11 @@ class RealtimeMonitor:
             debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
         for item in self._unfinished.due(self._pending):
             self._look_again(item)
-        ready = self._take_ready(now, debounce, force)
+        self._waiting = ready = self._take_ready(now, debounce, force)
         handled = 0
         for start in range(0, len(ready), _BATCH):
             findings = self._handle(ready[start : start + _BATCH], debounce, now, force)
+            self._waiting = ready[start + _BATCH :]
             # With hundreds of files waiting, whoever keeps changing them should
             # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
@@ -1082,7 +1084,8 @@ class RealtimeMonitor:
         """Every change before this moment has been looked at."""
         latest = self._polled_at if self._backend == "polling" else time.time() - _NOTIFY_DELAY
         with self._lock:
-            return min([latest, *(item.last_ts for item in self._pending.values())])
+            waiting = (*self._pending.values(), *self._waiting)
+        return min([latest, *(item.last_ts for item in waiting)])
 
     def _handle(
         self, batch: Sequence[_Pending], debounce: float, now: float, force: bool
