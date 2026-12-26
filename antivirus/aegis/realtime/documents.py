@@ -88,6 +88,11 @@ class Documents:
         with self._lock:
             return self._known(path) is True or self._was_here(path)
 
+    def has_folder(self, path: str) -> bool:
+        """Has anything been said about files in there?"""
+        with self._lock:
+            return self._folder(_split(path)) is not None
+
     # ------------------------------------------------------------------
     # what was there from the start
     # ------------------------------------------------------------------

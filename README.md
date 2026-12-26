@@ -63,9 +63,10 @@ git clone -b claude/keen-galileo-gkrnhj https://github.com/damiantomczyszyn/anty
 cd antywirus/antivirus
 ```
 
-Więcej nie trzeba, ale warto dodać dwie paczki: `watchdog` zastępuje odpytywanie
-katalogów powiadomieniami z jądra, a `psutil` daje dokładniejsze dane
-o procesach. Okno potrzebuje Tkintera, który na Debianie i Ubuntu też jest osobną
+Więcej nie trzeba, ale warto dodać dwie paczki. Z `watchdog` jądro samo zawiadamia
+o zmianach, i to od razu; bez niej Aegis przegląda foldery w kółko i przy stu tysiącach
+plików zauważa niektóre dopiero po kilkunastu sekundach. `psutil` daje dokładniejsze
+dane o procesach. Okno potrzebuje Tkintera, który na Debianie i Ubuntu też jest osobną
 paczką. Na Ubuntu 24.04 wystarczą paczki z systemu:
 
 ```bash
@@ -99,7 +100,9 @@ python3 run_gui.py
 
 Ochrona w czasie rzeczywistym włącza się razem z oknem i pilnuje folderów
 z dokumentami, pulpitu i pobranych plików. Inne foldery dodasz w zakładce
-*Ochrona w czasie rzeczywistym*.
+*Ochrona w czasie rzeczywistym*. Pilnowany folder może być dowiązaniem, na przykład
+na inny dysk. Za dowiązaniami, które leżą dopiero w jego środku, Aegis nie idzie:
+miejsce, do którego prowadzą, trzeba dodać osobno.
 
 To samo z terminala, w katalogu `antywirus/antivirus`:
 

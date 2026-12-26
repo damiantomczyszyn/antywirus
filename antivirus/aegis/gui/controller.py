@@ -1802,6 +1802,7 @@ class AegisController:
             known = [(row["found_at"], self._verdicts.get(row["path"])) for row in left]
         return {
             "paths": says.get("paths", []), "missing": says.get("missing", []),
+            "uncovered": says.get("uncovered", []),
             "unchecked": says.get("unchecked", 0), **self._found_so_far(),
             "unhandled": [
                 {"found_at": found_at, "verdict": verdict.to_dict()}
@@ -1836,12 +1837,13 @@ class AegisController:
                 continue
             info = describe_process(pid)
             if same_boot and info is not None and abs(info.created - created) < 1.5:
-                folders, missing = said.get("paths"), said.get("missing")
-                left = said.get("unhandled")
+                folders, left = said.get("paths"), said.get("unhandled")
+                missing, uncovered = said.get("missing"), said.get("uncovered")
                 others.append({
                     "pid": pid,
                     "paths": [*map(str, folders)] if isinstance(folders, list) else None,
                     "missing": [*map(str, missing)] if isinstance(missing, list) else [],
+                    "uncovered": [*map(str, uncovered)] if isinstance(uncovered, list) else [],
                     "unhandled": left if isinstance(left, list) else [],
                     **{
                         key: said[key] for key in ("unchecked", *self._found_so_far())
@@ -1912,9 +1914,10 @@ class AegisController:
             state = ("włączona częściowo" if unguarded else "włączona") + (
                 f" (w procesie {elsewhere})" if elsewhere else ""
             )
-        missing = list(status.get("missing") or ())
-        waited_for = {path for guard in others for path in guard["missing"]} - set(missing)
-        status["missing"] = missing + [path for path in folders if path in waited_for]
+        for key in ("missing", "uncovered"):
+            own = list(status.get(key) or ())
+            theirs = {path for guard in others for path in guard[key]} - set(own)
+            status[key] = own + [path for path in folders if path in theirs]
         status.setdefault("backend", getattr(monitor, "backend", "brak") if monitor else "brak")
         status.setdefault("paths", list(folders))
         status.update(
@@ -2949,6 +2952,11 @@ class AegisController:
         gone = realtime.get("missing") or []
         if gone:
             warnings.append(f"Nie istnieje pilnowany katalog: {', '.join(gone)}.")
+        if realtime.get("uncovered"):
+            warnings.append(
+                "Jest za dużo plików, żeby pilnować wszystkich, w katalogu: "
+                f"{', '.join(realtime['uncovered'])}."
+            )
         missing = self.missing_subsystems()
         if missing:
             names = ", ".join(SUBSYSTEM_LABELS_PL.get(key, key) for key in missing)

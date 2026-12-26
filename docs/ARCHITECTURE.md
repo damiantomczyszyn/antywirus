@@ -179,6 +179,32 @@ błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o b
 
 ## Ochrona w czasie rzeczywistym — `aegis/realtime/`
 
+### Czego pilnuje? (`watcher.py`)
+
+O każdej zmianie w pilnowanych folderach i we wszystkim, co leży głębiej, zawiadamia
+jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds.py`).
+
+* **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
+  dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
+  trwa przez to jakieś 20 sekund. Szybciej widać to, co zdradza data folderu — pliki
+  dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
+  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży. Pamiętany jest
+  najwyżej milion plików; gdy jest ich więcej, każdy pilnowany folder ma swój przydział,
+  a te, w których coś zostało pominięte, wymieniają pulpit i `aegis realtime`.
+* **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
+  (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
+  naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
+  i daty (`patrol.py`), tylko powoli: przy kilku tysiącach plików co 5 sekund, przy
+  stu tysiącach mniej więcej co minutę. To, czego nikt jeszcze nie oglądał, idzie tą
+  samą drogą co każda inna zmiana.
+* **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
+  prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
+  dokądkolwiek, także z powrotem do góry.
+* **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
+  rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
+  Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+  dokumentów jest w niej osobne miejsce.
+
 ### Zachowanie (`behavior.py`)
 
 Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,
@@ -210,9 +236,9 @@ kopia obok oryginału liczy się dopiero wtedy, gdy oryginał zniknie, a przesta
 liczyć, gdy znika i ona, bo wtedy ktoś po prostu czyści folder. Dokument zabrany
 z folderu i oddany jako szum to także strata.
 
-Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to poniżej
-sekundy i ok. 10 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
-uchodzi za nowy, a *zmieniony* za zastany.
+Spis powstaje w tle, przy pierwszym obchodzie, i ochrona na niego nie czeka: sto
+tysięcy plików to niecałe dwie sekundy i ok. 25 MB pamięci. Plik *utworzony*, zanim
+spis dotarł do jego folderu, uchodzi za nowy, a *zmieniony* za zastany.
 
 Tak nie da się zauważyć:
 

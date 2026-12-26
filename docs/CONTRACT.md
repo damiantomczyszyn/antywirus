@@ -77,7 +77,7 @@ a po wyłączeniu źródła znika wszystko, co podawało tylko ono.
 RealtimeMonitor(scanner, config, bus, quarantine, behavior, responder, *, backend=None)
     .start(paths=None, *, background=True) / .stop()
     .drain_once() -> int                   # jeden przebieg; tak działają testy bez wątków
-    .status() / .missing_paths
+    .status() / .missing_paths             # status()["uncovered"]: gdzie plików jest za dużo
 
 ProcessMonitor(config, bus, behavior, db=None)
     .poll_once() / .poll_connections() -> list[BehaviorEvent]

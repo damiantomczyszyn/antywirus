@@ -738,9 +738,11 @@ def _keep_guard(
             return EXIT_ERROR
         status = controller.realtime_status()
         if not args.json:
-            missing = status.get("missing") or []
+            missing, uncovered = status.get("missing") or [], status.get("uncovered") or []
             folders = [
-                f"{path} (jeszcze nie istnieje)" if path in missing else path
+                f"{path} (jeszcze nie istnieje)" if path in missing
+                else f"{path} (za dużo plików, żeby pilnować wszystkich)" if path in uncovered
+                else path
                 for path in status.get("paths", [])
             ]
             behavior = "tak" if controller.behavior_status()["available"] else "nie"
@@ -779,13 +781,14 @@ def _keep_guard(
             _out()
             _out("Zatrzymywanie ochrony...")
     finally:
+        in_the_end = controller.realtime_status()          # while there is somebody to ask
         controller.set_realtime(False)
         controller.bus.unsubscribe(token)
     while not events.empty():                # some things are only settled at the very end
         take_note(events.get())
 
     waiting = controller.suspended_rows()
-    missing = controller.realtime_status().get("missing") or []
+    missing, uncovered = in_the_end["missing"], in_the_end["uncovered"]
     # Programs as well as files, like in the window.
     data = controller.dashboard()
     counts = data["counts"]
@@ -797,6 +800,7 @@ def _keep_guard(
         "backend": status.get("backend", "?"),
         "paths": status.get("paths", []),
         "missing": missing,
+        "uncovered": uncovered,
     }
     if args.json:
         _dump_json(summary)
@@ -809,6 +813,7 @@ def _keep_guard(
                     ["wykryte zagrożenia", counts["threats"]],
                     ["alerty behawioralne", counts["behavior_alerts"]],
                     *(["nieistniejący katalog", path] for path in missing),
+                    *(["za dużo plików, żeby pilnować wszystkich", path] for path in uncovered),
                 ],
             )
         )

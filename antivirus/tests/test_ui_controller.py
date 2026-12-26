@@ -705,6 +705,21 @@ def test_protection_that_cannot_run_does_not_pretend_to(ctrl, config, folders):
     assert ctrl.dashboard()["status"] == "warning"
 
 
+def test_a_folder_that_is_not_guarded_completely_is_mentioned(ctrl, config, monkeypatch):
+    """Without watchdog there is a limit.  It was reached in silence, and the window said that
+    all modules were working properly."""
+    monkeypatch.setattr(ctrl.monitor, "_backend", "polling")
+    monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 5)
+    folder = Path(config.realtime_paths[0])
+    for number in range(20):
+        (folder / f"{number}").mkdir()
+        (folder / f"{number}" / "umowa.txt").write_text("treść")
+    ctrl.set_realtime(True)
+    board = ctrl.dashboard()
+    assert board["status"] == "warning"
+    assert [line for line in board["status_reasons"] if str(folder) in line]
+
+
 def test_replacing_the_only_folder_leaves_protection_on(ctrl, config, tmp_path, eicar_bytes):
     """Removing it ends protection, for want of anything to guard.  Nobody asked for that,
     so with the next folder it has to be back."""
@@ -1708,6 +1723,16 @@ def test_a_folder_that_somebody_else_waits_for_is_named(ctrl, config, guard):
     documents = config.realtime_paths[0]
     guard([documents], missing=[documents, "/gdzie/indziej"])
     assert f"Nie istnieje pilnowany katalog: {documents}." in news(ctrl)
+
+
+@needs_proc
+def test_a_folder_too_big_for_somebody_else_is_named(ctrl, config, guard):
+    """The one who guards it cannot keep track of all the files in it."""
+    documents = config.realtime_paths[0]
+    guard([documents], uncovered=[documents, "/gdzie/indziej"])
+    said = news(ctrl)
+    assert f"Jest za dużo plików, żeby pilnować wszystkich, w katalogu: {documents}." in said
+    assert said.startswith("UWAGA")
 
 
 @needs_proc

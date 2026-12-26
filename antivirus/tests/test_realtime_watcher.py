@@ -11,10 +11,13 @@ That is a bounded wait on a predicate, not a sleep-and-hope.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import random
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +45,7 @@ from aegis.realtime.attribution import (
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import (
+    _BATCH,
     ENTROPY_PREFIX_BYTES,
     HAVE_WATCHDOG,
     RealtimeMonitor,
@@ -51,6 +55,8 @@ EICAR = "".join((
     r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR",         # in two pieces, also once compiled,
     r"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",       # or every antivirus would take this away
 )).encode()
+
+TEXT = "Szanowni Państwo, przesyłam umowę najmu lokalu. ".encode() * 60
 
 BACKENDS = ["polling"] + (["watchdog"] if HAVE_WATCHDOG else [])
 
@@ -345,6 +351,37 @@ def test_start_without_any_usable_path_does_not_run(config, bus, tmp_path):
     assert not bus.history(types={EventType.REALTIME_STARTED})
     logs = [e.message for e in bus.history(types={EventType.LOG})]
     assert any("plik.txt" in message and "nie jest katalog" in message for message in logs)
+
+
+def test_a_protected_folder_counts_whatever_it_is_called(config, bus):
+    """Leaving out folders of some name is about what is met on the way, not about one that
+    somebody has chosen to protect - also if it lies in another one."""
+    inner = Path(config.realtime_paths[0]) / "cache"
+    inner.mkdir()
+    config.excluded_names = ["cache"]
+    harness = Harness(config, bus, "polling")
+    try:
+        harness.monitor.start([*config.realtime_paths, str(inner)], background=False)
+        for path, wanted in (
+            (inner / "a.txt", True), (inner / "dalej" / "b.txt", True),
+            (inner / "cache" / "c.txt", False), (inner.parent / "inne" / "cache" / "d.txt", False),
+            (inner.parent / "e.txt", True), (inner.parent / "inne" / "f.txt", True),
+        ):
+            assert harness.monitor.submit(str(path), BehaviorKind.FILE_CREATE) is wanted, path
+    finally:
+        harness.stop()
+
+
+def test_a_folder_excluded_meanwhile_is_left_alone(harness, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.watcher._RULES_SEC", 0.0)
+    monitor = harness.monitor
+    monitor.start(background=False)
+    path = harness.write("praca/szkic.txt", b"a")
+    assert monitor.submit(path, BehaviorKind.FILE_CREATE) is True
+    harness.config.excluded_paths.append(os.path.dirname(path))
+    assert monitor.submit(path, BehaviorKind.FILE_MODIFY) is False
+    harness.config.excluded_paths.clear()
+    assert monitor.submit(path, BehaviorKind.FILE_MODIFY) is True
 
 
 def test_excluded_directory_names_are_skipped(harness):
@@ -755,6 +792,89 @@ class FakeTracker:
     def members(self, pid): return [pid]
 
 
+class Listening(FakeTracker):
+    """Only takes down what it is asked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list = []
+
+    def authors(self, changes, topic=""):
+        self.asked += changes
+        return {}
+
+
+def test_who_wrote_a_file_is_a_question_about_the_moment_it_was_written(config, bus):
+    """With many files it can take half a minute until a change is found.  Whoever writes
+    a lot by then may not even have been running when it was made."""
+    tracker = Listening()
+    harness, asked = Harness(config, bus, "polling", tracker=tracker), tracker.asked
+    try:
+        path = harness.write("umowa.docx", os.urandom(3000))
+        harness.monitor.start(background=False)
+        now = time.time()
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY, changed=now - 30)
+        assert harness.monitor.drain_once() == 1
+        assert [round(now - change.end) for change in asked] == [30]
+        # Not if somebody has given it a date from the future.
+        asked.clear()
+        harness.write("umowa.docx", os.urandom(4000))
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY, changed=now + 3000)
+        assert drain_until(harness.monitor, lambda: asked) == 1
+        assert abs(asked[0].end - now) < 5
+    finally:
+        harness.stop()
+
+
+def test_and_not_about_the_moment_there_was_room_for_it(config, bus, monkeypatch):
+    """The same goes for what did not fit into the queue."""
+    config.realtime_queue_size = 6
+    tracker = Listening()
+    harness = Harness(config, bus, "polling", tracker=tracker)
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    real = time.time
+    began = real()
+    for number in range(30):
+        path = harness.write(f"p{number}.txt", TEXT)
+        harness.monitor.submit(path, BehaviorKind.FILE_CREATE)
+    monkeypatch.setattr(time, "time", lambda: real() + 60)
+    assert harness.monitor.status()["catching_up"] == 24
+    for _ in range(30):
+        harness.monitor.drain_once()
+    assert len(tracker.asked) == 30
+    assert all(began - 1 < change.end < real() + 1 for change in tracker.asked)
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_quiet_means_little_while_the_kernel_leaves_something_out(config, bus, monkeypatch):
+    """Whoever is suspended when documents stop being destroyed is held to be the culprit.
+    So if we only hear of that by comparing everything, it takes as long to know."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
+    harness = Harness(config, bus, "watchdog")
+    monitor = harness.monitor
+    try:
+        paths = [harness.write(f"umowa{number}.txt", b"czynsz " * 500) for number in range(6)]
+        elsewhere = os.path.dirname(harness.watched)
+        links = [os.path.join(elsewhere, os.path.basename(path)) for path in paths]
+        for path, link in zip(paths, links):
+            os.link(path, link)
+        monitor.start(background=False)
+        assert time.time() - monitor._known_until() < 5                   # noqa: SLF001
+        for link in links:
+            with open(link, "wb") as fh:
+                fh.write(random.Random(link).randbytes(3000))
+        monitor._patrol.step(math.inf)                                    # noqa: SLF001
+        compared = time.time()
+        assert monitor.drain_once() == 6
+        assert len(harness.behavior.lost_files(None)) == 6
+        time.sleep(0.1)
+        assert monitor._known_until() <= compared                         # noqa: SLF001
+        monitor._patrol.step(math.inf)                                    # noqa: SLF001
+        assert monitor._known_until() > compared                          # noqa: SLF001
+    finally:
+        harness.stop()
+
+
 def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
     """The author of one file used to inherit everything unattributed around it -
     that is how a film being downloaded got suspended for somebody's encryption."""
@@ -797,6 +917,177 @@ def test_what_did_not_fit_is_looked_at_however_long_that_takes(config, bus, monk
         clock.late += 10
     assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
     assert harness.monitor.status()["catching_up"] == 0
+
+
+def test_catching_up_does_not_mean_starting_all_over(config, bus, monkeypatch):
+    """With so many files nobody remembers which ones have been checked.  So every time that
+    something did not fit, whole folders were gone through and checked once more, and until
+    that was done nobody saw what happened to the documents."""
+    config.realtime_queue_size = 6
+    monkeypatch.setattr("aegis.realtime.watcher._MAX_FILE_STATE", 8)
+    harness = Harness(config, bus, "polling")
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    names = [f"p{number}.txt" for number in range(100)]
+    asked, real = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path=".": asked.append(path) or real(path))
+    for number, name in enumerate(names):
+        harness.monitor.submit(harness.write(name, b"tresc"), BehaviorKind.FILE_CREATE)
+        if number % 10 == 9:
+            harness.monitor.drain_once()
+    for _ in range(100):
+        harness.monitor.drain_once()
+    assert harness.monitor.status()["catching_up"] == 0
+    assert sorted(map(os.path.basename, harness.scanner.scanned)) == sorted(names)
+    assert asked == []
+
+
+def test_what_has_come_and_gone_meanwhile_is_not_waited_for(config, bus):
+    config.realtime_queue_size = 6
+    harness = Harness(config, bus, "polling")
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    paths = [harness.write(f"p{number}.tmp", b"tresc") for number in range(40)]
+    for kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_DELETE):
+        for path in paths:
+            harness.monitor.submit(path, kind)
+    assert harness.monitor.status()["catching_up"] == 0
+    assert harness.monitor.status()["pending"] == 0
+
+
+def test_nobody_claims_to_have_checked_what_was_too_much(config, bus, monkeypatch):
+    """There is an end to it at some point, but not in silence."""
+    config.realtime_queue_size = 6
+    monkeypatch.setattr("aegis.realtime.watcher._MOST_PUT_OFF", 10)
+    harness = Harness(config, bus, "polling")
+    documents = [harness.write(f"umowa{number}.txt", TEXT) for number in range(60)]
+    harness.monitor.start(background=False)
+    harness.monitor._poll_filesystem = lambda *_: 0                  # noqa: SLF001
+    for number in range(40):
+        path = harness.write(f"p{number}.txt", b"tresc")
+        harness.monitor.submit(path, BehaviorKind.FILE_CREATE)
+    for path in documents:                       # these are known, and never given up
+        harness.monitor.submit(path, BehaviorKind.FILE_MODIFY)
+    status = harness.monitor.status()
+    assert status["unchecked"] == 40 - 6 - 10
+    for _ in range(40):
+        harness.monitor.drain_once()
+    assert len(set(harness.scanner.scanned)) == 60 + 6 + 10
+    assert len([text for text in warnings(bus) if "Przeskanuj" in text]) == 1
+
+
+# --------------------------------------------------------------------------
+# What is looked at first
+# --------------------------------------------------------------------------
+class Queue(Harness):
+    """A monitor that is told about everything by hand, and notes what it has done when."""
+
+    def __init__(self, config, bus, documents: int) -> None:
+        super().__init__(config, bus, "polling")
+        self.documents = [self.write(f"umowa{number}.txt", TEXT) for number in range(documents)]
+        self.monitor.start(background=False)
+        self.monitor._poll_filesystem = lambda *_: 0                 # noqa: SLF001
+        #: What was known to be lost each time that anybody asked about the culprits,
+        self.lost: list[int] = []
+        #: and how many files had been examined by then.
+        self.examined: list[int] = []
+        self.between: list = []                      # things to do at that moment
+        real, count = self.monitor._examine, []                      # noqa: SLF001
+        self.monitor._examine = (                                    # noqa: SLF001
+            lambda *args: count.append(args[0].path) or real(*args)
+        )
+
+        def ask() -> None:
+            self.lost.append(len(self.behavior.lost_files(None)))
+            self.examined.append(len(count))
+            if self.between:
+                self.between.pop(0)()
+
+        self.monitor._check_process_threats = ask                    # noqa: SLF001
+
+    def unpack(self, count: int, folder: str = "nowe") -> None:
+        for number in range(count):
+            path = self.write(f"{folder}/plik{number}.txt", TEXT)
+            self.monitor.submit(path, BehaviorKind.FILE_CREATE)
+
+    def ruin(self, paths) -> None:
+        for number, path in enumerate(paths):
+            with open(path, "wb") as handle:
+                # (Always the same.  One in thousands happens to look like the start of a song.)
+                handle.write(random.Random(number).randbytes(3000))
+            self.monitor.submit(path, BehaviorKind.FILE_MODIFY)
+
+
+def test_changes_of_documents_come_before_new_files(config, bus):
+    """They waited behind thousands of files that had just been unpacked, and by the time
+    anybody looked at them all the others were gone, too."""
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(300)
+        queue.ruin(queue.documents)
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 10 and queue.examined[0] <= _BATCH
+        assert queue.examined[-1] == 310
+    finally:
+        queue.stop()
+
+
+def test_so_do_those_that_come_in_while_new_files_are_gone_through(config, bus):
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(300)
+        queue.between.append(lambda: queue.ruin(queue.documents))
+        queue.monitor.drain_once()
+        assert queue.lost[:2] == [0, 10] and queue.examined[1] <= 2 * _BATCH
+    finally:
+        queue.stop()
+
+
+def test_new_files_do_not_wait_for_ever(config, bus):
+    """However many documents are changed.  A virus may be among the new files."""
+    queue = Queue(config, bus, documents=4 * _BATCH)
+    try:
+        virus, found = queue.write("wirus.txt", EICAR), []
+        queue.monitor.submit(virus, BehaviorKind.FILE_CREATE)
+        queue.ruin(queue.documents)
+        queue.between += [lambda: found.append(virus in queue.scanner.scanned)] * 4
+        queue.monitor.drain_once()
+        assert found == [False, True, True, True], "sprawdzono go zaraz po pierwszej turze"
+    finally:
+        queue.stop()
+
+
+def test_no_change_of_a_document_is_dropped_for_the_sake_of_new_files(config, bus):
+    """Once the queue was full nothing else got in, and it was left to chance when anybody
+    would come across the documents again."""
+    config.realtime_queue_size = 10
+    queue = Queue(config, bus, documents=20)
+    try:
+        queue.unpack(50)
+        assert queue.monitor.status()["dropped"] == 40
+        queue.ruin(queue.documents)
+        assert queue.monitor.status()["dropped"] == 40
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 20
+        for _ in range(20):
+            queue.monitor.drain_once()
+        assert len(set(queue.scanner.scanned)) == 70, "a i o nowych nikt nie zapomniał"
+    finally:
+        queue.stop()
+
+
+def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
+    """Whoever encrypts copies and deletes the originals is only found out if the files of
+    noise were there first.  So deletions keep their place among the new files."""
+    queue = Queue(config, bus, documents=2 * _BATCH)
+    try:
+        for number, path in enumerate(queue.documents):
+            copy = queue.write(f"inny/{number:04d}", os.urandom(3000))
+            queue.monitor.submit(copy, BehaviorKind.FILE_CREATE)
+            os.remove(path)
+            queue.monitor.submit(path, BehaviorKind.FILE_DELETE)
+        queue.monitor.drain_once()
+        assert queue.lost[-1] == 2 * _BATCH
+    finally:
+        queue.stop()
 
 
 def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
@@ -1002,22 +1293,48 @@ def test_a_program_is_judged_by_the_file_it_runs_now(config, bus):
     assert seen == [None, start, evil, evil, evil] and scanner.scanned == [start, evil]
 
 
-def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
-    """Without news from the kernel each round comes too late for some of them.  But not
-    at any price: a tenth of a core has to do, however many files there are."""
+def test_a_huge_folder_does_not_leave_the_next_one_unprotected(config, bus, tmp_path, monkeypatch):
+    """Without watchdog nobody looked at anything beyond the first 50,000 files, so an attack
+    in the second folder on the list went unnoticed, and the window was green."""
+    monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 40)
+    downloads, documents = tmp_path / "Pobrane", tmp_path / "Dokumenty"
+    for number in range(100):
+        path = downloads / f"{number // 10}" / f"{number}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("treść")
+    documents.mkdir()
+    (documents / "umowa.txt").write_bytes(TEXT)
+    config.realtime_paths = [str(downloads), str(documents)]
     harness = Harness(config, bus, "polling", tracker=FakeTracker())
     monitor = harness.monitor
     monitor.start(background=False)
     try:
-        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        for number in range(4):
+            (documents / "umowa.txt").write_bytes(os.urandom(4000 + number))
+            (downloads / f"nowy-{number}.txt").write_text("treść")
+            monitor.drain_once()
+        assert harness.scanner.scanned.count(str(documents / "umowa.txt")) == 4
+        assert str(downloads / "nowy-3.txt") in harness.scanner.scanned
+        assert monitor.status()["uncovered"] == [str(downloads)]
+        said = [event.message for event in bus.history(limit=None) if "za dużo" in event.message]
+        assert len(said) == 1 and str(downloads) in said[0]
+    finally:
+        monitor.stop()
+
+
+def test_rounds_come_faster_while_documents_are_being_destroyed(config, bus, monkeypatch):
+    """Without news from the kernel each round comes too late for some of them."""
+    harness = Harness(config, bus, "polling", tracker=FakeTracker())
+    monitor = harness.monitor
+    monitor.start(background=False)
+    try:
+        assert 0.4 < monitor._pause() <= 0.5                         # noqa: SLF001
         harness.write("umowa.docx", b"PK\x03\x04" + bytes(4000))
         monitor.drain_once(force=True)
-        assert monitor._pause() == pytest.approx(0.5)                # noqa: SLF001
+        assert 0.4 < monitor._pause() <= 0.5                         # noqa: SLF001
         time.sleep(0.02)
         harness.write("umowa.docx", os.urandom(4000))
         monitor.drain_once(force=True)
         assert monitor._pause() < 0.2                                # noqa: SLF001
-        monitor._poll_cost = 0.1                                     # noqa: SLF001
-        assert monitor._pause() == pytest.approx(0.9)                # noqa: SLF001
     finally:
         monitor.stop()

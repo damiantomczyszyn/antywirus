@@ -1256,6 +1256,20 @@ def test_realtime_waits_for_a_folder_and_says_so(run_cli, tmp_path):
     assert f"{later} (jeszcze nie istnieje)" in out and "nie wystartowała" not in out
 
 
+def test_realtime_says_what_it_cannot_guard(run_cli, tmp_path, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.watcher.HAVE_WATCHDOG", False)
+    monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 5)
+    for number in range(20):
+        (tmp_path / "zdjęcia" / f"{number}").mkdir(parents=True)
+        (tmp_path / "zdjęcia" / f"{number}" / "a.jpg").touch()
+    folder = str(tmp_path / "zdjęcia")
+    code, out, _err = run_cli("realtime", "--paths", folder, "--duration", "0.1")
+    assert code == cli.EXIT_CLEAN
+    assert f"{folder} (za dużo plików, żeby pilnować wszystkich)" in out
+    code, out, _err = run_cli("realtime", "--paths", folder, "--duration", "0.1", "--json")
+    assert json.loads(out)["uncovered"] == [folder]
+
+
 def test_realtime_that_cannot_run_is_an_error(run_cli):
     """It said "włączona", ran on doing nothing, and returned 0."""
     code, out, err = run_cli("realtime", "--paths", str(run_cli.data_dir), "--duration", "0.3")

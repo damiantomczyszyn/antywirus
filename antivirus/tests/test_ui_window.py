@@ -1196,7 +1196,7 @@ def reported(request, window, monkeypatch, tmp_path, eicar_bytes):
     controller, told = window.controller, []
     controller.config.realtime_action = ActionKind.REPORT
     monkeypatch.setattr(controller, "guards", lambda: [
-        {"pid": 4321, "paths": None, "missing": [], "unhandled": told}
+        {"pid": 4321, "paths": None, "missing": [], "uncovered": [], "unhandled": told}
     ] if told else [])
     paths = [str(tmp_path / "watched" / name) for name in ("wirus.com", "drugi.com")]
     for number, path in enumerate(paths):
@@ -1329,7 +1329,7 @@ def test_whoever_stays_after_all_stays_protected(window, suspended, suspect, mon
 
 
 def test_a_suspect_of_another_aegis_is_its_own_affair(window, suspect, suspended, monkeypatch):
-    terminal = {"pid": 4321, "paths": ["/gdzie/indziej"], "missing": []}
+    terminal = {"pid": 4321, "paths": ["/gdzie/indziej"], "missing": [], "uncovered": []}
     monkeypatch.setattr(window.controller, "guards", lambda: [terminal])
     monkeypatch.setattr(app_mod.messagebox, "askyesnocancel", lambda title, text: True)
     window.on_close()
@@ -1381,7 +1381,7 @@ def test_a_window_that_is_told_to_end_does_so_tidily(config, bus):
 
 def test_protection_in_a_terminal_is_not_called_switched_off(window, monkeypatch):
     folders = window.controller.config.realtime_paths
-    terminal = [{"pid": 4321, "paths": folders, "missing": []}]
+    terminal = [{"pid": 4321, "paths": folders, "missing": [], "uncovered": []}]
     monkeypatch.setattr(window.controller, "guards", lambda: terminal)
     window._refresh_dashboard()                                      # noqa: SLF001
     for said in (window.var_realtime_detail.get(), window.var_status.get()):
@@ -1393,7 +1393,7 @@ def test_the_window_says_how_many_files_have_not_been_checked_yet(window, monkey
     """After an archive with thousands of them has been unpacked, that takes minutes.  A few
     are always there, and nothing to talk about."""
     controller, folders = window.controller, window.controller.config.realtime_paths
-    says = {"paths": folders, "missing": [], "unchecked": 0}
+    says = {"paths": folders, "missing": [], "uncovered": [], "unchecked": 0}
     if where == "tutaj":
         monkeypatch.setattr(type(controller), "realtime_running", True)
         monkeypatch.setattr(controller.monitor, "status", lambda: dict(says))
@@ -1409,7 +1409,7 @@ def test_folders_that_nobody_guards_are_marked(window, monkeypatch, tmp_path):
     """They were listed as "Pilnowane katalogi" all the time."""
     documents, pictures = window.controller.config.realtime_paths[0], str(tmp_path / "Obrazy")
     window.controller.config.realtime_paths.append(pictures)
-    terminal = {"pid": 4321, "paths": [documents], "missing": []}
+    terminal = {"pid": 4321, "paths": [documents], "missing": [], "uncovered": []}
 
     def shown() -> list[str]:
         window._refresh_realtime_status()                            # noqa: SLF001
@@ -1426,6 +1426,8 @@ def test_folders_that_nobody_guards_are_marked(window, monkeypatch, tmp_path):
     assert f"Nikt nie pilnuje: {pictures}." in window.var_banner_detail.get()
     terminal.update(paths=[documents, pictures], missing=[pictures])
     assert shown() == [documents, pictures + "  — nie istnieje, więc nie jest chroniony"]
+    terminal.update(missing=[], uncovered=[documents])
+    assert shown() == [documents + "  — ma za dużo plików, żeby pilnować wszystkich", pictures]
 
 
 def test_an_error_behind_a_button_gets_into_the_log(window, capfd):

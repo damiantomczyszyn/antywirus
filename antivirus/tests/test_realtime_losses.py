@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 import mmap
 import os
 import shutil
@@ -472,13 +473,13 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
     folder = Folder(config, bus, "watchdog")
     paths = folder.fill()
     may_go_on = threading.Event()
-    real = folder.monitor._folders                                        # noqa: SLF001
+    real = folder.monitor._read_folder                                    # noqa: SLF001
 
-    def slow(*args, **kwargs):
+    def slow(path):
         may_go_on.wait(10)
-        yield from real(*args, **kwargs)
+        return real(path)
 
-    monkeypatch.setattr(folder.monitor, "_folders", slow)
+    monkeypatch.setattr(folder.monitor, "_read_folder", slow)
     config.realtime_debounce_ms = 20
     try:
         started = time.monotonic()
@@ -504,6 +505,117 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
         folder.monitor.stop()
 
 
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, monkeypatch):
+    """A hard link lies outside the protected folder.  The kernel only reports a change to
+    the folder through which the file was opened, so nobody hears of it."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.1, raising=False)
+    monkeypatch.setattr("aegis.realtime.patrol._PACE_SEC", 0.2, raising=False)
+    config.realtime_debounce_ms = 20
+    folder = Folder(config, bus, "watchdog")
+    paths = folder.fill()
+    for path in paths:
+        os.link(path, folder.outside / path.name)
+    try:
+        folder.monitor.start()
+        wait_for(lambda: all(str(path) in folder.monitor._documents for path in paths))  # noqa: SLF001
+        for name in NAMES:
+            (folder.outside / name).write_bytes(noise(5000, name))
+        wait_for(lambda: len(folder.lost) == len(NAMES))
+        assert sorted(folder.lost) == sorted(NAMES) and folder.alarm
+    finally:
+        folder.monitor.stop()
+
+
+@pytest.fixture()
+def beside(config, bus, monkeypatch):
+    """A folder of which the kernel reports the changes, and what is done besides."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)          # nothing is under way
+    monkeypatch.setattr("aegis.realtime.watcher._SILENCE_SEC", 0.0)
+    folder = Folder(config, bus, "watchdog")
+
+    def compare() -> None:
+        folder.monitor._patrol.step(math.inf)                             # noqa: SLF001
+        folder.monitor.drain_once()
+
+    folder.compare = compare
+    yield folder
+    folder.monitor.stop()
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_what_the_kernel_reports_is_not_looked_at_twice(beside):
+    """Comparing everything finds the same differences, a moment later."""
+    paths = beside.fill([f"umowa{number}.docx" for number in range(6)])
+    beside.monitor.start(background=False)
+    paths[0].write_bytes(document("inna.docx"))
+    os.replace(paths[1], paths[2])
+    os.rename(paths[3], paths[3].with_name("umowa7.docx"))
+    paths[4].unlink()
+    (beside.path / "nowy" / "gleboko").mkdir(parents=True)
+    (beside.path / "nowy" / "gleboko" / "nowa.docx").write_bytes(document("nowa.docx"))
+    (beside.path / "wychodzi").mkdir()
+    (beside.path / "wychodzi" / "raport.docx").write_bytes(document("raport.docx"))
+    beside.look()
+    os.rename(beside.path / "wychodzi", beside.path / "wchodzi")
+    beside.look()
+    beside.looked_at.clear()
+    events = beside.monitor.status()["events"]
+    for _ in range(3):
+        beside.compare()
+    assert beside.looked_at == [] and beside.monitor.status()["events"] == events
+    # It is still known what all of these are.
+    left = [path for path in beside.path.rglob("*.docx")]
+    for path in left:
+        path.write_bytes(noise(5000, path.name))
+    beside.look()
+    assert sorted(beside.lost) == sorted(path.name for path in left)
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_what_has_happened_since_is_not_undone_by_old_news(beside):
+    """By the time that a folder is noticed to be somewhere else there is a new one in its place."""
+    (beside.path / "rok").mkdir()
+    beside.monitor.start(background=False)
+    os.rename(beside.path / "rok", beside.path / "stary")
+    paths = beside.fill()
+    beside.look()
+    beside.compare()
+    for path in paths:
+        path.write_bytes(noise(5000, path.name))
+    beside.look()
+    assert sorted(beside.lost) == sorted(NAMES)
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_news_that_were_lost_are_made_up_for(beside, monkeypatch):
+    """The kernel only keeps so many of them for somebody who has no time to listen."""
+    paths = beside.fill()
+    moved, folder = paths[0].with_name("przeniesiona.docx"), beside.path / "w innym"
+    beside.monitor.start(background=False)
+    with monkeypatch.context() as patch:
+        for deaf in ("submit", "directory_moved", "directory_deleted"):
+            patch.setattr(beside.monitor, deaf, lambda *args, **kwargs: False)
+        os.rename(paths[0], moved)
+        paths[1].write_bytes(noise(5000))
+        paths[2].unlink()
+        (beside.path / "nowy.docx").write_bytes(document("nowy.docx"))
+        time.sleep(0.8)                      # older versions of watchdog wait for the other half
+    beside.compare()
+    assert beside.lost == [paths[1].name]
+    assert {str(moved), str(paths[1]), str(beside.path / "nowy.docx")} == set(beside.looked_at)
+    # And whole folders.
+    with monkeypatch.context() as patch:
+        for deaf in ("submit", "directory_moved", "directory_deleted"):
+            patch.setattr(beside.monitor, deaf, lambda *args, **kwargs: False)
+        os.rename(beside.path / "rok", folder)
+        time.sleep(0.8)
+    beside.compare()
+    (folder / paths[3].name).write_bytes(noise(5000))
+    beside.look()
+    assert sorted(beside.lost) == sorted([paths[1].name, paths[3].name])
+
+
 def wait_for(condition, timeout: float = 8.0) -> None:
     deadline = time.monotonic() + timeout
     while not condition():
@@ -519,6 +631,8 @@ def test_more_at_once_than_the_queue_can_hold(config, bus, folder):
     folder.monitor.start(background=False)
     for path in paths:
         path.write_bytes(noise(5000, path.name))
+    if folder.backend == "watchdog":
+        wait_for(lambda: folder.monitor.status()["dropped"])
     deadline = time.monotonic() + 8
     while len(folder.lost) < 30 and time.monotonic() < deadline:
         folder.monitor.drain_once()

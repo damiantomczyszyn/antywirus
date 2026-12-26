@@ -1320,10 +1320,13 @@ class AegisApp:
         Protection may be started and ended in a terminal as well, so this is looked at again
         and again - but not on the disk, which might be one that does not answer.
         """
-        unguarded, missing = set(status["unguarded"]), set(status["missing"])
+        unguarded, missing, uncovered = (
+            set(status[key]) for key in ("unguarded", "missing", "uncovered")
+        )
         rows = [
             (path, "teraz nie jest chroniony" if path in unguarded
-             else "nie istnieje, więc nie jest chroniony" if path in missing else "")
+             else "nie istnieje, więc nie jest chroniony" if path in missing
+             else "ma za dużo plików, żeby pilnować wszystkich" if path in uncovered else "")
             for path in self.controller.config.realtime_paths or []
         ]
         if rows == self._folders_shown:
