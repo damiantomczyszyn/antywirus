@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import codecs
 import functools
 import math
 import os
@@ -36,8 +35,10 @@ from .formats import (
     TEXT,
     ZIP,
     begins_like,
+    is_text,
     kind_of,
 )
+from .structure import expected_end, falls_apart
 
 __all__ = [
     "claims_a_type", "content_fits_name", "content_kind", "decoded_length", "does_not_belong",
@@ -92,9 +93,6 @@ _ONLY_TEXT = frozenset(
 #: Shorter than that, unknown content says nothing.
 _SHORTEST_UNKNOWN = 1024
 
-#: Bytes that do not occur in a text, whatever its encoding.
-_CONTROLS = bytes(set(range(32)) - set(b"\t\n\r\f\x1b"))
-
 
 # --------------------------------------------------------------------------
 # What the name says
@@ -129,28 +127,6 @@ def known_extension(path: str) -> str:
 # --------------------------------------------------------------------------
 # What the content says
 # --------------------------------------------------------------------------
-def is_text(data: bytes) -> bool:
-    """Does all of *data* read as text, in whatever encoding?"""
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        try:
-            codecs.getincrementaldecoder("utf-16")().decode(data)     # may be cut off anywhere
-            return True
-        except UnicodeDecodeError:
-            return False
-    if b"\x00" in data:
-        return False
-    try:
-        data[: len(data) - 3 if len(data) > 3 else None].decode("utf-8")
-        return True
-    except UnicodeDecodeError:
-        pass
-    # An older encoding: accented letters, but hardly any controls, and a line ends somewhere.
-    controls = len(data) - len(data.translate(None, _CONTROLS))
-    if controls * 50 >= len(data):
-        return False
-    return len(data) < 1000 or sum(map(data.count, (b" ", b"\n", b"\r"))) * 2000 >= len(data)
-
-
 def content_fits_name(path: str, data: bytes, size: int = 0) -> bool | None:
     """Is *data* the kind of content *path* claims to hold?
 
@@ -347,96 +323,3 @@ def _decoded(word: bytes, letters: int) -> Iterator[bytes]:
         except ValueError:                   # not in this alphabet
             continue
 
-
-# --------------------------------------------------------------------------
-# Documents whose beginning was left alone
-# --------------------------------------------------------------------------
-def falls_apart(data: bytes) -> bool:
-    """Does it start like an ordinary document, but not go on like one?
-
-    Leaving the beginning alone is an easy way for ransomware not to be noticed by it.
-    But most formats say where their next part begins, and there has to be one.  A file
-    that ends too early does not count, nor does one where only zeros follow: that part
-    may not have been written yet.
-    """
-    if data.startswith(b"PK\x03\x04"):
-        return _zip_falls_apart(data)
-    if data.startswith(b"\xff\xd8\xff"):
-        return _jpeg_falls_apart(data)
-    if data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
-        return _parts_fall_apart(data, 8, 12, rb"[A-Za-z]{2}[A-Z][A-Za-z]")
-    if data.startswith(b"ftyp", 4):                               # mp4, mov, heic
-        return _parts_fall_apart(data, 0, 0, rb"[A-Za-z0-9 \xa9-]{4}")
-    if data.startswith(b"{\\rtf"):
-        return not is_text(data)
-    if data.startswith(b"\xd0\xcf\x11\xe0"):
-        return data[28:30] not in (b"\xfe\xff", b"")
-    if data.startswith(b"SQLite format 3\x00"):
-        return data[21:24] not in (b"@  ", b"")
-    return False
-
-
-_NOTHING = bytes(4)
-
-
-def _zip_falls_apart(data: bytes) -> bool:
-    at = 0
-    while at + 30 <= len(data) and data.startswith(b"PK\x03\x04", at):
-        packed = int.from_bytes(data[at + 18 : at + 22], "little")
-        names = int.from_bytes(data[at + 26 : at + 28], "little")
-        more = int.from_bytes(data[at + 28 : at + 30], "little")
-        if not names or b"\x00" in data[at + 30 : at + 30 + names].rstrip(b"\x00"):
-            return True
-        if data[at + 6] & 8 or packed == 0xFFFFFFFF:
-            return False                     # does not say how long this part is
-        at += 30 + names + more + packed
-    return at + 4 <= len(data) and not data.startswith((b"PK", _NOTHING), at)
-
-
-def _parts_fall_apart(data: bytes, at: int, extra: int, names: bytes) -> bool:
-    """Parts that begin with their length and a name of four letters."""
-    while at + 8 <= len(data):
-        size, kind = int.from_bytes(data[at : at + 4], "big"), data[at + 4 : at + 8]
-        if not re.fullmatch(names, kind):
-            return kind != _NOTHING
-        if not extra and size < 8:
-            return False                     # "until the end", or a longer number follows
-        at += size + extra
-    return False
-
-
-#: What a proper picture goes on with.  Without it there is nothing to go by.
-_JPEG_PARTS = (
-    b"JFIF\x00", b"Exif\x00", b"http:", b"ICC_PROFILE", b"Photoshop", b"Adobe", b"MPF\x00",
-)
-
-#: Within the picture itself, 0xFF is only ever followed by one of a few bytes.
-_NOT_JPEG = re.compile(rb"\xff[^\x00\xff\xc0-\xc4\xd0-\xdb\xdd\xe0-\xef\xfe]")
-
-
-def _jpeg_falls_apart(data: bytes) -> bool:
-    if not data.startswith(_JPEG_PARTS, 6) and data[3:5] != b"\xdb\x00":
-        return False
-    at = 2
-    while at + 4 <= len(data):
-        if data[at] != 0xFF or data[at + 1] < 0xC0:
-            return not data.startswith(_NOTHING, at)
-        length = int.from_bytes(data[at + 2 : at + 4], "big")
-        if data[at + 1] == 0xDA:                                  # here the picture begins
-            picture = data[at + 2 + length :].partition(b"\xff\xd9")[0]
-            return len(_NOT_JPEG.findall(picture)) >= 2
-        at += 1 if data[at + 1] == 0xFF else 2 + length
-    return False
-
-
-def expected_end(data: bytes) -> bytes:
-    """What is found near the end of every file that starts like *data*; ``b""`` if nothing is.
-
-    Where it is missing, the rest has been destroyed - or has not been written yet.
-    """
-    for start, end in (
-        (b"PK\x03\x04", b"PK\x05\x06"), (b"%PDF", b"%%EOF"), (b"\x89PNG\r\n", b"IEND")
-    ):
-        if data.startswith(start):
-            return end
-    return b""
