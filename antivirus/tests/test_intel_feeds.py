@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import io
 import json
+import pickle
 import socket
 import sqlite3
 import ssl
@@ -908,8 +909,7 @@ def test_feed_max_indicators_truncates_with_a_warning(
 
     result = IntelUpdater(db, config, bus).update_feed("feodo_aggressive")
     assert result.ok is True
-    assert len(result.indicators) == 10, "must truncate, not fill the disk"
-    assert len(db.rows) == 10
+    assert result.count == len(db.rows) == 10, "must truncate, not fill the disk"
     warnings = [e for e in bus.history() if e.level == "warning"]
     assert any("limit" in e.message for e in warnings)
 
@@ -925,6 +925,15 @@ def test_budget_is_shared_across_feeds_in_one_update(
     assert sum(r.added + r.updated for r in results) <= 3
 
 
+def test_a_result_does_not_hold_on_to_the_list(monkeypatch, real_db, config) -> None:
+    """The window keeps the last results, and with them it kept some 200 MB."""
+    many = b"\n".join(f"45.10.{n >> 8}.{n & 255}".encode() for n in range(1, 2001))
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (many, {"status": "200"}))
+    results = IntelUpdater(real_db, config).update(["feodo_aggressive", "builtin"])
+    assert [result.to_dict()["count"] for result in results] == [2000, len(baseline.builtin_indicators())]
+    assert len(pickle.dumps(results)) < 2000
+
+
 def test_unknown_feed_id_is_a_result_not_an_exception(db: FakeDB, config: Any) -> None:
     result = IntelUpdater(db, config).update_feed("does_not_exist")
     assert result.ok is False
@@ -935,8 +944,8 @@ def test_builtin_pseudo_feed_needs_no_network(db: FakeDB, config: Any, bus: Any)
     """``builtin`` is in the default config: it must work with no HTTP at all."""
     result = IntelUpdater(db, config, bus).update_feed("builtin")
     assert result.ok is True
-    assert result.added == len(baseline.builtin_indicators())
-    assert all(i.source == "builtin" for i in result.indicators)
+    assert result.added == result.count == len(baseline.builtin_indicators())
+    assert {i.source for i in db.rows.values()} == {"builtin"}
 
 
 def test_available_describes_feeds_for_the_gui(db: FakeDB, config: Any) -> None:

@@ -1549,7 +1549,7 @@ class IntelUpdater:
                 message = f"{name}: bez zmian"
                 level = "info"
             elif result.ok:
-                number = count_pl(len(result.indicators), "wskaźnik", "wskaźniki", "wskaźników")
+                number = count_pl(result.count, "wskaźnik", "wskaźniki", "wskaźników")
                 message = (
                     f"{name}: {number} (nowych {result.added}, zmienionych {result.updated}, "
                     f"wycofanych {result.removed})"
@@ -1741,7 +1741,7 @@ class IntelUpdater:
                         FeedResult(
                             feed_id=spec.id,
                             ok=False,
-                            indicators=indicators,
+                            count=len(indicators),
                             error=f"Nie udało się zapisać wskaźników do bazy: {exc}",
                             duration_ms=(time.time() - started) * 1000.0,
                         ),
@@ -1753,7 +1753,7 @@ class IntelUpdater:
                 FeedResult(
                     feed_id=spec.id,
                     ok=True,
-                    indicators=indicators,
+                    count=len(indicators),
                     added=int(added),
                     updated=int(updated),
                     removed=int(removed),
@@ -1828,7 +1828,7 @@ class IntelUpdater:
             FeedResult(
                 feed_id=spec.id,
                 ok=True,
-                indicators=indicators,
+                count=len(indicators),
                 added=int(added),
                 updated=int(updated),
                 removed=int(removed),
@@ -1870,7 +1870,7 @@ class IntelUpdater:
             if result.ok:
                 entry["last_success"] = result.fetched_at
             if news:
-                entry.update(count=len(result.indicators), kept=rows)
+                entry.update(count=result.count, kept=rows)
                 entry.pop("etag", None)
                 entry.pop("last_modified", None)
             for name in ("etag", "last_modified"):

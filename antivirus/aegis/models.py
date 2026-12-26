@@ -651,7 +651,7 @@ class FeedResult:
 
     feed_id: str
     ok: bool
-    indicators: list[Indicator] = field(default_factory=list)
+    count: int = 0                  # indicators on its list; the list itself may be huge
     added: int = 0
     updated: int = 0
     removed: int = 0                # withdrawn by the publisher
@@ -664,7 +664,7 @@ class FeedResult:
         return {
             "feed_id": self.feed_id,
             "ok": self.ok,
-            "count": len(self.indicators),
+            "count": self.count,
             "added": self.added,
             "updated": self.updated,
             "removed": self.removed,
