@@ -227,8 +227,10 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
 
     def scanned() -> int:
         """Nothing is under way any more, not even what happened a moment ago."""
-        (guard.folder / "koniec.txt").write_text(f"{time.time()}")
         before = monitor.status()["scanned"]
+        last = guard.folder.with_name("koniec.txt")
+        last.write_text(f"{time.time()}")
+        last.replace(guard.folder / last.name)       # at once: nobody can come across half of it
         assert wait(lambda: monitor.status()["scanned"] > before)
         time.sleep(0.2)
         assert wait(lambda: quiet(monitor))

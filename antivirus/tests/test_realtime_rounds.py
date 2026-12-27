@@ -386,10 +386,10 @@ def test_a_big_drive_does_not_hold_up_the_rest(big, monkeypatch):
         started = big.clock.steady
         news = big.look(0.1)
         assert big.clock.steady - started < 0.3
-        if not found:
-            big.fill("f500/nowy.txt")
-        elif "new" in news:
+        if "new" in news:
             before = len(found)
+        elif not found and "found" in news:          # from now on they are busy with the drive
+            big.fill("f500/nowy.txt")
         found += news.get("found", [])
     assert sorted(found) == names
     assert before is not None and before < 500
