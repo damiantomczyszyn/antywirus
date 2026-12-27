@@ -897,6 +897,23 @@ def test_whoever_puts_files_away_has_one_place_for_them(notified, costly):
         assert put_away(names[number], f"{place}/{number}.txt") < 0.01
 
 
+def test_nobody_puts_his_files_away_into_the_depths_of_a_project(notified, costly, monkeypatch):
+    """If there is not enough time to ask everywhere, that is where nobody asks."""
+    monkeypatch.setattr(module, "_SEARCH_SEC", 0.05)
+    depths = [f"projekt/{number // 20}/moduly/{number}/x.txt" for number in range(1000)]
+    names = ["moje/dom/a.txt", "archiwum/2024/stare.txt", *depths]
+    notified.fill(*names)
+    notified.changed(*names)
+    notified.clock.go_on(5)
+    notified.rounds.look()
+    costly.paid(notified.clock)
+    notified.clock.go_on(5)
+    notified.move("moje/dom/a.txt", "archiwum/2024/a.txt")
+    missing = str(notified.top / "moje/dom/a.txt")
+    assert missing in notified.rounds.look_ahead().missing
+    assert notified.rounds.gone_for_good([missing]) == []
+
+
 def test_where_several_are_nowhere_nobody_searches_everywhere_for_the_next_ones(notified, costly):
     """Somebody is deleting files this very moment, and more is lost while one searches."""
     files = [f"{folder}/{number}.txt" for folder in "yz" for number in range(9)]

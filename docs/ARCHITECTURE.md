@@ -189,7 +189,7 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   zmieniło, najpierw w najbliższych i tam, gdzie znalazły się poprzednie: kto sam
   szyfruje swoje pliki, ten często odkłada oryginały gdzie indziej. Ma na to dwie
   sekundy, więc wśród dziesiątek tysięcy folderów może nie trafić na te odłożone
-  daleko.
+  daleko i głęboko.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit

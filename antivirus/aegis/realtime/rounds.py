@@ -1150,8 +1150,8 @@ class Rounds:
 
         Most likely it is where others have turned up.  Else to look for them takes so many
         *seconds* at most, and half of that to find out which folders have changed.  Whoever
-        puts something away does not go far, as a rule, and has only just done it: so the
-        nearest and the last to change take turns.
+        puts something away does not go far, as a rule, let alone into the depths of a project,
+        and has only just done it: so the nearest and the last to change take turns.
         """
         if not paths:
             return {}
@@ -1201,8 +1201,11 @@ class Rounds:
                 heappush(nearest, (steps, -changed, folder))
                 heappush(latest, (-changed, steps, folder))
 
-        far_away = (folder for folder in _scattered([*self._seen]) if folder not in away)
-        for number, folder in enumerate(chain(sorted(away, key=away.__getitem__), far_away)):
+        others: list[str] = []
+        if seconds:
+            others = [folder for folder in _scattered([*self._seen]) if folder not in away]
+            others.sort(key=lambda folder: folder.count(os.sep))
+        for number, folder in enumerate(chain(sorted(away, key=away.__getitem__), others)):
             if number % _LEAST_ASKED == 0 < number and time.monotonic() - began > seconds / 2:
                 break
             listing = self._seen.get(folder)
