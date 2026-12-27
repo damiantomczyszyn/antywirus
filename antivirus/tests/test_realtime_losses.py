@@ -874,6 +874,32 @@ def test_many_files_with_the_time_put_back(config, bus):
     folder.monitor.stop()
 
 
+def test_two_may_come_across_them_at_the_same_time(config, bus, monkeypatch):
+    """There is the patrol, and the rounds through folders that the kernel has no room for."""
+    folder = Folder(config, bus, "polling")
+    monitor, paths = folder.monitor, folder.fill()
+    monitor.start(background=False)
+    for path in paths:
+        time_put_back(path, folder)
+    others = [paths, paths[5:]]
+
+    def take_in(some: list[Path]) -> None:
+        touched = [(str(path), rounds.stamp_of(path.stat())) for path in some]
+        monitor._take_in(rounds.News(touched=touched), secret=True)       # noqa: SLF001
+
+    real = monitor._is_ruined                                             # noqa: SLF001
+
+    def look(*args) -> bool:
+        if others:                                   # this very moment
+            take_in(others.pop())
+        return real(*args)
+
+    monkeypatch.setattr(monitor, "_is_ruined", look)
+    take_in(others.pop(0))
+    assert monitor.status()["pending"] == len(paths)
+    monitor.stop()
+
+
 # --------------------------------------------------------------------------
 # Not yet clear
 # --------------------------------------------------------------------------

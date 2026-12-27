@@ -2348,19 +2348,16 @@ class RealtimeMonitor:
             )
         for path, stamp in news.changed:
             self.submit(path, BehaviorKind.FILE_MODIFY, changed=when(stamp), secret=secret)
-        self._touched.update(
-            (path, stamp[0]) for path, stamp in news.touched if path in self._documents
-        )
-        if self._touched:
-            for path in self._ruined_secretly():
-                self.submit(path, BehaviorKind.FILE_MODIFY, secret=secret)
+        touched = {path: stamp[0] for path, stamp in news.touched if path in self._documents}
+        for path in self._ruined_secretly(touched):
+            self.submit(path, BehaviorKind.FILE_MODIFY, secret=secret)
         for path in news.gone:
             self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
         for path in news.missing:            # of all others the kernel will tell in good time
             if path in self._copied and path in self._documents:
                 self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
 
-    def _ruined_secretly(self) -> list[str]:
+    def _ruined_secretly(self, touched: dict[str, int]) -> list[str]:
         """Something was done to these documents, but their size and date are what they were.
 
         That is how it looks if somebody has put the date back so as not to be noticed - or
@@ -2369,12 +2366,15 @@ class RealtimeMonitor:
         go.  If most are fine, nobody has ruined the others, either: they were like that
         before.
         """
-        sample = list(self._touched)[:: len(self._touched) // _BATCH + 1]
-        ruined = [path for path in sample if self._is_ruined(path, self._touched.pop(path))]
-        if len(ruined) * 2 > len(sample):
-            return ruined                    # and next time some more
-        self._touched.clear()
-        return []
+        with self._lock:                     # the patrol and the rounds may both come by here
+            touched, self._touched = {**self._touched, **touched}, {}
+        sample = list(touched)[:: len(touched) // _BATCH + 1]
+        ruined = [path for path in sample if self._is_ruined(path, touched.pop(path))]
+        if len(ruined) * 2 <= len(sample):
+            return []
+        with self._lock:                     # next time some more
+            self._touched = {**touched, **self._touched}
+        return ruined
 
     def _is_ruined(self, path: str, size: int) -> bool:
         """Is there only noise left of this document?"""
