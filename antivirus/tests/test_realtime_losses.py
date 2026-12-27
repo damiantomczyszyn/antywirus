@@ -643,8 +643,12 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
         flooded.look()
         for path in paths[:4]:
             path.rename(path.with_name(path.name + ".bak"))
+        for path in paths[4:8]:
+            path.rename(path.with_name(f"stara {path.name}"))
         flooded.look()
-        assert not [path for path in written if path.endswith(".bak")], "zmieniła się tylko nazwa"
+        assert not [path for path in written if path.endswith(".bak") or "stara" in path], (
+            "zmieniła się tylko nazwa"
+        )
         for work in (
             exiftool, a_web_site_built_again, a_dump_encrypted_and_deleted, backups_from_a_server,
             last_weeks_backups_go,
@@ -657,6 +661,44 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
     wait_for(lambda: not flooded.monitor.status()["pending"])
     flooded.look()
     assert (flooded.lost, flooded.alarm) == ([], "")
+
+
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_what_was_noticed_before_the_kernel_told_of_it_does_not_count_twice(flooded, monkeypatch):
+    """Whoever converted a dozen files had deleted two dozen, and that is what an attack is like."""
+    paths, said = flooded.fill([f"notatka{number}.txt" for number in range(12)]), []
+    observe = flooded.behavior.observe
+    monkeypatch.setattr(
+        flooded.behavior, "observe", lambda event, *args: said.append(event) or observe(event, *args)
+    )
+
+    def counted() -> dict[bool, list[str]]:
+        names: dict[bool, list[str]] = {False: [], True: []}
+        for event in said:
+            if event.path.startswith(str(flooded.path / "rok")):
+                names[event.kind is BehaviorKind.FILE_DELETE].append(os.path.basename(event.path))
+        return {gone: sorted(which) for gone, which in names.items()}
+
+    flooded.monitor.start()
+    wait_for(lambda: all(str(path) in flooded.monitor._documents for path in paths))  # noqa: SLF001
+    flooded.late.start()
+    converted = [path.with_suffix(".txt.old") for path in paths]
+    for path, new in zip(paths, converted):
+        path.with_name("robocze.tmp").write_bytes(document(path.name) * 2)
+        path.with_name("robocze.tmp").rename(new)
+        path.unlink()
+        time.sleep(0.02)
+    once = {gone: sorted(p.name for p in which) for gone, which in ((False, converted), (True, paths))}
+    wait_for(lambda: counted() == once)
+    assert flooded.late.is_alive(), "wieści z jądra jeszcze w drodze"
+    flooded.go_on()
+    flooded.look()
+    assert counted() == once
+    assert all(str(path) in flooded.monitor._documents for path in converted)         # noqa: SLF001
+    # That is only about what has been seen already.
+    converted[0].write_bytes(noise(5000))
+    flooded.look()
+    assert flooded.lost == [converted[0].name]
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")

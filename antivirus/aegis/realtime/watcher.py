@@ -519,6 +519,7 @@ class RealtimeMonitor:
         self._alarm_until = 0.0
         self._file_state: dict[str, tuple[int, float | None]] = {}
         self._last_handled: dict[str, tuple[float, _Stamp, bool | None]] = {}
+        self._noticed: set[str] = set()               # those that nobody had told us about by then
         self._waits: dict[str, float] = {}            # path -> next forced look
         self._rules: tuple[str, ...] | None = None    # what the user has excluded,
         self._rules_until = 0.0                       # until it is worth asking again,
@@ -1133,6 +1134,8 @@ class RealtimeMonitor:
             self._reports += 1
             if kind is not BehaviorKind.FILE_DELETE:
                 self._latest = path, now
+        if kind is BehaviorKind.FILE_DELETE and not document and self._documents.is_missed(path):
+            return False          # we had noticed that before we were told, and once is enough
         if changed is not None and changed < now:
             now = changed         # otherwise it is a date that somebody has set
         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
@@ -1500,6 +1503,7 @@ class RealtimeMonitor:
             self._tracker.look()
         findings: list[_Finding] = []
         for item in batch:
+            item.quiet = item.quiet or self._is_old_news(item)
             try:
                 finding = self._examine(item, debounce, force)
             except Exception as exc:  # noqa: BLE001 - one bad file is not fatal
@@ -1545,6 +1549,23 @@ class RealtimeMonitor:
                 self._failed(item, exc)
         self._introduce(now)
         return concluded
+
+    def _is_old_news(self, item: _Pending) -> bool:
+        """Is the kernel telling us of what we have noticed ahead of it?
+
+        If nothing has been done to the file since, it must not count twice.  Else whoever saves
+        a dozen files looks like somebody who has written two dozen, and an encrypted copy like
+        one that was made long after the document was deleted.
+        """
+        if item.secret or item.path not in self._noticed or (
+            item.old_path in self._last_handled and not os.path.lexists(item.old_path)
+        ):
+            return False                     # nobody knows yet that these two are the same
+        try:
+            stat = os.stat(item.path, follow_symlinks=bool(self._config.follow_symlinks))
+        except (OSError, ValueError):
+            return False
+        return self._mounts.keeps_track(stat.st_dev)     # so it would show
 
     def _perhaps_vanished(self, path: str, item: _Pending | None = None) -> None:
         """If a file is not there any more, it has been renamed, as a rule, and that is about to
@@ -2000,8 +2021,13 @@ class RealtimeMonitor:
         with self._lock:
             self._spare += finding.noise and extra["new"] and not extra["copy"]
             self._last_handled[path] = (now, finding.stamp, finding.sound)
+            if item.secret:
+                self._noticed.add(path)
+            else:
+                self._noticed.discard(path)
             if len(self._last_handled) > _MAX_FILE_STATE:
                 self._last_handled.clear()
+                self._noticed.clear()
 
     def _scan_apart(self, running: bool) -> None:
         """The scanner may have processes of its own to do the work, see Helpers."""
@@ -2499,6 +2525,7 @@ class RealtimeMonitor:
         with self._lock:
             self._file_state.pop(path, None)
             self._last_handled.pop(path, None)
+            self._noticed.discard(path)
             self._waits.pop(path, None)
 
     def _count(self, counter: str, amount: int = 1) -> None:

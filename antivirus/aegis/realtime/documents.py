@@ -88,6 +88,12 @@ class Documents:
         with self._lock:
             return self._known(path) is True or self._was_here(path)
 
+    def is_missed(self, path: str) -> bool:
+        """Has it been said already that the document at this place is gone?"""
+        with self._lock:
+            place = self._place(path) if self._known(path) is None else None
+            return place is not None and place[0] is self._gone
+
     def has_folder(self, path: str) -> bool:
         """Has anything been said about files in there?"""
         with self._lock:
