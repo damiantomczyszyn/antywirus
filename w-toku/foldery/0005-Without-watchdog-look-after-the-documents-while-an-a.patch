@@ -1,0 +1,445 @@
+From 83d45f05d45c1910a1e0ebf29802e0740462483c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 02:01:24 +0000
+Subject: [PATCH 5/8] Without watchdog, look after the documents while an
+ archive is unpacked
+
+Where the kernel sends no news, Aegis goes through the folders itself, and it
+only did that before each lot of new files. With 30,000 of them it took up to
+ten seconds until somebody came by the documents again. An attack that began
+three seconds after the unpacking was over by then: of 297 documents none was
+left, and in some cases nothing was said about it at all.
+
+The folders that were there before are now looked at several times a second
+while the new files are examined. Of 297 documents 234 to 289 survive such an
+attack now. In return it can take up to a quarter longer until all the new
+files have been examined.
+
+Going through everything must not take more than a tenth of one core. That
+was also true while a program was suspended to find out whether it is to
+blame, and it had to stand still until all had been compared. Next to 200,000
+files an innocent one stood for more than a minute. While documents are being
+lost or somebody is on trial it may take half of a core now, and those are
+seven or eight seconds.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/rounds.py       | 37 ++++++++++-----
+ antivirus/aegis/realtime/watcher.py      | 52 +++++++++++++++------
+ antivirus/tests/test_realtime_rounds.py  | 43 ++++++++++++++++++
+ antivirus/tests/test_realtime_watcher.py | 57 ++++++++++++++++++++++++
+ docs/ARCHITECTURE.md                     | 16 ++++---
+ 5 files changed, 173 insertions(+), 32 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/rounds.py b/antivirus/aegis/realtime/rounds.py
+index 04f7aa2..9ec2fc4 100644
+--- a/antivirus/aegis/realtime/rounds.py
++++ b/antivirus/aegis/realtime/rounds.py
+@@ -34,7 +34,9 @@ from array import array
+ from collections.abc import Callable, Iterable, Iterator, Sequence
+ from dataclasses import dataclass, field
+ 
+-__all__ = ["FOUND", "MOST_FILES", "News", "Rounds", "Stamp", "THERE_BEFORE", "stamp_of"]
++__all__ = [
++    "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
++]
+ 
+ #: No more files than this are compared.  Far more than people have, but the backups of a
+ #: whole company may be in there, and nobody would thank us for that much memory.
+@@ -49,7 +51,7 @@ _PARTS = 5
+ _FITS = 2**63 - 1
+ 
+ #: All of it may take a tenth of one core.  Some of that goes to getting started each time.
+-_SHARE = 0.09
++SHARE = 0.09
+ #: So there is no point in doing it for less than so long.
+ _SHORTEST_SEC = 0.005
+ #: If going through everything takes no longer than this, it is all that needs to be done.
+@@ -139,7 +141,7 @@ def _scattered(items: Sequence[str]) -> Iterator[str]:
+ class _Listing:
+     """The files in one folder, and the names of the folders in it."""
+ 
+-    __slots__ = ("names", "stamps", "folders", "itself", "when")
++    __slots__ = ("names", "stamps", "folders", "itself", "when", "since")
+ 
+     def __init__(
+         self, names: list[str], stamps: list[int], folders: list[str],
+@@ -150,6 +152,7 @@ class _Listing:
+         self.folders = "\0".join(folders)
+         self.itself = itself                 # device, number and date
+         self.when = when                     # we were here the last time
++        self.since = time.monotonic()        # and the first time
+ 
+     def __len__(self) -> int:
+         return len(self.stamps) // _PARTS
+@@ -213,8 +216,9 @@ class Rounds:
+         self._known = known
+         self._far = far
+         self._limit = limit
+-        #: Every so many seconds, unless that would take too much.
+-        self.pace = 0.5
++        #: Every so many seconds, unless that would take too much: more than this *share* of
++        #: one core.  If somebody stands still until everything has been compared, it may be more.
++        self.pace, self.share = 0.5, SHARE
+         #: Whatever happened before this moment has been reported.
+         self.known_until = 0.0
+         #: Which of the folders to be gone through are not looked at completely.
+@@ -247,7 +251,7 @@ class Rounds:
+         self.took = 0.0
+         self._took_so_far = 0.0              # and this time
+         self._took_for_news = self._took_for_big = 0.0
+-        self._everything = _Duty(1 / _SHARE - 1)
++        self._everything = _Duty(1 / SHARE - 1)
+         self._asking = _Duty(_ASKING_REST)
+         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
+         self._looking_again = _Duty(_BUSY_REST)
+@@ -353,7 +357,7 @@ class Rounds:
+             self._do(self._visiting_busy, self._look_at_the_busy)
+             self._do(self._visiting_small, self._look_at_the_small)
+             all_asked = self._do(self._asking, self._ask_all)
+-            left = _SHARE - sum(duty.share(self.pace) for duty in self._parts)
++            left = self.share - sum(duty.share(self.pace) for duty in self._parts)
+             self._everything.rest = 1 / left - 1
+             seconds = max(_SHORTEST_SEC, self.pace / self._everything.rest)
+         elif self._soon:
+@@ -414,11 +418,12 @@ class Rounds:
+         pace = _PACE_AHEAD if self._rest_of_it is None else 0.0
+         return max(0.0, self._looking_ahead.due(pace) - time.monotonic())
+ 
+-    def look_ahead(self, seconds: float = math.inf) -> News:
++    def look_ahead(self, seconds: float = math.inf, before: float = math.inf) -> News:
+         """The news are seconds behind, so go through the files we know without waiting for them.
+ 
+         Only through those: in what is being unpacked there is nothing to lose yet.  Whatever is
+-        said about a file may be said for a second time when the news come in.
++        said about a file may be said for a second time when the news come in.  Without any news
++        what is being unpacked is known to us as well, except for folders from *before* that.
+         """
+         started, news = time.monotonic(), News(self.known_until)
+         if seconds == math.inf or started > self._looking_ahead.due(_SOON_SEC):
+@@ -426,17 +431,23 @@ class Rounds:
+         elif self.pause_ahead:
+             return news
+         if self._rest_of_it is None:
+-            self._rest_of_it = _scattered(list(self._seen))
++            self._rest_of_it = _scattered(
++                [folder for folder, listing in self._seen.items() if listing.since < before]
++            )
+         self._news, self._ahead = news, True
++        below: list[tuple[str, int]] = []
+         try:
+             for folder in self._rest_of_it:
+                 if folder in self._seen and not self._far(self._seen[folder].itself[0]):
+-                    self._look(folder, NEW, [])
++                    self._look(folder, NEW, below)
+                 if time.monotonic() - started >= seconds:
+                     break
+             else:
+                 self._rest_of_it = None
+         finally:
++            if self._known is None:          # nobody else will tell of these
++                self._recognise_moved()
++                self._errands.update(below)
+             self._news, self._ahead = News(), False
+             self._looking_ahead.done(time.monotonic() - started)
+         news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
+@@ -493,7 +504,7 @@ class Rounds:
+             together += self.took * size[root] / max(whole, 1)
+             if together <= _NEXT_TO_NOTHING:
+                 self._small.append(root)
+-        self._everything.rest = 1 / _SHARE - 1
++        self._everything.rest = 1 / self.share - 1
+ 
+     # ------------------------------------------------------------------
+     # which folders
+@@ -666,6 +677,8 @@ class Rounds:
+             elif (before := self._former(folder, now)) is not None:
+                 # Nobody would come by those in it this time.
+                 todo += [(path, NEW) for path in reversed(self._below(folder)[1:])]
++        if before is not None:
++            now.since = before.since
+         if self._far(itself[0]) and (kind == FOUND or self._known is not None):
+             kind = THERE_BEFORE
+         self._files += len(now) - (len(before) if before is not None else 0)
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index cd6b5f9..be0201c 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -93,7 +93,7 @@ from .mounts import Mounts
+ from .patrol import Patrol
+ from .programs import program_of
+ from .responder import Responder
+-from .rounds import FOUND, MOST_FILES, THERE_BEFORE, News, Rounds, Stamp
++from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp
+ from .trial import RUINED, Trial
+ 
+ if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
+@@ -194,9 +194,10 @@ _RUNS = (
+ #: How often to look after programs that are suspended.
+ _GUARD_SEC = 0.1
+ #: Break between two rounds through the folders, where the kernel sends no news: usually,
+-#: and for a while after documents have been destroyed.
++#: and for a while after documents have been destroyed.  Then they may take that much of a core.
+ _ROUND_SEC = 0.5
+ _ROUND_ALARM_SEC = 0.15
++_SHARE_ALARM = 0.5
+ _ALARM_SEC = 3.0
+ #: With many files a round takes longer than what it finds can wait, so there are breaks.
+ _SLICE_SEC = 0.1
+@@ -503,6 +504,7 @@ class RealtimeMonitor:
+         self._spare = 0                               # new files of noise nobody is missed for
+         self._absent = 0                              # documents that wait for one, all in all
+         self._latest = ("", 0.0)                      # the last file it has told us about
++        self._quiet = 0.0                             # the last time nothing was waiting
+         self._reports = 0                             # and how many changes that makes
+         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
+         self._clock = (time.time(), time.monotonic())
+@@ -852,15 +854,21 @@ class RealtimeMonitor:
+ 
+     def _pause(self) -> float:
+         """How long to wait for something to happen before looking around again."""
+-        pause = max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
+         if self._backend != "polling" and not self._unwatched:
+-            return pause
++            return max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
++        self._set_the_pace()
++        return self._rounds.pause
++
++    def _set_the_pace(self) -> None:
++        """Of the rounds, and how much of the time may go to them."""
++        rounds = self._rounds
+         if self._on_trial or time.monotonic() < self._alarm_until:
+-            pause = _ROUND_ALARM_SEC         # each round comes too late for some documents
++            # Each round comes too late for some documents, and somebody innocent may have to
++            # stand still until it has been everywhere.
++            rounds.pace, rounds.share = _ROUND_ALARM_SEC, _SHARE_ALARM
+         else:
+-            pause = max(pause, _ROUND_SEC)
+-        self._rounds.pace = pause
+-        return self._rounds.pause
++            rounds.pace = max(float(self._config.realtime_debounce_ms) / 1000.0, _ROUND_SEC)
++            rounds.share = SHARE
+ 
+     def _survive(self, step: Callable[..., object], *args: object) -> bool:
+         """Protection has to go on, whatever goes wrong in one of its steps."""
+@@ -1387,8 +1395,9 @@ class RealtimeMonitor:
+         if force or now - self._roots_checked >= _ROOT_CHECK_SEC:
+             self._roots_checked = now
+             self._check_roots()
+-        if self._backend == "polling" or self._unwatched or self._rounds.roots:
+-            self._poll_filesystem(math.inf if force or self._thread is None else _SLICE_SEC)
++        if not (self._pending or self._put_off[0] or self._put_off[1]):
++            self._quiet = time.monotonic()
++        self._look_around(math.inf if force or self._thread is None else _SLICE_SEC)
+ 
+         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
+         if self._on_trial:
+@@ -1424,6 +1433,7 @@ class RealtimeMonitor:
+             handled += len(findings)
+             if not force:
+                 self._let_the_news_in(time.monotonic() - started)
++                self._look_around(_SLICE_SEC, ahead=True)
+             started = time.monotonic()
+         self._count("processed", handled)
+         self._catch_up()
+@@ -2225,12 +2235,28 @@ class RealtimeMonitor:
+             far=self._mounts.is_far, limit=MOST_FILES,
+         )
+ 
+-    def _poll_filesystem(self, seconds: float = math.inf) -> None:
++    def _look_around(self, seconds: float, *, ahead: bool = False) -> None:
++        """What happens where nobody tells us, we have to see for ourselves.
++
++        *ahead* of all the new files that are waiting to be looked into, which may take half a
++        minute: this is about what was there before they came.
++        """
++        if self._backend == "polling" or self._unwatched or self._rounds.roots:
++            self._set_the_pace()
++            self._poll_filesystem(seconds)
++            if ahead:
++                self._poll_filesystem(seconds, ahead=True)
++
++    def _poll_filesystem(self, seconds: float = math.inf, *, ahead: bool = False) -> None:
+         """Go through the folders that nobody watches, as far as it is time for that and as it
+         can be done in so many *seconds* - or through all of them."""
+         rounds = self._rounds
++
++        def look() -> News:
++            return rounds.look_ahead(seconds, self._quiet) if ahead else rounds.look(seconds)
++
+         if self._backend == "polling":
+-            news = rounds.look(seconds)
++            news = look()
+             elsewhere = tuple(self._notice_drives())
+             news.gone = [path for path in news.gone if not path.startswith(elsewhere)]
+             self._take_in(news)
+@@ -2241,7 +2267,7 @@ class RealtimeMonitor:
+                 rounds.remove(folder)
+             for folder in set(wanted).difference(rounds.roots):
+                 rounds.add(folder)
+-            news = rounds.look(seconds)
++            news = look()
+             for changes in (news.found, news.new, news.changed, news.touched):
+                 changes[:] = [it for it in changes if not self._was_looked_at(*it)]
+             self._take_in_secrets(news)
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index 234a498..5ed14ac 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -701,6 +701,49 @@ def test_late_news_are_not_waited_for(notified):
+     assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
+ 
+ 
++def test_it_may_take_more_while_somebody_is_waiting_for_it(tree):
++    """A program on trial stands still until everything has been compared, and it may well be
++    innocent.  With 200,000 files that was more than a minute."""
++    tree.many(500, files=1)
++    tree.slowness = 0.001
++    tree.look()
++
++    def once() -> float:
++        started, moment = tree.clock.steady, tree.clock.wall
++        while tree.rounds.known_until <= moment:
++            tree.clock.go_on(tree.rounds.pause)
++            tree.look(0.1)
++            assert tree.clock.steady - started < 60
++        return tree.clock.steady - started
++
++    assert once() > 5, "zwykle nie więcej niż dziesiąta część jednego rdzenia"
++    tree.rounds.pace, tree.rounds.share = 0.15, 0.5
++    assert once() < 2.5
++
++
++def test_nor_are_thousands_of_new_files_if_there_are_no_news(tree):
++    """Each of them has to be looked into, and that takes half a minute for a big archive."""
++    tree.fill("a.txt", "x/b.txt", "x/c.txt", "x/d.txt")
++    tree.slowness = 0.002
++    tree.look()
++    tree.clock.go_on(1)
++    began, _names = tree.clock.steady, tree.many(50)
++    assert len(tree.look()["new"]) == 150 and tree.rounds.in_parts
++    tree.fill("x/b.txt", content="zmieniony")
++    os.rename(tree.top / "x/c.txt", tree.top / "x/inaczej.txt")
++    (tree.top / "x/d.txt").unlink()
++    tree.fill("nowy/y/e.txt")
++    tree.read.clear()
++    news = tree.rounds.look_ahead(before=began)
++    assert tree.plain(news) == {"changed": ["x/b.txt"], "moved": [("x/c.txt", "x/inaczej.txt")]}
++    assert [os.path.basename(path) for path in news.missing] == ["d.txt"]
++    assert sorted(tree.read) == [".", "x"], "w tym, co się rozpakowuje, nie ma nic do stracenia"
++    # Nobody will tell us of the rest, so it must not be forgotten.
++    assert tree.rounds.pause == 0
++    assert tree.look(0.02) == {"new": ["nowy/y/e.txt"], "gone": ["x/d.txt"]}
++    assert tree.look() == {}
++
++
+ def test_nor_does_that_take_all_of_the_time(notified):
+     """Whoever takes down the news needs it just as much."""
+     names = notified.many(500, files=1)
+diff --git a/antivirus/tests/test_realtime_watcher.py b/antivirus/tests/test_realtime_watcher.py
+index 59d6087..fac9125 100644
+--- a/antivirus/tests/test_realtime_watcher.py
++++ b/antivirus/tests/test_realtime_watcher.py
+@@ -1060,6 +1060,63 @@ def test_so_do_those_that_come_in_while_new_files_are_gone_through(config, bus):
+         queue.stop()
+ 
+ 
++def test_without_notifications_somebody_has_a_look_in_between(config, bus, monkeypatch):
++    """Whoever goes through thousands of new files does not see what happens to the documents
++    meanwhile.  With nobody to say so, that was found out when all of it was over."""
++    config.realtime_debounce_ms = 0
++    harness, new = Harness(config, bus, "polling"), 1500
++    documents = [Path(harness.write(f"umowa{number}.txt", TEXT)) for number in range(10)]
++    examined, known, read, ahead = [], [], [], set()
++    try:
++        harness.monitor.start(background=False)
++        for number in range(new):
++            harness.write(f"nowe/{number // 20}/plik{number}.txt", TEXT)
++        rounds, real = harness.monitor._rounds, harness.monitor._examine     # noqa: SLF001
++        look_ahead, look_into = rounds.look_ahead, rounds._read      # noqa: SLF001
++        monkeypatch.setattr(
++            harness.monitor, "_examine", lambda *args: examined.append(args[0].path) or real(*args)
++        )
++        monkeypatch.setattr(rounds, "_read", lambda path: read.append(path) or look_into(path))
++
++        def looking_ahead(*args):
++            read.clear()
++            news = look_ahead(*args)
++            ahead.update(read)
++            return news
++
++        monkeypatch.setattr(rounds, "look_ahead", looking_ahead)
++
++        def meanwhile() -> None:
++            if not known:
++                for number, path in enumerate(documents):
++                    path.write_bytes(random.Random(number).randbytes(3000))
++            known.append((len(examined), len(harness.behavior.lost_files(None))))
++
++        monkeypatch.setattr(harness.monitor, "_check_process_threats", meanwhile)
++        harness.monitor.drain_once(force=False)
++        assert next((seen for seen, lost in known if lost == 10), math.inf) < new * 2 / 3
++        assert ahead == {harness.watched}, "w nowych folderach nie ma jeszcze nic do stracenia"
++    finally:
++        harness.stop()
++
++
++def test_going_through_the_folders_is_urgent_while_documents_are_lost(config, bus):
++    """Else it must not take more than its share.  There may be hundreds of thousands of files."""
++    harness = Harness(config, bus, "polling")
++    monitor = harness.monitor
++    try:
++        monitor.start(background=False)
++        rounds, usually = monitor._rounds, monitor._pause()          # noqa: SLF001
++        modest, monitor._alarm_until = rounds.share, time.monotonic() + 60   # noqa: SLF001
++        monitor.drain_once()
++        assert rounds.share > modest * 4 and monitor._pause() < usually      # noqa: SLF001
++        monitor._alarm_until = 0.0                                   # noqa: SLF001
++        monitor.drain_once()
++        assert rounds.share == modest <= 0.1
++    finally:
++        harness.stop()
++
++
+ def test_new_files_do_not_wait_for_ever(config, bus):
+     """However many documents are changed.  A virus may be among the new files."""
+     queue = Queue(config, bus, documents=4 * _BATCH)
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 19495d8..db68f2e 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -157,11 +157,14 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+ 
+ * **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
+   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
+-  trwa przez to jakieś 20 sekund. Szybciej widać to, co zdradza data folderu — pliki
++  trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
++  wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
+   dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
+-  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży. Pamiętany jest
+-  najwyżej milion plików; gdy jest ich więcej, każdy pilnowany folder ma swój przydział,
+-  a te, w których coś zostało pominięte, wymieniają pulpit i `aegis realtime`.
++  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery
++  nie czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
++  w przerwach. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
++  pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
++  pulpit i `aegis realtime`.
+ * **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
+   (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
+   naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
+@@ -192,9 +195,8 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+   się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
+   Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
+   szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
+-  zniknięcie nic nie znaczą.
+-  Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+-  dokumentów jest w niej osobne miejsce.
++  zniknięcie nic nie znaczą. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane
++  później; dla zmian dokumentów jest w niej osobne miejsce.
+ * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
+   Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
+   programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
+-- 
+2.43.0
+

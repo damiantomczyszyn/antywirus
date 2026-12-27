@@ -1,0 +1,48 @@
+From 07126916ee2a950052884d33be25f9d5ad7442ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 02:45:57 +0000
+Subject: [PATCH 7/8] Let a test about renamed files wait until nobody is
+ looking at them
+
+It failed about once in four runs without watchdog. It took an empty queue
+for the end of all work, but the files that had just been taken from it were
+still being looked at. When it renamed one of them at that very moment, that
+one was checked again to be on the safe side, which is right, and counted
+once more than the test expected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/tests/test_realtime_folders.py | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/antivirus/tests/test_realtime_folders.py b/antivirus/tests/test_realtime_folders.py
+index c6f8c70..5815f3e 100644
+--- a/antivirus/tests/test_realtime_folders.py
++++ b/antivirus/tests/test_realtime_folders.py
+@@ -194,8 +194,11 @@ def test_starting_and_stopping_leaves_no_threads_behind(guard):
+ # Files that only have a new path
+ # --------------------------------------------------------------------------
+ def quiet(monitor: RealtimeMonitor) -> bool:
+-    status = monitor.status()
+-    return not (status["pending"] or status["catching_up"] or status["unchecked"])
++    """Nothing is waiting any more, and nobody is in the middle of something, either."""
++    with monitor._in_hand:  # noqa: SLF001
++        status = monitor.status()
++        busy = any(monitor._checks._under_way)  # noqa: SLF001
++    return not (busy or status["pending"] or status["catching_up"] or status["unchecked"])
+ 
+ 
+ @pytest.mark.parametrize("backend", BOTH)
+@@ -231,7 +234,7 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
+         assert wait(lambda: quiet(monitor))
+         return monitor.status()["scanned"]
+ 
+-    assert wait(lambda: monitor.status()["scanned"] == 5)
++    assert wait(lambda: monitor.status()["scanned"] == 5 and quiet(monitor))
+     old.rename(new)
+     assert scanned() == 6
+     (new / "0.txt").rename(new / "zero.txt")
+-- 
+2.43.0
+

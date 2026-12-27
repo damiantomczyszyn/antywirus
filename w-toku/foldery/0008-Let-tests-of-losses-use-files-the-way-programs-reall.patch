@@ -1,0 +1,87 @@
+From 7a14f771430a6507521974d4f72679fcab0b1157 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 03:07:46 +0000
+Subject: [PATCH 8/8] Let tests of losses use files the way programs really
+ write them
+
+One of them saved photos again after their names had been changed to
+"wakacje1.jpg_original", and as the helper did not know that ending it
+wrote plain text in the place of each picture.  Others made "encrypted
+copies" that were shorter than the documents they were made from, which no
+cipher does.  Both went unnoticed because the engine did not look at such
+things so far.  One that does - a text in the place of a photo is a loss,
+and a copy has the length of its original - would have been right to
+complain, and the tests would have been wrong.
+
+Now the photos are saved before they are renamed, and an encrypted copy is
+28 bytes longer than its original.  On the code before the repairs they
+belong to, the tests fail as they did.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/tests/test_realtime_losses.py  | 6 ++++--
+ antivirus/tests/test_realtime_rounds.py  | 4 ++--
+ antivirus/tests/test_realtime_watcher.py | 2 +-
+ 3 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/antivirus/tests/test_realtime_losses.py b/antivirus/tests/test_realtime_losses.py
+index 5c5bdbd..a626e88 100644
+--- a/antivirus/tests/test_realtime_losses.py
++++ b/antivirus/tests/test_realtime_losses.py
+@@ -629,13 +629,15 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
+     flooded.late.start()
+     with monkeypatch.context() as patch:
+         patch.setattr(flooded, "look", lambda: time.sleep(0.3))           # it comes by meanwhile
++        saved_in_every_way(flooded)
++        flooded.look()
+         for path in paths[:4]:
+             path.rename(path.with_name(path.name + ".bak"))
+         flooded.look()
+         assert not [path for path in written if path.endswith(".bak")], "zmieniła się tylko nazwa"
+         for work in (
+-            exiftool, saved_in_every_way, a_web_site_built_again, a_dump_encrypted_and_deleted,
+-            backups_from_a_server, last_weeks_backups_go,
++            exiftool, a_web_site_built_again, a_dump_encrypted_and_deleted, backups_from_a_server,
++            last_weeks_backups_go,
+         ):
+             work(flooded)
+             flooded.look()
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index 0911076..05ba92a 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -15,7 +15,7 @@ import pytest
+ 
+ from aegis.realtime import patrol
+ from aegis.realtime import rounds as module
+-from aegis.realtime.rounds import FOUND, News, Rounds
++from aegis.realtime.rounds import News, Rounds
+ 
+ 
+ class Clock:
+@@ -811,7 +811,7 @@ def test_everything_else_gets_its_turn_even_if_the_news_are_always_late(notified
+     notified.fill("a.txt", content="przed chwilą")
+     assert go_on("changed") < 1
+     notified.fill("dysk/zdjecie.jpg")
+-    watch.visit(str(notified.top / "dysk"), FOUND)
++    watch.visit(str(notified.top / "dysk"), module.FOUND)
+     assert go_on("found") < 3
+     (notified.top / "b.txt").unlink()
+     assert go_on("gone") < 30
+diff --git a/antivirus/tests/test_realtime_watcher.py b/antivirus/tests/test_realtime_watcher.py
+index fac9125..a24271b 100644
+--- a/antivirus/tests/test_realtime_watcher.py
++++ b/antivirus/tests/test_realtime_watcher.py
+@@ -1009,7 +1009,7 @@ class Queue(Harness):
+ 
+     def encrypt(self, number: int, folder: str = "") -> None:
+         """A copy of this document is written, under a name that has nothing to do with it."""
+-        content = random.Random(number).randbytes(3000)
++        content = random.Random(number).randbytes(len(TEXT) + 28)
+         self.monitor.submit(
+             self.write(f"{folder}{number:04d}", content), BehaviorKind.FILE_CREATE
+         )
+-- 
+2.43.0
+

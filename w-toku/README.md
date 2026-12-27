@@ -1,6 +1,42 @@
 # W toku
 
-Stan prac z 25 grudnia 2026. Ten folder jest tymczasowy i zniknie, gdy lista się skończy.
+Ten folder jest tymczasowy i zniknie, gdy lista się skończy.
+
+## Stan z 27 grudnia 2026
+
+Praca jest wstrzymana. Poprawki do 32 usterek z listy niżej są już na tej gałęzi, poza jednym kawałkiem usterki 2:
+po zmianie nazwy folderu Aegis sprawdza od nowa wszystkie pliki w nim. Ta poprawka jest w pierwszej łatce z `foldery/`.
+Kolumna „stan” w tabeli pochodzi z 25 grudnia, a łatki `niedokonczone-*.patch` zastąpiły późniejsze zmiany.
+
+**Gotowe, ale niescalone.** To commity, które powstały po ostatnim scaleniu. Każdy zestaw pasuje do commita, od którego
+zaczęła się praca, a ten jest w historii tej gałęzi:
+
+| folder | commity | pasuje do | co jest w środku |
+|---|---|---|---|
+| `foldery/` | 8 | `10a0c3c` | zmiana nazwy folderu, dokumenty przy rozpakowywaniu dużych archiwów i przy spóźnionych powiadomieniach |
+| `tresc/` | 3 | `9c2b6fe` | ostrzeżenie, gdy wszystko, co usunięto, trafiło do jednego zaszyfrowanego pliku, i dokładniejsze sprawdzanie PDF |
+
+```bash
+git worktree add -b foldery ../foldery 10a0c3c && git -C ../foldery am "$PWD"/w-toku/foldery/*.patch
+```
+
+```bash
+git worktree add -b tresc ../tresc 9c2b6fe && git -C ../tresc am "$PWD"/w-toku/tresc/*.patch
+```
+
+Potem wystarczy zwykłe `git merge foldery` i `git merge tresc`. `tresc/raport.json` to raport autora tych zmian (po
+angielsku): na co uważać przy scalaniu (`merge_notes`) i co jeszcze znalazł po drodze (`further_defects`). Zmiany
+z `foldery/` nie mają raportu, bo ostatnie uruchomienie wszystkich testów przerwał restart maszyny.
+
+**Czego jeszcze nie zrobiono**
+
+* scalenie obu zestawów łatek i wszystkie testy na gotowym kodzie (3.13, 3.12 z oknem, samo 3.10),
+* końcowy przegląd wszystkich 32 usterek na gotowym kodzie,
+* przeniesienie zmian na gałęzie `claude/antivirus` i `claude/malware-simulator`, które mają starszy stan,
+* nowe zrzuty ekranu w `docs/img`,
+* usunięcie tego folderu.
+
+## Stan z 25 grudnia 2026
 
 Ostatni przegląd potwierdził 48 usterek, każdą z odtwarzalnym przykładem. 16 z nich jest naprawionych, a 32 zostało. Opisy niżej są
 słowami osób, które je znalazły (po angielsku); ścieżki do ich skryptów w `/tmp` mogą już nie istnieć.

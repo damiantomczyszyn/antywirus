@@ -1,0 +1,146 @@
+{
+ "commits": [
+  {
+   "sha": "fb569ca9d88889acc03880b4bd6179ef272e0fc0",
+   "subject": "Tell a copy that replaced a document from any other file full of noise"
+  },
+  {
+   "sha": "cfaae423946d4c51f34c9cf110db41b06e8dbcee",
+   "subject": "Take what is copied while protection starts for new files"
+  },
+  {
+   "sha": "7e90ae6b7190170541d0fe2e37482a7103fe8ce6",
+   "subject": "Notice documents that were destroyed without leaving plain noise"
+  },
+  {
+   "sha": "2dab07d6f0461f454f9e1d94fa61b5409cd1e4e6",
+   "subject": "Wait for the rest of a document while somebody is writing it"
+  },
+  {
+   "sha": "41aab893e57d48bb4eb68731e7148b920084f38f",
+   "subject": "Do not call a document lost that was noise all the time"
+  },
+  {
+   "sha": "6e8f0e515e45d213c0848973ac5bead3be66a4ab",
+   "subject": "Look at the rest of a long document as well"
+  },
+  {
+   "sha": "9c2b6fe34f33f1c5f98f8c5212d063cedaee1616",
+   "subject": "Count files that wait for their turn as not examined yet"
+  },
+  {
+   "sha": "ef794a16567b71959ec6afd0dc7d877ebe89814c",
+   "subject": "Warn when everything deleted has gone into one encrypted file"
+  },
+  {
+   "sha": "c8089bdad4c7bd6314b5f334a638cd9607e1b323",
+   "subject": "Trust the list in a PDF only if it was right to begin with"
+  },
+  {
+   "sha": "d68778f5ca2ccefab503dada6c99ab2864131ce1",
+   "subject": "Say that damage from long ago can be taken for new damage"
+  }
+ ],
+ "findings": [
+  {
+   "id": "straty 2",
+   "status": "fixed",
+   "change": "New aegis/realtime/swaps.py. The register of documents remembers lengths. A new file of noise is paired with a deleted document only if at least three deleted documents have copies that are all longer by exactly the same amount (or that after decoding base64, base32, base85 or hex) and chance is an unlikely explanation. A backup whose originals are mostly still there is no loss. The trial is told only about documents that are lost (BehaviorEngine.losses(), asked after each batch, and spoiled() for documents ruined in place), no longer about each new file of noise. One archive for everything (ef794a1): two seconds after the last deletion the total length of at least ten sufficiently large deleted documents is compared with new files of noise (plain concatenation, or tar with and without extra headers). A match only warns: mass_delete, 42 points, medium. It is no loss, no harm for the trial, and nobody is suspended.",
+   "tests": [
+    "test_realtime_swaps.py (whole file, new)",
+    "test_realtime_losses.py: INTACT kopie-z-pendrivea, kopia-wszystkiego, porzadki-w-trakcie-kopii; test_only_a_copy_under_a_random_name_is_left; test_everything_in_one_archive",
+    "test_realtime_watcher.py: test_encrypted_copies_are_no_harm, test_the_trial_hears_of_it_when_only_the_copies_are_left",
+    "test_realtime_behavior.py: test_a_copy_belongs_to_the_document_that_is_as_long, test_the_alarm_is_taken_back_when_more_speaks_against_it, test_whose_work_it_was_becomes_clear_later, test_everything_went_into_one_file, test_a_backup_and_documents_that_are_not_in_it",
+    "test_realtime_documents.py: four about lengths",
+    "test_realtime_attacks.py: kopia-pod-losowa-nazwa, EVERYDAY porzadki-w-trakcie-kopii-zapasowej"
+   ],
+   "seen_failing": "On the unchanged code: the three INTACT cases on both backends (12, 5 and 18 documents wrongly lost); test_only_a_copy...[watchdog-najpierw-kasuje] (9 of 10 found); both watcher tests on both backends; the first two engine tests; porzadki-w-trakcie-kopii-zapasowej (the backup program was found guilty, 12 lost). The other 7 cases of test_only_a_copy and kopia-pod-losowa-nazwa passed before and are guards. test_whose_work... failed only for want of losses(). The tests of swaps.py and of lengths need the new API. The archive: 19 failed on the commit before (with a shim that knows no such archive), 14 passed and are guards; test_everything_in_one_archive failed only in the case tylko-one, on both backends. Ten deliberate mistakes in that code are each noticed by a test.",
+   "side_effects": "An attack that copies everything first and then deletes is noticed after about two fifths of the files. Documented limits: copies that are each longer by a different amount (compressed or randomly padded first) are not noticed under foreign names, nor is one archive for everything if it is compressed or an ordinary zip, 7z or rar with a password (compressed tar piped into one encrypted file: unnoticed before and now). Whoever packs ten or more larger documents into one uncompressed encrypted archive and deletes them gets a warning; in a simulation at most 0.63 % of unrelated backups passed for such an archive."
+  },
+  {
+   "id": "straty 5",
+   "status": "fixed",
+   "change": "New aegis/realtime/formats.py: a signature counts only if what follows it fits. filetypes.py says which kinds of content a name may hold. For documents on the register these are lost: unreadable right after being written to (file or folder shut), another family of content (text or a photo in a contract; another picture type or a compressed web page are tolerated), a repeated pattern, noise in base85, base32 or spaced hex, at least five documents of different former lengths that have become identical (texts only if of three or more types), and a zip with a password made of one document in its place. The user is told which of these it was, e.g. '3 dokumenty, których nie da się już odczytać'.",
+   "tests": [
+    "test_realtime_filetypes.py: test_a_signature_in_front_of_noise_is_not_enough, test_what_ordinary_programs_write_is_recognised, test_what_nobody_keeps_under_such_a_name, test_what_does_no_harm_under_that_name, test_an_archive_with_a_password, test_letters_without_a_single_blank_are_no_text, test_the_length_of_what_is_encoded, test_a_file_that_has_only_been_begun",
+    "test_realtime_losses.py: 13 new ways in DESTROYED, TOLD, test_photos_that_are_all_the_same_now, test_content_that_no_program_knows, test_a_folder_that_is_shut_after_everything_in_it_was_ruined, INTACT zamkniete, inny-program, git, z-szablonu, inne-nazwy, strona-jako-arkusz",
+    "test_realtime_behavior.py: test_many_documents_have_become_one_and_the_same, test_documents_that_were_alike_before, test_short_texts_are_often_alike, test_every_end_of_a_document_has_a_name, test_an_archive_with_a_password_takes_the_place_of_a_document",
+    "test_realtime_watcher.py: test_the_trial_hears_of_photos_that_are_all_the_same_now",
+    "test_realtime_documents.py: test_what_was_never_what_its_name_says"
+   ],
+   "seen_failing": "On the unchanged code: 59 filetypes tests (143 passed, with a shim for the new names); 30 end-to-end tests, among them all 13 new ways on both backends; inne-nazwy[watchdog]; the shut folder; 7 of the watcher, behavior and documents tests. The other five new INTACT cases and test_documents_that_were_alike_before passed before and are guards. test_what_was_never... failed only because the parameter odd did not exist.",
+   "side_effects": "Whoever replaces five or more pictures by one and the same picture, or packs three or more documents each into a password zip of its own and deletes them, gets the alarm even if he does it himself. Not noticed and documented: letters exchanged for other letters, texts of only one or two types replaced by the same text, 7z or rar with a password in place of a document. The hard link from outside is not noticed with watchdog on this branch (somebody else's part); the polling backend notices it."
+  },
+  {
+   "id": "straty 6",
+   "status": "fixed",
+   "change": "New aegis/realtime/before.py: once the list of documents is ready, a background thread looks at what was there before (at most 20,000 files, latest of each kind in every folder first, 4 KB and the end, at most a tenth of the time, also for polling). What was noise then is no document any more. Each file is judged by itself and only if untouched since protection began, so a half encrypted folder does not make the other half 'normal'. Neither neighbours nor a known beginning such as VimCrypt~ decide, because attacks could profit from both.",
+   "tests": [
+    "test_realtime_before.py (whole file, new)",
+    "test_realtime_losses.py: test_what_was_noise_all_the_time_is_not_lost, test_an_attack_that_had_begun_before_protection, test_what_becomes_of_a_document_before_anybody_has_looked_at_it, test_what_never_was_what_its_name_says_is_a_document_all_the_same",
+    "test_realtime_attacks.py: EVERYDAY nowe-haslo-do-zaszyfrowanych-notatek"
+   ],
+   "seen_failing": "On the unchanged code: the 8 cases of test_what_was_noise..., the 2 of test_what_never_was... (6 lost each) and the everyday case (2 of 2 runs). The attack begun before protection and test_what_becomes_of... passed before and are guards. The unit tests need the new module.",
+   "side_effects": "20,000 files cost 0.34 s of CPU; 126,000 files were listed and looked at after 23 s with 9 s CPU for the whole monitor. Documented limits: three or more such files saved in the first seconds, before anybody has looked, still raise the alarm. So do three or more long photos that had been damaged in the middle long ago (bad memory card) when they are written again, because only the beginning and the end are read (confirmed with 6 photos, PDFs and docx each)."
+  },
+  {
+   "id": "straty 7",
+   "status": "fixed",
+   "change": "New aegis/realtime/unfinished.py: on Linux /proc/*/fd shows whether somebody still has the file open for writing. As long as that is so, what is missing (end, zeros, torn rest) is not judged, until 60 s after something was last added. Time in which the writer is suspended does not count. With more than 50 such files at once nobody is waited for. Noise is judged at once as before. The files put off are kept apart from the queue, so the trial does not wait for them.",
+   "tests": [
+    "test_realtime_unfinished.py (whole file, new)",
+    "test_realtime_losses.py: test_a_document_is_not_finished_while_somebody_has_it_open (12), test_a_document_is_cut_off_once_it_has_been_closed (2), test_noise_is_noise_even_if_somebody_is_still_at_it (2), test_nobody_gets_away_with_leaving_everything_open (2)",
+    "test_realtime_attacks.py: EVERYDAY aktualizacja-dokumentow-w-miejscu"
+   ],
+   "seen_failing": "On the unchanged code 14 (the 12 and the 2 about cut off documents) and the everyday case (3 of 3, the program was suspended). The other four are guards and passed before. The unit tests need the new module.",
+   "side_effects": "On Windows and macOS it stays at 0.3 s without a write (documented). An attacker who keeps up to 50 truncated or zeroed files open is noticed up to 60 s later; with noise nothing changes. The reviewer's 7_polowa_pliku.py: 20 of 20 files whole (12 before)."
+  },
+  {
+   "id": "straty 8",
+   "status": "fixed",
+   "change": "New aegis/realtime/structure.py: a long document is looked at in up to 16 further places, at most 1 MB read and 3 MB unpacked per file. Zip, docx, xlsx and odt: central list, headers, inflate and checksum. JPEG: forbidden bytes after 0xFF, also inside zip and PDF. PNG, MP4 and HEIC: parts and checksums. PDF: xref tables and streams with /Prev, content of the streams. doc, xls and ppt: allocation tables only. Zeros in the middle count as not arrived yet. c8089bd: if a PDF contains an object that its list does not know, the list was never right and nothing follows from it. Otherwise sound PDFs of careless generators, put back from a backup, counted as destroyed.",
+   "tests": [
+    "test_realtime_structure.py (119 tests, 1.7 s, new)",
+    "test_realtime_losses.py: test_the_rest_of_a_long_document (6), test_a_long_document_is_brought_up_to_date_where_it_is (6), test_a_document_is_saved_while_we_are_looking_at_it (2), INTACT nowe-wersje-dlugich, zdjecia-z-telefonu, faktury-z-kopii"
+   ],
+   "seen_failing": "On the code before 6e8f0e5 (with a shim for the new module) 36 failed, 80 passed: the 6 end-to-end loss tests and 30 of the structure tests; the INTACT cases, brought_up_to_date and what_has_not_arrived passed and are guards. On the code before c8089bd 17 failed, 288 passed: 15 PDF tests and faktury-z-kopii on both backends (9 sound invoices 'lost'). Deliberate mistakes are noticed by the tests.",
+   "side_effects": "Documented as not noticed: noise behind an intact beginning in films, music, databases, GIF, TIFF, WebP, HEIC and RAW; for doc, xls and ppt only the framework is checked; small damage between the places; noise inside a file that has a password; PDFs whose list was wrong from the start. Cost per file: mean 0.04 to 1.34 ms depending on the kind, about 12 ms at worst. 468 sound samples: none called broken. 2,688 PDFs changed without their list being corrected: 0 called broken (223 of the first 1,344 before c8089bd), and as much damage in PDFs is noticed as before that commit."
+  }
+ ],
+ "smaller": [
+  "cfaae42: files copied into the folder while protection was starting could be entered as old documents and then count as lost. test_the_news_come_later_than_the_list was seen failing (6 freshly copied files 'lost').",
+  "9c2b6fe: while hundreds of files were examined in batches, those still waiting were not counted, so 'it has been quiet since he stands still' could convict an innocent suspect. test_what_waits_for_its_turn_is_not_known_yet was seen failing on both backends.",
+  "The descriptions of the rules encrypt_in_place and mass_delete say what else counts now.",
+  "docs/ARCHITECTURE.md: the time and memory for the list of documents corrected (about a second and 14 MB for 100,000 files)."
+ ],
+ "further_defects": [
+  "tests/test_realtime_responder.py::test_everybody_who_belongs_to_a_program_is_stopped fails now and then (once in the final run with 3.10). Cause: it expects state S of a 'sleep 30' started about 2 ms earlier, which is still loading (R). A loop of the same steps on a calm machine: 148 of 3,562 not asleep yet, all of them asleep a few ms later. The program is right. Repair: settled(crew[2].pid, \"S\") instead of state(crew[2].pid) == \"S\" (line 869 here, line 875 on claude/keen-galileo-gkrnhj, where it is unchanged). Not touched because it is somebody else's area.",
+  "tests/test_realtime_grip.py::test_the_waker_is_found_among_others fails now and then on my base (1 of 8 and 4 of 12 runs alone, 'assert set() == {pid}'). With the common branch 14 of 14 runs passed (b3268ad changed it there).",
+  "22 tests in tests/test_ui_controller.py fail with the bare Python 3.10, equally many on the base dad65cd: they call _check_process_threats() on a polling monitor that has never polled. Already repaired on other branches (abd1329, 2434852).",
+  "Polling backend: files that are being copied into the folder during its very first walk are entered as documents and count as lost if they are noise and go on being written. Reproduce: the steps of test_the_news_come_later_than_the_list with backend='polling'. Not checked whether rounds.py on the common branch changes this.",
+  "Hard link from outside the folder with watchdog: a1_ataki.py 12-13 leaves 0 of 297 without a word (somebody else's part). With polling it is stopped, 216 of 297 survive.",
+  "Truncating documents (os.truncate, nothing written) with polling: the alarm comes, but whether the program is stopped is a matter of luck, before and after my changes alike (1 of 2 runs each). Reproduce: AEGIS_BACKEND=odpytywanie, a1_ataki.py 15-16.",
+  "Still unnoticed, as before: 'shred -u' (a3_ataki.py shred1) and a compressed tar piped into one encrypted file (tarenc).",
+  "watchdog also reports files that are only opened for reading; each costs about 0.07 ms of Python. Its event_filter could avoid that.",
+  "About 1 % of damaged photos are missed: those where the noise happens to contain an end marker before two forbidden bytes.",
+  "With polling on my branch the warning about one archive was put down to the test harness instead of the attacker (attribution). In the trial merge it is 'nieprzypisany'."
+ ],
+ "suites": [
+  "Final commit d68778f, core + intel, Python 3.13: 1118 passed, 1 skipped in 47.70s",
+  "realtime without test_realtime_attacks.py, Python 3.13: 1105 passed in 184.06s (0:03:04)",
+  "integration, Python 3.13: 17 passed in 2.94s",
+  "ui, Python 3.12, DISPLAY=:77: 291 passed, 2 skipped in 30.59s",
+  "attacks (test_realtime_attacks.py), Python 3.13: 44 passed in 129.67s (0:02:09)",
+  "demo (test_simulator_demo.py), Python 3.13: 11 passed in 35.70s",
+  "malware-sim, Python 3.13: 509 passed in 33.20s",
+  "core, bare Python 3.10: 840 passed, 1 skipped in 37.28s",
+  "intel, bare Python 3.10: 278 passed in 3.56s",
+  "realtime without attacks, bare Python 3.10: 1 failed, 984 passed, 109 skipped in 163.11s (0:02:43) - test_everybody_who_belongs_to_a_program_is_stopped, a race in the test, see further_defects",
+  "ui, bare Python 3.10: 22 failed, 226 passed, 45 skipped in 28.20s - all in test_ui_controller.py, equally many on the base, see further_defects"
+ ],
+ "docs_changed": [
+  "docs/ARCHITECTURE.md",
+  "docs/CONTRACT.md"
+ ],
+ "merge_notes": "STATE: claude/keen-galileo-gkrnhj at c98b48c already contains my commits up to 9c2b6fe. Missing there: ef794a1, c8089bd, d68778f. A trial merge of d68778f into c98b48c in a scratch clone had no conflicts (10 files, 390 insertions, 26 deletions); the nine test files of my area passed on it (807 passed). On c98b48c + ef794a1 all realtime tests passed (1296 passed, 1 skipped) and so did attacks + demo (62 passed). The complete suites were not run on the merged state with c8089bd.\n\nHOW IT FITS THE OTHERS' watcher.py:\n- On the common branch _take_batch() leaves waiting files in _pending, which _known_until() counts there, so self._waiting is not needed.\n- _check_process_threats() must call self._behavior.look_back(self._known_until()) regularly, before the check for a responder.\n- _handle() must ask self._behavior.losses() after each batch and pass each on to _harm_done(). spoiled() no longer covers new files of noise.\n- drain_once() asks self._unfinished.due(self._pending); _handle() puts unsure files off there, outside _pending; _mind_the_clock() shifts them as well.\n- _judge() takes still_written as a callable. _is_ruined is now _ruin_of, _length_of is _length_and_time.\n- _list_documents() starts its thread for polling too. Documents.listed() accepts lengths (without them copies under foreign names are not recognised) and skips negative ones.\n\nMOVED: JUST_MADE to swaps.py, is_text to formats.py, falls_apart and expected_end to structure.py; the last three can still be imported from filetypes. _ActorState.sealed and .wiped are one table, ruined.\n\nTESTS OF OTHERS: files whose 'photo' or 'document' is a bare signature followed by os.urandom or zeros no longer count as documents. Use photo(length) from test_realtime_attacks.py or test_realtime_watcher.py, and for more than 64 KB long_document() from test_realtime_losses.py.\n\nMEASURED:\n- Attacks a1 0-18, a2, a4 (selection), s2, zipm and opensslloop with watchdog 3.0.0 (python3.12) and with polling on ef794a1; with watchdog 7 on 9c2b6fe, except a1 case 9 (last run after 7e90ae6). All stopped or announced except the hard link with watchdog. a2 and 5_, 2_, 6_, 7_ were repeated on the final commit.\n- Ordinary work: n1-n5 and n8-n10 on 6e8f0e5; the cases with deletions on ef794a1; n1-n3, n5 and n10 with python3.12 and with polling on ef794a1. No false alarm, 0 lost.\n- These cases say nothing: PostgreSQL and ffmpeg in n9 (the programs did not run in my setup). LibreOffice in n5 and n10 ran into its time limit, so I let it save 22 documents in place by another way, also with a password: 0 lost.\n- przeglad.py: 158,195 files of this machine, 4 with a known extension called destroyed, the same 4 as with the base (2 deliberately damaged zips, 2 files of encoded test data).\n\nALSO: I once added a safe.directory entry for my scratch clone to root's global git configuration by mistake and removed it at once; there had been no such entry. My processes are ended, the tree is clean. Helper scripts and outputs are in /tmp/naprawy3/tmp_tresc."
+}

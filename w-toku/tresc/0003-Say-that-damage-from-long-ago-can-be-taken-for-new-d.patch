@@ -1,0 +1,37 @@
+From d68778f5ca2ccefab503dada6c99ab2864131ce1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:01:42 +0000
+Subject: [PATCH 3/3] Say that damage from long ago can be taken for new damage
+
+What was noise when protection began cannot be lost any more, but the look
+at what was there only reads the beginning and the end of each file, as
+more would keep the disk busy for a long time after every start.  Photos
+that a failing memory card damaged somewhere in the middle years ago
+therefore still count as sound, and as destroyed once they are written
+again, for example to add a description.  Nothing can be done about that
+cheaply, so the documentation says it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ docs/ARCHITECTURE.md | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 5956b2a..5d61bd5 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -220,7 +220,9 @@ w każdym folderze. Co już wtedy było szumem, tego nie można stracić. Każdy
+ tylko za siebie, a zmienionych po włączeniu ochrony to nie dotyczy: gdy połowa folderu
+ została właśnie zaszyfrowana, druga połowa nadal jest do stracenia. Kto zapisze co
+ najmniej trzy takie pliki w pierwszych sekundach, zanim ktoś do nich zajrzy, wywoła
+-fałszywy alarm.
++fałszywy alarm. Podobnie ten, kto zapisze na nowo co najmniej trzy długie zdjęcia od dawna
++uszkodzone w środku, na przykład przez zepsutą kartę pamięci, bo ten przegląd czyta tylko
++początek i koniec każdego pliku.
+ 
+ ### Kopia pod inną nazwą (`swaps.py`)
+ 
+-- 
+2.43.0
+

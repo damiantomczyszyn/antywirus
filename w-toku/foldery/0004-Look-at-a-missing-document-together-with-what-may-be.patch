@@ -1,0 +1,449 @@
+From 8637ee074d9ba8d7f9f04154203ecff33806fec0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 00:38:39 +0000
+Subject: [PATCH 4/8] Look at a missing document together with what may be left
+ of it
+
+Since new files are put off when there are too many of them, whoever wrote
+encrypted copies under other names and deleted the originals could destroy
+everything without a word. There was no room for the copies, but there was
+for the deletions, so those were looked at first and on their own. When the
+noise turned up half a minute later, nobody knew any more what it had to do
+with them. All 297 documents were gone, and the window only said that the
+virus database was out of date. Before that there had at least been an alarm
+in the end.
+
+When a document disappears while new files are waiting, those that came
+right before it, or a while ago into the same folder, are now brought forward
+and looked at along with it. If none of them is noise, the deletion waits
+until everything older has been looked at. A program on trial does not have
+to wait for that, and however much is deleted meanwhile, nothing gets stuck.
+
+Attacks like these are now stopped while an archive is being unpacked, in
+many cases also if all the copies are written before the first original is
+deleted. If they are over too soon, they are named with what they destroyed.
+
+Deletions of documents for which there was no room at all were forgotten to
+have been deletions, and then not reported. That is repaired as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/watcher.py      |  98 +++++++++++++++----
+ antivirus/tests/test_realtime_watcher.py | 116 +++++++++++++++++++++++
+ docs/ARCHITECTURE.md                     |   8 +-
+ 3 files changed, 203 insertions(+), 19 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index 30f4b44..cd6b5f9 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -174,6 +174,9 @@ _FOR_THE_REST = 16                   # places in it that changed documents canno
+ _MORE_DOCUMENTS = 4
+ #: Documents with a copy next to them that may be deleted at any moment.
+ _MOST_COPIED = 8192
++#: And if the copy is called anything?  Then it is among the new files that came right before
++#: the end of the document, or a while ago into the same folder.
++_RIGHT_BEFORE, _A_WHILE_AGO = 16, 256
+ #: More changes a second than this, and taking them down is work enough for one interpreter.
+ _FLOOD = 1000.0
+ #: Until it is over, new files get one moment out of so many, and none of the others is longer.
+@@ -236,6 +239,7 @@ class _Pending:
+     wrote: bool = False              # content was written, not just moved around
+     document: bool = False           # there was one before, under this name or the old one
+     copy: bool = False               # called after a document, or one that has a file so called
++    missing: bool = False            # a document that is gone; what is left may be in line
+     secret: bool = False             # nobody has told us, see Patrol
+     quiet: bool = False              # it was closed; nobody has said that it was changed
+     vague: bool = False              # it was changed, or perhaps only its rights were
+@@ -473,7 +477,8 @@ class RealtimeMonitor:
+         self._news = (0, 0.0)                         # how many changes there had been, and when
+         self._pending: dict[str, _Pending] = {}
+         #: Documents, and other files, that did not fit: when was that, and were they *found*?
+-        self._put_off: tuple[dict[str, tuple[float, bool]], ...] = ({}, {})
++        #: (``None`` for those that are gone.)
++        self._put_off: tuple[dict[str, tuple[float, bool | None]], ...] = ({}, {})
+         self._put_off_since = 0.0                     # when the first of these documents changed
+         #: Changes of files that were not there any more.  They may turn up under another name.
+         self._vanished: dict[str, _Pending] = {}
+@@ -494,6 +499,9 @@ class RealtimeMonitor:
+         self._heard = 0.0                             # when the kernel had anything to say
+         self._lag = 0.0                               # and how old that was by then
+         self._copied: dict[str, None] = {}            # documents, see _is_about_a_copy()
++        self._lately: deque[str] = deque(maxlen=_A_WHILE_AGO)    # new files, see _bring_along()
++        self._spare = 0                               # new files of noise nobody is missed for
++        self._absent = 0                              # documents that wait for one, all in all
+         self._latest = ("", 0.0)                      # the last file it has told us about
+         self._reports = 0                             # and how many changes that makes
+         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
+@@ -653,6 +661,8 @@ class RealtimeMonitor:
+             self._pending.clear()
+             self._put_off, self._vanished = ({}, {}), {}
+             self._documents, self._copied = Documents(), {}
++            self._spare = self._absent = 0
++            self._lately.clear()
+             self._mounts.changes()                   # these are there already
+             self._rounds, self._touched = self._new_rounds(), {}
+             self._patrol, self._told, self._heard, self._lag = None, (set(), set()), 0.0, 0.0
+@@ -1111,7 +1121,11 @@ class RealtimeMonitor:
+         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
+         with self._lock:
+             self._counters["events"] += 1
+-            copy, earlier = self._is_about_a_copy(path, kind), None
++            copy, earlier, missing = self._is_about_a_copy(path, kind), None, False
++            if kind is BehaviorKind.FILE_DELETE:
++                missing = document and not copy and self._bring_along(path)
++            elif not document:
++                self._lately.append(path)
+             if kind is BehaviorKind.FILE_RENAME and old_path:
+                 # What was waiting under the old name now lives under the new one.
+                 earlier = self._pending.pop(old_path, None) or self._vanished.pop(old_path, None)
+@@ -1133,6 +1147,7 @@ class RealtimeMonitor:
+                 item.hits += 1
+                 item.quiet, item.vague = item.quiet and quiet, item.vague and vague
+                 item.document, item.copy = item.document or document, item.copy or copy
++                item.missing = missing
+                 item.secret = item.secret or secret
+                 item.wrote = item.wrote or wrote
+                 item.kind = self._merge_kind(item.kind, kind)
+@@ -1145,8 +1160,10 @@ class RealtimeMonitor:
+                     return True                      # came and went, too
+             if self._is_full(document or copy):
+                 self._counters["dropped"] += 1
+-                if kind is BehaviorKind.FILE_DELETE and not document:
+-                    return False
++                if kind is BehaviorKind.FILE_DELETE:
++                    if not document:
++                        return False
++                    found = None                     # it will not be, and that is the news
+                 return self._put_it_off(path, document or copy, found, now)
+             self._pending[path] = _Pending(
+                 path=path,
+@@ -1158,6 +1175,7 @@ class RealtimeMonitor:
+                 wrote=wrote,
+                 document=document,
+                 copy=copy,
++                missing=missing,
+                 secret=secret,
+                 quiet=quiet,
+                 vague=vague,
+@@ -1172,8 +1190,7 @@ class RealtimeMonitor:
+         """Is there a new ``umowa.txt.locked`` next to a document, or was this one copied so?
+ 
+         Whoever encrypts copies and deletes the originals will not wait, either.  With such a
+-        name it does not matter which of the two is noticed first.  All others that are deleted
+-        stay in their place behind the new files, as one of those may be what is left of it.
++        name it does not matter which of the two is noticed first.
+         """
+         if kind is BehaviorKind.FILE_DELETE:
+             return self._copied.pop(path, False) is None
+@@ -1183,8 +1200,31 @@ class RealtimeMonitor:
+         self._copied[original] = None
+         if len(self._copied) > _MOST_COPIED:
+             del self._copied[next(iter(self._copied))]
+-        if original in self._pending:
+-            self._pending[original].copy = True      # that may be about its end
++        if (item := self._pending.get(original)) is not None:
++            item.copy, item.missing = True, False    # that may be about its end
++        return True
++
++    def _bring_along(self, gone: str) -> bool:
++        """A document is gone.  Does that have to wait for new files that have been put off?
++
++        One of them may be what is left of it, whatever it is called, and that is only found
++        out from both together - see :meth:`_take_batch`.  So the likely ones are next.
++        """
++        others = self._put_off[1]
++        if not others:
++            return False                             # everything comes in the order it happened
++        folder = os.path.dirname(gone)
++        for age, path in enumerate(reversed(self._lately)):
++            if age >= _RIGHT_BEFORE and os.path.dirname(path) != folder:
++                continue
++            if (item := self._pending.get(path)) is not None:
++                item.copy = True
++            elif path in others and not self._is_full(True):
++                when, _found = others.pop(path)
++                self._counters["recovered"] += 1
++                self._pending[path] = _Pending(
++                    path, BehaviorKind.FILE_CREATE, when, when, wrote=True, copy=True
++                )
+         return True
+ 
+     def _original_of(self, path: str) -> str:
+@@ -1192,7 +1232,7 @@ class RealtimeMonitor:
+         original, ending = os.path.splitext(path)
+         return original if ending and self._documents.had(original) else ""
+ 
+-    def _put_it_off(self, path: str, document: bool, found: bool, now: float) -> bool:
++    def _put_it_off(self, path: str, document: bool, found: bool | None, now: float) -> bool:
+         """A bounded queue beats one that eats the machine during a big unzip.  The path alone
+         does not take much, and its turn will come."""
+         documents, others = self._put_off
+@@ -1200,6 +1240,8 @@ class RealtimeMonitor:
+             self._put_off_since = min(now, self._put_off_since) if documents else now
+             documents[path] = now, found
+         elif len(others) < _MOST_PUT_OFF:
++            if not others:
++                self._spare = 0
+             others[path] = now, found
+         else:
+             self._checks.given_up += 1
+@@ -1213,7 +1255,8 @@ class RealtimeMonitor:
+     def _is_full(self, document: bool) -> bool:
+         """No more room for this change?  Those of documents have some of their own, or an
+         attack would be lost among the files of a big archive being unpacked."""
+-        return len(self._pending) >= self._max_pending * (1 + _MORE_DOCUMENTS * document)
++        waiting = len(self._pending) - self._absent
++        return waiting >= self._max_pending * (1 + _MORE_DOCUMENTS * document)
+ 
+     def _note_change(self, path: str, kind: BehaviorKind, old_path: str | None) -> bool:
+         """Keep the register of documents up to date.  Was there one before this change?
+@@ -1413,7 +1456,9 @@ class RealtimeMonitor:
+         with self._lock:
+             if self._put_off[0]:
+                 latest = min(latest, self._put_off_since)
+-            return min([latest, *(item.last_ts for item in self._pending.values())])
++            return min([
++                latest, *(item.last_ts for item in self._pending.values() if not item.missing)
++            ])
+ 
+     def _handle(
+         self, batch: Sequence[_Pending], debounce: float, now: float, force: bool
+@@ -1586,7 +1631,8 @@ class RealtimeMonitor:
+         the news has only just come in.  A new file can wait - behind the others, but not for
+         ever, so some places are kept for them.  Deletions stay among the new files, in the
+         order it happened: that a document is gone only means something if a copy full of
+-        noise was there first.
++        noise was there first.  And if some of those that came before have been put off?  Then
++        it waits until noise has turned up, or everything older than that has been looked at.
+ 
+         What else has come in since we have *begun*, or was looked at then, is for the next
+         time.  Otherwise somebody who never stops writing would keep us here.
+@@ -1598,21 +1644,31 @@ class RealtimeMonitor:
+             # settle, so neither do we.  Files still being written report again and are
+             # looked at a second time.
+             rush = force or len(self._pending) >= self._rush_at
+-            documents, copies, others = [], [], []
++            documents, copies, missing, others = [], [], [], []
++            oldest = next(iter(self._put_off[1].values()), (math.inf,))[0]
+             for item in self._pending.values():
+                 if item.path in done or not (rush or self._may_be_ready(item, now, debounce)):
+                     continue
+-                if item.document and item.kind is not BehaviorKind.FILE_DELETE:
++                gone = item.kind is BehaviorKind.FILE_DELETE
++                if not gone and not item.document:
++                    oldest = min(oldest, item.first_ts)
++                if gone and item.missing:
++                    missing.append(item)
++                elif item.document and not gone:
+                     documents.append(item)
+                 elif item.copy:
+                     copies.append(item)
+                 elif item.first_ts <= begun:
+                     others.append(item)
+-            documents += copies
++            enough = max(self._spare, len(missing) - self._max_pending)
++            clear = [item for n, item in enumerate(missing) if n < enough or item.last_ts < oldest]
++            documents += copies + clear
++            self._absent = len(missing) - len(clear)
+             if not others and not any(item.first_ts <= begun for item in documents):
+                 return []
+             batch = documents[: _BATCH - min(len(others), _FOR_THE_REST)]
+             batch += others[: _BATCH - len(batch)]
++            self._spare = max(0, self._spare - sum(item.missing for item in batch))
+             for item in batch:
+                 del self._pending[item.path]
+                 if not rush:
+@@ -1662,11 +1718,18 @@ class RealtimeMonitor:
+             with self._in_hand:
+                 with self._lock:
+                     waiting = self._put_off[0] or self._put_off[1]
+-                    if not waiting or len(self._pending) * 2 > self._max_pending:
++                    if not waiting or (
++                        (len(self._pending) - self._absent) * 2 > self._max_pending
++                    ):
+                         return
+                     path = next(iter(waiting))
+                     when, found = waiting.pop(path)
+-                self.submit(path, BehaviorKind.FILE_CREATE, changed=when, found=found)
++                    if found is None:
++                        self._pending[path] = _Pending(
++                            path, BehaviorKind.FILE_DELETE, when, when, document=True, missing=True
++                        )
++                if found is not None:
++                    self.submit(path, BehaviorKind.FILE_CREATE, changed=when, found=found)
+             self._count("recovered")
+ 
+     def _find_authors(self, findings: Sequence[_Finding], topic: str) -> dict[str, ProcessInfo]:
+@@ -1909,6 +1972,7 @@ class RealtimeMonitor:
+                 self._trial.harm(path, finding.touched, pid, seen=item.seen)
+         self._remember(path, finding.size, finding.entropy)
+         with self._lock:
++            self._spare += finding.noise and extra["new"] and not extra["copy"]
+             self._last_handled[path] = (now, finding.stamp, finding.sound)
+             if len(self._last_handled) > _MAX_FILE_STATE:
+                 self._last_handled.clear()
+diff --git a/antivirus/tests/test_realtime_watcher.py b/antivirus/tests/test_realtime_watcher.py
+index a786559..59d6087 100644
+--- a/antivirus/tests/test_realtime_watcher.py
++++ b/antivirus/tests/test_realtime_watcher.py
+@@ -1007,6 +1007,26 @@ class Queue(Harness):
+             path = self.write(f"{folder}/plik{number}.txt", TEXT)
+             self.monitor.submit(path, BehaviorKind.FILE_CREATE)
+ 
++    def encrypt(self, number: int, folder: str = "") -> None:
++        """A copy of this document is written, under a name that has nothing to do with it."""
++        content = random.Random(number).randbytes(3000)
++        self.monitor.submit(
++            self.write(f"{folder}{number:04d}", content), BehaviorKind.FILE_CREATE
++        )
++
++    def delete(self, number: int) -> None:
++        os.remove(self.documents[number])
++        self.monitor.submit(self.documents[number], BehaviorKind.FILE_DELETE)
++
++    def go_on(self) -> None:
++        """Until everything has been looked at, or nothing moves any more."""
++        for _ in range(100):
++            self.monitor.drain_once()
++            status = self.monitor.status()
++            if not status["pending"] and not status["catching_up"]:
++                return
++        raise AssertionError(f"utknęło: {status}")
++
+     def ruin(self, paths) -> None:
+         for number, path in enumerate(paths):
+             with open(path, "wb") as handle:
+@@ -1145,6 +1165,102 @@ def test_nor_is_there_too_little_room_for_it(config, bus):
+         queue.stop()
+ 
+ 
++@pytest.mark.parametrize("folder", ["", "skrytka/"])
++def test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end(config, bus, folder):
++    """There was no room for the copies, so the documents were found to be gone long before
++    anybody looked at the noise in their place - and nobody saw what the one had to do with
++    the other.  All of them were lost without a word."""
++    config.realtime_queue_size = 20
++    queue = Queue(config, bus, documents=10)
++    try:
++        queue.unpack(600)
++        for number in range(10):
++            queue.unpack(3, f"dalej{number}")
++            queue.encrypt(number, folder)
++            queue.delete(number)
++        queue.monitor.drain_once()
++        soon = next(seen for seen, lost in zip(queue.examined, queue.lost) if lost == 10)
++        assert soon <= 200, "a nie dopiero po wszystkich nowych plikach"
++        queue.go_on()
++        assert queue.lost[-1] == 10
++    finally:
++        queue.stop()
++
++
++@pytest.mark.parametrize("folder", ["", "skrytka/"])
++def test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_seen(
++    config, bus, folder
++):
++    """Some encrypt everything first, and delete the originals in the end."""
++    config.realtime_queue_size = 20
++    queue = Queue(config, bus, documents=10)
++    try:
++        queue.unpack(100)
++        for number in range(10):
++            queue.encrypt(number, folder)
++        queue.unpack(600, "dalej")
++        for number in range(10):
++            queue.delete(number)
++        queue.go_on()
++        assert queue.lost[-1] == 10
++    finally:
++        queue.stop()
++
++
++def test_nothing_is_held_up_by_deleting_a_lot_meanwhile(config, bus):
++    """Not even if that is more than there is room for."""
++    config.realtime_queue_size = 20
++    queue = Queue(config, bus, documents=300)
++    try:
++        queue.unpack(200)
++        for number in range(300):
++            queue.delete(number)
++        queue.unpack(200, "dalej")
++        queue.go_on()
++        assert queue.lost[-1] == 0
++        assert queue.monitor.status()["deleted"] == 300
++    finally:
++        queue.stop()
++
++
++def test_nobody_stands_still_until_it_is_clear_what_became_of_a_document(config, bus):
++    """A program on trial is let go of once everything that happened meanwhile has been
++    looked at.  That something is gone is no reason to wait for tens of thousands of files."""
++    config.realtime_queue_size = 20
++    queue = Queue(config, bus, documents=1)
++    try:
++        queue.unpack(600)
++        queue.delete(0)
++        moment, known = time.time(), []
++        time.sleep(0.1)
++        queue.monitor._backend = "watchdog"                          # noqa: SLF001
++        queue.monitor._check_process_threats = (                     # noqa: SLF001
++            lambda: known.append(queue.monitor._known_until())       # noqa: SLF001
++        )
++        queue.monitor.drain_once()
++        assert queue.monitor.status()["deleted"] == 0, "czeka, co z niego zostało"
++        assert max(known) > moment
++    finally:
++        queue.stop()
++
++
++def test_a_document_written_anew_while_it_is_missed(config, bus):
++    config.realtime_queue_size = 20
++    queue = Queue(config, bus, documents=2)
++    try:
++        queue.unpack(600)
++        for number, content in enumerate((TEXT + b"poprawka", random.Random(1).randbytes(3000))):
++            queue.delete(number)
++            path = queue.write(os.path.basename(queue.documents[number]), content)
++            queue.monitor.submit(path, BehaviorKind.FILE_CREATE)
++        queue.monitor.drain_once()
++        assert queue.behavior.lost_files(None) == [queue.documents[1]]
++        queue.go_on()
++        assert queue.behavior.lost_files(None) == [queue.documents[1]]
++    finally:
++        queue.stop()
++
++
+ def test_the_culprit_is_dealt_with_before_the_files_are_scanned(config, bus, monkeypatch):
+     """Scanning dozens of big files takes longer than encrypting them."""
+     harness = Harness(config, bus, "polling")
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 0954c83..19495d8 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -173,7 +173,7 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+   chwilę i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż
+   dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`).
+   Kto w tych kilku sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach,
+-  ten zdąży.
++  ten zdąży, a Aegis dopiero potem powie, co przepadło.
+ * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
+   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
+   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
+@@ -188,7 +188,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+   dokądkolwiek, także z powrotem do góry.
+ * **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
+   rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
+-  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego.
++  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego. Kopia może
++  się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
++  Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
++  szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
++  zniknięcie nic nie znaczą.
+   Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+   dokumentów jest w niej osobne miejsce.
+ * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
+-- 
+2.43.0
+
