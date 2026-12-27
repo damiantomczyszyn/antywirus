@@ -629,13 +629,15 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
     flooded.late.start()
     with monkeypatch.context() as patch:
         patch.setattr(flooded, "look", lambda: time.sleep(0.3))           # it comes by meanwhile
+        saved_in_every_way(flooded)
+        flooded.look()
         for path in paths[:4]:
             path.rename(path.with_name(path.name + ".bak"))
         flooded.look()
         assert not [path for path in written if path.endswith(".bak")], "zmieniła się tylko nazwa"
         for work in (
-            exiftool, saved_in_every_way, a_web_site_built_again, a_dump_encrypted_and_deleted,
-            backups_from_a_server, last_weeks_backups_go,
+            exiftool, a_web_site_built_again, a_dump_encrypted_and_deleted, backups_from_a_server,
+            last_weeks_backups_go,
         ):
             work(flooded)
             flooded.look()

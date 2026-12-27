@@ -15,7 +15,7 @@ import pytest
 
 from aegis.realtime import patrol
 from aegis.realtime import rounds as module
-from aegis.realtime.rounds import FOUND, News, Rounds
+from aegis.realtime.rounds import News, Rounds
 
 
 class Clock:
@@ -811,7 +811,7 @@ def test_everything_else_gets_its_turn_even_if_the_news_are_always_late(notified
     notified.fill("a.txt", content="przed chwilą")
     assert go_on("changed") < 1
     notified.fill("dysk/zdjecie.jpg")
-    watch.visit(str(notified.top / "dysk"), FOUND)
+    watch.visit(str(notified.top / "dysk"), module.FOUND)
     assert go_on("found") < 3
     (notified.top / "b.txt").unlink()
     assert go_on("gone") < 30

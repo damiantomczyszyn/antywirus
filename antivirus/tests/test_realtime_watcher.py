@@ -1009,7 +1009,7 @@ class Queue(Harness):
 
     def encrypt(self, number: int, folder: str = "") -> None:
         """A copy of this document is written, under a name that has nothing to do with it."""
-        content = random.Random(number).randbytes(3000)
+        content = random.Random(number).randbytes(len(TEXT) + 28)
         self.monitor.submit(
             self.write(f"{folder}{number:04d}", content), BehaviorKind.FILE_CREATE
         )
