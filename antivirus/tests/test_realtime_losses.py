@@ -9,7 +9,6 @@ has to be exact.  The other half are things that ordinary programs do all day.
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import io
 import math
@@ -69,6 +68,7 @@ NAMES = (
     "umowa.docx", "faktura.pdf", "zdjecie.jpg", "notatka.txt", "strona.html", "kod.py",
     "archiwum.zip", "tabela.csv", "umowa2.docx", "faktura2.pdf",
 )
+LETTERS = [f"umow{'a' * number}.txt" for number in range(12)]        # each of another size
 
 
 class Folder:
@@ -373,19 +373,26 @@ def a_folder_emptied_and_filled(folder: Folder) -> None:
     backups_from_a_server(folder)
 
 
-def originals_put_away(folder: Folder) -> None:
-    """Somebody encrypts his documents himself, and keeps the originals in another place."""
-    for path in sorted((folder.path / "rok").glob("wakacje*.jpg")):
-        path.with_name(path.name + ".gpg").write_bytes(noise(path.stat().st_size + 28, path.name))
-        path.rename(folder.path / "kopie" / path.name)
-
-
 def exiftool(folder: Folder) -> None:
     for path in sorted((folder.path / "rok").glob("*.jpg")):
         changed = path.with_name(path.name + "_exiftool_tmp")
         changed.write_bytes(path.read_bytes() + b"podpis")
         path.rename(path.with_name(path.name + "_original"))
         changed.rename(path)
+
+
+def originals_put_away(folder: Folder) -> None:
+    """Somebody encrypts his documents himself, and keeps the originals in another place."""
+    for number, path in enumerate(sorted((folder.path / "listy").iterdir())):
+        copy = path.with_name(path.name + ".gpg" if number % 2 else f"{number:012x}")
+        copy.write_bytes(noise(path.stat().st_size + 28, path.name))
+        path.rename(folder.path / "kopie" / path.name)
+
+
+def photos_sorted_while_backups_arrive(folder: Folder) -> None:
+    for number, path in enumerate(sorted((folder.path / "rok").glob("wakacje*.jpg"))):
+        path.with_name(f"kopia{number}.sql.gpg").write_bytes(noise(5000 + 77 * number, path.name))
+        path.rename(folder.path / "kopie" / path.name)
 
 
 def saved_in_every_way(folder: Folder) -> None:
@@ -430,10 +437,11 @@ def the_same_rights_again(folder: Folder) -> None:
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
+    "oryginaly-gdzie-indziej": originals_put_away,
+    "zdjecia-do-folderu": photos_sorted_while_backups_arrive,
     "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
     "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
-    "oryginaly-gdzie-indziej": originals_put_away, "exiftool": exiftool,
-    "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
+    "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
     "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
 }
 
@@ -441,6 +449,7 @@ INTACT = {
 @pytest.mark.parametrize("work", INTACT.values(), ids=INTACT.keys())
 def test_ordinary_work_loses_nothing(folder, work):
     folder.fill([*NAMES, *(f"wakacje{number}.jpg" for number in range(8))])
+    folder.fill(LETTERS, below="listy")
     folder.fill([f"baza{number}.sql.gpg" for number in range(12)], below="kopie")
     for path in (folder.path / "kopie").iterdir():
         path.write_bytes(noise(5000, path.name))
@@ -465,7 +474,7 @@ def into_another_protected_folder(folder: Folder, paths: list[Path]) -> Path:
 
 def into_one_that_is_brand_new(folder: Folder, paths: list[Path]) -> Path:
     """Nobody watches it yet.  To be sure of that, whoever wants to has to wait."""
-    lock = contextlib.nullcontext()
+    lock = threading.Lock()
     if folder.backend == "watchdog":
         _watch, emitter = folder.monitor._watches._watched[str(folder.path)]          # noqa: SLF001
         lock = getattr(emitter.folders, "_lock", None) or emitter.folders._inotify._lock  # noqa: SLF001
@@ -615,6 +624,12 @@ def by_a_copy_afterwards(path: Path, folder: Folder) -> None:
     path.with_name(path.name + ".locked").write_bytes(content)
 
 
+def by_a_copy_called_otherwise(path: Path, folder: Folder) -> None:
+    name = hashlib.sha256(path.name.encode()).hexdigest()[:12]
+    path.with_name(name).write_bytes(noise(path.stat().st_size + 28, path.name))
+    path.unlink()
+
+
 @pytest.fixture()
 def flooded(config, bus, monkeypatch):
     """A big archive is being unpacked, so the news of the kernel are seconds late: those about
@@ -655,7 +670,9 @@ def flooded(config, bus, monkeypatch):
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
-@pytest.mark.parametrize("how", [in_place, with_a_new_name, by_a_copy, by_a_copy_afterwards])
+@pytest.mark.parametrize("how", [
+    in_place, with_a_new_name, by_a_copy, by_a_copy_afterwards, by_a_copy_called_otherwise,
+])
 def test_a_document_is_missed_before_the_kernel_has_told_of_it(flooded, how, monkeypatch):
     monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 30.0)     # that would be too late
     written = set()
@@ -691,12 +708,15 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
     monkeypatch.setattr(flooded.monitor._tracker, "authors", lambda changes, topic="": (    # noqa: SLF001
         written.extend(change.path for change in changes if change.written) or {}
     ))
+    letters = flooded.fill(LETTERS, below="listy")
     paths = flooded.fill([*NAMES, *(f"wakacje{number}.jpg" for number in range(8))])
     backups = flooded.fill([f"baza{number}.sql.gpg" for number in range(12)], below="kopie")
     for path in backups:
         path.write_bytes(noise(5000, path.name))
     flooded.monitor.start()
-    wait_for(lambda: str(paths[-1]) in flooded.monitor._documents)        # noqa: SLF001
+    wait_for(lambda: all(
+        str(path) in flooded.monitor._documents for path in letters + paths      # noqa: SLF001
+    ))
     flooded.late.start()
     with monkeypatch.context() as patch:
         patch.setattr(flooded, "look", lambda: time.sleep(0.3))           # it comes by meanwhile
@@ -712,7 +732,7 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
         )
         for work in (
             exiftool, a_web_site_built_again, a_dump_encrypted_and_deleted, backups_from_a_server,
-            last_weeks_backups_go, originals_put_away,
+            last_weeks_backups_go, originals_put_away, photos_sorted_while_backups_arrive,
         ):
             work(flooded)
             flooded.look()
@@ -725,9 +745,12 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
-def test_what_was_noticed_before_the_kernel_told_of_it_does_not_count_twice(flooded, monkeypatch):
+@pytest.mark.parametrize("ending", [".txt.old", ".html"])
+def test_what_was_noticed_before_the_kernel_told_of_it_does_not_count_twice(
+    flooded, ending, monkeypatch
+):
     """Whoever converted a dozen files had deleted two dozen, and that is what an attack is like."""
-    paths, said = flooded.fill([f"notatka{number}.txt" for number in range(12)]), []
+    paths, said = flooded.fill([f"notatk{'a' * number}.txt" for number in range(12)]), []
     observe = flooded.behavior.observe
     monkeypatch.setattr(
         flooded.behavior, "observe", lambda event, *args: said.append(event) or observe(event, *args)
@@ -743,9 +766,9 @@ def test_what_was_noticed_before_the_kernel_told_of_it_does_not_count_twice(floo
     flooded.monitor.start()
     wait_for(lambda: all(str(path) in flooded.monitor._documents for path in paths))  # noqa: SLF001
     flooded.late.start()
-    converted = [path.with_suffix(".txt.old") for path in paths]
+    converted = [path.with_suffix(ending) for path in paths]
     for path, new in zip(paths, converted):
-        path.with_name("robocze.tmp").write_bytes(document(path.name) * 2)
+        path.with_name("robocze.tmp").write_bytes(b"<p>" + document(path.name) + b"</p>")
         path.with_name("robocze.tmp").rename(new)
         path.unlink()
         time.sleep(0.02)

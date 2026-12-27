@@ -6,6 +6,7 @@ Nothing here waits: time only passes when a test says so.
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import stat
 import time
@@ -840,6 +841,74 @@ def test_nobody_searches_everything_for_it(notified, monkeypatch):
     notified.read.clear()
     assert notified.rounds.gone_for_good([paths["b.txt"]]) == [paths["b.txt"]]
     assert len(notified.read) == 50
+
+
+@pytest.mark.parametrize("with_a_key", [
+    lambda length: length + 28, lambda length: 16 + (length // 16 + 1) * 16,
+], ids=["so-much-longer", "full-blocks"])
+def test_copies_are_told_by_their_length_while_the_news_are_late(notified, with_a_key):
+    """Whoever encrypts copies and deletes the rest can call them anything.  But each of them is
+    as much longer than one that is gone as the others are."""
+    top, lengths = notified.top, {f"x/{number}.odt": 900 + 331 * number for number in range(8)}
+    for name, length in lengths.items():
+        notified.fill(name, content="x" * length)
+    notified.clock.go_on(5)
+    assert notified.go_on() == [{"new": sorted(lengths)}]
+    notified.clock.go_on(1000)
+    notified.is_going_to |= {f"x/{name}" for name in ("rozpakowany", "inaczej", *"abcdefgh")}
+    documents = list(lengths)
+
+    def replace(copy: str) -> str:
+        name = documents.pop(0)
+        notified.fill(f"x/{copy}", content="?" * with_a_key(lengths[name]))
+        (top / name).unlink()
+        return name
+
+    def told() -> tuple[dict[str, list], list[str]]:
+        notified.clock.go_on(0.5)
+        news = notified.rounds.look_ahead()
+        assert news.replaced <= news.missing.keys()
+        return notified.plain(news), sorted(os.path.relpath(path, top) for path in news.replaced)
+
+    lost = [replace("a")]
+    os.rename(top / documents.pop(), top / "x/inaczej")
+    assert told() == ({}, [])
+    lost.append(replace("b"))
+    assert told() == ({}, []), "dwa mogły się tak trafić"
+    lost.append(replace("c"))
+    notified.fill("x/rozpakowany", content="z paczki, i nic innego nie jest tak długie")
+    assert told() == ({"new": ["x/a", "x/b", "x/c"]}, lost)
+    lost.append(replace("d"))
+    assert told() == ({"new": ["x/d"]}, lost), "o każdym pliku raz"
+    # The kernel will tell of the rest.  If it does not, that will be noticed as well.
+    notified.is_going_to.clear()
+    said: dict[str, list] = {}
+    for news in notified.go_on(2):
+        for kind, names in news.items():
+            said.setdefault(kind, []).extend(names)
+    assert sorted(said.pop("gone")) == lost
+    assert said == {"new": ["x/rozpakowany"], "moved": [("x/7.odt", "x/inaczej")]}
+
+
+@pytest.mark.parametrize("length", [
+    lambda dice: dice.randint(1, 9000), lambda dice: 512 * dice.randint(1, 60), lambda dice: 1440054,
+], ids=["any", "full-sectors", "all-the-same"])
+def test_what_has_nothing_to_do_with_each_other_is_not_taken_for_copies(length):
+    """Somebody sorts his documents into another folder, while others arrive where they were."""
+    dice = random.Random(1)
+
+    def files(count: int) -> dict[str, tuple[int, int, int, int, int]]:
+        return {f"{number}": (length(dice), 0, 0, 0, number) for number in range(count)}
+
+    for count in (3, 5, 20, 64) * 25:
+        gone, there = files(count), files(4 * count)
+        assert module.copies(gone, there) == {}
+        copied = list(gone.items())[: count * 2 // 3 + 1]
+        there.update({f"kopia {name}": (stamp[0] + 44, *stamp[1:]) for name, stamp in copied})
+        if len({stamp[0] for _name, stamp in copied}) > max(2, count * 2 // 3):
+            found = module.copies(gone, there)
+            assert len(found) >= len(copied)
+            assert all(there[copy][0] == gone[name][0] + 44 for name, copy in found.items())
 
 
 FOLDERS, FILES, QUESTION = 100, 40, 0.0001

@@ -179,9 +179,13 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
   kilku sekundach. Na ten czas Aegis co chwilę pyta o kilka plików z każdego folderu,
   który już zna, i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych
-  wciąż dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu
-  (`umowa.txt.locked`). Kto w tych kilku sekundach zastępuje dokumenty kopiami
-  o zupełnie innych nazwach, ten zdąży, a Aegis dopiero potem powie, co przepadło.
+  wciąż dowiaduje się od jądra, chyba że jeden jest zaszyfrowaną kopią drugiego.
+  Zdradza to nazwa (`umowa.txt.locked`) albo długość: szyfrowanie wydłuża każdy plik
+  o tyle samo. Kto w tych kilku sekundach odkłada kopie do innego folderu pod obcymi
+  nazwami albo wydłuża każdą inaczej, ten zdąży, a Aegis dopiero potem powie, co
+  przepadło. Zanim jednak uzna dokument za usunięty, szuka go w folderach, w których
+  coś się ostatnio zmieniło: kto sam szyfruje swoje pliki, ten często odkłada
+  oryginały gdzie indziej.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit

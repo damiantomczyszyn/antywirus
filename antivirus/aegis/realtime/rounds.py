@@ -20,7 +20,7 @@ Besides
 Next to the news from the kernel there is no hurry, but another difficulty: whatever they have
 reported is different, too.  So the question is whether somebody has looked at the file in that
 very state, or is about to.  Unless there are so many news that they come in seconds late: then
-it is us who have to be quick, see :meth:`Rounds.look_ahead`.
+it is us who have to be quick, see :meth:`Rounds.look_ahead` and :func:`copies`.
 
 What is remembered of a file is its name, its size and its dates, closely packed: there may be
 a million of them.
@@ -32,13 +32,15 @@ import math
 import os
 import time
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from heapq import heapify, heappop, heappush
+from heapq import heapify, heappop, heappush, nlargest
 from typing import Any
 
 __all__ = [
-    "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
+    "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "copies", "stamp_of",
 ]
 
 #: No more files than this are compared.  Far more than people have, but the backups of a
@@ -95,6 +97,19 @@ _MOST_SOON = 256
 #: So many folders at most are searched for a file that is not where it was, the last ones to
 #: change first.  While a big archive is being unpacked there are thousands of new ones.
 _MOST_SEARCHED = 256
+#: Encrypting adds as much to one file as to the next, and never more than that.  It may have to
+#: fill up the last block first.
+_MOST_ADDED, _BLOCK = 4096, 16
+#: So many different lengths have to agree on how much it is, and two in three.
+_AGREE = 3
+#: Databases and the documents of old programs only come in full sectors.  Nothing has been added
+#: to such a file, and how much longer it is than another one of them says nothing.
+_SECTOR = 512
+#: It is the last files to disappear from a folder that are asked about,
+_LAST_GONE = 64
+#: and for each of them so many of the latest that are there may be a copy, though none that is
+#: older than so many seconds.
+_LATEST, _YOUNG_SEC = 4, 600.0
 
 #: Which folders in this one to go on with: those that are new, those as well that nobody has
 #: been able to look at so far, or all of them.
@@ -114,6 +129,35 @@ def stamp_of(info: os.stat_result) -> Stamp:
         size & _FITS, info.st_mtime_ns & _FITS, info.st_ctime_ns & _FITS,
         hash((mode, owner, group, links)) & _FITS, inode & _FITS,
     )
+
+
+def copies(gone: Mapping[str, Stamp], there: Mapping[str, Stamp]) -> dict[str, str]:
+    """Which of the files that are *there* is an encrypted copy of which that is *gone*?
+
+    They can be called anything, but nothing is left out, so their lengths give them away: each
+    is as much longer than the document as the others are than theirs.
+    """
+    by_length: dict[int, list[str]] = {}
+    for name, (length, *_dates) in there.items():
+        if length % _SECTOR:
+            by_length.setdefault(length, []).append(name)
+    lengths = sorted(by_length)
+    for fill_up in (1, _BLOCK):              # nothing, or the last block
+        full = {
+            name: length if fill_up == 1 else (length // fill_up + 1) * fill_up
+            for name, (length, *_dates) in gone.items()
+        }
+        votes, voters = Counter[int](), set(full.values())
+        for length in voters:
+            longer = bisect_left(lengths, length), bisect_right(lengths, length + _MOST_ADDED)
+            votes.update(copy - length for copy in lengths[slice(*longer)])
+        added, agree = max(votes.items(), key=lambda vote: (vote[1], -vote[0]), default=(0, 0))
+        if agree >= _AGREE and agree * 3 >= len(voters) * 2:
+            return {
+                name: by_length[length + added].pop() for name, length in full.items()
+                if by_length.get(length + added)
+            }
+    return {}
 
 
 @dataclass(slots=True)
@@ -137,6 +181,8 @@ class News:
     #: These are not where they were, but may only have been moved: that remains to be seen.
     #: Nobody asks unless we are ahead of the news from the kernel.
     missing: dict[str, Stamp] = field(default_factory=dict)
+    #: Those of them that only a copy is left of.
+    replaced: set[str] = field(default_factory=set)
 
 
 def _stride(count: int) -> int:
@@ -281,6 +327,8 @@ class Rounds:
         # that has yet to be asked.
         self._gone: dict[str, _Missing] = {}
         self._gone_folders: dict[str, float] = {}
+        # The last of them from each folder, noted while we are ahead of the news.
+        self._just_gone: dict[str, dict[str, Stamp]] = {}
 
         self._news = News()
         self._been_everywhere = False        # at least once
@@ -426,6 +474,7 @@ class Rounds:
             wait = _TOLD_SEC if self._known is not None else 0.0
             compared = min([began, *(listing.when for listing in self._seen.values())])
             self._tell_what_is_gone(time.monotonic() - wait, compared)
+            self._just_gone.clear()
             self.known_until = compared - wait
         self._news = News()                  # that one can be big
         return news
@@ -863,12 +912,43 @@ class Rounds:
             if different:
                 kind.append((inside + name, stamp))
             latest = max(latest, *stamp[1:3])
-        if waiting:
-            self._keep(now, files)
         for name, stamp in old.items():
             self._gone.setdefault(inside + name, _Missing(stamp, time.monotonic(), before.when))
+        if self._ahead:
+            self._look_for_copies(folder, inside, old, now, files)
+        if waiting:
+            self._keep(now, files)
         if latest or old:
             self._note_busy(folder, min(latest / 1e9 if latest else math.inf, time.time()))
+
+    def _look_for_copies(
+        self, folder: str, inside: str, old: dict[str, Stamp], now: _Listing,
+        files: dict[str, Stamp],
+    ) -> None:
+        """What is new, and what is gone, we leave to the kernel to tell.  But not if the one is
+        all that is left of the other."""
+        if old:
+            just_gone = {**self._just_gone.pop(folder, {}), **old}
+            self._just_gone[folder] = dict(list(just_gone.items())[-_LAST_GONE:])
+        elif folder not in self._just_gone:
+            return
+        there = now.files()                  # also those that we were not going to mention
+        itself = {(stamp[4], *stamp[:2]) for stamp in there.values()}
+        gone = {
+            name: stamp for name, stamp in self._just_gone[folder].items()
+            if stamp[0] and inside + name in self._gone and (stamp[4], *stamp[:2]) not in itself
+        }
+        if len(gone) < _AGREE:
+            return
+        long_ago = (time.time() - _YOUNG_SEC) * 1e9
+        dates = {name: max(stamp[1:3]) for name, stamp in there.items()}
+        latest = nlargest(_LATEST * len(gone), dates, key=dates.__getitem__)
+        young = {name: there[name] for name in latest if dates[name] > long_ago}
+        for name, copy in copies(gone, young).items():
+            self._news.replaced.add(inside + name)
+            if copy not in files:
+                files[copy] = there[copy]
+                self._news.new.append((inside + copy, there[copy]))
 
     def _keep(self, listing: _Listing, files: dict[str, Stamp]) -> None:
         """Remember these files instead of those that are there now."""

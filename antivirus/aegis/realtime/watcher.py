@@ -1266,14 +1266,14 @@ class RealtimeMonitor:
         return True
 
     def _bring_along(self, gone: str) -> bool:
-        """A document is gone.  Does that have to wait for new files that have been put off?
+        """A document is gone.  Does that have to wait for new files that are in line before it?
 
         One of them may be what is left of it, whatever it is called, and that is only found
         out from both together - see :meth:`_take_batch`.  So the likely ones are next.
         """
         others = self._put_off[1]
-        if not others:
-            return False                             # everything comes in the order it happened
+        if not others and len(self._pending) < _BATCH:
+            return False                             # it is their turn now, in this order
         folder = os.path.dirname(gone)
         for age, path in enumerate(reversed(self._lately)):
             if age >= _RIGHT_BEFORE and os.path.dirname(path) != folder:
@@ -2422,7 +2422,8 @@ class RealtimeMonitor:
         for path in news.gone:
             self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
         missing = [                          # of all others the kernel will tell in good time
-            path for path in news.missing if path in self._copied and path in self._documents
+            path for path in news.missing
+            if path in self._documents and (path in self._copied or path in news.replaced)
         ]
         for path in rounds.gone_for_good(missing):
             self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)

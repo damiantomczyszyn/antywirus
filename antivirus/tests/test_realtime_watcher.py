@@ -1155,12 +1155,15 @@ def test_so_do_those_that_come_in_while_new_files_are_gone_through(config, bus):
         queue.stop()
 
 
-def test_without_notifications_somebody_has_a_look_in_between(config, bus, monkeypatch):
+@pytest.mark.parametrize("copies", [False, True], ids=["in-place", "copies-called-otherwise"])
+def test_without_notifications_somebody_has_a_look_in_between(config, bus, copies, monkeypatch):
     """Whoever goes through thousands of new files does not see what happens to the documents
     meanwhile.  With nobody to say so, that was found out when all of it was over."""
     config.realtime_debounce_ms = 0
     harness, new = Harness(config, bus, "polling"), 1500
-    documents = [Path(harness.write(f"umowa{number}.txt", TEXT)) for number in range(10)]
+    documents = [
+        Path(harness.write(f"umowa{number}.txt", TEXT + b"." * number)) for number in range(10)
+    ]
     examined, known, read, ahead = [], [], [], set()
     try:
         harness.monitor.start(background=False)
@@ -1184,7 +1187,11 @@ def test_without_notifications_somebody_has_a_look_in_between(config, bus, monke
         def meanwhile() -> None:
             if not known:
                 for number, path in enumerate(documents):
-                    path.write_bytes(random.Random(number).randbytes(3000))
+                    length = path.stat().st_size + 28
+                    target = path.with_name(f"{number:04}") if copies else path
+                    target.write_bytes(random.Random(number).randbytes(length))
+                    if copies:
+                        path.unlink()
             known.append((len(examined), len(harness.behavior.lost_files(None))))
 
         monkeypatch.setattr(harness.monitor, "_check_process_threats", meanwhile)
@@ -1318,11 +1325,14 @@ def test_nor_is_there_too_little_room_for_it(config, bus):
 
 
 @pytest.mark.parametrize("folder", ["", "skrytka/"])
-def test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end(config, bus, folder):
+@pytest.mark.parametrize("room", [20, 2048], ids=["full", "only-long"])
+def test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end(
+    config, bus, folder, room
+):
     """There was no room for the copies, so the documents were found to be gone long before
     anybody looked at the noise in their place - and nobody saw what the one had to do with
     the other.  All of them were lost without a word."""
-    config.realtime_queue_size = 20
+    config.realtime_queue_size = room
     queue = Queue(config, bus, documents=10)
     try:
         queue.unpack(600)
@@ -1340,11 +1350,12 @@ def test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end(confi
 
 
 @pytest.mark.parametrize("folder", ["", "skrytka/"])
+@pytest.mark.parametrize("room", [20, 2048], ids=["full", "only-long"])
 def test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_seen(
-    config, bus, folder
+    config, bus, folder, room
 ):
     """Some encrypt everything first, and delete the originals in the end."""
-    config.realtime_queue_size = 20
+    config.realtime_queue_size = room
     queue = Queue(config, bus, documents=10)
     try:
         queue.unpack(100)
@@ -1359,9 +1370,10 @@ def test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_
         queue.stop()
 
 
-def test_nothing_is_held_up_by_deleting_a_lot_meanwhile(config, bus):
+@pytest.mark.parametrize("room", [20, 2048], ids=["full", "only-long"])
+def test_nothing_is_held_up_by_deleting_a_lot_meanwhile(config, bus, room):
     """Not even if that is more than there is room for."""
-    config.realtime_queue_size = 20
+    config.realtime_queue_size = room
     queue = Queue(config, bus, documents=300)
     try:
         queue.unpack(200)
