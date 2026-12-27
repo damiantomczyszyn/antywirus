@@ -701,6 +701,49 @@ def test_late_news_are_not_waited_for(notified):
     assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
 
 
+def test_it_may_take_more_while_somebody_is_waiting_for_it(tree):
+    """A program on trial stands still until everything has been compared, and it may well be
+    innocent.  With 200,000 files that was more than a minute."""
+    tree.many(500, files=1)
+    tree.slowness = 0.001
+    tree.look()
+
+    def once() -> float:
+        started, moment = tree.clock.steady, tree.clock.wall
+        while tree.rounds.known_until <= moment:
+            tree.clock.go_on(tree.rounds.pause)
+            tree.look(0.1)
+            assert tree.clock.steady - started < 60
+        return tree.clock.steady - started
+
+    assert once() > 5, "zwykle nie więcej niż dziesiąta część jednego rdzenia"
+    tree.rounds.pace, tree.rounds.share = 0.15, 0.5
+    assert once() < 2.5
+
+
+def test_nor_are_thousands_of_new_files_if_there_are_no_news(tree):
+    """Each of them has to be looked into, and that takes half a minute for a big archive."""
+    tree.fill("a.txt", "x/b.txt", "x/c.txt", "x/d.txt")
+    tree.slowness = 0.002
+    tree.look()
+    tree.clock.go_on(1)
+    began, _names = tree.clock.steady, tree.many(50)
+    assert len(tree.look()["new"]) == 150 and tree.rounds.in_parts
+    tree.fill("x/b.txt", content="zmieniony")
+    os.rename(tree.top / "x/c.txt", tree.top / "x/inaczej.txt")
+    (tree.top / "x/d.txt").unlink()
+    tree.fill("nowy/y/e.txt")
+    tree.read.clear()
+    news = tree.rounds.look_ahead(before=began)
+    assert tree.plain(news) == {"changed": ["x/b.txt"], "moved": [("x/c.txt", "x/inaczej.txt")]}
+    assert [os.path.basename(path) for path in news.missing] == ["d.txt"]
+    assert sorted(tree.read) == [".", "x"], "w tym, co się rozpakowuje, nie ma nic do stracenia"
+    # Nobody will tell us of the rest, so it must not be forgotten.
+    assert tree.rounds.pause == 0
+    assert tree.look(0.02) == {"new": ["nowy/y/e.txt"], "gone": ["x/d.txt"]}
+    assert tree.look() == {}
+
+
 def test_nor_does_that_take_all_of_the_time(notified):
     """Whoever takes down the news needs it just as much."""
     names = notified.many(500, files=1)

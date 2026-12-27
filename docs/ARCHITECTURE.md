@@ -157,11 +157,14 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
 
 * **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
-  trwa przez to jakieś 20 sekund. Szybciej widać to, co zdradza data folderu — pliki
+  trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
+  wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
   dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
-  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży. Pamiętany jest
-  najwyżej milion plików; gdy jest ich więcej, każdy pilnowany folder ma swój przydział,
-  a te, w których coś zostało pominięte, wymieniają pulpit i `aegis realtime`.
+  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery
+  nie czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
+  w przerwach. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
+  pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
+  pulpit i `aegis realtime`.
 * **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
   (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
   naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
@@ -192,9 +195,8 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
   Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
   szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
-  zniknięcie nic nie znaczą.
-  Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
-  dokumentów jest w niej osobne miejsce.
+  zniknięcie nic nie znaczą. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane
+  później; dla zmian dokumentów jest w niej osobne miejsce.
 * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
   Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
   programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.

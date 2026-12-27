@@ -1060,6 +1060,63 @@ def test_so_do_those_that_come_in_while_new_files_are_gone_through(config, bus):
         queue.stop()
 
 
+def test_without_notifications_somebody_has_a_look_in_between(config, bus, monkeypatch):
+    """Whoever goes through thousands of new files does not see what happens to the documents
+    meanwhile.  With nobody to say so, that was found out when all of it was over."""
+    config.realtime_debounce_ms = 0
+    harness, new = Harness(config, bus, "polling"), 1500
+    documents = [Path(harness.write(f"umowa{number}.txt", TEXT)) for number in range(10)]
+    examined, known, read, ahead = [], [], [], set()
+    try:
+        harness.monitor.start(background=False)
+        for number in range(new):
+            harness.write(f"nowe/{number // 20}/plik{number}.txt", TEXT)
+        rounds, real = harness.monitor._rounds, harness.monitor._examine     # noqa: SLF001
+        look_ahead, look_into = rounds.look_ahead, rounds._read      # noqa: SLF001
+        monkeypatch.setattr(
+            harness.monitor, "_examine", lambda *args: examined.append(args[0].path) or real(*args)
+        )
+        monkeypatch.setattr(rounds, "_read", lambda path: read.append(path) or look_into(path))
+
+        def looking_ahead(*args):
+            read.clear()
+            news = look_ahead(*args)
+            ahead.update(read)
+            return news
+
+        monkeypatch.setattr(rounds, "look_ahead", looking_ahead)
+
+        def meanwhile() -> None:
+            if not known:
+                for number, path in enumerate(documents):
+                    path.write_bytes(random.Random(number).randbytes(3000))
+            known.append((len(examined), len(harness.behavior.lost_files(None))))
+
+        monkeypatch.setattr(harness.monitor, "_check_process_threats", meanwhile)
+        harness.monitor.drain_once(force=False)
+        assert next((seen for seen, lost in known if lost == 10), math.inf) < new * 2 / 3
+        assert ahead == {harness.watched}, "w nowych folderach nie ma jeszcze nic do stracenia"
+    finally:
+        harness.stop()
+
+
+def test_going_through_the_folders_is_urgent_while_documents_are_lost(config, bus):
+    """Else it must not take more than its share.  There may be hundreds of thousands of files."""
+    harness = Harness(config, bus, "polling")
+    monitor = harness.monitor
+    try:
+        monitor.start(background=False)
+        rounds, usually = monitor._rounds, monitor._pause()          # noqa: SLF001
+        modest, monitor._alarm_until = rounds.share, time.monotonic() + 60   # noqa: SLF001
+        monitor.drain_once()
+        assert rounds.share > modest * 4 and monitor._pause() < usually      # noqa: SLF001
+        monitor._alarm_until = 0.0                                   # noqa: SLF001
+        monitor.drain_once()
+        assert rounds.share == modest <= 0.1
+    finally:
+        harness.stop()
+
+
 def test_new_files_do_not_wait_for_ever(config, bus):
     """However many documents are changed.  A virus may be among the new files."""
     queue = Queue(config, bus, documents=4 * _BATCH)

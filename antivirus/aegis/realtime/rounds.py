@@ -34,7 +34,9 @@ from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 
-__all__ = ["FOUND", "MOST_FILES", "News", "Rounds", "Stamp", "THERE_BEFORE", "stamp_of"]
+__all__ = [
+    "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
+]
 
 #: No more files than this are compared.  Far more than people have, but the backups of a
 #: whole company may be in there, and nobody would thank us for that much memory.
@@ -49,7 +51,7 @@ _PARTS = 5
 _FITS = 2**63 - 1
 
 #: All of it may take a tenth of one core.  Some of that goes to getting started each time.
-_SHARE = 0.09
+SHARE = 0.09
 #: So there is no point in doing it for less than so long.
 _SHORTEST_SEC = 0.005
 #: If going through everything takes no longer than this, it is all that needs to be done.
@@ -139,7 +141,7 @@ def _scattered(items: Sequence[str]) -> Iterator[str]:
 class _Listing:
     """The files in one folder, and the names of the folders in it."""
 
-    __slots__ = ("names", "stamps", "folders", "itself", "when")
+    __slots__ = ("names", "stamps", "folders", "itself", "when", "since")
 
     def __init__(
         self, names: list[str], stamps: list[int], folders: list[str],
@@ -150,6 +152,7 @@ class _Listing:
         self.folders = "\0".join(folders)
         self.itself = itself                 # device, number and date
         self.when = when                     # we were here the last time
+        self.since = time.monotonic()        # and the first time
 
     def __len__(self) -> int:
         return len(self.stamps) // _PARTS
@@ -213,8 +216,9 @@ class Rounds:
         self._known = known
         self._far = far
         self._limit = limit
-        #: Every so many seconds, unless that would take too much.
-        self.pace = 0.5
+        #: Every so many seconds, unless that would take too much: more than this *share* of
+        #: one core.  If somebody stands still until everything has been compared, it may be more.
+        self.pace, self.share = 0.5, SHARE
         #: Whatever happened before this moment has been reported.
         self.known_until = 0.0
         #: Which of the folders to be gone through are not looked at completely.
@@ -247,7 +251,7 @@ class Rounds:
         self.took = 0.0
         self._took_so_far = 0.0              # and this time
         self._took_for_news = self._took_for_big = 0.0
-        self._everything = _Duty(1 / _SHARE - 1)
+        self._everything = _Duty(1 / SHARE - 1)
         self._asking = _Duty(_ASKING_REST)
         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
         self._looking_again = _Duty(_BUSY_REST)
@@ -353,7 +357,7 @@ class Rounds:
             self._do(self._visiting_busy, self._look_at_the_busy)
             self._do(self._visiting_small, self._look_at_the_small)
             all_asked = self._do(self._asking, self._ask_all)
-            left = _SHARE - sum(duty.share(self.pace) for duty in self._parts)
+            left = self.share - sum(duty.share(self.pace) for duty in self._parts)
             self._everything.rest = 1 / left - 1
             seconds = max(_SHORTEST_SEC, self.pace / self._everything.rest)
         elif self._soon:
@@ -414,11 +418,12 @@ class Rounds:
         pace = _PACE_AHEAD if self._rest_of_it is None else 0.0
         return max(0.0, self._looking_ahead.due(pace) - time.monotonic())
 
-    def look_ahead(self, seconds: float = math.inf) -> News:
+    def look_ahead(self, seconds: float = math.inf, before: float = math.inf) -> News:
         """The news are seconds behind, so go through the files we know without waiting for them.
 
         Only through those: in what is being unpacked there is nothing to lose yet.  Whatever is
-        said about a file may be said for a second time when the news come in.
+        said about a file may be said for a second time when the news come in.  Without any news
+        what is being unpacked is known to us as well, except for folders from *before* that.
         """
         started, news = time.monotonic(), News(self.known_until)
         if seconds == math.inf or started > self._looking_ahead.due(_SOON_SEC):
@@ -426,17 +431,23 @@ class Rounds:
         elif self.pause_ahead:
             return news
         if self._rest_of_it is None:
-            self._rest_of_it = _scattered(list(self._seen))
+            self._rest_of_it = _scattered(
+                [folder for folder, listing in self._seen.items() if listing.since < before]
+            )
         self._news, self._ahead = news, True
+        below: list[tuple[str, int]] = []
         try:
             for folder in self._rest_of_it:
                 if folder in self._seen and not self._far(self._seen[folder].itself[0]):
-                    self._look(folder, NEW, [])
+                    self._look(folder, NEW, below)
                 if time.monotonic() - started >= seconds:
                     break
             else:
                 self._rest_of_it = None
         finally:
+            if self._known is None:          # nobody else will tell of these
+                self._recognise_moved()
+                self._errands.update(below)
             self._news, self._ahead = News(), False
             self._looking_ahead.done(time.monotonic() - started)
         news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
@@ -493,7 +504,7 @@ class Rounds:
             together += self.took * size[root] / max(whole, 1)
             if together <= _NEXT_TO_NOTHING:
                 self._small.append(root)
-        self._everything.rest = 1 / _SHARE - 1
+        self._everything.rest = 1 / self.share - 1
 
     # ------------------------------------------------------------------
     # which folders
@@ -666,6 +677,8 @@ class Rounds:
             elif (before := self._former(folder, now)) is not None:
                 # Nobody would come by those in it this time.
                 todo += [(path, NEW) for path in reversed(self._below(folder)[1:])]
+        if before is not None:
+            now.since = before.since
         if self._far(itself[0]) and (kind == FOUND or self._known is not None):
             kind = THERE_BEFORE
         self._files += len(now) - (len(before) if before is not None else 0)

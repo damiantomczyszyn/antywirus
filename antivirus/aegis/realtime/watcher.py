@@ -93,7 +93,7 @@ from .mounts import Mounts
 from .patrol import Patrol
 from .programs import program_of
 from .responder import Responder
-from .rounds import FOUND, MOST_FILES, THERE_BEFORE, News, Rounds, Stamp
+from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp
 from .trial import RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -194,9 +194,10 @@ _RUNS = (
 #: How often to look after programs that are suspended.
 _GUARD_SEC = 0.1
 #: Break between two rounds through the folders, where the kernel sends no news: usually,
-#: and for a while after documents have been destroyed.
+#: and for a while after documents have been destroyed.  Then they may take that much of a core.
 _ROUND_SEC = 0.5
 _ROUND_ALARM_SEC = 0.15
+_SHARE_ALARM = 0.5
 _ALARM_SEC = 3.0
 #: With many files a round takes longer than what it finds can wait, so there are breaks.
 _SLICE_SEC = 0.1
@@ -503,6 +504,7 @@ class RealtimeMonitor:
         self._spare = 0                               # new files of noise nobody is missed for
         self._absent = 0                              # documents that wait for one, all in all
         self._latest = ("", 0.0)                      # the last file it has told us about
+        self._quiet = 0.0                             # the last time nothing was waiting
         self._reports = 0                             # and how many changes that makes
         self._touched: dict[str, int] = {}            # documents to have a look at, see _take_in()
         self._clock = (time.time(), time.monotonic())
@@ -852,15 +854,21 @@ class RealtimeMonitor:
 
     def _pause(self) -> float:
         """How long to wait for something to happen before looking around again."""
-        pause = max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
         if self._backend != "polling" and not self._unwatched:
-            return pause
-        if self._on_trial or time.monotonic() < self._alarm_until:
-            pause = _ROUND_ALARM_SEC         # each round comes too late for some documents
-        else:
-            pause = max(pause, _ROUND_SEC)
-        self._rounds.pace = pause
+            return max(0.1, float(self._config.realtime_debounce_ms) / 1000.0)
+        self._set_the_pace()
         return self._rounds.pause
+
+    def _set_the_pace(self) -> None:
+        """Of the rounds, and how much of the time may go to them."""
+        rounds = self._rounds
+        if self._on_trial or time.monotonic() < self._alarm_until:
+            # Each round comes too late for some documents, and somebody innocent may have to
+            # stand still until it has been everywhere.
+            rounds.pace, rounds.share = _ROUND_ALARM_SEC, _SHARE_ALARM
+        else:
+            rounds.pace = max(float(self._config.realtime_debounce_ms) / 1000.0, _ROUND_SEC)
+            rounds.share = SHARE
 
     def _survive(self, step: Callable[..., object], *args: object) -> bool:
         """Protection has to go on, whatever goes wrong in one of its steps."""
@@ -1387,8 +1395,9 @@ class RealtimeMonitor:
         if force or now - self._roots_checked >= _ROOT_CHECK_SEC:
             self._roots_checked = now
             self._check_roots()
-        if self._backend == "polling" or self._unwatched or self._rounds.roots:
-            self._poll_filesystem(math.inf if force or self._thread is None else _SLICE_SEC)
+        if not (self._pending or self._put_off[0] or self._put_off[1]):
+            self._quiet = time.monotonic()
+        self._look_around(math.inf if force or self._thread is None else _SLICE_SEC)
 
         debounce = max(0.0, float(self._config.realtime_debounce_ms) / 1000.0)
         if self._on_trial:
@@ -1424,6 +1433,7 @@ class RealtimeMonitor:
             handled += len(findings)
             if not force:
                 self._let_the_news_in(time.monotonic() - started)
+                self._look_around(_SLICE_SEC, ahead=True)
             started = time.monotonic()
         self._count("processed", handled)
         self._catch_up()
@@ -2225,12 +2235,28 @@ class RealtimeMonitor:
             far=self._mounts.is_far, limit=MOST_FILES,
         )
 
-    def _poll_filesystem(self, seconds: float = math.inf) -> None:
+    def _look_around(self, seconds: float, *, ahead: bool = False) -> None:
+        """What happens where nobody tells us, we have to see for ourselves.
+
+        *ahead* of all the new files that are waiting to be looked into, which may take half a
+        minute: this is about what was there before they came.
+        """
+        if self._backend == "polling" or self._unwatched or self._rounds.roots:
+            self._set_the_pace()
+            self._poll_filesystem(seconds)
+            if ahead:
+                self._poll_filesystem(seconds, ahead=True)
+
+    def _poll_filesystem(self, seconds: float = math.inf, *, ahead: bool = False) -> None:
         """Go through the folders that nobody watches, as far as it is time for that and as it
         can be done in so many *seconds* - or through all of them."""
         rounds = self._rounds
+
+        def look() -> News:
+            return rounds.look_ahead(seconds, self._quiet) if ahead else rounds.look(seconds)
+
         if self._backend == "polling":
-            news = rounds.look(seconds)
+            news = look()
             elsewhere = tuple(self._notice_drives())
             news.gone = [path for path in news.gone if not path.startswith(elsewhere)]
             self._take_in(news)
@@ -2241,7 +2267,7 @@ class RealtimeMonitor:
                 rounds.remove(folder)
             for folder in set(wanted).difference(rounds.roots):
                 rounds.add(folder)
-            news = rounds.look(seconds)
+            news = look()
             for changes in (news.found, news.new, news.changed, news.touched):
                 changes[:] = [it for it in changes if not self._was_looked_at(*it)]
             self._take_in_secrets(news)
