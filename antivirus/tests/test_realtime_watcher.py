@@ -1156,7 +1156,7 @@ def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
     queue = Queue(config, bus, documents=2 * _BATCH)
     try:
         for number, path in enumerate(queue.documents):
-            copy = queue.write(f"inny/{number:04d}", os.urandom(3000))
+            copy = queue.write(f"inny/{number:04d}", random.Random(number).randbytes(3000))
             queue.monitor.submit(copy, BehaviorKind.FILE_CREATE)
             os.remove(path)
             queue.monitor.submit(path, BehaviorKind.FILE_DELETE)

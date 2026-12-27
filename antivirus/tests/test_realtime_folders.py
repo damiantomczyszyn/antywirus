@@ -10,6 +10,7 @@ import ctypes
 import errno
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -333,8 +334,8 @@ def test_what_is_known_about_a_file_goes_along_with_it(guard, backend):
     old.rename(new)
     register = monitor._documents  # noqa: SLF001
     assert wait(lambda: monitor.drain_once() >= 0 and str(new / "0.xyz") in register)
-    for name in names:
-        (new / name).write_bytes(os.urandom((new / name).stat().st_size))
+    for number, name in enumerate(names):    # (random noise can look like the start of a song)
+        (new / name).write_bytes(random.Random(number).randbytes((new / name).stat().st_size))
     assert wait(lambda: monitor.drain_once() >= 0 and "encrypt_in_place" in rules(monitor))
 
 
