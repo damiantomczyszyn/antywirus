@@ -361,7 +361,8 @@ class Rounds:
             left = self.share - sum(duty.share(self.pace) for duty in self._parts)
             self._everything.rest = 1 / left - 1
             seconds = max(_SHORTEST_SEC, self.pace / self._everything.rest)
-        elif self._soon:
+        else:
+            self._everything.rest = 1 / self.share - 1
             self._look_again()
         if time.monotonic() >= self._next and self._go_on(seconds):
             all_asked = all_asked or at_once or not self.in_parts

@@ -241,7 +241,8 @@ class _Pending:
     document: bool = False           # there was one before, under this name or the old one
     copy: bool = False               # called after a document, or one that has a file so called
     missing: bool = False            # a document that is gone; what is left may be in line
-    secret: bool = False             # nobody has told us, see Patrol
+    secret: bool = False             # nobody has told us, see Patrol,
+    silent: bool = False             # although whoever does was not late, nor has he since
     quiet: bool = False              # it was closed; nobody has said that it was changed
     vague: bool = False              # it was changed, or perhaps only its rights were
     asked: _Stamp | None = None      # what it was like when we asked who had changed it
@@ -1120,6 +1121,7 @@ class RealtimeMonitor:
         self._tracker.poke()
 
         now = time.time()
+        silent = secret and self._patrol is not None and not self._patrol.news_are_late
         if changed is None and not (found or secret):
             self._heard = now
             self._reports += 1
@@ -1157,7 +1159,7 @@ class RealtimeMonitor:
                 item.quiet, item.vague = item.quiet and quiet, item.vague and vague
                 item.document, item.copy = item.document or document, item.copy or copy
                 item.missing = missing
-                item.secret = item.secret or secret
+                item.secret, item.silent = item.secret or secret, item.silent and secret
                 item.wrote = item.wrote or wrote
                 item.kind = self._merge_kind(item.kind, kind)
                 if old_path and not item.old_path:
@@ -1186,6 +1188,7 @@ class RealtimeMonitor:
                 copy=copy,
                 missing=missing,
                 secret=secret,
+                silent=silent,
                 quiet=quiet,
                 vague=vague,
             )
@@ -1976,9 +1979,7 @@ class RealtimeMonitor:
             # Not when good content is put back in its place.
             if finding.noise and self._behavior.spoiled(path, pid):
                 self._alarm_until = time.monotonic() + _ALARM_SEC
-                if item.secret and self._patrol is not None and not (
-                    self._patrol.is_ahead or self._is_polled(path)
-                ):
+                if item.silent and self._patrol is not None and not self._is_polled(path):
                     self._patrol.hurry()
                 self._trial.harm(path, finding.touched, pid, seen=item.seen)
         self._remember(path, finding.size, finding.entropy)

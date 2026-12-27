@@ -874,6 +874,49 @@ def test_quiet_means_little_while_the_kernel_leaves_something_out(config, bus, m
         harness.stop()
 
 
+@pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+def test_who_was_ahead_of_the_news_cannot_say_that_there_are_none(config, bus, monkeypatch):
+    """They were only late, so there is no need to compare everything before it counts as quiet.
+    An innocent program stood still for a minute because of that."""
+    monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)
+    harness = Harness(config, bus, "watchdog")
+    monitor, elsewhere = harness.monitor, os.path.dirname(harness.watched)
+
+    def ruin(name: str) -> None:
+        with open(os.path.join(elsewhere, name), "wb") as fh:
+            fh.write(random.Random(name).randbytes(3000))
+
+    try:
+        for name in ("umowa1.txt", "umowa2.txt", "umowa3.txt"):
+            os.link(harness.write(name, b"czynsz " * 500), os.path.join(elsewhere, name))
+        monitor.start(background=False)
+        patrol = monitor._patrol                                          # noqa: SLF001
+        patrol.step(math.inf)
+        ruin("umowa1.txt")
+        patrol.go_ahead()
+        patrol.step(math.inf)
+        assert patrol.is_ahead
+        # Every so often it is after something else, and that may be just when somebody has a
+        # look at what it has found.
+        monkeypatch.setattr(patrol, "_aside_at", -math.inf)
+        patrol.step(0.0)
+        assert not patrol.is_ahead
+        assert monitor.drain_once() == 1
+        assert not patrol.in_a_hurry and time.time() - monitor._known_until() < 1     # noqa: SLF001
+        # But when they are not late, and it finds something all the same?
+        monkeypatch.setattr(patrol, "_late_until", -math.inf)
+        for name, comes_in in (("umowa2.txt", True), ("umowa3.txt", False)):
+            ruin(name)
+            patrol.look_now()
+            patrol.step(math.inf)
+            if comes_in:                                 # after all
+                monitor.submit(os.path.join(harness.watched, name), BehaviorKind.FILE_MODIFY)
+            assert monitor.drain_once() == 1
+            assert patrol.in_a_hurry is not comes_in
+    finally:
+        harness.stop()
+
+
 def test_changes_by_nobody_known_are_not_put_down_to_a_bystander(config, bus):
     """The author of one file used to inherit everything unattributed around it -
     that is how a film being downloaded got suspended for somebody's encryption."""

@@ -169,14 +169,15 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
   naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
   i daty (`patrol.py`), tylko powoli: przy kilku tysiącach plików co 5 sekund, przy
-  stu tysiącach mniej więcej co minutę. To, czego nikt jeszcze nie oglądał, idzie tą
-  samą drogą co każda inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy
-  rozpakowuje się 30 000 małych plików, te o dokumentach stoją w kolejce za nowymi
-  i przychodzą po kilku sekundach. Na ten czas Aegis porównuje znane mu pliki co
-  chwilę i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż
-  dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`).
-  Kto w tych kilku sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach,
-  ten zdąży, a Aegis dopiero potem powie, co przepadło.
+  stu tysiącach mniej więcej co minutę, a gdy giną dokumenty i jądro o tym milczy,
+  co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
+  inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
+  30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
+  kilku sekundach. Na ten czas Aegis porównuje znane mu pliki co chwilę i nie czeka,
+  aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje się od jądra,
+  chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`). Kto w tych kilku
+  sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach, ten zdąży, a Aegis
+  dopiero potem powie, co przepadło.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit

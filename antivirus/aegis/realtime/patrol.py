@@ -21,7 +21,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 
-from .rounds import NEW, News, Rounds
+from .rounds import NEW, SHARE, News, Rounds
 
 __all__ = ["Patrol"]
 
@@ -30,8 +30,9 @@ __all__ = ["Patrol"]
 _PACE_SEC, _PACE_LONGEST = 5.0, 60.0
 _REST = 100
 #: Documents are being destroyed, and the kernel does not say a word.  Until that has not
-#: happened for so long, there is nothing more important.
-_HURRY_SEC, _PACE_IN_A_HURRY = 60.0, 2.0
+#: happened for so long, there is nothing more important: whoever has been suspended for it
+#: stands still until everything has been compared, and it may take half of one core.
+_HURRY_SEC, _PACE_IN_A_HURRY, _SHARE_IN_A_HURRY = 60.0, 2.0, 0.5
 #: The news are far behind, until nobody has said so for a while.  Every so often everything
 #: else gets its turn even so: that may go on for minutes.
 _AHEAD_SEC, _ASIDE_SEC = 2.0, 2.0
@@ -93,8 +94,8 @@ class Patrol:
         self._wake.set()
 
     @property
-    def _are_late(self) -> bool:
-        """The news?  (Until we know our way around there is nothing we could do about it.)"""
+    def news_are_late(self) -> bool:
+        """(Until we know our way around there is nothing we could do about it.)"""
         return time.monotonic() < self._late_until and self.known_until > 0
 
     def visit(self, folder: str, kind: int = NEW) -> None:
@@ -139,7 +140,7 @@ class Patrol:
             if not self._survive(self.step):
                 pause = _AFTER_A_FAILURE
             else:
-                pause = self._rounds.pause_ahead if self._are_late else self._rounds.pause
+                pause = self._rounds.pause_ahead if self.news_are_late else self._rounds.pause
             self._wake.wait(pause)
             self._wake.clear()
 
@@ -154,7 +155,7 @@ class Patrol:
             orders, self._orders = self._orders, []
         for order in orders:
             order()
-        rounds, late = self._rounds, self._are_late
+        rounds, late = self._rounds, self.news_are_late
         if self._were_late and not late:
             rounds.begin_again()                         # there is something left to do
         self._were_late, self.is_ahead = late, late and started < self._aside_at
@@ -162,7 +163,9 @@ class Patrol:
             self._take_in(rounds.look_ahead(seconds), rounds)
             return
         self._aside_at = started + _ASIDE_SEC
-        rounds.pace = _PACE_IN_A_HURRY if self.in_a_hurry else min(
-            max(_PACE_SEC, rounds.took * _REST), _PACE_LONGEST
-        )
+        if self.in_a_hurry:
+            rounds.pace, rounds.share = _PACE_IN_A_HURRY, _SHARE_IN_A_HURRY
+        else:
+            rounds.pace = min(max(_PACE_SEC, rounds.took * _REST), _PACE_LONGEST)
+            rounds.share = SHARE
         self._take_in(rounds.look(seconds), rounds)

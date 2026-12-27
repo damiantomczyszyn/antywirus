@@ -614,7 +614,6 @@ def test_a_document_is_missed_before_the_kernel_has_told_of_it(flooded, how, mon
     assert len([path for path in written if path.startswith(str(flooded.path))]) == 10, (
         "kto to był, widać po tym, ile zapisał"
     )
-    assert not flooded.monitor._patrol.in_a_hurry, "jądro milczy? tego jeszcze nikt nie wie"  # noqa: SLF001
     # In the end everybody has told of all of it.
     flooded.go_on()
     monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.0)

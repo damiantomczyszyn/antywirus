@@ -833,6 +833,27 @@ def test_everything_else_gets_its_turn_even_if_the_news_are_always_late(notified
     assert go_on("gone") < 30
 
 
+def test_comparing_everything_is_urgent_when_nobody_else_has_noticed(notified, monkeypatch):
+    """Documents are lost and the kernel is silent, so whoever has been suspended for it stands
+    still until we have been everywhere - and he may well be innocent."""
+    notified.looked_at |= set(notified.many(500, files=1))
+    notified.slowness = 0.001
+    monkeypatch.setattr(patrol, "time", notified.clock)
+    watch = patrol.Patrol(notified.rounds, lambda _news, _rounds: None, None)
+
+    def once() -> float:
+        started, moment = notified.clock.steady, notified.clock.wall
+        while watch.known_until <= moment:
+            watch.step(0.02)
+            notified.clock.go_on(max(0.001, notified.rounds.pause))
+        return notified.clock.steady - started
+
+    once()
+    assert once() > 30, "zwykle nie ma pośpiechu"
+    watch.hurry()
+    assert once() < 6
+
+
 def test_comparing_everything_takes_its_time(notified):
     """It must not be in the way of those who look at what has been reported."""
     notified.many(500, files=1)
