@@ -422,8 +422,8 @@ class Rounds:
         """The news are seconds behind, so go through the files we know without waiting for them.
 
         Only through those: in what is being unpacked there is nothing to lose yet.  Whatever is
-        said about a file may be said for a second time when the news come in.  Without any news
-        what is being unpacked is known to us as well, except for folders from *before* that.
+        said about a file may be said for a second time when the news come in.  Where there are
+        none, what is being unpacked is known to us as well, except for folders from *before*.
         """
         started, news = time.monotonic(), News(self.known_until)
         if seconds == math.inf or started > self._looking_ahead.due(_SOON_SEC):
@@ -445,7 +445,7 @@ class Rounds:
             else:
                 self._rest_of_it = None
         finally:
-            if self._known is None:          # nobody else will tell of these
+            if before < math.inf:            # nobody else will tell of these
                 self._recognise_moved()
                 self._errands.update(below)
             self._news, self._ahead = News(), False

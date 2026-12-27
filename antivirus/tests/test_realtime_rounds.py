@@ -744,6 +744,23 @@ def test_nor_are_thousands_of_new_files_if_there_are_no_news(tree):
     assert tree.look() == {}
 
 
+def test_nor_is_a_folder_forgotten_that_there_was_no_room_to_watch(notified):
+    """Next to the news from the kernel there may be folders that it says nothing about."""
+    names = notified.many(1000, files=1)
+    notified.slowness = 0.001
+    notified.looked_at |= set(names)
+    notified.go_on()
+    began = notified.clock.steady
+    notified.fill("x/nowy/y/e.txt")
+    notified.rounds.look_ahead(before=began)
+    said: dict[str, list] = {}
+    while "new" not in said:
+        notified.clock.go_on(max(notified.rounds.pause, 0.01))
+        said = notified.look(0.02)
+    assert said == {"new": ["x/nowy/y/e.txt"]}
+    assert notified.clock.steady - began < 6, "a nie dopiero, gdy przyjdzie na niego kolej"
+
+
 def test_nor_does_that_take_all_of_the_time(notified):
     """Whoever takes down the news needs it just as much."""
     names = notified.many(500, files=1)
