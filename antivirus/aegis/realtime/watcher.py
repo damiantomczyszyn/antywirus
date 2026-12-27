@@ -333,18 +333,19 @@ def _state(path: str, stamp: Sequence[int]) -> int:
     return hash((os.path.basename(path), *stamp[:3]))
 
 
-def _marks(path: str, stat: os.stat_result) -> tuple[int, int]:
+def _marks(path: str, stat: os.stat_result, data: bytes | None) -> tuple[int, int]:
     """Stand for this content under such a name, whichever folder it lies in.
 
     The first one is only the same if nothing has been done to the file.  The other one is as
-    well if it was renamed - or if somebody has written to it and put the date back, so it is
-    good for nothing unless we know that nobody has.
+    well if it was renamed - or if somebody has written to it and put the date back.  With the
+    *data* of a small file that makes a difference.  For a big one it is good for nothing,
+    unless we know that nobody has.
     """
     name = os.path.basename(path)
     if name.count(".") == 1 and name.isprintable() and not looks_runnable(name, b""):
         name = name[name.index(".") :].lower()       # nobody asks for the rest of it
     what = name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-    return hash((*what, stat.st_ctime_ns)), hash(what)
+    return hash((*what, stat.st_ctime_ns)), hash((*what, data))
 
 
 def _touched(stat: os.stat_result) -> float:
@@ -1566,10 +1567,12 @@ class RealtimeMonitor:
             stat = os.stat(item.path, follow_symlinks=bool(self._config.follow_symlinks))
         except (OSError, ValueError):
             return False
-        same, renamed = _marks(item.path, stat)
+        # Would we have been told if somebody had written to it?
+        told = self._patrol is not None and not (item.secret or self._is_polled(item.path))
+        same, renamed = _marks(item.path, stat, finding.data)
         for harmless in self._harmless:
             then = harmless.get(same)
-            if then is None and not item.wrote:
+            if then is None and not item.wrote and (told or finding.data is not None):
                 then = harmless.get(renamed)
             if then is not None:
                 return then == self._database_state()
@@ -1582,7 +1585,8 @@ class RealtimeMonitor:
         except (OSError, ValueError):
             return
         if _stamp(stat)[:3] == check.stamp:
-            self._harmless[0].update(dict.fromkeys(_marks(check.path, stat), database))
+            marks = _marks(check.path, stat, check.data)
+            self._harmless[0].update(dict.fromkeys(marks, database))
             if len(self._harmless[0]) > 2 * _MOST_HARMLESS:
                 self._harmless = {}, self._harmless[0]
 

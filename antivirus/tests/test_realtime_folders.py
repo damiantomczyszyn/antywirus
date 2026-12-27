@@ -256,6 +256,22 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
 
 
 @pytest.mark.parametrize("backend", BOTH)
+@pytest.mark.parametrize("size", [68, 300_000], ids=["maly", "duzy"])
+def test_what_only_seems_to_have_another_name_is_checked(guard, size, backend):
+    """Somebody has written something else into it and put the date back before renaming it.
+    Without the kernel nobody tells us about that."""
+    monitor = guard(backend)
+    old, new = guard.folder / "lista.txt", guard.folder / "zakupy.txt"
+    old.write_bytes(b"x" * size)
+    assert wait(lambda: monitor.status()["scanned"] == 1 and quiet(monitor))
+    before = old.stat()
+    old.write_bytes(b"y" * size)
+    os.utime(old, ns=(before.st_atime_ns, before.st_mtime_ns))
+    old.rename(new)
+    assert wait(lambda: monitor.status()["scanned"] >= 2, 5)
+
+
+@pytest.mark.parametrize("backend", BOTH)
 def test_a_folder_that_gets_its_name_in_the_end_is_checked(guard, eicar_bytes, backend):
     """That is how archives are unpacked.  What was in it may still be waiting then."""
     old, new = guard.folder / ".rozpakowywane", guard.folder / "Paczka"

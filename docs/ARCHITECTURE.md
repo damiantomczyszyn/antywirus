@@ -205,7 +205,8 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
   Pojedynczy przemianowany plik też nie jest sprawdzany drugi raz, chyba że coś się
   w nim zmieniło, nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie więcej
-  niż wtedy.
+  niż wtedy. Bez zawiadomień z jądra nikt nie powie, że w pliku coś zapisano i cofnięto
+  jego datę, więc mały plik Aegis poznaje wtedy po treści, a duży sprawdza jeszcze raz.
 
 ### Zachowanie (`behavior.py`)
 
