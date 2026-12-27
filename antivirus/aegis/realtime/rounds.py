@@ -34,6 +34,7 @@ import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from heapq import heapify, heappop, heappush
 
 __all__ = [
     "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
@@ -89,6 +90,10 @@ _TOLD_SEC = 2.0
 #: be too fresh for ever.
 _SOON_SEC, _SOON_LONGEST = 2.5, 20.0
 _MOST_SOON = 256
+
+#: So many folders at most are searched for a file that is not where it was, the last ones to
+#: change first.  While a big archive is being unpacked there are thousands of new ones.
+_MOST_SEARCHED = 256
 
 #: Which folders in this one to go on with: those that are new, those as well that nobody has
 #: been able to look at so far, or all of them.
@@ -178,6 +183,16 @@ class _Listing:
 
 
 @dataclass(slots=True)
+class _Missing:
+    """A file that is not where it was.  It may only have been moved."""
+
+    stamp: Stamp
+    since: float                         # we have known since then (that clock only goes on),
+    seen: float                          # it was still there then (by the one on the wall),
+    elsewhere: float = math.inf          # and that is when it was found in another place
+
+
+@dataclass(slots=True)
 class _Duty:
     """Something that is done over and over, but must not take more than its share."""
 
@@ -203,8 +218,9 @@ class Rounds:
     unless they have been changed after *since*.
 
     Next to the news from the kernel, *known* tells whether somebody has looked at a file in
-    this very state already, or (``None``) is about to.  Everything is gone through every now
-    and then in this case, and that is all.
+    this very state already, or (``None``) is about to.  And that a file is gone is only news as
+    long as it is *missed*.  Everything is gone through every now and then in this case, and
+    that is all.
 
     What lies on a drive that is *far* away is not news just because the drive is: to look into
     all of it means to fetch it first.  Nor is what a *view* shows of other folders.
@@ -217,6 +233,7 @@ class Rounds:
         since: float = math.inf,
         follow: bool = False,
         known: Callable[[str, Stamp], bool | None] | None = None,
+        missed: Callable[[str], bool] = lambda path: True,
         far: Callable[[int], bool] = lambda device: False,
         view: Callable[[int], bool] = lambda device: False,
         limit: int = MOST_FILES,
@@ -224,7 +241,7 @@ class Rounds:
         self._read = read
         self._since = since * 1e9
         self._follow = follow
-        self._known = known
+        self._known, self._is_missed = known, missed
         self._far, self._view = far, view
         self._limit = limit
         #: Every so many seconds, unless that would take too much: more than this *share* of
@@ -252,7 +269,7 @@ class Rounds:
         self._errands: dict[str, int] = {}
         # Not where they were, and since when they are missing.  They may turn up in a folder
         # that has yet to be asked.
-        self._gone: dict[str, tuple[Stamp, float]] = {}
+        self._gone: dict[str, _Missing] = {}
         self._gone_folders: dict[str, float] = {}
 
         self._news = News()
@@ -316,6 +333,9 @@ class Rounds:
         self.known_until -= seconds
         for listing in self._seen.values():
             listing.when -= seconds
+        for file in self._gone.values():
+            file.seen -= seconds
+            file.elsewhere -= seconds
         self._busy.clear()
 
     # ------------------------------------------------------------------
@@ -386,13 +406,9 @@ class Rounds:
         self._recognise_moved()
         if all_asked:
             wait = _TOLD_SEC if self._known is not None else 0.0
-            for path, (_stamp_then, since) in list(self._gone.items()):
-                if since <= time.monotonic() - wait:
-                    news.gone.append(path)
-                    del self._gone[path]
-            self.known_until = min(
-                [began, *(listing.when for listing in self._seen.values())]
-            ) - wait
+            compared = min([began, *(listing.when for listing in self._seen.values())])
+            self._tell_what_is_gone(time.monotonic() - wait, compared)
+            self.known_until = compared - wait
         self._news = News()                  # that one can be big
         return news
 
@@ -464,7 +480,7 @@ class Rounds:
                 self._errands.update(below)
             self._news, self._ahead = News(), False
             self._looking_ahead.done(time.monotonic() - started)
-        news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
+        news.missing = {path: file.stamp for path, file in self._gone.items()}
         return news
 
     def _glance_at(self, folders: list[str]) -> Iterator[str]:
@@ -832,7 +848,7 @@ class Rounds:
         if waiting:
             self._keep(now, files)
         for name, stamp in old.items():
-            self._gone.setdefault(inside + name, (stamp, time.monotonic()))
+            self._gone.setdefault(inside + name, _Missing(stamp, time.monotonic(), before.when))
         if latest or old:
             self._note_busy(folder, min(latest / 1e9 if latest else math.inf, time.time()))
 
@@ -909,7 +925,8 @@ class Rounds:
         if not news.new or not self._gone:
             return
         places = {
-            (stamp[4], *stamp[:2]): path for path, (stamp, _s) in self._gone.items() if stamp[4]
+            (file.stamp[4], *file.stamp[:2]): path for path, file in self._gone.items()
+            if file.stamp[4]
         }
         new, news.new = news.new, []
         for path, stamp in new:
@@ -920,13 +937,82 @@ class Rounds:
                 news.moved.append((old, path, stamp))
                 del self._gone[old]
 
+    def _tell_what_is_gone(self, late: float, compared: float) -> None:
+        """It has been missing since then at least, and *compared* is when everything was."""
+        missing = [path for path, file in self._gone.items() if file.since <= late]
+        missed = [path for path in missing if self._is_missed(path)]
+        # Where it was found we have been since then, too.  So nobody goes there to look.
+        news = [path for path in missed if self._gone[path].elsewhere < compared]
+        self._news.gone += news + self.gone_for_good(missed)
+        for path in {*missing}.difference(missed).union(self._news.gone):
+            del self._gone[path]
+
+    def gone_for_good(self, missing: Iterable[str]) -> list[str]:
+        """Which of these are in no other folder, either?
+
+        Somebody may encrypt his documents himself and put the originals away.  Whoever sees
+        that a file is not where it was does not know yet, and when the news are late it takes
+        a while until the kernel says so.  Those that have been found once are left out.
+        """
+        paths = [path for path in missing if self._gone[path].elsewhere == math.inf]
+        found = self._find(paths) if paths else set()
+        for path in found:
+            self._gone[path].elsewhere = time.time()
+        return [path for path in paths if path not in found]
+
+    def _find(self, paths: list[str]) -> set[str]:
+        """Those that are somewhere else now: in a folder that is new, or has changed since they
+        were last seen."""
+
+        def age(folder: str) -> float:
+            """How long ago has something been put in there, or taken away?"""
+            try:
+                info = os.stat(folder)
+            except (OSError, ValueError):
+                return math.inf
+            return now - max(info.st_mtime, info.st_ctime)
+
+        def itself(name: str, stamp: Stamp) -> tuple[int | str, int, int]:
+            return stamp[4] or name, stamp[0], stamp[1]      # a list on Windows has no numbers
+
+        now, found, wanted, signs = time.time(), set(), {}, set()
+        for path in paths:
+            name, stamp = os.path.basename(path), self._gone[path].stamp
+            wanted[itself(name, stamp)] = path
+            signs |= {name, stamp[4]}
+        longest = now - min(self._gone[path].seen for path in paths) + _COARSE_GRAIN_SEC
+        todo = [
+            (age(folder), folder) for folder, listing in self._seen.items()
+            if not self._far(listing.itself[0])
+        ]
+        todo = [(its_age, folder) for its_age, folder in todo if its_age <= longest]
+        heapify(todo)
+        for _ in range(_MOST_SEARCHED):
+            if not todo or not wanted:
+                break
+            _age, folder = heappop(todo)
+            try:
+                files, below = self._read(folder)
+                for entry in files:
+                    if entry.name in signs or entry.inode() in signs:
+                        stamp = stamp_of(entry.stat(follow_symlinks=self._follow))
+                        found.add(wanted.pop(itself(entry.name, stamp), ""))
+            except (OSError, ValueError):
+                continue
+            for name in below:
+                path = os.path.join(folder, name)
+                if path not in self._seen:
+                    heappush(todo, (age(path), path))
+        return found - {""}
+
     def _empty_gone_folders(self) -> None:
         for gone, since in self._gone_folders.items():
             if gone in self._seen and not os.path.lexists(gone):
                 for folder in self._below(gone):
                     inside = os.path.join(folder, "")
-                    for name, stamp in self._seen[folder].files().items():
-                        self._gone[inside + name] = stamp, since
+                    before = self._seen[folder]
+                    for name, stamp in before.files().items():
+                        self._gone[inside + name] = _Missing(stamp, since, before.when)
                 self._forget(gone)
         self._gone_folders.clear()
 

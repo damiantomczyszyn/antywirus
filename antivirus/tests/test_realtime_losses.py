@@ -372,6 +372,13 @@ def a_folder_emptied_and_filled(folder: Folder) -> None:
     backups_from_a_server(folder)
 
 
+def originals_put_away(folder: Folder) -> None:
+    """Somebody encrypts his documents himself, and keeps the originals in another place."""
+    for path in sorted((folder.path / "rok").glob("wakacje*.jpg")):
+        path.with_name(path.name + ".gpg").write_bytes(noise(path.stat().st_size + 28, path.name))
+        path.rename(folder.path / "kopie" / path.name)
+
+
 def exiftool(folder: Folder) -> None:
     for path in sorted((folder.path / "rok").glob("*.jpg")):
         changed = path.with_name(path.name + "_exiftool_tmp")
@@ -424,7 +431,8 @@ INTACT = {
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
     "stare-kopie-znikaja": last_weeks_backups_go, "zrzut-bazy": a_dump_encrypted_and_deleted,
     "budowanie-strony": a_web_site_built_again, "synchronizacja": a_folder_emptied_and_filled,
-    "exiftool": exiftool, "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
+    "oryginaly-gdzie-indziej": originals_put_away, "exiftool": exiftool,
+    "zapisywanie": saved_in_every_way, "przenoszenie": folders_moved_around,
     "chmod": new_rights_for_everybody, "te-same-prawa": the_same_rights_again,
 }
 
@@ -651,7 +659,7 @@ def test_ordinary_work_loses_nothing_while_the_news_are_late(flooded, monkeypatc
         )
         for work in (
             exiftool, a_web_site_built_again, a_dump_encrypted_and_deleted, backups_from_a_server,
-            last_weeks_backups_go,
+            last_weeks_backups_go, originals_put_away,
         ):
             work(flooded)
             flooded.look()
@@ -927,7 +935,7 @@ def test_two_may_come_across_them_at_the_same_time(config, bus, monkeypatch):
 
     def take_in(some: list[Path]) -> None:
         touched = [(str(path), rounds.stamp_of(path.stat())) for path in some]
-        monitor._take_in(rounds.News(touched=touched), secret=True)       # noqa: SLF001
+        monitor._take_in(rounds.News(touched=touched), monitor._rounds, secret=True)  # noqa: SLF001
 
     real = monitor._read_prefix                                           # noqa: SLF001
 

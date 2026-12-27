@@ -71,6 +71,17 @@ class Tree:
             path.write_text(content)
             os.utime(path, (self.clock.time(),) * 2)
 
+    def move(self, old: str, new: str) -> None:
+        (self.top / new).parent.mkdir(parents=True, exist_ok=True)
+        (self.top / old).rename(self.top / new)
+        self.changed(old, new)
+
+    def changed(self, *names: str) -> None:
+        """Something has just come into the folders of these files, or gone."""
+        for name in names:
+            for folder in (self.top / name).parents[: len(Path(name).parts)]:
+                os.utime(folder, (self.clock.time(),) * 2)
+
     def many(self, folders: int, files: int = 3) -> list[str]:
         names = [f"f{folder:03d}/d{file}.txt" for folder in range(folders) for file in range(files)]
         self.fill(*names)
@@ -450,6 +461,39 @@ def test_what_has_been_moved_between_two_looks_is_not_said_to_be_gone(big):
     assert when["new"] <= when["gone"]
 
 
+def test_nor_is_what_is_moved_while_somebody_is_going_through_the_folders(tree):
+    """Its new folder had been looked at already, and the old one had not."""
+    files = {"a": "umowa.txt", "b": "faktura.txt"}
+    tree.fill(*(f"{folder}/{name}" for folder, name in files.items()))
+    assert tree.look() == {}
+    read, moved = tree.rounds._read, []
+
+    def moved_in_between(folder: str) -> tuple[list, list]:
+        listed, first = read(folder), os.path.basename(folder)
+        if first in files and not moved:
+            other = "b" if first == "a" else "a"
+            moved.append((f"{other}/{files[other]}", f"{first}/{files[other]}"))
+            tree.move(*moved[0])
+        return listed
+
+    tree.fill("a/nowy.txt", "b/nowy.txt")
+    tree.rounds._read = moved_in_between
+    assert tree.look() == {"new": ["a/nowy.txt", "b/nowy.txt"]} and moved
+    assert tree.look() == {"moved": moved}
+    assert tree.look() == {}
+    (tree.top / moved[0][1]).unlink()
+    assert tree.look() == {"gone": [moved[0][1]]}
+
+
+def test_a_file_that_went_where_nobody_looks_is_gone_in_the_end(tree):
+    """There has to be an end to the search."""
+    tree.fill("a/umowa.txt", "poza/x.txt")
+    tree.left_out.add("poza")
+    assert tree.look() == {}
+    tree.move("a/umowa.txt", "poza/umowa.txt")
+    assert tree.look() == {"gone": ["a/umowa.txt"]}
+
+
 def test_one_huge_folder_does_not_hold_up_the_others(tree):
     tree.many(500, files=1)
     tree.fill("wielki/a.txt")
@@ -717,6 +761,72 @@ def test_late_news_are_not_waited_for(notified):
             said.setdefault(kind, []).extend(names)
         notified.clock.go_on(notified.rounds.pause)
     assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
+
+
+@pytest.mark.parametrize("place", ["y/a.txt", "x/a.txt", "nowy/a.txt", "nowy/2026/01/a.txt", "a.old"])
+def test_what_somebody_has_put_away_is_not_gone(notified, place):
+    """He has encrypted his documents himself, and keeps the originals.  The kernel is going to
+    say so, but its news are late."""
+    notified.fill("y/z.txt")
+    notified.go_on()
+    notified.clock.go_on(100)
+    notified.rounds.look_ahead()
+    notified.clock.go_on(1)
+    (notified.top / "b.txt").unlink()
+    notified.move("a.txt", place)
+    missing = [str(notified.top / name) for name in ("a.txt", "b.txt")]
+    assert sorted(notified.rounds.look_ahead().missing) == missing
+    assert notified.rounds.gone_for_good(missing) == missing[1:]
+    # It is still missing, but nobody searches for it a second time.
+    assert sorted(notified.rounds.look_ahead().missing) == missing
+    notified.read.clear()
+    assert notified.rounds.gone_for_good(missing[:1]) == [] == notified.read
+
+
+def test_another_file_in_a_new_folder_is_not_the_one_that_is_gone(notified):
+    """The number of a file that has been deleted is given to the next one."""
+    (notified.top / "a.txt").unlink()
+    notified.fill("y/a.txt")
+    os.utime(notified.top / "y/a.txt", (1e9, 1e9))
+    notified.changed("y/a.txt")
+    missing = str(notified.top / "a.txt")
+    assert list(notified.rounds.look_ahead().missing) == [missing]
+    assert notified.rounds.gone_for_good([missing]) == [missing]
+
+
+def test_nor_for_what_the_kernel_has_told_of(notified):
+    notified.rounds._is_missed = lambda path: not path.endswith("a.txt")
+    searched, search = [], notified.rounds._find
+    notified.rounds._find = lambda paths: searched.append([*paths]) or search(paths)
+    for name in ("a.txt", "b.txt"):
+        (notified.top / name).unlink()
+        notified.changed(name)
+        notified.clock.go_on(10)
+        said = [news for _ in range(3) for news in notified.go_on()]
+        assert said == ([] if name == "a.txt" else [{"gone": [name]}])
+    assert searched == [[str(notified.top / "b.txt")]]
+
+
+def test_nobody_searches_everything_for_it(notified, monkeypatch):
+    """While a big archive is being unpacked there are thousands of new folders, and somebody
+    is waiting to hear whether his document is gone."""
+    unpacked = [f"paczka/{folder}/x.txt" for folder in range(300)]
+    notified.fill(*unpacked)
+    notified.changed(*unpacked)
+    monkeypatch.setattr(module, "_MOST_SEARCHED", 50)
+    notified.clock.go_on(5)
+    notified.move("a.txt", "sejf/a.txt")
+    paths = {name: str(notified.top / name) for name in ("a.txt", "b.txt")}
+    assert list(notified.rounds.look_ahead().missing) == [paths["a.txt"]]
+    notified.read.clear()
+    assert notified.rounds.gone_for_good([paths["a.txt"]]) == []
+    assert len(notified.read) < 5, "najpierw tam, gdzie coś zmieniło się na końcu"
+    (notified.top / "b.txt").unlink()
+    notified.changed("b.txt")
+    notified.rounds.look_ahead()
+    notified.read.clear()
+    assert notified.rounds.gone_for_good([paths["b.txt"]]) == [paths["b.txt"]]
+    assert len(notified.read) == 50
 
 
 FOLDERS, FILES, QUESTION = 100, 40, 0.0001

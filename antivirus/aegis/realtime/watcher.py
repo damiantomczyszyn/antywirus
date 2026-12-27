@@ -2274,6 +2274,7 @@ class RealtimeMonitor:
         return Rounds(
             self._read_and_watch if beside else self._read_folder, since=time.time(),
             follow=bool(self._config.follow_symlinks), known=self._is_known if beside else None,
+            missed=lambda path: not beside or path in self._documents,
             far=self._mounts.is_far, view=self._mounts.is_view, limit=MOST_FILES,
         )
 
@@ -2301,7 +2302,7 @@ class RealtimeMonitor:
             news = look()
             elsewhere = tuple(self._notice_drives())
             news.gone = [path for path in news.gone if not path.startswith(elsewhere)]
-            self._take_in(news)
+            self._take_in(news, rounds)
             self._note_the_end_of_the_list(rounds)
         else:
             wanted = [os.path.dirname(folder) for folder in self._unwatched]
@@ -2312,7 +2313,7 @@ class RealtimeMonitor:
             news = look()
             for changes in (news.found, news.new, news.changed, news.touched):
                 changes[:] = [it for it in changes if not self._was_looked_at(*it)]
-            self._take_in_secrets(news)
+            self._take_in_secrets(news, rounds)
         for folder in rounds.uncovered:
             self._mention(
                 f"W katalogu {folder} jest za dużo plików, żeby pilnować wszystkich. "
@@ -2327,22 +2328,22 @@ class RealtimeMonitor:
 
     def _take_in_patrol(self, news: News, rounds: Rounds) -> None:
         """What has been noticed next to the news from the kernel."""
-        self._take_in_secrets(news)
+        self._take_in_secrets(news, rounds)
         self._note_the_end_of_the_list(rounds)
         if rounds.known_until > news.since:              # everything has been compared
             self._told = set(), self._told[0]
             no_room, self._no_room = self._no_room, set()
             self._look_ourselves(no_room, only=not rounds.uncovered)
 
-    def _take_in_secrets(self, news: News) -> None:
+    def _take_in_secrets(self, news: News, rounds: Rounds) -> None:
         """What has turned out to be different without a word from the kernel."""
         self._notice_drives()
         # Of most that has been moved or deleted it has told us, and the register is ahead.
         news.folders = [(old, path) for old, path in news.folders if not os.path.lexists(old)]
         news.gone = [path for path in news.gone if path in self._documents]
-        self._take_in(news, secret=True)
+        self._take_in(news, rounds, secret=True)
 
-    def _take_in(self, news: News, *, secret: bool = False) -> None:
+    def _take_in(self, news: News, rounds: Rounds, *, secret: bool = False) -> None:
         """Queue what has turned out to be different."""
 
         def when(stamp: Stamp) -> float | None:
@@ -2384,9 +2385,11 @@ class RealtimeMonitor:
             self.submit(path, BehaviorKind.FILE_MODIFY, secret=secret)
         for path in news.gone:
             self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
-        for path in news.missing:            # of all others the kernel will tell in good time
-            if path in self._copied and path in self._documents:
-                self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
+        missing = [                          # of all others the kernel will tell in good time
+            path for path in news.missing if path in self._copied and path in self._documents
+        ]
+        for path in rounds.gone_for_good(missing):
+            self.submit(path, BehaviorKind.FILE_DELETE, secret=secret)
 
     def _ruined_secretly(self, touched: dict[str, int]) -> list[str]:
         """Something was done to these documents, but their size and date are what they were.
