@@ -1,0 +1,250 @@
+{
+ "commits": [
+  {
+   "sha": "9b75c7cf346be2ac919067ac6e0e40771af95288",
+   "subject": "Watch a protected folder that is a link"
+  },
+  {
+   "sha": "02b683890e57b342f068e4ca3f807247574b6179",
+   "subject": "Look at changed documents before the files of a big archive"
+  },
+  {
+   "sha": "c3e5f919738c78264fe3d7fed5d46c04a45997c3",
+   "subject": "Do not start over when there were too many new files for the queue"
+  },
+  {
+   "sha": "cdfb43c94d70cf59db02b3b65ece31a1b62d65ad",
+   "subject": "Without watchdog, guard all folders, not just the first 50,000 files"
+  },
+  {
+   "sha": "1950eacde10c5259405301a17d6469d4c69bc39c",
+   "subject": "Notice changes that the kernel does not report"
+  },
+  {
+   "sha": "10a0c3c98efedb3d67abba6dfbbd5b42633805b4",
+   "subject": "Notice drives, folders moved in and a full inotify limit"
+  },
+  {
+   "sha": "bf72a1f95a843d0010566751eef0725e6703613d",
+   "subject": "Do not check files again because their folder was renamed"
+  },
+  {
+   "sha": "e8951c5972192cadcd67f1b370b4b004de754c4b",
+   "subject": "Look at the documents ourselves while the news about them are late"
+  },
+  {
+   "sha": "a193ccd34411d2b780d203cae48974ff4a9beee3",
+   "subject": "Do not let encrypted copies wait behind the files of a big archive"
+  },
+  {
+   "sha": "8637ee074d9ba8d7f9f04154203ecff33806fec0",
+   "subject": "Look at a missing document together with what may be left of it"
+  },
+  {
+   "sha": "83d45f05d45c1910a1e0ebf29802e0740462483c",
+   "subject": "Without watchdog, look after the documents while an archive is unpacked"
+  },
+  {
+   "sha": "d1ab5bdd988d04b48d0f0630cb4341fcb4fdb7f2",
+   "subject": "Do not forget a new folder inside one there was no room to watch"
+  },
+  {
+   "sha": "07126916ee2a950052884d33be25f9d5ad7442ec",
+   "subject": "Let a test about renamed files wait until nobody is looking at them"
+  },
+  {
+   "sha": "7a14f771430a6507521974d4f72679fcab0b1157",
+   "subject": "Let tests of losses use files the way programs really write them"
+  },
+  {
+   "sha": "026a131660b17f4b373d901a89b6294fa81b5bcc",
+   "subject": "Let two tests about folders not depend on the very moment"
+  },
+  {
+   "sha": "5ee2981a1ad2aacafc4b490561f8eb603d01780a",
+   "subject": "Do not take the files of a container for those on a network drive"
+  },
+  {
+   "sha": "53aa9830012d52d157d84b812022496edbbf6608",
+   "subject": "Let two tests use noise that never looks like anything else"
+  },
+  {
+   "sha": "5dec18ac1fe36963e601625dd542692fa08fa9c5",
+   "subject": "Ask the kernel again whenever protection is switched on"
+  },
+  {
+   "sha": "3f84a7b7c949a1abe6a16c61cc71445fa4fb191a",
+   "subject": "Do not take late news for none, and compare quickly if there are none"
+  },
+  {
+   "sha": "2ac447b06aac6ec3090d7308cfb8d9664e2f3abe",
+   "subject": "Come across an attack soon, however many other files there are"
+  },
+  {
+   "sha": "0c8407044e5dc93486cfbf01d30fc1a51df684b6",
+   "subject": "Remember that a file was written to when it is renamed in the rush"
+  },
+  {
+   "sha": "6ff965b57d5c06889d00c9308446f3de0ba300ac",
+   "subject": "Let two look at the same documents without losing other news"
+  },
+  {
+   "sha": "5e0e3c9a027f56e30788ed54e441a5fd34b66fa5",
+   "subject": "Go on listening whatever goes wrong with a single message"
+  },
+  {
+   "sha": "428274123ac26ffb0c81307125edc03191ba4628",
+   "subject": "Let a test hook into what is the same on the main line"
+  },
+  {
+   "sha": "e9bf169bf7c4de818527ed97f4e371b84d1528d3",
+   "subject": "Check a file under a new name if somebody may have written to it"
+  },
+  {
+   "sha": "4faf8bd421ca6505fb3ffbfec1cb22ab5f586b15",
+   "subject": "Let nothing but proof count for a file that has been checked"
+  },
+  {
+   "sha": "df967bc3d8073a7f819c0dccb3f3e927459fe8c2",
+   "subject": "Let the test about the limit without watchdog do without it"
+  },
+  {
+   "sha": "3ad1131b95a5a734b02e9e49f1fd18287e203cfa",
+   "subject": "Do not count twice what was noticed before the kernel told of it"
+  },
+  {
+   "sha": "d24523811f07a2a30a7fb034cd25f82d2edc45e2",
+   "subject": "Do not take documents that were put away for deleted ones"
+  },
+  {
+   "sha": "6c4f86ca958713c836a26dc2a4bb674a47693ac5",
+   "subject": "Do not take a file moved between two protected folders for deleted"
+  },
+  {
+   "sha": "8695579e591561fb838d26874842cdd40d39d5f1",
+   "subject": "Tell copies by their length while the news are late"
+  },
+  {
+   "sha": "a5c538a4c705fa257b5330f9625ad88613628293",
+   "subject": "Do not let deleted documents wait behind more and more copies"
+  },
+  {
+   "sha": "6f062662161fbc53a96d7eb69e39e0eaeece0a28",
+   "subject": "Leave the rest alone when protection is switched off, and say so"
+  },
+  {
+   "sha": "e56a5e3a5c489f1503c14b74d4656f9dfae05983",
+   "subject": "Do not let an attack hide among thousands of folders"
+  },
+  {
+   "sha": "7341f05a14654393e301df9d14f2935c224e212c",
+   "subject": "Let the documents in the tests about the queue be as long as real ones"
+  },
+  {
+   "sha": "cdccffa6b865d022cdc10e901214dd56c75957b5",
+   "subject": "Look for documents that were put away where people put them"
+  }
+ ],
+ "findings": [
+  {
+   "id": "straty 3",
+   "status": "fixed",
+   "change": "A protected folder that is a symbolic link is watched at the place it leads to, with watchdog 7.1.1, with 3.0.0 and without watchdog. If the link later leads elsewhere, protection follows it. Links met below a protected folder stay unfollowed; ARCHITECTURE says so. Commit 9b75c7c.",
+   "tests": [
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_folders.py: test_a_protected_folder_that_is_a_link_is_watched, test_a_link_that_leads_somewhere_else_now_is_followed_there, test_links_met_on_the_way_are_left_alone, test_links_are_watched_if_they_are_to_be_followed"
+   ],
+   "seen_failing": "On dad65cd, because of the defect: the [watchdog] variants of the first two, and test_links_are_watched_if_they_are_to_be_followed. The [polling] variants and test_links_met_on_the_way_are_left_alone passed there; they are guards.",
+   "side_effects": "Reviewer's 3_dowiazanie.sh on the final commit: all three viruses taken with both versions of watchdog."
+  },
+  {
+   "id": "straty 1",
+   "status": "fixed",
+   "change": "(1) Changes of known documents, their disappearance and copies named after them are looked at before new files, also those that come in while a batch is under way; new files still get their share. (2) A full queue no longer drops changes of documents in favour of new files; new files that do not fit are caught up with later instead of starting all over. (3) Nothing in a renamed folder is checked again. (4) While the kernel's own news are seconds late because of a flood of new files, Aegis asks for the known files and folders itself, recognises copies by name or by a constant difference in length, and looks for a missing document in other folders before it counts as deleted. Commits 02b6838, c3e5f91, bf72a1f, e8951c5, a193ccd, 8637ee0, 83d45f0, 3f84a7b, 2ac447b, 0c84070, e9bf169, 4faf8bd, 3ad1131, d245238, 6c4f86c, 8695579, a5c538a, e56a5e3, cdccffa.",
+   "tests": [
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_watcher.py: test_changes_of_documents_come_before_new_files, test_so_do_those_that_come_in_while_new_files_are_gone_through, test_new_files_do_not_wait_for_ever, test_no_change_of_a_document_is_dropped_for_the_sake_of_new_files, test_a_copy_is_looked_at_before_the_original_is_missed, test_an_encrypted_copy_next_to_its_document_does_not_wait_either, test_not_even_these_come_before_what_is_changed_in_place, test_nor_is_there_too_little_room_for_it, test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end, test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_seen, test_nor_does_its_end_wait_behind_more_and_more_copies, test_a_copy_that_was_recognised_does_not_wait_for_a_search, test_nothing_is_held_up_by_deleting_a_lot_meanwhile, test_nobody_stands_still_until_it_is_clear_what_became_of_a_document, test_a_document_written_anew_while_it_is_missed, test_catching_up_does_not_mean_starting_all_over, test_what_has_come_and_gone_meanwhile_is_not_waited_for, test_nobody_claims_to_have_checked_what_was_too_much, test_without_notifications_somebody_has_a_look_in_between, test_going_through_the_folders_is_urgent_while_documents_are_lost, test_who_wrote_a_file_is_a_question_about_the_moment_it_was_written, test_and_not_about_the_moment_there_was_room_for_it, test_nor_about_the_moment_it_got_another_name, test_another_name_does_not_hide_that_there_is_something_else_in_it, test_who_was_ahead_of_the_news_cannot_say_that_there_are_none",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_losses.py: test_a_document_is_missed_before_the_kernel_has_told_of_it, test_ordinary_work_loses_nothing_while_the_news_are_late, test_nobody_goes_ahead_of_news_that_come_in_as_it_happens, test_new_files_are_left_to_a_kernel_that_is_late, test_what_was_noticed_before_the_kernel_told_of_it_does_not_count_twice, test_a_document_that_was_only_moved_is_not_gone",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_folders.py: test_renaming_a_folder_is_no_reason_to_check_all_of_it, test_what_has_been_checked_is_not_checked_again_because_of_its_path, test_what_only_seems_to_have_another_name_is_checked, test_what_got_another_name_before_it_was_checked_is_checked_under_that, test_not_even_big_files_are_checked_again_because_of_their_folder, test_a_folder_that_gets_its_name_in_the_end_is_checked, test_also_if_it_gets_it_while_somebody_is_looking, test_or_while_it_is_being_checked, test_a_folder_that_was_left_out_so_far_is_checked, test_what_is_known_about_a_file_goes_along_with_it",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_rounds.py: test_late_news_are_not_waited_for, test_what_somebody_has_put_away_is_not_gone, test_nor_if_it_is_still_waiting_where_it_is_now, test_another_file_in_a_new_folder_is_not_the_one_that_is_gone, test_nor_for_what_the_kernel_has_told_of, test_nobody_searches_everything_for_it, test_a_search_does_not_take_longer_where_there_are_many_folders, test_whoever_puts_files_away_has_one_place_for_them, test_nobody_puts_his_files_away_into_the_depths_of_a_project, test_where_several_are_nowhere_nobody_searches_everywhere_for_the_next_ones, test_copies_are_told_by_their_length_while_the_news_are_late, test_what_has_nothing_to_do_with_each_other_is_not_taken_for_copies, test_whoever_ruins_files_is_met_long_before_all_of_them_have_been_looked_at, test_nor_does_it_help_him_that_there_are_many_folders, test_copies_and_deletions_are_met_even_sooner, test_every_file_is_asked_for_all_the_same, test_not_everything_can_be_told_from_a_list, test_without_any_news_he_is_met_just_as_soon, test_nor_can_he_hide_among_thousands_of_folders, test_nor_are_thousands_of_new_files_if_there_are_no_news, test_nor_does_that_take_all_of_the_time, test_everything_else_gets_its_turn_even_if_the_news_are_always_late",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_checks.py: test_what_is_waiting_goes_along_with_its_folder",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_mounts.py: test_not_everywhere_is_there_a_record_of_changes"
+   ],
+   "seen_failing": "I ran all new tests that can run there on dad65cd (stand-ins for the missing modules): 56 cases failed, 25 passed, for all findings together. For this finding, failed because of the defect: test_changes_of_documents_come_before_new_files (0 == 10), test_so_do_those_that_come_in..., test_no_change_of_a_document_is_dropped... (60 == 40), test_nor_is_there_too_little_room_for_it, test_not_even_these..., test_an_encrypted_copy_next_to_its_document..., test_what_may_be_left..., test_a_document_that_is_gone_is_not_forgotten..., test_nothing_is_held_up_by_deleting... (0 == 300), test_a_document_written_anew..., test_what_has_come_and_gone..., test_catching_up..., test_nobody_claims... (0 == 24), test_who_wrote... ([0] == [30]), test_and_not_about_the_moment_there_was_room... (1 == 24), test_a_document_is_missed_before_the_kernel_has_told_of_it. Failed there only because the internals they use do not exist: test_renaming_a_folder..., test_going_through_the_folders_is_urgent..., test_who_was_ahead..., test_without_notifications..., test_new_files_are_left_to_a_kernel..., test_nobody_goes_ahead..., test_what_is_waiting_goes_along.... Passed there (guards): test_a_copy_is_looked_at_before..., test_new_files_do_not_wait_for_ever, test_nobody_stands_still..., the three tests about a folder that gets its name in the end, while somebody is looking or while being checked, test_a_folder_that_was_left_out_so_far..., test_what_is_known_about_a_file.... Seen failing on the commit before the respective later repair: test_whoever_ruins_files... (1.07 s, must be < 0.16), test_copies_and_deletions..., test_without_any_news... (5.59 s, < 1.38), test_not_everything_can_be_told_from_a_list, test_who_was_ahead..., test_nor_about_the_moment_it_got_another_name, test_another_name_does_not_hide..., test_what_only_seems_to_have_another_name..., test_what_got_another_name... [watchdog], test_what_was_noticed_before... [.txt.old, .html], test_a_document_that_was_only_moved... [watchdog] (30 of 30 lost), test_nor_if_it_is_still_waiting..., test_what_somebody_has_put_away..., test_copies_are_told_by_their_length..., test_what_has_nothing_to_do_with_each_other..., test_nor_does_its_end_wait..., test_a_search_does_not_take_longer..., test_whoever_puts_files_away..., test_where_several_are_nowhere..., test_nor_can_he_hide... (4.64 / 7.94 s, < 3.5), test_nor_does_it_help_him..., test_nobody_puts_his_files_away.... Known to pass before the repair: test_every_file_is_asked_for_all_the_same. For the remaining tests I have no record of a failure.",
+   "side_effects": "FINAL COMMIT, documents left (watchdog 7.1.1 / 3.0.0 / polling). 20 Word files, folder renamed, attack 1 s later: 167 / 166 / 169 of 200; 100 Word files, attack 8 s later: 166 / 165 / 151 of 200 (was 0). 3,000 files unpacked, attack after 0.3 s: 284 / 266 / 285 of 297; 20,000 files, after 3 s: 284 / 263 / 267; after 8 s: 273 / 264 / 275. Stopped after 0.2-0.6 s. HARDER SERIES, 30,000 files being unpacked, copies instead of overwriting, old folders beside it (e56a5e3; 40,000 folders with watchdog also on cdccffa), of 297: 5,000 old folders with watchdog: .locked 175-178, random names usually 37-180 but 0 in 2 of 54 runs, in place 229-246; 40,000 old folders with watchdog: .locked 71-104, random names usually 55-97 but 0 in about one run in ten, in place 183-216; polling 148-287. With 40,000 old folders it was 0 throughout before e56a5e3. DEVIATION FROM THE DECISION: a single renamed file larger than 64 KB is checked once more, because any program can put size and date back (demonstrated). In a renamed folder nothing is checked again (300 files of 1 MB + 1,500 small ones: 0, 1.2-1.4 s of processor; before: all 1,800, about 24 s), except big files written in this session on FAT, exFAT, fuseblk and most FUSE file systems. LIMITS: while the news are late, copies go unrecognised if they have foreign names and are put into another folder, are fewer than three, do not grow by a constant amount or belong to equally long documents. Among tens of thousands of folders, and only during such a flood, originals that somebody puts away far and deep may be taken for deleted. All of this is documented in ARCHITECTURE; README says that up to 300 files may be lost next to a big archive. COST OF UNPACKING 30,000 small files (86 MB) into a protected folder, final commit, watchdog / polling: tar itself 0.5-0.6 s as without protection; everything checked after 61-64 / 58 s; processor 47-53 s plus 21-23 s in the helpers; memory 44 -> 186-191 / 163-171 MB; an attack 3 s after the start leaves 235 / 256 of 297."
+  },
+  {
+   "id": "straty 4",
+   "status": "fixed",
+   "change": "Drives mounted below a protected folder, folders moved in and folders for which the inotify limit left no room are noticed within seconds. New drives are watched and checked; network drives are watched but not read through. Folders without a watch are gone through by comparison until there is room again. The log says once which limit to raise; status() has a new key 'unwatched'. If the notifications end altogether, comparison takes over. Commits 10a0c3c, d1ab5bd, 5ee2981, 5dec18a, 6ff965b, 5e0e3c9.",
+   "tests": [
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_folders.py: test_folders_without_room_are_gone_through, test_so_are_new_ones, test_with_too_many_of_them_all_of_the_protected_folder_is_gone_through, test_there_may_be_as_many_protected_folders, test_a_protected_folder_without_room_gets_it_later_on, test_without_any_room_all_folders_are_gone_through, test_the_kernel_is_asked_again_when_protection_is_switched_on_again, test_a_folder_that_vanishes_during_the_start_does_not_matter, test_what_is_left_out_is_not_watched_either, test_a_folder_moved_in_is_watched_from_then_on, test_a_folder_that_is_new_and_already_called_something_else, test_one_folder_that_cannot_be_watched_is_no_reason_to_stop_listening, test_if_nobody_listens_any_more_somebody_else_does, test_a_mistake_about_one_change_does_not_cost_the_rest, test_a_drive_mounted_in_a_protected_folder_is_watched, test_a_network_drive_is_not_downloaded, test_protection_starts_without_a_network_drive_that_does_not_answer",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_mounts.py: test_drives_come_and_go, test_some_of_them_are_somewhere_else, test_a_drive_is_known_as_soon_as_somebody_comes_across_it, test_not_everything_in_the_list_is_a_drive, test_a_container_is_not_far_away, test_without_such_a_list_nothing_is_said",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_rounds.py: test_nor_is_a_folder_forgotten_that_there_was_no_room_to_watch"
+   ],
+   "seen_failing": "On dad65cd, because of the defect: the tests about a mounted drive and a network drive, the start with a dead network drive (6 s, must be < 3), all tests about the inotify limit, test_the_kernel_is_asked_again..., test_what_is_left_out_is_not_watched_either, test_if_nobody_listens_any_more.... Only with watchdog 3.0.0: test_a_folder_that_vanishes..., test_a_folder_moved_in..., test_a_folder_that_is_new_and_already_called..., test_one_folder_that_cannot_be_watched...; with 7.1.1 these four passed there. On the commit before the respective repair: test_not_everything_in_the_list_is_a_drive, test_a_container_is_not_far_away, test_a_mistake_about_one_change... (the virus stayed). The module under test_realtime_mounts.py is new, so there was nothing to see the others fail on.",
+   "side_effects": "Reviewers' scripts on the final commit, both versions of watchdog: drive mounted and folder moved in: virus taken, damage noticed; inotify limit: all viruses taken, limit said once, nothing on stderr. LIMITS: changes made on a network drive from another computer are not seen (documented). With the inotify limit reached, a document moved from a folder without a watch into one with a watch is still taken for deleted (see further_defects)."
+  },
+  {
+   "id": "okno 1",
+   "status": "fixed",
+   "change": "Without watchdog the limit is 1,000,000 files instead of a silent 50,000, shared out between the protected folders. A folder in which something was left out is named in status()['uncovered'], once in the log, on the dashboard and by 'aegis realtime'. Folders where something has just changed, and small ones, are looked at more often than the rest. Guarding '/' no longer ends in polling because something vanished during the start. Commits cdfb43c, 10a0c3c, 83d45f0, 2ac447b, d245238, e56a5e3.",
+   "tests": [
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_rounds.py: all 61 tests of the file; besides those named under the other findings e.g. test_it_takes_a_tenth_of_the_time_at_most, test_a_huge_folder_is_not_at_the_expense_of_the_others, test_new_files_are_noticed_long_before_everything_has_been_gone_through, test_a_small_folder_does_not_wait_for_a_big_one",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_watcher.py: test_a_huge_folder_does_not_leave_the_next_one_unprotected, test_a_protected_folder_counts_whatever_it_is_called, test_a_folder_excluded_meanwhile_is_left_alone",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_ui_cli.py: test_realtime_says_what_it_cannot_guard",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_ui_controller.py: test_a_folder_that_is_not_guarded_completely_is_mentioned"
+   ],
+   "seen_failing": "On dad65cd: test_a_huge_folder_does_not_leave_the_next_one_unprotected (0 == 10). test_a_folder_that_is_not_guarded_completely_is_mentioned fails when the warning is taken out. rounds.py is new, so most tests of test_realtime_rounds.py could not be seen failing on the base; those that were seen failing on an earlier commit of the branch are named under straty 1 and straty 5.",
+   "side_effects": "'AEGIS STATUS' WARNS ONLY AFTER THE MERGE: when protection runs in another process, 'aegis status' on this branch alone does not know about uncovered folders ('uncovered': []). Together with the main line, whose running protection announces what it guards, it does warn; tried on both trees with the real program. FINAL COMMIT, reviewer's case with 50,001 files in the first folder: 15 of 60 documents destroyed without any packages, 17 of 60 with watchdog; attack stopped, virus taken, both folders guarded. IDLE COST with 200,000 files: polling 10.6% of a core with 2,000 folders (knows the state of at most 14 s ago) and 11.1% with 40,000 folders (at most 42 s ago, 28 s on average; it was 30-32 s before e56a5e3, which asks some folders in between). The rounds themselves are held to 9%, so the whole process lies slightly above a tenth of a core. With watchdog 1.4%. Memory about 80 MB (measured before 2ac447b, not repeated). '/' IN A THROW-AWAY OVERLAY, final commit, both versions: stays with watchdog, virus taken, about 33 s of processor for the first go-through, 2-3% afterwards, at most 325 MB; on 2ac447b with 1,000,000 files: 75 s at 130% of a core, then 16-20%, 593 MB. LIMIT: without watchdog, equally long content with the date put back is not checked for viruses until the file is renamed or scanned (same on the base, documented)."
+  },
+  {
+   "id": "straty 5 (hard link, lost events)",
+   "status": "fixed",
+   "change": "Reported now, but with watchdog not prevented. Next to the notifications a slow comparison of sizes and dates runs within its own budget: every 5 s with a few thousand files, about once a minute with 100,000, every few seconds while documents are being lost and the kernel is silent. What it finds goes the same way as every other change, so lost events are made up for too. Commits 1950eac, 5ee2981, 3f84a7b.",
+   "tests": [
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_losses.py: test_what_the_kernel_does_not_report_is_noticed_all_the_same, test_what_the_kernel_reports_is_not_looked_at_twice, test_what_has_happened_since_is_not_undone_by_old_news, test_news_that_were_lost_are_made_up_for, test_two_may_come_across_them_at_the_same_time",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_watcher.py: test_quiet_means_little_while_the_kernel_leaves_something_out",
+    "/tmp/naprawy3/foldery/antivirus/tests/test_realtime_rounds.py: test_what_can_be_seen_in_other_folders_as_well_is_no_news, test_comparing_everything_is_urgent_when_nobody_else_has_noticed, test_comparing_everything_takes_its_time"
+   ],
+   "seen_failing": "On dad65cd, because of the defect: test_what_the_kernel_does_not_report... on ext4 and on overlay. Failed there only because the internals do not exist: test_what_the_kernel_reports..., test_what_has_happened_since..., test_news_that_were_lost..., test_quiet_means_little.... On the commit before the respective repair: test_two_may_come_across... (KeyError), test_what_can_be_seen_in_other_folders..., test_comparing_everything_is_urgent... (14.8 s, must be < 6).",
+   "side_effects": "LIMIT, final commit, reviewer's attack on 120 documents at 10 ms each: with watchdog 7.1.1 0 of 120 survive; Aegis reports it afterwards ('3 dokumenty zamienione w szum', nobody assigned) where it used to say nothing. Without watchdog 81 of 120 survive and the attacker is stopped. With watchdog 3.0.0 I tried it only on 2ac447b: same as 7.1.1. A slower attack of this kind next to 60,000 files (0.2 s per document) was stopped after about 30 s. The other variants of straty 5 (chmod, header, text, base85) were not my task."
+  }
+ ],
+ "smaller": [
+  "6f06266: switching protection off no longer waits for thousands of queued files (20,000 waiting: usually 0.14-0.19 s, once 0.99 s, with watchdog; before 0.77-1.34 s) and the log says how many were not checked ('Nie zdazono sprawdzic 19807 plikow, bo ochrona zostala wylaczona.', with proper diacritics in the program). Test: test_whoever_switches_protection_off_does_not_wait_for_an_archive; the existing test_a_verdict_that_comes_too_late_changes_nothing got the variants queue-is-full and database-is-closed. All seen failing before.",
+  "5e0e3c9: an error while dealing with a single notification no longer ends listening for all of them.",
+  "6ff965b: two threads that come across the same documents at the same time no longer lose other news (KeyError before).",
+  "5ee2981: in a container or a live system the files on the overlay are no longer taken for those on a network drive, which would not have been checked.",
+  "Tests that failed now and then or proved nothing, repaired without weakening them: 0712691, 7a14f77, 026a131, 53aa983, 4282741, df967bc, 7341f05. The last one gives documents irregular lengths, because lengths that differ by one byte each are ambiguous for the main line's engine (swaps.py)."
+ ],
+ "further_defects": [
+  "Cache of verdicts, /tmp/naprawy3/foldery/antivirus/aegis/core/scanner.py, _fingerprint(): relies on ctime. On FAT under newer Linux kernels, and presumably on Windows, a file rewritten with equal length and its date put back keeps its old verdict, even in a manual scan. Simulated here, not tried on a real stick or on Windows. Reproduction: python3 /tmp/naprawy3/tmp_foldery/scalenie/fat_pamiec.py /tmp/naprawy3/foldery/antivirus fat prints 'FAT: przed False, z wirusem False'; without the word fat the second value is True.",
+  "'aegis status' next to a protection in another process names the wrong mechanism: it shows what the asking process itself would use, e.g. 'mechanizm watchdog' although the running one is polling. Same on dad65cd and 41ad8bd. Cause: on the main line controller._mark_running() does not write the backend down, and realtime_status() takes only missing and uncovered from guards(). Reproduction, as UID 3405 in an empty network namespace: /tmp/naprawy3/tmp_foldery/scalenie/status_obok.sh TREE python3.",
+  "Main line, responder: a script that the attacker has written but not started yet when he is stopped stays on the disk. Reproduction: repeat tests/test_realtime_attacks.py::test_a_program_is_stopped_as_a_whole[wciaz-inny-powiadomienia]; about 1 run in 20 to 40 ends with 'kazda kopie mozna by uruchomic od nowa'. Seen on 41ad8bd alone as well (1 in 38).",
+  "With the inotify limit reached, a document moved from a folder without a watch into one with a watch is still taken for deleted. To see it: exhaust the limit as /tmp/weryfikacja/straty/praca/f3_limit.py does, then move documents that way. I have no script of my own for it.",
+  "A whole folder moved between two protected folders is checked again file by file with watchdog (200 of 200 files), as on the base; with polling it is not. Reproduction: protect two folders, move a folder with 200 checked files from one to the other, compare status()['scanned'].",
+  "tests/test_realtime_responder.py leaves stopped 'sleep 60', 'sleep 61' and 'sleep 62' processes behind for a while (around lines 637 and 700). Reproduction: run the file, then ps -u 3405.",
+  "Other tests still use os.urandom where they need noise. It looks like a known file type now and then: about 0.3% chance of failure for ten files.",
+  "Main line, swaps.py: if the lengths of the documents differ by a single byte each and all copies are known before the originals go, copies cannot be matched (56 of 128, no alarm). Artificial, but it is what three of my tests ran into before 7341f05."
+ ],
+ "suites": [
+  "Final commit cdccffa, core+intel, Python 3.13: 1118 passed, 1 skipped in 62.87s (0:01:02)",
+  "Final commit, ui, Python 3.12: 293 passed, 2 skipped in 38.56s",
+  "Final commit, realtime+integration, Python 3.13 (watchdog 7.1.1): 1 failed, 867 passed in 258.19s (0:04:18) -- the failure is tests/test_realtime_grip.py::test_who_is_held_down_gets_nothing_done: not my area, a race in the test itself; alone it passed 8 of 8 times; the main line has repaired it with a deadline in b3268ad",
+  "Final commit, realtime+integration, Python 3.12 (watchdog 3.0.0), additional: 868 passed in 262.29s (0:04:22)",
+  "Final commit, attacks+demo, Python 3.13: 51 passed in 151.95s (0:02:31)",
+  "Final commit, malware-sim, Python 3.13: 509 passed in 55.88s",
+  "Final commit, core+intel, bare Python 3.10: 1118 passed, 1 skipped in 59.31s",
+  "Final commit, realtime, bare Python 3.10: 736 passed, 107 skipped in 205.80s (0:03:25)",
+  "Final commit, ui, bare Python 3.10: 22 failed, 228 passed, 45 skipped in 31.02s -- exactly the same 22 fail on an untouched export of dad65cd; repaired on other branches (abd1329, 2434852)",
+  "Rehearsed merge main line 41ad8bd + foldery (a922aaa): realtime+integration 3.13: 1406 passed, 1 skipped in 242.51s (0:04:02); attacks+demo 3.13: 62 passed in 187.49s (0:03:07)",
+  "Rehearsed merge main line 41ad8bd + tresc d68778f + foldery (669ff4c): realtime+integration 3.13: 1453 passed, 1 skipped in 277.12s (0:04:37); attacks+demo 3.13: 62 passed in 183.00s (0:03:03); core+intel 3.13: 1314 passed, 1 skipped in 88.91s (0:01:28); realtime, bare 3.10: 1259 passed, 166 skipped in 241.72s (0:04:01)",
+  "Rehearsed merges, ui, Python 3.12, run before the merge script got its last two test repairs: main+foldery 513 passed, 2 skipped in 64.39s; main+tresc+foldery 513 passed, 2 skipped in 65.45s",
+  "Not run on the merged trees: malware-sim (the branch does not touch it), and ui with bare 3.10"
+ ],
+ "docs_changed": [
+  "/tmp/naprawy3/foldery/README.md",
+  "/tmp/naprawy3/foldery/docs/ARCHITECTURE.md",
+  "/tmp/naprawy3/foldery/docs/CONTRACT.md (new keys uncovered and unwatched of the monitor's status())"
+ ],
+ "merge_notes": "STATE. Branch naprawa3/foldery at cdccffa, tree clean, nothing pushed, 36 commits since dad65cd. The first 14 (up to 7a14f77) come from the interrupted attempt; I did not repeat them, but ran their tests on the unchanged code and the reviewers' scripts on the result. The first 6 (up to 10a0c3c) are already in the main line, so the merge base is 10a0c3c. Merge the branch itself: the patches in w-toku/foldery/ on the main line are only the older eight commits bf72a1f to 7a14f77.\n\nCONFLICTS (merging into 41ad8bd, where the main line still stood when I finished): 5 in antivirus/aegis/realtime/watcher.py, 2 in tests/test_realtime_losses.py, 2 in tests/test_realtime_watcher.py. /tmp/naprawy3/tmp_foldery/scalenie/rozwiaz.py WORKING-TREE resolves them by exact text and changes nothing if it finds anything unexpected. Then run the tests, git add, git commit. To undo: git add -A, then git merge --abort. /tmp/naprawy3/tmp_foldery/scalenie/proba.sh NAME [tresc] rehearses the merge in a throw-away clone. Two finished rehearsals are kept for comparison: /tmp/naprawy3/tmp_foldery/proba_scalenia (main+foldery) and proba_scalenia2 (main+tresc+foldery). Do not take their commits, they carry a stand-in identity and no proper message.\n\nWHAT THE SCRIPT DECIDES. start() resets what both sides need. _conclude() and _harm_done() pass 'silent', not 'secret', also for losses(). _take_in() keeps the main line's 'listed' (with sizes and _before) and adds what is missing with since=news.since. _ruined_secretly() asks self._ruin_of(...) is not None. Entries that were put off carry 'since' as a third element. With tresc, look_back is used only if not self._absent. The test helper Queue comes from my side. It adds test_when_a_document_was_last_there_is_known_until_its_turn_comes.\n\nPLEASE LOOK AT THIS: the script also changes two tests of the main line that are not mine and that fail there or on the merged trees now and then (function change_if_there; leave it out if you prefer). test_what_waits_for_its_turn_is_not_known_yet: submit is patched before the dates are put back, because a late 'closed' event of the last file sets a new date. test_a_program_is_stopped_as_a_whole: compares Path(caught.program or caught.name), because the attacker removes his own file just before he ends. Even so, that test keeps failing in about 1 of 20 to 40 runs for the reason given in further_defects.\n\nCHANGED ON BOTH SIDES since 10a0c3c: README.md, docs/ARCHITECTURE.md, aegis/realtime/documents.py, rounds.py, watcher.py, tests/test_realtime_losses.py, test_realtime_rounds.py, test_realtime_watcher.py, test_ui_controller.py. New modules of this branch: aegis/realtime/mounts.py, patrol.py, rounds.py, watches.py. _take_in() takes the rounds now; drain_once() has a new parameter 'stop'. baza 17671ba, okno 6e07f21 and pliki abd1329 are in the main line already, tresc d68778f (3 commits) is not. If the main line or tresc moves on, rehearse again.\n\nNOT AS ASKED. (1) The 143 added tests take 79 s together, not about ten: test_realtime_folders 31 s, losses 24 s, rounds 17 s, watcher 8 s. They wait for a running monitor. Slowest: test_a_document_is_missed_before_the_kernel_has_told_of_it (five variants, 12 s), test_what_has_been_checked_is_not_checked_again_because_of_its_path (6 s), test_nor_can_he_hide_among_thousands_of_folders (6 s), test_ordinary_work_loses_nothing_while_the_news_are_late (5 s). Shorter intervals would save perhaps 10 to 15 s (my estimate); more only by dropping variants. I did not touch them after the final runs. Times per test: /tmp/naprawy3/tmp_foldery/scalenie/dzienniki/czasy_testow.txt. (2) A single renamed file over 64 KB is checked once more, see straty 1. (3) 'aegis status' warns about uncovered folders only after the merge, see okno 1. (4) With 200,000 files and polling the whole process uses 10.6 to 11.1% of a core; only the rounds themselves stay within a tenth.\n\nTO KNOW. Between 06:03 and 06:15 UTC on 27 December the program under test guarded '/' in a throw-away overlay and thereby walked through /home/user/antywirus as well, which I was told not to read: names, sizes and dates, possibly the content of files that changed in those minutes. Nothing could be written there. For the repeat on the final commit that folder was covered up.\n\nLEFT BEHIND in /tmp/naprawy3/tmp_foldery: scalenie/ (script, reproductions, final logs in dzienniki/), the two rehearsals, my measuring scripts in m/, jako.sh and koncowe2.sh. About 2.1 GB there, mostly in w/, are older than my attempt; I did not create them and left them alone. The same goes for .mypy_cache, .ruff_cache and __pycache__ under /tmp/naprawy3/foldery/antivirus, which git ignores. None of my programs is running any more."
+}

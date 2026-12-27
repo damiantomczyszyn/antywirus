@@ -1,7 +1,7 @@
 From d1ab5bdd988d04b48d0f0630cb4341fcb4fdb7f2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 02:45:57 +0000
-Subject: [PATCH 6/8] Do not forget a new folder inside one there was no room
+Subject: [PATCH 06/30] Do not forget a new folder inside one there was no room
  to watch
 
 Folders that the inotify limit leaves no room for are gone through by Aegis

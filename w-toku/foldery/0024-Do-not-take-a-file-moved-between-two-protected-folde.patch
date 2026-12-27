@@ -1,0 +1,379 @@
+From 6c4f86ca958713c836a26dc2a4bb674a47693ac5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 09:47:45 +0000
+Subject: [PATCH 24/30] Do not take a file moved between two protected folders
+ for deleted
+
+When a file goes from Documents to the Desktop, the kernel tells of it twice,
+because these are two protected folders: there is a new file here, and half a
+second later one is gone there.  It is the same with a folder that was made
+that very moment, as long as nobody watches it yet.  Aegis believed it: 26
+such files were a mass deletion.  And whoever had encrypted his documents
+himself and put the originals away read that all of them had been destroyed,
+while his program was suspended.
+
+Now the new file of the same name is compared with what the other one was
+like when Aegis last came by.  If number, size and date are the same, it has
+only been moved, and what is known about it goes along.
+
+If a file turns up in another folder but cannot be recognised there yet,
+because it is still waiting to be looked at, it is not said to be gone after
+the second look either, but to be where it was found.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/patrol.py      |  6 ++-
+ antivirus/aegis/realtime/rounds.py      | 58 ++++++++++++++++++-------
+ antivirus/aegis/realtime/watcher.py     | 40 ++++++++++++++++-
+ antivirus/tests/test_realtime_losses.py | 53 ++++++++++++++++++++++
+ antivirus/tests/test_realtime_rounds.py | 17 +++++++-
+ 5 files changed, 154 insertions(+), 20 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/patrol.py b/antivirus/aegis/realtime/patrol.py
+index a3e332a..ab27d25 100644
+--- a/antivirus/aegis/realtime/patrol.py
++++ b/antivirus/aegis/realtime/patrol.py
+@@ -21,7 +21,7 @@ import threading
+ import time
+ from collections.abc import Callable, Iterable
+ 
+-from .rounds import NEW, SHARE, News, Rounds
++from .rounds import NEW, SHARE, News, Rounds, Stamp
+ 
+ __all__ = ["Patrol"]
+ 
+@@ -79,6 +79,10 @@ class Patrol:
+         """Whatever happened before this moment has been noticed, announced or not."""
+         return self._rounds.known_until
+ 
++    def last_seen(self, path: str) -> Stamp | None:
++        """What this file was like the last time."""
++        return self._rounds.last_seen(path)
++
+     @property
+     def in_a_hurry(self) -> bool:
+         return time.monotonic() < self._hurry_until
+diff --git a/antivirus/aegis/realtime/rounds.py b/antivirus/aegis/realtime/rounds.py
+index 51f6cd6..62138a5 100644
+--- a/antivirus/aegis/realtime/rounds.py
++++ b/antivirus/aegis/realtime/rounds.py
+@@ -35,6 +35,7 @@ from array import array
+ from collections.abc import Callable, Iterable, Iterator, Sequence
+ from dataclasses import dataclass, field
+ from heapq import heapify, heappop, heappush
++from typing import Any
+ 
+ __all__ = [
+     "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
+@@ -172,6 +173,15 @@ class _Listing:
+     def __len__(self) -> int:
+         return len(self.stamps) // _PARTS
+ 
++    def stamp(self, name: str) -> Stamp | None:
++        """The same as with :meth:`files`, only that there may be thousands of others."""
++        names, stamps = f"\0{self.names}\0", self.stamps
++        at = names.find(f"\0{name}\0")
++        first = names.count("\0", 0, at) * _PARTS
++        if at < 0 or not stamps:
++            return None
++        return tuple(stamps[first : first + _PARTS])  # type: ignore[return-value]
++
+     def files(self) -> dict[str, Stamp]:
+         if not self.stamps:
+             return {}
+@@ -338,6 +348,14 @@ class Rounds:
+             file.elsewhere -= seconds
+         self._busy.clear()
+ 
++    def last_seen(self, path: str) -> Stamp | None:
++        """What this file was like when we came by.  Anybody may ask, from another thread too:
++        whoever does so in the wrong moment only gets no answer, or an old one."""
++        if (file := self._gone.get(path)) is not None:
++            return file.stamp
++        listing = self._seen.get(os.path.dirname(path))
++        return listing.stamp(os.path.basename(path)) if listing is not None else None
++
+     # ------------------------------------------------------------------
+     # when, and how much of it
+     # ------------------------------------------------------------------
+@@ -939,12 +957,17 @@ class Rounds:
+ 
+     def _tell_what_is_gone(self, late: float, compared: float) -> None:
+         """It has been missing since then at least, and *compared* is when everything was."""
+-        missing = [path for path, file in self._gone.items() if file.since <= late]
+-        missed = [path for path in missing if self._is_missed(path)]
+-        # Where it was found we have been since then, too.  So nobody goes there to look.
+-        news = [path for path in missed if self._gone[path].elsewhere < compared]
+-        self._news.gone += news + self.gone_for_good(missed)
+-        for path in {*missing}.difference(missed).union(self._news.gone):
++        missing = {path: file for path, file in self._gone.items() if file.since <= late}
++        found = self._find([path for path in missing if self._is_missed(path)])
++        for path, file in missing.items():
++            if path in found:
++                if file.elsewhere == math.inf:
++                    file.elsewhere = time.time()
++                if file.elsewhere >= compared:
++                    continue                 # we are going to come across it there
++                self._news.moved.append((path, *found[path]))
++            elif self._is_missed(path):
++                self._news.gone.append(path)
+             del self._gone[path]
+ 
+     def gone_for_good(self, missing: Iterable[str]) -> list[str]:
+@@ -955,14 +978,16 @@ class Rounds:
+         a while until the kernel says so.  Those that have been found once are left out.
+         """
+         paths = [path for path in missing if self._gone[path].elsewhere == math.inf]
+-        found = self._find(paths) if paths else set()
++        found = self._find(paths)
+         for path in found:
+             self._gone[path].elsewhere = time.time()
+         return [path for path in paths if path not in found]
+ 
+-    def _find(self, paths: list[str]) -> set[str]:
+-        """Those that are somewhere else now: in a folder that is new, or has changed since they
+-        were last seen."""
++    def _find(self, paths: list[str]) -> dict[str, tuple[str, Stamp]]:
++        """Where are they now?  In a folder that is new, or has changed since they were last
++        seen, if they are anywhere at all."""
++        if not paths:
++            return {}
+ 
+         def age(folder: str) -> float:
+             """How long ago has something been put in there, or taken away?"""
+@@ -972,10 +997,12 @@ class Rounds:
+                 return math.inf
+             return now - max(info.st_mtime, info.st_ctime)
+ 
+-        def itself(name: str, stamp: Stamp) -> tuple[int | str, int, int]:
+-            return stamp[4] or name, stamp[0], stamp[1]      # a list on Windows has no numbers
++        def itself(name: str, stamp: Stamp) -> tuple[Any, int, int]:
++            # A list on Windows has no numbers.  But there it says when the file was made.
++            return stamp[4] or (name, stamp[2]), stamp[0], stamp[1]
+ 
+-        now, found, wanted, signs = time.time(), set(), {}, set()
++        now, wanted, signs = time.time(), {}, set()
++        found: dict[str, tuple[str, Stamp]] = {}
+         for path in paths:
+             name, stamp = os.path.basename(path), self._gone[path].stamp
+             wanted[itself(name, stamp)] = path
+@@ -996,14 +1023,15 @@ class Rounds:
+                 for entry in files:
+                     if entry.name in signs or entry.inode() in signs:
+                         stamp = stamp_of(entry.stat(follow_symlinks=self._follow))
+-                        found.add(wanted.pop(itself(entry.name, stamp), ""))
++                        if (path := wanted.pop(itself(entry.name, stamp), "")):
++                            found[path] = entry.path, stamp
+             except (OSError, ValueError):
+                 continue
+             for name in below:
+                 path = os.path.join(folder, name)
+                 if path not in self._seen:
+                     heappush(todo, (age(path), path))
+-        return found - {""}
++        return found
+ 
+     def _empty_gone_folders(self) -> None:
+         for gone, since in self._gone_folders.items():
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index dafb28a..428211c 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -93,7 +93,7 @@ from .mounts import Mounts
+ from .patrol import Patrol
+ from .programs import program_of
+ from .responder import Responder
+-from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp
++from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp, stamp_of
+ from .trial import RUINED, Trial
+ 
+ if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
+@@ -177,6 +177,9 @@ _MOST_COPIED = 8192
+ #: And if the copy is called anything?  Then it is among the new files that came right before
+ #: the end of the document, or a while ago into the same folder.
+ _RIGHT_BEFORE, _A_WHILE_AGO = 16, 256
++#: New files that may turn out to be old ones.  That many come in at most until we hear that
++#: they are not where they were.
++_MOST_ARRIVED = 16_384
+ #: More changes a second than this, and taking them down is work enough for one interpreter.
+ _FLOOD = 1000.0
+ #: Until it is over, new files get one moment out of so many, and none of the others is longer.
+@@ -508,6 +511,7 @@ class RealtimeMonitor:
+         self._heard = 0.0                             # when the kernel had anything to say
+         self._lag = 0.0                               # and how old that was by then
+         self._copied: dict[str, None] = {}            # documents, see _is_about_a_copy()
++        self._arrived: dict[str, str] = {}            # new files by their names, see _is_now()
+         self._lately: deque[str] = deque(maxlen=_A_WHILE_AGO)    # new files, see _bring_along()
+         self._spare = 0                               # new files of noise nobody is missed for
+         self._absent = 0                              # documents that wait for one, all in all
+@@ -671,7 +675,7 @@ class RealtimeMonitor:
+             self._roots = roots
+             self._pending.clear()
+             self._put_off, self._vanished = ({}, {}), {}
+-            self._documents, self._copied = Documents(), {}
++            self._documents, self._copied, self._arrived = Documents(), {}, {}
+             self._spare = self._absent = 0
+             self._lately.clear()
+             self._mounts.changes()                   # these are there already
+@@ -1116,6 +1120,10 @@ class RealtimeMonitor:
+             return False
+         path = os.path.abspath(path)
+         old_path = os.path.abspath(old_path) if old_path else None
++        if kind is BehaviorKind.FILE_CREATE:
++            self._note_arrival(path)
++        elif kind is BehaviorKind.FILE_DELETE and not secret and (there := self._is_now(path)):
++            path, old_path, kind = there, path, BehaviorKind.FILE_RENAME
+         if self._should_skip(path):
+             if old_path:
+                 self._documents.deleted(old_path)    # it went where we do not look
+@@ -1211,6 +1219,34 @@ class RealtimeMonitor:
+                 self._rush.set()
+             return True
+ 
++    def _note_arrival(self, path: str) -> None:
++        name = os.path.basename(path)
++        with self._lock:
++            self._arrived.pop(name, None)                # the latest one is at the end
++            self._arrived[name] = path
++            if len(self._arrived) > _MOST_ARRIVED:
++                del self._arrived[next(iter(self._arrived))]
++
++    def _is_now(self, gone: str) -> str:
++        """The kernel says that this file is gone.  Where is it, if it was only moved?
++
++        Between two protected folders, or into one that is so new that nobody watched it yet,
++        nobody puts two and two together.  What we hear of then is a new file, and half a second
++        later that the old one is gone.
++        """
++        there, patrol = self._arrived.get(os.path.basename(gone), gone), self._patrol
++        if there == gone or patrol is None:
++            return ""
++        before = patrol.last_seen(gone)
++        try:
++            now = stamp_of(os.stat(there))
++        except (OSError, ValueError):
++            return ""
++        # A list on Windows has no numbers.  But there it says when the file was made.
++        number = 4 if before is not None and before[4] else 2
++        same = before is not None and (*before[:2], before[number]) == (*now[:2], now[number])
++        return there if same else ""
++
+     def _is_about_a_copy(self, path: str, kind: BehaviorKind) -> bool:
+         """Is there a new ``umowa.txt.locked`` next to a document, or was this one copied so?
+ 
+diff --git a/antivirus/tests/test_realtime_losses.py b/antivirus/tests/test_realtime_losses.py
+index 710989e..a695969 100644
+--- a/antivirus/tests/test_realtime_losses.py
++++ b/antivirus/tests/test_realtime_losses.py
+@@ -9,6 +9,7 @@ has to be exact.  The other half are things that ordinary programs do all day.
+ from __future__ import annotations
+ 
+ import base64
++import contextlib
+ import hashlib
+ import io
+ import math
+@@ -456,6 +457,58 @@ def test_ordinary_work_loses_nothing(folder, work):
+         )
+ 
+ 
++def into_another_protected_folder(folder: Folder, paths: list[Path]) -> Path:
++    for path in paths:
++        path.rename(folder.outside / path.name)
++    return folder.outside
++
++
++def into_one_that_is_brand_new(folder: Folder, paths: list[Path]) -> Path:
++    """Nobody watches it yet.  To be sure of that, whoever wants to has to wait."""
++    lock = contextlib.nullcontext()
++    if folder.backend == "watchdog":
++        _watch, emitter = folder.monitor._watches._watched[str(folder.path)]          # noqa: SLF001
++        lock = getattr(emitter.folders, "_lock", None) or emitter.folders._inotify._lock  # noqa: SLF001
++    new = folder.path / "sejf"
++    with lock:
++        new.mkdir()
++        for path in paths:
++            path.rename(new / path.name)
++    return new
++
++
++@pytest.mark.parametrize("backend", BOTH)
++@pytest.mark.parametrize("put_away", [into_another_protected_folder, into_one_that_is_brand_new])
++def test_a_document_that_was_only_moved_is_not_gone(config, bus, backend, put_away):
++    """In both cases the kernel says that there is a new file, and half a second later that the
++    old one is gone.  Whoever had encrypted his documents and put the originals away had lost
++    all of them, and was suspended for it."""
++    config.realtime_debounce_ms = 20
++    folder = Folder(config, bus, backend)
++    config.realtime_paths = [*config.realtime_paths, str(folder.outside)]
++    paths = folder.fill([f"umow{'a' * number}.txt" for number in range(30)])
++    folder.monitor.start(background=False)
++    try:
++        for path in paths:
++            copy = path.with_name(path.name + ".gpg")
++            copy.write_bytes(noise(path.stat().st_size + 28, path.name))
++        folder.look()
++        if folder.backend == "watchdog":
++            folder.monitor._patrol.step(math.inf)                       # noqa: SLF001
++        backups = sorted((folder.path / "rok").glob("*.gpg"))
++        there = put_away(folder, paths + backups[:10])
++        folder.look()
++        assert (folder.lost, folder.alarm, folder.monitor.status()["deleted"]) == ([], "", 0)
++        assert all(str(there / path.name) in folder.monitor._documents for path in paths)  # noqa: SLF001
++        assert not any(str(path) in folder.monitor._documents for path in paths)       # noqa: SLF001
++        for path in paths[:3]:                                         # and these really are
++            (there / path.name).unlink()
++        folder.look()
++        assert folder.monitor.status()["deleted"] == 3
++    finally:
++        folder.monitor.stop()
++
++
+ @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+ def test_opening_a_file_does_not_change_it(config, bus):
+     """The kernel says that a file open for writing was closed, not whether that was used."""
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index 853da69..8b1d4ee 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -783,6 +783,19 @@ def test_what_somebody_has_put_away_is_not_gone(notified, place):
+     assert notified.rounds.gone_for_good(missing[:1]) == [] == notified.read
+ 
+ 
++def test_nor_if_it_is_still_waiting_where_it_is_now(notified):
++    """The kernel has told of a new file already, but not yet of the old one, and there are
++    thousands of others in line before it."""
++    notified.fill("y/z.txt")
++    notified.looked_at.add("y/z.txt")
++    notified.go_on()
++    notified.clock.go_on(100)
++    notified.move("a.txt", "y/a.txt")
++    notified.is_going_to.add("y/a.txt")
++    said = [news for _ in range(8) for news in notified.go_on()]
++    assert said == [{"moved": [("a.txt", "y/a.txt")]}]
++
++
+ def test_another_file_in_a_new_folder_is_not_the_one_that_is_gone(notified):
+     """The number of a file that has been deleted is given to the next one."""
+     (notified.top / "a.txt").unlink()
+@@ -797,14 +810,14 @@ def test_another_file_in_a_new_folder_is_not_the_one_that_is_gone(notified):
+ def test_nor_for_what_the_kernel_has_told_of(notified):
+     notified.rounds._is_missed = lambda path: not path.endswith("a.txt")
+     searched, search = [], notified.rounds._find
+-    notified.rounds._find = lambda paths: searched.append([*paths]) or search(paths)
++    notified.rounds._find = lambda paths: searched.extend(paths) or search(paths)
+     for name in ("a.txt", "b.txt"):
+         (notified.top / name).unlink()
+         notified.changed(name)
+         notified.clock.go_on(10)
+         said = [news for _ in range(3) for news in notified.go_on()]
+         assert said == ([] if name == "a.txt" else [{"gone": [name]}])
+-    assert searched == [[str(notified.top / "b.txt")]]
++    assert searched == [str(notified.top / "b.txt")]
+ 
+ 
+ def test_nobody_searches_everything_for_it(notified, monkeypatch):
+-- 
+2.43.0
+

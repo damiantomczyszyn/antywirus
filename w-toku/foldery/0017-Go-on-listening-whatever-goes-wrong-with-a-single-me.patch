@@ -1,0 +1,62 @@
+From 5e0e3c9a027f56e30788ed54e441a5fd34b66fa5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:02:50 +0000
+Subject: [PATCH 17/30] Go on listening whatever goes wrong with a single
+ message
+
+All news from the kernel come through one thread of watchdog, and that ends
+without a word if there is any mistake in what it has to call.  No such
+mistake is known.  But had there been one, protection would have gone deaf:
+only the patrol would still have noticed changes, some seconds or a minute
+later, and nobody would have said so.
+
+Now it is noted in the log like any other error, and the next message is
+dealt with.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/watcher.py      |  4 ++++
+ antivirus/tests/test_realtime_folders.py | 11 +++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index 26a17b1..004f590 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -371,6 +371,10 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
+             super().__init__()
+             self._monitor = monitor
+ 
++        def dispatch(self, event: Any) -> None:
++            # Whatever goes wrong with one of them: whoever brings the others must not give up.
++            self._monitor._survive(super().dispatch, event)
++
+         def on_created(self, event: Any) -> None:
+             if not event.is_directory:
+                 self._monitor.submit(event.src_path, BehaviorKind.FILE_CREATE)
+diff --git a/antivirus/tests/test_realtime_folders.py b/antivirus/tests/test_realtime_folders.py
+index 69d80e3..9eeb700 100644
+--- a/antivirus/tests/test_realtime_folders.py
++++ b/antivirus/tests/test_realtime_folders.py
+@@ -556,6 +556,17 @@ def test_if_nobody_listens_any_more_somebody_else_does(guard, eicar_bytes, kerne
+     assert wait(lambda: not list(guard.folder.rglob("w.com")), 3)
+ 
+ 
++def test_a_mistake_about_one_change_does_not_cost_the_rest(guard, eicar_bytes, kernel, monkeypatch):
++    """Not even if it is ours.  They all come through the same thread, and it would just end."""
++    monitor = guard("watchdog")
++    monkeypatch.setattr(monitor, "directory_created", lambda path: 1 / 0)
++    (guard.folder / "nowy").mkdir()
++    time.sleep(0.3)
++    (guard.folder / "w.com").write_bytes(eicar_bytes)
++    assert wait(lambda: not (guard.folder / "w.com").exists(), 3)
++    assert monitor.status()["errors"] == 1
++
++
+ def test_links_are_watched_if_they_are_to_be_followed(guard, eicar_bytes, kernel, tmp_path):
+     outside = tmp_path / "zewnatrz" / "glebiej"
+     outside.mkdir(parents=True)
+-- 
+2.43.0
+

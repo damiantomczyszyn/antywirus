@@ -1,7 +1,7 @@
 From a193ccd34411d2b780d203cae48974ff4a9beee3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 23:24:12 +0000
-Subject: [PATCH 3/8] Do not let encrypted copies wait behind the files of a
+Subject: [PATCH 03/30] Do not let encrypted copies wait behind the files of a
  big archive
 
 Whoever changed documents in place while an archive was being unpacked was

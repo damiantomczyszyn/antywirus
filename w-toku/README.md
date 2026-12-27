@@ -13,25 +13,36 @@ zaczęła się praca, a ten jest w historii tej gałęzi:
 
 | folder | commity | pasuje do | co jest w środku |
 |---|---|---|---|
-| `foldery/` | 8 | `10a0c3c` | zmiana nazwy folderu, dokumenty przy rozpakowywaniu dużych archiwów i przy spóźnionych powiadomieniach |
 | `tresc/` | 3 | `9c2b6fe` | ostrzeżenie, gdy wszystko, co usunięto, trafiło do jednego zaszyfrowanego pliku, i dokładniejsze sprawdzanie PDF |
-
-```bash
-git worktree add -b foldery ../foldery 10a0c3c && git -C ../foldery am "$PWD"/w-toku/foldery/*.patch
-```
+| `foldery/` | 30 | `10a0c3c` | zmiana nazwy folderu bez sprawdzania plików od nowa; ataki w trakcie rozpakowywania dużych archiwów, przy spóźnionych powiadomieniach i wśród dziesiątek tysięcy folderów; dokumenty tylko przeniesione nie liczą się za usunięte; szybkie wyłączanie ochrony |
 
 ```bash
 git worktree add -b tresc ../tresc 9c2b6fe && git -C ../tresc am "$PWD"/w-toku/tresc/*.patch
 ```
 
-Potem wystarczy zwykłe `git merge foldery` i `git merge tresc`. `tresc/raport.json` to raport autora tych zmian (po
-angielsku): na co uważać przy scalaniu (`merge_notes`) i co jeszcze znalazł po drodze (`further_defects`). Zmiany
-z `foldery/` nie mają raportu, bo ostatnie uruchomienie wszystkich testów przerwał restart maszyny.
+```bash
+git worktree add -b foldery ../foldery 10a0c3c && git -C ../foldery am "$PWD"/w-toku/foldery/*.patch
+```
+
+Kolejność scalania:
+
+1. `git merge tresc` przechodzi bez konfliktów.
+2. `git merge foldery` zatrzymuje się na konfliktach w `watcher.py` i dwóch plikach z testami.
+3. `python3 w-toku/foldery/rozwiaz.py .` rozwiązuje je według ustaleń autora. Jeśli znajdzie coś, czego się nie spodziewa,
+   niczego nie zmienia.
+4. Testy, a po nich `git add -A` i `git commit`.
+
+W obu folderach jest `raport.json` autora zmian (po angielsku): na co uważać przy scalaniu (`merge_notes`), wyniki testów
+(`suites`) i usterki zauważone po drodze, których nikt jeszcze nie naprawił (`further_defects`). Dwie z nich odtwarzają
+`fat_pamiec.py` i `status_obok.sh` z `foldery/`. Autor `foldery/` podaje, że na próbnie połączonym kodzie testy
+antywirusa przeszły. Nikt tego jeszcze nie powtórzył, a testów symulatora na tym kodzie nie było.
 
 **Czego jeszcze nie zrobiono**
 
 * scalenie obu zestawów łatek i wszystkie testy na gotowym kodzie (3.13, 3.12 z oknem, samo 3.10),
 * końcowy przegląd wszystkich 32 usterek na gotowym kodzie,
+* usterki zauważone po drodze: te z obu raportów, a do tego ostrzeżenie o programie innego użytkownika uruchomionym
+  z `/tmp`, z którym nie da się nic zrobić,
 * przeniesienie zmian na gałęzie `claude/antivirus` i `claude/malware-simulator`, które mają starszy stan,
 * nowe zrzuty ekranu w `docs/img`,
 * usunięcie tego folderu.

@@ -1,0 +1,40 @@
+From 428274123ac26ffb0c81307125edc03191ba4628 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:03:43 +0000
+Subject: [PATCH 18/30] Let a test hook into what is the same on the main line
+
+It has something else happen while a document is being looked at.  What looks
+at it has another name there by now, but it reads the file with the same
+function.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/tests/test_realtime_losses.py | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/antivirus/tests/test_realtime_losses.py b/antivirus/tests/test_realtime_losses.py
+index 861b30d..3b32664 100644
+--- a/antivirus/tests/test_realtime_losses.py
++++ b/antivirus/tests/test_realtime_losses.py
+@@ -887,14 +887,14 @@ def test_two_may_come_across_them_at_the_same_time(config, bus, monkeypatch):
+         touched = [(str(path), rounds.stamp_of(path.stat())) for path in some]
+         monitor._take_in(rounds.News(touched=touched), secret=True)       # noqa: SLF001
+ 
+-    real = monitor._is_ruined                                             # noqa: SLF001
++    real = monitor._read_prefix                                           # noqa: SLF001
+ 
+-    def look(*args) -> bool:
++    def read(*args):
+         if others:                                   # this very moment
+             take_in(others.pop())
+         return real(*args)
+ 
+-    monkeypatch.setattr(monitor, "_is_ruined", look)
++    monkeypatch.setattr(monitor, "_read_prefix", read)
+     take_in(others.pop(0))
+     assert monitor.status()["pending"] == len(paths)
+     monitor.stop()
+-- 
+2.43.0
+

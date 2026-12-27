@@ -1,7 +1,7 @@
 From 07126916ee2a950052884d33be25f9d5ad7442ec Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 02:45:57 +0000
-Subject: [PATCH 7/8] Let a test about renamed files wait until nobody is
+Subject: [PATCH 07/30] Let a test about renamed files wait until nobody is
  looking at them
 
 It failed about once in four runs without watchdog. It took an empty queue

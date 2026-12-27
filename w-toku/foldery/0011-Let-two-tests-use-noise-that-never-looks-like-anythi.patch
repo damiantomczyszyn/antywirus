@@ -1,0 +1,56 @@
+From 53aa9830012d52d157d84b812022496edbbf6608 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 04:16:14 +0000
+Subject: [PATCH 11/30] Let two tests use noise that never looks like anything
+ else
+
+One random content in 3846 begins like some kind of file, and is not noise
+for Aegis then.  With 128 copies in one test that made it fail in one run out
+of thirty.  Both take the same noise each time now, as the others do.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/tests/test_realtime_folders.py | 5 +++--
+ antivirus/tests/test_realtime_watcher.py | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/antivirus/tests/test_realtime_folders.py b/antivirus/tests/test_realtime_folders.py
+index 4d4e1e3..a3dd826 100644
+--- a/antivirus/tests/test_realtime_folders.py
++++ b/antivirus/tests/test_realtime_folders.py
+@@ -10,6 +10,7 @@ import ctypes
+ import errno
+ import math
+ import os
++import random
+ import shutil
+ import subprocess
+ import sys
+@@ -333,8 +334,8 @@ def test_what_is_known_about_a_file_goes_along_with_it(guard, backend):
+     old.rename(new)
+     register = monitor._documents  # noqa: SLF001
+     assert wait(lambda: monitor.drain_once() >= 0 and str(new / "0.xyz") in register)
+-    for name in names:
+-        (new / name).write_bytes(os.urandom((new / name).stat().st_size))
++    for number, name in enumerate(names):    # (random noise can look like the start of a song)
++        (new / name).write_bytes(random.Random(number).randbytes((new / name).stat().st_size))
+     assert wait(lambda: monitor.drain_once() >= 0 and "encrypt_in_place" in rules(monitor))
+ 
+ 
+diff --git a/antivirus/tests/test_realtime_watcher.py b/antivirus/tests/test_realtime_watcher.py
+index a24271b..6fd9d76 100644
+--- a/antivirus/tests/test_realtime_watcher.py
++++ b/antivirus/tests/test_realtime_watcher.py
+@@ -1156,7 +1156,7 @@ def test_a_copy_is_looked_at_before_the_original_is_missed(config, bus):
+     queue = Queue(config, bus, documents=2 * _BATCH)
+     try:
+         for number, path in enumerate(queue.documents):
+-            copy = queue.write(f"inny/{number:04d}", os.urandom(3000))
++            copy = queue.write(f"inny/{number:04d}", random.Random(number).randbytes(3000))
+             queue.monitor.submit(copy, BehaviorKind.FILE_CREATE)
+             os.remove(path)
+             queue.monitor.submit(path, BehaviorKind.FILE_DELETE)
+-- 
+2.43.0
+

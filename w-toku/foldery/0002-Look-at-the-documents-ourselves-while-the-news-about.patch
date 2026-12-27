@@ -1,8 +1,8 @@
 From e8951c5972192cadcd67f1b370b4b004de754c4b Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 22:11:33 +0000
-Subject: [PATCH 2/8] Look at the documents ourselves while the news about them
- are late
+Subject: [PATCH 02/30] Look at the documents ourselves while the news about
+ them are late
 
 Whoever unpacked a big archive had next to no protection in those very
 seconds. The kernel's news come in one after the other, and what happens to

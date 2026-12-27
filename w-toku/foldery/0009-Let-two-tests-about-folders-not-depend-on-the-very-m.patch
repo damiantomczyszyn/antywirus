@@ -1,0 +1,64 @@
+From 026a131660b17f4b373d901a89b6294fa81b5bcc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 04:02:34 +0000
+Subject: [PATCH 09/30] Let two tests about folders not depend on the very
+ moment
+
+One of them counts how many files are checked, and writes a marker to find
+out when that is over.  Without watchdog the rounds came across the marker now
+and then when it had been emptied and not been written to yet, and rightly
+checked it twice: one more than the test expected, about once in six runs.
+The marker is put there in one go now.
+
+The other one wrote a new file next to a big drive again and again until
+something on the drive had been found.  If that file was noticed even before
+the drive, which is better than what is asked for, the test did not take that
+down, changed the file, and waited for news of a new one that could not come
+any more.  It depended on where the rounds were at that moment: shifted by up
+to sixty looks, it failed in 32 of 60 positions.  The file is written once
+now, as soon as somebody is busy with the drive.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/tests/test_realtime_folders.py | 4 +++-
+ antivirus/tests/test_realtime_rounds.py  | 6 +++---
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/antivirus/tests/test_realtime_folders.py b/antivirus/tests/test_realtime_folders.py
+index 5815f3e..4d4e1e3 100644
+--- a/antivirus/tests/test_realtime_folders.py
++++ b/antivirus/tests/test_realtime_folders.py
+@@ -227,8 +227,10 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
+ 
+     def scanned() -> int:
+         """Nothing is under way any more, not even what happened a moment ago."""
+-        (guard.folder / "koniec.txt").write_text(f"{time.time()}")
+         before = monitor.status()["scanned"]
++        last = guard.folder.with_name("koniec.txt")
++        last.write_text(f"{time.time()}")
++        last.replace(guard.folder / last.name)       # at once: nobody can come across half of it
+         assert wait(lambda: monitor.status()["scanned"] > before)
+         time.sleep(0.2)
+         assert wait(lambda: quiet(monitor))
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index 05ba92a..e751772 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -386,10 +386,10 @@ def test_a_big_drive_does_not_hold_up_the_rest(big, monkeypatch):
+         started = big.clock.steady
+         news = big.look(0.1)
+         assert big.clock.steady - started < 0.3
+-        if not found:
+-            big.fill("f500/nowy.txt")
+-        elif "new" in news:
++        if "new" in news:
+             before = len(found)
++        elif not found and "found" in news:          # from now on they are busy with the drive
++            big.fill("f500/nowy.txt")
+         found += news.get("found", [])
+     assert sorted(found) == names
+     assert before is not None and before < 500
+-- 
+2.43.0
+

@@ -1,0 +1,67 @@
+From 5dec18ac1fe36963e601625dd542692fa08fa9c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 04:20:49 +0000
+Subject: [PATCH 12/30] Ask the kernel again whenever protection is switched on
+
+If the kernel had no room for any of the protected folders at the start, or
+could not be asked at all, Aegis went through them itself, and kept to that
+for as long as the program was running.  Whoever raised the limit, as the log
+had told them to, and switched protection off and on again still had to make
+do with a look every now and then, and was not told.  Each time it is switched
+on the kernel gets another chance now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/watcher.py      |  5 +++--
+ antivirus/tests/test_realtime_folders.py | 11 +++++++++++
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index d8ccb87..c519474 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -441,6 +441,7 @@ class RealtimeMonitor:
+             self._backend = "watchdog" if HAVE_WATCHDOG else "polling"
+         if self._backend == "watchdog" and not HAVE_WATCHDOG:
+             self._backend = "polling"
++        self._ask_the_kernel = self._backend == "watchdog"       # whenever it is switched on
+ 
+         # Let the responder verify files after it stops a process, without
+         # requiring the GUI controller to wire it up by hand.
+@@ -676,8 +677,8 @@ class RealtimeMonitor:
+         self._tracker.watch(root.path for root in roots)
+         self._tracker.look()
+ 
+-        if self._backend == "watchdog" and not self._start_watching():
+-            self._backend = "polling"
++        if self._ask_the_kernel:
++            self._backend = "watchdog" if self._start_watching() else "polling"
+         # What is there already is no news, but it has to be known: only so a lost document
+         # can be told from a new file.
+         rounds = self._rounds if self._backend == "polling" else self._new_rounds(beside=True)
+diff --git a/antivirus/tests/test_realtime_folders.py b/antivirus/tests/test_realtime_folders.py
+index a3dd826..69d80e3 100644
+--- a/antivirus/tests/test_realtime_folders.py
++++ b/antivirus/tests/test_realtime_folders.py
+@@ -462,6 +462,17 @@ def test_without_any_room_all_folders_are_gone_through(guard, eicar_bytes, kerne
+     assert said(bus, "fs.inotify.max_user_watches") == 1
+ 
+ 
++def test_the_kernel_is_asked_again_when_protection_is_switched_on_again(guard, kernel):
++    """The limit has been raised, as the log said.  But until the program was started anew it
++    did without the kernel, and nobody was told."""
++    kernel.room = 0
++    monitor = guard("watchdog")
++    monitor.stop()
++    kernel.room = math.inf
++    monitor.start([str(guard.folder)])
++    assert monitor.backend == "watchdog" and kernel.watched == {str(guard.folder)}
++
++
+ def test_a_folder_that_vanishes_during_the_start_does_not_matter(guard, eicar_bytes, kernel):
+     """Under "/" there is always one that does.  "No such file or directory" was reason enough
+     to do without the kernel until the next start."""
+-- 
+2.43.0
+

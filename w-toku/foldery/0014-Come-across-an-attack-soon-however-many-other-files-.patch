@@ -1,0 +1,373 @@
+From 2ac447b06aac6ec3090d7308cfb8d9664e2f3abe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 05:46:59 +0000
+Subject: [PATCH 14/30] Come across an attack soon, however many other files
+ there are
+
+As long as the news of the kernel are late, the known files are compared
+all the time, one folder after the other.  Next to 60,000 other files that
+took nine seconds while an archive with 30,000 was being unpacked, because
+everybody else has to be given a turn as well.  So whoever started to
+encrypt documents in that moment was only noticed after four or five
+seconds: of 379 documents 176 to 355 survived if they were encrypted in
+place, and between none and 122 if copies took their place.
+
+Now all folders are asked for their date first, which gives away what has
+been added, renamed or deleted, and with that for every so many-th of
+their files, others each time.  A folder is only compared as a whole if
+one of these is different.  Whoever ruins documents does so in one folder
+after the other, so he is come across after half a second, and stands still
+after one or two: 332 to 363 of 379 survive, however it is done.
+
+Without watchdog a few files of each folder are asked for along with its
+date as well.  That stays within the tenth of one core, and next to 60,000
+files the attacker stands still after 0.5 to 0.8 seconds instead of 0.7 to
+1.2.  The more files there are, the more of a difference it makes.
+
+What is asked for file by file is compared by size and dates only: on
+Windows a list of files says less about the rest than asking for each.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/rounds.py      |  82 ++++++++++++---
+ antivirus/tests/test_realtime_rounds.py | 130 ++++++++++++++++++++++++
+ docs/ARCHITECTURE.md                    |  18 ++--
+ 3 files changed, 206 insertions(+), 24 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/rounds.py b/antivirus/aegis/realtime/rounds.py
+index d6671e2..037f922 100644
+--- a/antivirus/aegis/realtime/rounds.py
++++ b/antivirus/aegis/realtime/rounds.py
+@@ -11,7 +11,8 @@ then, a few at a time: whoever goes through them as well will soon have been whe
+ Besides
+ 
+ * the folders are asked whether a file has been added to them, renamed or taken away, which
+-  goes twenty times as fast;
++  goes twenty times as fast, and with that for a few of their files, others each time: whoever
++  ruins one after the other is come across long before all of them have been compared;
+ * those in which something has just happened are looked at again and again, together with the
+   ones next to them: whoever has changed one document will go on with the next;
+ * protected folders with few files in them do not have to wait for those with many.
+@@ -77,6 +78,9 @@ _GRAIN_SEC, _COARSE_GRAIN_SEC = 0.02, 2.0
+ 
+ #: Listing a folder takes about as long as asking for so many files.
+ _AS_MANY_FILES = 8
++#: Asking for so many files is a matter of a moment.  A few from every folder say more than all
++#: of those in a few folders: what is ruined is ruined one folder after the other.
++_AT_A_GLANCE = 2000
+ 
+ #: The news from the kernel take their time, and so does looking into what they are about.
+ _TOLD_SEC = 2.0
+@@ -129,12 +133,18 @@ class News:
+     missing: dict[str, Stamp] = field(default_factory=dict)
+ 
+ 
+-def _scattered(items: Sequence[str]) -> Iterator[str]:
+-    """All of them, every further one from the middle of what has been left out so far."""
+-    count = len(items)
++def _stride(count: int) -> int:
++    """Whoever goes on by so many each time, round and round, comes by all of them - and every
++    further one is from the middle of what has been left out so far."""
+     step = max(1, round(count * 0.618))
+     while math.gcd(step, count) > 1:
+         step += 1
++    return step
++
++
++def _scattered(items: Sequence[str]) -> Iterator[str]:
++    """All of them, taken from all over the place."""
++    count, step = len(items), _stride(len(items))
+     return (items[number * step % count] for number in range(count))
+ 
+ 
+@@ -256,6 +266,7 @@ class Rounds:
+         self._asking = _Duty(_ASKING_REST)
+         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
+         self._looking_again = _Duty(_BUSY_REST)
++        self._glances = 0                    # goes on each time, as it is other files then
+         self._ahead = False                  # of the news from the kernel, right now
+         self._rest_of_it: Iterator[str] | None = None    # going through what we know then
+         self._looking_ahead = _Duty(_AHEAD_REST)
+@@ -433,14 +444,15 @@ class Rounds:
+         elif self.pause_ahead:
+             return news
+         if self._rest_of_it is None:
+-            self._rest_of_it = _scattered(
+-                [folder for folder, listing in self._seen.items() if listing.since < before]
+-            )
++            self._rest_of_it = self._glance_at([
++                folder for folder, listing in self._seen.items()
++                if listing.since < before and not self._far(listing.itself[0])
++            ])
+         self._news, self._ahead = news, True
+         below: list[tuple[str, int]] = []
+         try:
+             for folder in self._rest_of_it:
+-                if folder in self._seen and not self._far(self._seen[folder].itself[0]):
++                if folder:
+                     self._look(folder, NEW, below)
+                 if time.monotonic() - started >= seconds:
+                     break
+@@ -455,6 +467,19 @@ class Rounds:
+         news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
+         return news
+ 
++    def _glance_at(self, folders: list[str]) -> Iterator[str]:
++        """Until each file in there has been asked for.  Yields a folder if it has to be compared,
++        and nothing but "" where there is no need to."""
++        files = sum(len(self._seen[folder]) for folder in folders)
++        parts = max(1, files // max(_AT_A_GLANCE, len(folders)))
++        for _ in range(parts):
++            self._glances += _stride(parts)
++            for number, folder in enumerate(_scattered(folders), self._glances):
++                different = folder in self._seen and (
++                    parts == 1 or self._is_different(folder, number, parts)
++                )
++                yield folder if different else ""
++
+     def _do(self, duty: _Duty, step: Callable[[], bool]) -> bool:
+         """If it is time for it.  Has everything been done then?"""
+         started, self._took_for_news, self._took_for_big = time.monotonic(), 0.0, 0.0
+@@ -570,14 +595,12 @@ class Rounds:
+             self._forget(folder)
+ 
+     def _ask_all(self) -> bool:
+-        different = []
+-        for folder, listing in self._seen.items():
+-            try:
+-                info = os.stat(folder)
+-            except (OSError, ValueError):
+-                continue                     # what became of it is seen in the one above
+-            if (info.st_dev, info.st_ino, info.st_mtime_ns) != listing.itself:
+-                different.append(folder)
++        parts = max(1, self._files // _AT_A_GLANCE)
++        self._glances += _stride(parts)
++        different = [
++            folder for number, folder in enumerate(self._seen, self._glances)
++            if self._is_different(folder, number, parts)
++        ]
+         started = time.monotonic()
+         complete = self._look_at(different)
+         self._took_for_news = time.monotonic() - started - self._took_for_big
+@@ -626,6 +649,33 @@ class Rounds:
+     # ------------------------------------------------------------------
+     # one folder
+     # ------------------------------------------------------------------
++    def _is_different(self, folder: str, number: int, parts: int) -> bool:
++        """As far as can be told from its date and one in so many *parts* of its files.
++
++        Which of these that is depends on the *number*: after as many in a row it was all."""
++        listing = self._seen[folder]
++        try:
++            info = os.stat(folder)
++        except (OSError, ValueError):
++            return False                     # what became of it is seen in the one above
++        if (info.st_dev, info.st_ino, info.st_mtime_ns) != listing.itself:
++            return True
++        asked = range(number % parts, len(listing), parts)
++        if not asked:
++            return False
++        names, inside = listing.names.split("\0"), os.path.join(folder, "")
++        for at in asked:
++            try:
++                info = os.stat(inside + names[at], follow_symlinks=self._follow)
++            except FileNotFoundError:
++                return True
++            except (OSError, ValueError):
++                continue                     # nobody can tell what has become of it
++            # Size and dates have to do: a list says less about the rest on some systems.
++            if stamp_of(info)[:3] != tuple(listing.stamps[at * _PARTS : at * _PARTS + 3]):
++                return True
++        return False
++
+     def _look(
+         self, folder: str, kind: int, todo: list[tuple[str, int]], which: int = _NEW_ONES
+     ) -> int:
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index 23f9a2d..c4d2818 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ 
+ import os
+ import shutil
++import stat
+ import time
+ from pathlib import Path
+ from types import SimpleNamespace
+@@ -717,6 +718,135 @@ def test_late_news_are_not_waited_for(notified):
+     assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
+ 
+ 
++FOLDERS, FILES, QUESTION = 100, 40, 0.0001
++
++
++@pytest.fixture()
++def costly(monkeypatch):
++    """Makes a tree with many files, where it is the questions that take time: so much for each,
++    whether somebody asks for one file or goes through a whole folder."""
++    monkeypatch.setattr(module, "_AT_A_GLANCE", 100)
++    real = os.stat
++
++    def grow(tree: Tree) -> list[str]:
++        names = tree.many(FOLDERS, FILES)
++        tree.slowness = FILES * QUESTION
++        if isinstance(tree, Notified):
++            tree.looked_at |= set(names)
++            tree.go_on(2)
++            tree.looked_at.clear()
++        return names
++
++    def paid(clock: Clock) -> None:
++        def stat(path, *args, **kwargs):
++            clock.go_on(QUESTION)
++            return real(path, *args, **kwargs)
++
++        monkeypatch.setattr(module.os, "stat", stat)
++
++    grow.paid = paid
++    return grow
++
++
++def met_after(tree: Tree, look, pause) -> tuple[float, set[str]]:
++    """How long until somebody has noticed?  And what is it that he says?"""
++    started = tree.clock.steady
++    while tree.clock.steady - started < 60:
++        tree.clock.go_on(max(0.001, pause()))
++        if said := look():
++            return tree.clock.steady - started, set(said)
++    raise AssertionError("nie zauważono")
++
++
++def ruined(tree: Tree, folder: int, content: str) -> set[str]:
++    """Whoever is at work there is through with one folder, and about to go on with the next."""
++    names = {f"f{folder:03d}/d{file}.txt" for file in range(FILES)}
++    tree.fill(*names, content=content)
++    return names
++
++
++def test_whoever_ruins_files_is_met_long_before_all_of_them_have_been_looked_at(
++    notified, costly
++):
++    """The news are late, and to go through 60,000 files takes nine seconds then."""
++    costly(notified)
++    costly.paid(notified.clock)
++    waited = []
++    for number in range(20):
++        names = ruined(notified, number * 37 % FOLDERS, f"szum {number}")
++        seconds, changed = met_after(
++            notified, lambda: notified.plain(notified.rounds.look_ahead(0.02)).get("changed"),
++            lambda: notified.rounds.pause_ahead,
++        )
++        waited.append(seconds)
++        assert changed == names, "a wtedy już wszystkie naraz"
++    everything = 2 * FOLDERS * FILES * QUESTION              # as much rest as work
++    assert max(waited) < everything / 5
++
++
++def test_copies_and_deletions_are_met_even_sooner(notified, costly):
++    """The date of the folder gives them away."""
++    costly(notified)
++    costly.paid(notified.clock)
++    for number in range(5):
++        lost = notified.top / f"f{number * 17:03d}" / "d7.txt"
++        lost.unlink()
++        os.utime(lost.parent)
++        seconds, _missing = met_after(
++            notified, lambda: {str(lost)} & notified.rounds.look_ahead(0.02).missing.keys(),
++            lambda: notified.rounds.pause_ahead,
++        )
++        assert seconds < 2 * FOLDERS * FILES * QUESTION / 5
++
++
++def test_every_file_is_asked_for_all_the_same(notified, costly):
++    """One that is changed all by itself is not met by chance, but in the end."""
++    names = costly(notified)
++    changed = names[:: len(names) // 25]
++    notified.fill(*changed, content="zmieniony")
++    assert notified.plain(notified.rounds.look_ahead()) == {"changed": sorted(changed)}
++
++
++def test_not_everything_can_be_told_from_a_list(notified, costly, monkeypatch):
++    """Windows only tells the number of a file, and how many names it has, when asked for it."""
++    costly(notified)
++    real = os.stat
++
++    def asked(path, *args, **kwargs):
++        info = real(path, *args, **kwargs)
++        if stat.S_ISDIR(info.st_mode):
++            return info
++        return os.stat_result(
++            (info.st_mode, info.st_ino + 1, info.st_dev, info.st_nlink + 1, *info[4:10]),
++            {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns},
++        )
++
++    monkeypatch.setattr(module.os, "stat", asked)
++    notified.read.clear()
++    assert notified.plain(notified.rounds.look_ahead()) == {}
++    assert notified.read == [], "nic się nie zmieniło, więc nie ma czego porównywać"
++
++
++def test_without_any_news_he_is_met_just_as_soon(tree, costly):
++    """There is a tenth of one core for that, and to go through everything takes seconds."""
++    costly(tree)
++    tree.look()
++    costly.paid(tree.clock)
++    waited = []
++    for number in range(20):
++        started = tree.clock.steady
++        while tree.clock.steady - started < 30 + number / 7:         # it is no busy folder any more
++            tree.clock.go_on(max(0.001, tree.rounds.pause))
++            assert tree.look(0.1) == {}
++        names = ruined(tree, number * 37 % FOLDERS, f"szum {number}")
++        seconds, changed = met_after(
++            tree, lambda: tree.look(0.1).get("changed"), lambda: tree.rounds.pause
++        )
++        waited.append(seconds)
++        assert changed == names
++    assert tree.rounds.in_parts and max(waited) < tree.rounds.took * 10 / 3
++
++
+ def test_it_may_take_more_while_somebody_is_waiting_for_it(tree):
+     """A program on trial stands still until everything has been compared, and it may well be
+     innocent.  With 200,000 files that was more than a minute."""
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index be548e6..7d85b77 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -159,9 +159,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
+   trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
+   wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
+-  dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
+-  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery
+-  nie czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
++  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o kilka plików z każdego
++  folderu, za każdym razem innych: kto niszczy je po kolei, na tego trafi się, zanim
++  porównane będą wszystkie. Tam, gdzie coś się właśnie działo, i w folderach obok
++  zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
++  czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
+   w przerwach. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
+   pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
+   pulpit i `aegis realtime`.
+@@ -173,11 +175,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
+   co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
+   inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
+   30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
+-  kilku sekundach. Na ten czas Aegis porównuje znane mu pliki co chwilę i nie czeka,
+-  aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje się od jądra,
+-  chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`). Kto w tych kilku
+-  sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach, ten zdąży, a Aegis
+-  dopiero potem powie, co przepadło.
++  kilku sekundach. Na ten czas Aegis co chwilę pyta o kilka plików z każdego folderu,
++  który już zna, i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych
++  wciąż dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu
++  (`umowa.txt.locked`). Kto w tych kilku sekundach zastępuje dokumenty kopiami
++  o zupełnie innych nazwach, ten zdąży, a Aegis dopiero potem powie, co przepadło.
+ * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
+   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
+   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
+-- 
+2.43.0
+

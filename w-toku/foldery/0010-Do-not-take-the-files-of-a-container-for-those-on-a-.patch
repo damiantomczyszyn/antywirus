@@ -1,0 +1,265 @@
+From 5ee2981a1ad2aacafc4b490561f8eb603d01780a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 04:16:14 +0000
+Subject: [PATCH 10/30] Do not take the files of a container for those on a
+ network drive
+
+Next to the news from the kernel the files are compared, but not those on
+network drives: to ask about each of them over and over is a lot of work for
+somebody else.  An overlay was counted among these drives, because Docker uses
+one to show for each container what lies in other folders.  But for whoever
+lives in a container, or in a system started from a stick, all files are on
+one.  So whatever the kernel does not report was never noticed there: 120
+documents destroyed through hard links, and not a word.  Nor did Aegis go
+ahead of news that came in late, or look into a protected folder that had
+been away for a while.  The README recommends a container for trying things
+out.
+
+An overlay is compared like any other folder now.  Only that its files turn up
+is no news, as before.  So it is with fuse-overlayfs (Podman) and aufs, and
+mergerfs, which joins drives of the same computer, is not far away either.
+
+All tests about folders and losses have been run in a system whose root is an
+overlay: 9 failed there, now none.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tn6nhzjaMR85FtWE4UZsuz
+---
+ antivirus/aegis/realtime/mounts.py      | 31 ++++++++++++++++++-------
+ antivirus/aegis/realtime/rounds.py      |  9 +++----
+ antivirus/aegis/realtime/watcher.py     |  2 +-
+ antivirus/tests/test_realtime_losses.py | 15 ++++++++++--
+ antivirus/tests/test_realtime_mounts.py | 18 ++++++++++++--
+ antivirus/tests/test_realtime_rounds.py | 16 +++++++++++++
+ 6 files changed, 73 insertions(+), 18 deletions(-)
+
+diff --git a/antivirus/aegis/realtime/mounts.py b/antivirus/aegis/realtime/mounts.py
+index 13b3c71..3ce61e7 100644
+--- a/antivirus/aegis/realtime/mounts.py
++++ b/antivirus/aegis/realtime/mounts.py
+@@ -25,15 +25,19 @@ _TABLE = "/proc/self/mountinfo"
+ #: What is in these is somewhere else.
+ _FAR = frozenset({
+     "9p", "afs", "autofs", "beegfs", "ceph", "cifs", "coda", "davfs", "glusterfs", "lustre",
+-    "ncpfs", "nfs", "nfs4", "orangefs", "overlay", "smb3", "smbfs",
+-})
+-#: And these are no drives.  One stands for something that will be mounted as soon as somebody
+-#: asks for it, the other puts together what is in other folders (Docker does that a lot).
+-_NO_DRIVES = ("autofs", "overlay")
+-#: So it is with most of those that an ordinary program looks after (FUSE), but not with these.
+-_NEAR = frozenset({
+-    "fuse.bindfs", "fuse.cryfs", "fuse.encfs", "fuse.exfat", "fuse.gocryptfs", "fuse.ntfs-3g",
++    "ncpfs", "nfs", "nfs4", "orangefs", "smb3", "smbfs",
+ })
++#: These put together what is in other folders.  Docker does that for every container; for those
++#: who live in one it is where all of their files are.
++_VIEWS = frozenset({"aufs", "fuse.fuse-overlayfs", "overlay"})
++#: So they are no drives, and neither is what stands for something that will be mounted as soon
++#: as somebody asks for it.
++_NO_DRIVES = _VIEWS | {"autofs"}
++#: Most of what an ordinary program looks after (FUSE) is somewhere else, but not these.
++_NEAR = _VIEWS | {
++    "fuse.bindfs", "fuse.cryfs", "fuse.encfs", "fuse.exfat", "fuse.gocryptfs", "fuse.mergerfs",
++    "fuse.ntfs-3g",
++}
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -55,6 +59,7 @@ class Mounts:
+         self._mounts: dict[str, Mount] = {}
+         self._reported: dict[str, Mount] = {}
+         self._devices: dict[int, bool] = {}                  # are they far away?
++        self._views: set[int] = set()                        # devices as well
+ 
+     def is_far(self, device: int) -> bool:
+         """Is what is on this device (``st_dev``) somewhere else?"""
+@@ -65,6 +70,11 @@ class Mounts:
+                 far = self._devices.setdefault(device, False)
+         return far
+ 
++    def is_view(self, device: int) -> bool:
++        """Is what is on this device to be found in other folders as well?"""
++        self.is_far(device)                  # it may have only just been mounted
++        return device in self._views
++
+     def far_places(self) -> list[str]:
+         """Where the drives are mounted that are somewhere else."""
+         return [mount.place for mount in self._mounts.values() if mount.far]
+@@ -92,6 +102,7 @@ class Mounts:
+             return
+         mounts: dict[str, Mount] = {}
+         devices: dict[int, bool] = {}
++        views: set[int] = set()
+         for line in os.fsdecode(table).split("\n"):
+             about, _, source = line.partition(" - ")
+             try:
+@@ -102,7 +113,9 @@ class Mounts:
+             kind = source.split(" ")[0]
+             far = kind in _FAR or (kind.split(".")[0] == "fuse" and kind not in _NEAR)
+             devices[os.makedev(major, minor)] = far
++            if kind in _VIEWS:
++                views.add(os.makedev(major, minor))
+             if kind not in _NO_DRIVES:
+                 place = re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), place)
+                 mounts[place] = Mount(place, (number, device, part), far)
+-        self._table, self._mounts, self._devices = table, mounts, devices
++        self._table, self._mounts, self._devices, self._views = table, mounts, devices, views
+diff --git a/antivirus/aegis/realtime/rounds.py b/antivirus/aegis/realtime/rounds.py
+index d63a510..04e6355 100644
+--- a/antivirus/aegis/realtime/rounds.py
++++ b/antivirus/aegis/realtime/rounds.py
+@@ -197,7 +197,7 @@ class Rounds:
+     and then in this case, and that is all.
+ 
+     What lies on a drive that is *far* away is not news just because the drive is: to look into
+-    all of it means to fetch it first.
++    all of it means to fetch it first.  Nor is what a *view* shows of other folders.
+     """
+ 
+     def __init__(
+@@ -208,13 +208,14 @@ class Rounds:
+         follow: bool = False,
+         known: Callable[[str, Stamp], bool | None] | None = None,
+         far: Callable[[int], bool] = lambda device: False,
++        view: Callable[[int], bool] = lambda device: False,
+         limit: int = MOST_FILES,
+     ) -> None:
+         self._read = read
+         self._since = since * 1e9
+         self._follow = follow
+         self._known = known
+-        self._far = far
++        self._far, self._view = far, view
+         self._limit = limit
+         #: Every so many seconds, unless that would take too much: more than this *share* of
+         #: one core.  If somebody stands still until everything has been compared, it may be more.
+@@ -651,7 +652,7 @@ class Rounds:
+             kind = FOUND if kind == NEW else kind
+         if before is not None and before.itself[0] != itself[0]:
+             self._forget(folder)             # a drive has been plugged in here, or taken away
+-            before, kind = None, FOUND
++            before, kind = None, THERE_BEFORE if self._view(itself[0]) else FOUND
+         grain = _GRAIN_SEC if info.st_mtime_ns % 1_000_000_000 else _COARSE_GRAIN_SEC
+         if abs(began - info.st_mtime) < grain:
+             itself = (*itself[:2], 0)        # it does not tell yet
+@@ -673,7 +674,7 @@ class Rounds:
+         if before is None and kind == NEW:
+             above = self._seen.get(os.path.dirname(folder))
+             if above is not None and above.itself[0] != itself[0]:
+-                kind = FOUND
++                kind = THERE_BEFORE if self._view(itself[0]) else FOUND
+             elif (before := self._former(folder, now)) is not None:
+                 # Nobody would come by those in it this time.
+                 todo += [(path, NEW) for path in reversed(self._below(folder)[1:])]
+diff --git a/antivirus/aegis/realtime/watcher.py b/antivirus/aegis/realtime/watcher.py
+index be0201c..d8ccb87 100644
+--- a/antivirus/aegis/realtime/watcher.py
++++ b/antivirus/aegis/realtime/watcher.py
+@@ -2232,7 +2232,7 @@ class RealtimeMonitor:
+         return Rounds(
+             self._read_and_watch if beside else self._read_folder, since=time.time(),
+             follow=bool(self._config.follow_symlinks), known=self._is_known if beside else None,
+-            far=self._mounts.is_far, limit=MOST_FILES,
++            far=self._mounts.is_far, view=self._mounts.is_view, limit=MOST_FILES,
+         )
+ 
+     def _look_around(self, seconds: float, *, ahead: bool = False) -> None:
+diff --git a/antivirus/tests/test_realtime_losses.py b/antivirus/tests/test_realtime_losses.py
+index a626e88..7be2469 100644
+--- a/antivirus/tests/test_realtime_losses.py
++++ b/antivirus/tests/test_realtime_losses.py
+@@ -507,9 +507,20 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
+ 
+ 
+ @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
+-def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, monkeypatch):
++@pytest.mark.parametrize("system", ["ext4", "overlay"])
++def test_what_the_kernel_does_not_report_is_noticed_all_the_same(
++    config, bus, monkeypatch, tmp_path, system
++):
+     """A hard link lies outside the protected folder.  The kernel only reports a change to
+-    the folder through which the file was opened, so nobody hears of it."""
++    the folder through which the file was opened, so nobody hears of it.
++
++    In a container everything is on an overlay.  It was taken for a drive far away, whose files
++    are only to be looked at when there is news about them."""
++    if hasattr(os, "major"):
++        device, table = tmp_path.stat().st_dev, tmp_path / "mountinfo"
++        where = f"{os.major(device)}:{os.minor(device)}"
++        table.write_text(f"28 1 {where} / / rw - {system} {system} rw\n")
++        monkeypatch.setattr("aegis.realtime.mounts._TABLE", str(table), raising=False)
+     monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.1, raising=False)
+     monkeypatch.setattr("aegis.realtime.patrol._PACE_SEC", 0.2, raising=False)
+     config.realtime_debounce_ms = 20
+diff --git a/antivirus/tests/test_realtime_mounts.py b/antivirus/tests/test_realtime_mounts.py
+index acd3d3a..cd4a9bc 100644
+--- a/antivirus/tests/test_realtime_mounts.py
++++ b/antivirus/tests/test_realtime_mounts.py
+@@ -8,6 +8,8 @@ import pytest
+ 
+ from aegis.realtime.mounts import Mounts
+ 
++pytestmark = pytest.mark.skipif(not hasattr(os, "makedev"), reason="w Windows nie ma takiej listy")
++
+ ROOT = "28 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw\n"
+ STICK = "90 28 8:17 / /media/jan/Nowy\\040dysk rw,nosuid shared:44 - vfat /dev/sdb1 rw\n"
+ SHARE = "91 28 0:55 / /home/jan/NAS rw,relatime - cifs //nas/dom rw,vers=3.1.1\n"
+@@ -61,14 +63,26 @@ def test_a_drive_is_known_as_soon_as_somebody_comes_across_it(table):
+ 
+ 
+ def test_not_everything_in_the_list_is_a_drive(table):
+-    """One of these only waits for somebody to ask, the other shows what is somewhere else."""
++    """One of these only waits for somebody to ask, the other shows what is in other folders."""
+     table.write_text(
+         ROOT + "95 28 0:60 / /home/jan/praca rw - autofs /etc/auto.praca rw\n"
+         "96 28 0:61 / /var/lib/docker/overlay2/ab/merged rw - overlay overlay rw\nbzdury\n"
+     )
+     mounts = Mounts()
+     assert places(mounts) == (["/"], [])
+-    assert mounts.is_far(os.makedev(0, 60)) and mounts.is_far(os.makedev(0, 61))
++    assert [mounts.is_view(os.makedev(*which)) for which in ((0, 60), (0, 61), (254, 0))] == [
++        False, True, False,
++    ]
++    assert mounts.is_far(os.makedev(0, 60))
++
++
++@pytest.mark.parametrize("kind", ["overlay", "fuse.fuse-overlayfs"])
++def test_a_container_is_not_far_away(table, kind):
++    """All of its files are on one of these, and so are those of a system started from a stick."""
++    table.write_text(f"86 83 0:43 / / rw,relatime - {kind} overlay rw,lowerdir=/a,upperdir=/b\n")
++    mounts = Mounts()
++    assert mounts.is_view(os.makedev(0, 43)) and not mounts.is_far(os.makedev(0, 43))
++    assert places(mounts) == ([], []) and mounts.far_places() == []
+ 
+ 
+ def test_without_such_a_list_nothing_is_said(tmp_path, monkeypatch):
+diff --git a/antivirus/tests/test_realtime_rounds.py b/antivirus/tests/test_realtime_rounds.py
+index e751772..5fb13ca 100644
+--- a/antivirus/tests/test_realtime_rounds.py
++++ b/antivirus/tests/test_realtime_rounds.py
+@@ -280,6 +280,22 @@ def test_what_is_on_a_network_drive_is_not_fetched(tree, monkeypatch):
+     assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}
+ 
+ 
++def test_what_can_be_seen_in_other_folders_as_well_is_no_news(tree, monkeypatch):
++    """Docker shows each container's files in a folder, put together from others."""
++    tree.fill("a.txt")
++    (tree.top / "dysk").mkdir()
++    tree.look()
++    view = plug_in(monkeypatch, tree.top)
++    monkeypatch.setattr(tree.rounds, "_view", lambda device: device == view, raising=False)
++    tree.fill("dysk/b.odt", "dysk/x/c.odt", "nowy dysk/d.odt")
++    news = tree.rounds.look()
++    assert tree.plain(news) == {}
++    assert sorted(names for _folder, names in news.listed) == [["b.odt"], ["c.odt"], ["d.odt"]]
++    tree.fill("dysk/x/c.odt", content="a to już tak")
++    (tree.top / "dysk" / "b.odt").unlink()
++    assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}
++
++
+ def test_a_folder_that_was_out_of_reach_is_found_again(tree):
+     tree.fill("a.txt", "x/b.txt", "y/c.txt")
+     tree.look()
+-- 
+2.43.0
+

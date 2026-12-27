@@ -1,8 +1,8 @@
 From 8637ee074d9ba8d7f9f04154203ecff33806fec0 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 00:38:39 +0000
-Subject: [PATCH 4/8] Look at a missing document together with what may be left
- of it
+Subject: [PATCH 04/30] Look at a missing document together with what may be
+ left of it
 
 Since new files are put off when there are too many of them, whoever wrote
 encrypted copies under other names and deleted the originals could destroy
