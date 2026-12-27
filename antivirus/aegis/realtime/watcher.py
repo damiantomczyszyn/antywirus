@@ -93,7 +93,7 @@ from .mounts import Mounts
 from .patrol import Patrol
 from .programs import program_of
 from .responder import Responder
-from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp
+from .rounds import FOUND, MOST_FILES, SHARE, THERE_BEFORE, News, Rounds, Stamp, stamp_of
 from .trial import RUINED, Trial
 
 if TYPE_CHECKING:  # pragma: no cover - optional sibling modules
@@ -177,6 +177,9 @@ _MOST_COPIED = 8192
 #: And if the copy is called anything?  Then it is among the new files that came right before
 #: the end of the document, or a while ago into the same folder.
 _RIGHT_BEFORE, _A_WHILE_AGO = 16, 256
+#: New files that may turn out to be old ones.  That many come in at most until we hear that
+#: they are not where they were.
+_MOST_ARRIVED = 16_384
 #: More changes a second than this, and taking them down is work enough for one interpreter.
 _FLOOD = 1000.0
 #: Until it is over, new files get one moment out of so many, and none of the others is longer.
@@ -508,6 +511,7 @@ class RealtimeMonitor:
         self._heard = 0.0                             # when the kernel had anything to say
         self._lag = 0.0                               # and how old that was by then
         self._copied: dict[str, None] = {}            # documents, see _is_about_a_copy()
+        self._arrived: dict[str, str] = {}            # new files by their names, see _is_now()
         self._lately: deque[str] = deque(maxlen=_A_WHILE_AGO)    # new files, see _bring_along()
         self._spare = 0                               # new files of noise nobody is missed for
         self._absent = 0                              # documents that wait for one, all in all
@@ -671,7 +675,7 @@ class RealtimeMonitor:
             self._roots = roots
             self._pending.clear()
             self._put_off, self._vanished = ({}, {}), {}
-            self._documents, self._copied = Documents(), {}
+            self._documents, self._copied, self._arrived = Documents(), {}, {}
             self._spare = self._absent = 0
             self._lately.clear()
             self._mounts.changes()                   # these are there already
@@ -1116,6 +1120,10 @@ class RealtimeMonitor:
             return False
         path = os.path.abspath(path)
         old_path = os.path.abspath(old_path) if old_path else None
+        if kind is BehaviorKind.FILE_CREATE:
+            self._note_arrival(path)
+        elif kind is BehaviorKind.FILE_DELETE and not secret and (there := self._is_now(path)):
+            path, old_path, kind = there, path, BehaviorKind.FILE_RENAME
         if self._should_skip(path):
             if old_path:
                 self._documents.deleted(old_path)    # it went where we do not look
@@ -1210,6 +1218,34 @@ class RealtimeMonitor:
             if len(self._pending) >= self._rush_at:
                 self._rush.set()
             return True
+
+    def _note_arrival(self, path: str) -> None:
+        name = os.path.basename(path)
+        with self._lock:
+            self._arrived.pop(name, None)                # the latest one is at the end
+            self._arrived[name] = path
+            if len(self._arrived) > _MOST_ARRIVED:
+                del self._arrived[next(iter(self._arrived))]
+
+    def _is_now(self, gone: str) -> str:
+        """The kernel says that this file is gone.  Where is it, if it was only moved?
+
+        Between two protected folders, or into one that is so new that nobody watched it yet,
+        nobody puts two and two together.  What we hear of then is a new file, and half a second
+        later that the old one is gone.
+        """
+        there, patrol = self._arrived.get(os.path.basename(gone), gone), self._patrol
+        if there == gone or patrol is None:
+            return ""
+        before = patrol.last_seen(gone)
+        try:
+            now = stamp_of(os.stat(there))
+        except (OSError, ValueError):
+            return ""
+        # A list on Windows has no numbers.  But there it says when the file was made.
+        number = 4 if before is not None and before[4] else 2
+        same = before is not None and (*before[:2], before[number]) == (*now[:2], now[number])
+        return there if same else ""
 
     def _is_about_a_copy(self, path: str, kind: BehaviorKind) -> bool:
         """Is there a new ``umowa.txt.locked`` next to a document, or was this one copied so?

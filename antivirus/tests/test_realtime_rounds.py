@@ -783,6 +783,19 @@ def test_what_somebody_has_put_away_is_not_gone(notified, place):
     assert notified.rounds.gone_for_good(missing[:1]) == [] == notified.read
 
 
+def test_nor_if_it_is_still_waiting_where_it_is_now(notified):
+    """The kernel has told of a new file already, but not yet of the old one, and there are
+    thousands of others in line before it."""
+    notified.fill("y/z.txt")
+    notified.looked_at.add("y/z.txt")
+    notified.go_on()
+    notified.clock.go_on(100)
+    notified.move("a.txt", "y/a.txt")
+    notified.is_going_to.add("y/a.txt")
+    said = [news for _ in range(8) for news in notified.go_on()]
+    assert said == [{"moved": [("a.txt", "y/a.txt")]}]
+
+
 def test_another_file_in_a_new_folder_is_not_the_one_that_is_gone(notified):
     """The number of a file that has been deleted is given to the next one."""
     (notified.top / "a.txt").unlink()
@@ -797,14 +810,14 @@ def test_another_file_in_a_new_folder_is_not_the_one_that_is_gone(notified):
 def test_nor_for_what_the_kernel_has_told_of(notified):
     notified.rounds._is_missed = lambda path: not path.endswith("a.txt")
     searched, search = [], notified.rounds._find
-    notified.rounds._find = lambda paths: searched.append([*paths]) or search(paths)
+    notified.rounds._find = lambda paths: searched.extend(paths) or search(paths)
     for name in ("a.txt", "b.txt"):
         (notified.top / name).unlink()
         notified.changed(name)
         notified.clock.go_on(10)
         said = [news for _ in range(3) for news in notified.go_on()]
         assert said == ([] if name == "a.txt" else [{"gone": [name]}])
-    assert searched == [[str(notified.top / "b.txt")]]
+    assert searched == [str(notified.top / "b.txt")]
 
 
 def test_nobody_searches_everything_for_it(notified, monkeypatch):

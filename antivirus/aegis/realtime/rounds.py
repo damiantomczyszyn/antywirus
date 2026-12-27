@@ -35,6 +35,7 @@ from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
+from typing import Any
 
 __all__ = [
     "FOUND", "MOST_FILES", "News", "Rounds", "SHARE", "Stamp", "THERE_BEFORE", "stamp_of",
@@ -171,6 +172,15 @@ class _Listing:
 
     def __len__(self) -> int:
         return len(self.stamps) // _PARTS
+
+    def stamp(self, name: str) -> Stamp | None:
+        """The same as with :meth:`files`, only that there may be thousands of others."""
+        names, stamps = f"\0{self.names}\0", self.stamps
+        at = names.find(f"\0{name}\0")
+        first = names.count("\0", 0, at) * _PARTS
+        if at < 0 or not stamps:
+            return None
+        return tuple(stamps[first : first + _PARTS])  # type: ignore[return-value]
 
     def files(self) -> dict[str, Stamp]:
         if not self.stamps:
@@ -337,6 +347,14 @@ class Rounds:
             file.seen -= seconds
             file.elsewhere -= seconds
         self._busy.clear()
+
+    def last_seen(self, path: str) -> Stamp | None:
+        """What this file was like when we came by.  Anybody may ask, from another thread too:
+        whoever does so in the wrong moment only gets no answer, or an old one."""
+        if (file := self._gone.get(path)) is not None:
+            return file.stamp
+        listing = self._seen.get(os.path.dirname(path))
+        return listing.stamp(os.path.basename(path)) if listing is not None else None
 
     # ------------------------------------------------------------------
     # when, and how much of it
@@ -939,12 +957,17 @@ class Rounds:
 
     def _tell_what_is_gone(self, late: float, compared: float) -> None:
         """It has been missing since then at least, and *compared* is when everything was."""
-        missing = [path for path, file in self._gone.items() if file.since <= late]
-        missed = [path for path in missing if self._is_missed(path)]
-        # Where it was found we have been since then, too.  So nobody goes there to look.
-        news = [path for path in missed if self._gone[path].elsewhere < compared]
-        self._news.gone += news + self.gone_for_good(missed)
-        for path in {*missing}.difference(missed).union(self._news.gone):
+        missing = {path: file for path, file in self._gone.items() if file.since <= late}
+        found = self._find([path for path in missing if self._is_missed(path)])
+        for path, file in missing.items():
+            if path in found:
+                if file.elsewhere == math.inf:
+                    file.elsewhere = time.time()
+                if file.elsewhere >= compared:
+                    continue                 # we are going to come across it there
+                self._news.moved.append((path, *found[path]))
+            elif self._is_missed(path):
+                self._news.gone.append(path)
             del self._gone[path]
 
     def gone_for_good(self, missing: Iterable[str]) -> list[str]:
@@ -955,14 +978,16 @@ class Rounds:
         a while until the kernel says so.  Those that have been found once are left out.
         """
         paths = [path for path in missing if self._gone[path].elsewhere == math.inf]
-        found = self._find(paths) if paths else set()
+        found = self._find(paths)
         for path in found:
             self._gone[path].elsewhere = time.time()
         return [path for path in paths if path not in found]
 
-    def _find(self, paths: list[str]) -> set[str]:
-        """Those that are somewhere else now: in a folder that is new, or has changed since they
-        were last seen."""
+    def _find(self, paths: list[str]) -> dict[str, tuple[str, Stamp]]:
+        """Where are they now?  In a folder that is new, or has changed since they were last
+        seen, if they are anywhere at all."""
+        if not paths:
+            return {}
 
         def age(folder: str) -> float:
             """How long ago has something been put in there, or taken away?"""
@@ -972,10 +997,12 @@ class Rounds:
                 return math.inf
             return now - max(info.st_mtime, info.st_ctime)
 
-        def itself(name: str, stamp: Stamp) -> tuple[int | str, int, int]:
-            return stamp[4] or name, stamp[0], stamp[1]      # a list on Windows has no numbers
+        def itself(name: str, stamp: Stamp) -> tuple[Any, int, int]:
+            # A list on Windows has no numbers.  But there it says when the file was made.
+            return stamp[4] or (name, stamp[2]), stamp[0], stamp[1]
 
-        now, found, wanted, signs = time.time(), set(), {}, set()
+        now, wanted, signs = time.time(), {}, set()
+        found: dict[str, tuple[str, Stamp]] = {}
         for path in paths:
             name, stamp = os.path.basename(path), self._gone[path].stamp
             wanted[itself(name, stamp)] = path
@@ -996,14 +1023,15 @@ class Rounds:
                 for entry in files:
                     if entry.name in signs or entry.inode() in signs:
                         stamp = stamp_of(entry.stat(follow_symlinks=self._follow))
-                        found.add(wanted.pop(itself(entry.name, stamp), ""))
+                        if (path := wanted.pop(itself(entry.name, stamp), "")):
+                            found[path] = entry.path, stamp
             except (OSError, ValueError):
                 continue
             for name in below:
                 path = os.path.join(folder, name)
                 if path not in self._seen:
                     heappush(todo, (age(path), path))
-        return found - {""}
+        return found
 
     def _empty_gone_folders(self) -> None:
         for gone, since in self._gone_folders.items():

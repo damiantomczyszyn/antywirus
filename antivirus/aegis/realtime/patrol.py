@@ -21,7 +21,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 
-from .rounds import NEW, SHARE, News, Rounds
+from .rounds import NEW, SHARE, News, Rounds, Stamp
 
 __all__ = ["Patrol"]
 
@@ -78,6 +78,10 @@ class Patrol:
     def known_until(self) -> float:
         """Whatever happened before this moment has been noticed, announced or not."""
         return self._rounds.known_until
+
+    def last_seen(self, path: str) -> Stamp | None:
+        """What this file was like the last time."""
+        return self._rounds.last_seen(path)
 
     @property
     def in_a_hurry(self) -> bool:

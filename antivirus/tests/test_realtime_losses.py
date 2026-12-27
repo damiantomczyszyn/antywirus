@@ -9,6 +9,7 @@ has to be exact.  The other half are things that ordinary programs do all day.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import math
@@ -454,6 +455,58 @@ def test_ordinary_work_loses_nothing(folder, work):
         assert {d.rule for d in verdict.detections} <= {"mass_file_modify", "mass_delete"}, (
             "liczba zmian to jedyne, co można powiedzieć"
         )
+
+
+def into_another_protected_folder(folder: Folder, paths: list[Path]) -> Path:
+    for path in paths:
+        path.rename(folder.outside / path.name)
+    return folder.outside
+
+
+def into_one_that_is_brand_new(folder: Folder, paths: list[Path]) -> Path:
+    """Nobody watches it yet.  To be sure of that, whoever wants to has to wait."""
+    lock = contextlib.nullcontext()
+    if folder.backend == "watchdog":
+        _watch, emitter = folder.monitor._watches._watched[str(folder.path)]          # noqa: SLF001
+        lock = getattr(emitter.folders, "_lock", None) or emitter.folders._inotify._lock  # noqa: SLF001
+    new = folder.path / "sejf"
+    with lock:
+        new.mkdir()
+        for path in paths:
+            path.rename(new / path.name)
+    return new
+
+
+@pytest.mark.parametrize("backend", BOTH)
+@pytest.mark.parametrize("put_away", [into_another_protected_folder, into_one_that_is_brand_new])
+def test_a_document_that_was_only_moved_is_not_gone(config, bus, backend, put_away):
+    """In both cases the kernel says that there is a new file, and half a second later that the
+    old one is gone.  Whoever had encrypted his documents and put the originals away had lost
+    all of them, and was suspended for it."""
+    config.realtime_debounce_ms = 20
+    folder = Folder(config, bus, backend)
+    config.realtime_paths = [*config.realtime_paths, str(folder.outside)]
+    paths = folder.fill([f"umow{'a' * number}.txt" for number in range(30)])
+    folder.monitor.start(background=False)
+    try:
+        for path in paths:
+            copy = path.with_name(path.name + ".gpg")
+            copy.write_bytes(noise(path.stat().st_size + 28, path.name))
+        folder.look()
+        if folder.backend == "watchdog":
+            folder.monitor._patrol.step(math.inf)                       # noqa: SLF001
+        backups = sorted((folder.path / "rok").glob("*.gpg"))
+        there = put_away(folder, paths + backups[:10])
+        folder.look()
+        assert (folder.lost, folder.alarm, folder.monitor.status()["deleted"]) == ([], "", 0)
+        assert all(str(there / path.name) in folder.monitor._documents for path in paths)  # noqa: SLF001
+        assert not any(str(path) in folder.monitor._documents for path in paths)       # noqa: SLF001
+        for path in paths[:3]:                                         # and these really are
+            (there / path.name).unlink()
+        folder.look()
+        assert folder.monitor.status()["deleted"] == 3
+    finally:
+        folder.monitor.stop()
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
