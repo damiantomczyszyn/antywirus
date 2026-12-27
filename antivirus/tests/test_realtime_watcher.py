@@ -569,9 +569,36 @@ def test_everything_else_goes_on_while_a_file_is_checked(config, bus):
     assert "Nie zdążono sprawdzić 2 plików, bo ochrona została wyłączona." in warnings(bus)
 
 
-def test_a_verdict_that_comes_too_late_changes_nothing(config, bus):
+@pytest.mark.parametrize("room", [2048, 100], ids=["", "queue-is-full"])
+def test_whoever_switches_protection_off_does_not_wait_for_an_archive(
+    config, bus, monkeypatch, room
+):
+    """Thousands of files that are being unpacked are left as they are, and that is said."""
+    harness = Harness(config, bus, "polling")
+    monitor, files = harness.monitor, 400
+    monkeypatch.setattr(monitor, "_max_pending", room)
+    examine, begun = monitor._examine, threading.Event()
+
+    def take_time(*args):
+        begun.set()
+        time.sleep(0.01)
+        return examine(*args)
+
+    monkeypatch.setattr(monitor, "_examine", take_time)
+    monitor.start()
+    for number in range(files):
+        harness.write(f"paczka/{number}.js", b"x")
+    assert begun.wait(5)
+    monitor.stop()
+    said = [int(text.split()[3]) for text in warnings(bus) if text.startswith("Nie zd\u0105\u017cono")]
+    assert said == [files - len(harness.scanner.scanned)] and said[0] > files / 2
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["", "database-is-closed"])
+def test_a_verdict_that_comes_too_late_changes_nothing(config, bus, closed):
     """Protection has been switched off, so nothing is taken away any more."""
     harness = Harness(config, bus, "polling", scanner=Patient())
+    harness.scanner.boom = closed
     harness.monitor.start()
     path = harness.write("wielki.txt", EICAR)
     assert harness.scanner.begun.wait(5)
@@ -583,6 +610,7 @@ def test_a_verdict_that_comes_too_late_changes_nothing(config, bus):
         time.sleep(0.01)
     time.sleep(0.05)
     assert harness.quarantine.calls == [] and os.path.exists(path)
+    assert not any("nie powiodło się" in event.message for event in bus.history())
 
 
 def test_a_crashing_scanner_does_not_stop_the_monitor(config, bus):

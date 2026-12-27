@@ -841,7 +841,7 @@ class RealtimeMonitor:
         rounds, self._patrol = self._new_rounds(), None      # the old ones remember a lot
         rounds.uncovered, self._rounds = self._rounds.uncovered, rounds
         self._watches, self._unwatched, self._no_room = None, (), set()
-        left = self._checks.stop()
+        left = self._checks.stop() + self._unseen()
         self._scan_apart(False)
         self._checks.join()
         if left:
@@ -861,10 +861,17 @@ class RealtimeMonitor:
     def _loop(self, stop: threading.Event) -> None:
         while not stop.is_set():
             self._survive(self._mind_the_clock)
-            self._survive(self.drain_once, False)
+            self._survive(self.drain_once, False, stop)
             pause = self._pause()
             if not self._survive(self._keep_guard, stop, time.monotonic() + pause):
                 stop.wait(pause)
+
+    def _unseen(self) -> int:
+        """How many files is nobody going to look at, now that this is over?"""
+        with self._lock:
+            waiting = [item.kind is not BehaviorKind.FILE_DELETE for item in self._pending.values()]
+            put_off = [it[1] is not None for files in self._put_off for it in files.values()]
+        return sum(waiting) + sum(put_off)
 
     def _pause(self) -> float:
         """How long to wait for something to happen before looking around again."""
@@ -1444,7 +1451,7 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     # Draining
     # ------------------------------------------------------------------
-    def drain_once(self, force: bool = True) -> int:
+    def drain_once(self, force: bool = True, stop: threading.Event | None = None) -> int:
         """Process the pending queue and return how many files were handled.
 
         With ``force=True`` (the default, and what the tests use) every pending
@@ -1452,7 +1459,7 @@ class RealtimeMonitor:
         ``force=False``, which only processes entries that have settled or
         waited long enough.  In ``polling`` mode a fresh filesystem snapshot is
         taken first, so a test can drive the whole pipeline synchronously
-        without a single ``sleep``.
+        without a single ``sleep``.  Once *stop* is set, what is left stays there.
         """
         now = time.time()
         if force or now - self._roots_checked >= _ROOT_CHECK_SEC:
@@ -1467,7 +1474,7 @@ class RealtimeMonitor:
             debounce = min(debounce, _GUARD_SEC)     # programs are standing still for this
         handled, begun, done = 0, time.time(), set()
         started = time.monotonic()
-        while True:
+        while stop is None or not stop.is_set():
             with self._in_hand:
                 batch = self._take_batch(begun, debounce, force, done)
                 findings = self._handle(batch, debounce, time.time(), force) if batch else []
@@ -1490,7 +1497,7 @@ class RealtimeMonitor:
             # With hundreds of files waiting, whoever keeps changing them should
             # not have to wait as well - nor until these have been scanned.
             self._check_process_threats()
-            if not on_the_side:
+            if not on_the_side and (stop is None or not stop.is_set()):
                 for _slow, check in checks:
                     self._check(check)
             handled += len(findings)
@@ -2095,8 +2102,9 @@ class RealtimeMonitor:
         try:
             verdict = self._scanner.scan_file(path, data=check.data)
         except Exception as exc:  # noqa: BLE001 - a scanner bug must not stop realtime
-            self._log(f"Skanowanie {path} nie powiodło się: {exc}", level="error")
-            self._count("errors")
+            if not over():                    # or else its database has just been closed
+                self._log(f"Skanowanie {path} nie powiodło się: {exc}", level="error")
+                self._count("errors")
             return
         if check.then is not None:
             check.then(verdict)
