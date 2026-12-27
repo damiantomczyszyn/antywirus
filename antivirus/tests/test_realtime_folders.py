@@ -194,8 +194,11 @@ def test_starting_and_stopping_leaves_no_threads_behind(guard):
 # Files that only have a new path
 # --------------------------------------------------------------------------
 def quiet(monitor: RealtimeMonitor) -> bool:
-    status = monitor.status()
-    return not (status["pending"] or status["catching_up"] or status["unchecked"])
+    """Nothing is waiting any more, and nobody is in the middle of something, either."""
+    with monitor._in_hand:  # noqa: SLF001
+        status = monitor.status()
+        busy = any(monitor._checks._under_way)  # noqa: SLF001
+    return not (busy or status["pending"] or status["catching_up"] or status["unchecked"])
 
 
 @pytest.mark.parametrize("backend", BOTH)
@@ -231,7 +234,7 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
         assert wait(lambda: quiet(monitor))
         return monitor.status()["scanned"]
 
-    assert wait(lambda: monitor.status()["scanned"] == 5)
+    assert wait(lambda: monitor.status()["scanned"] == 5 and quiet(monitor))
     old.rename(new)
     assert scanned() == 6
     (new / "0.txt").rename(new / "zero.txt")
