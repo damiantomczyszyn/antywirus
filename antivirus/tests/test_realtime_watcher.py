@@ -1007,6 +1007,26 @@ class Queue(Harness):
             path = self.write(f"{folder}/plik{number}.txt", TEXT)
             self.monitor.submit(path, BehaviorKind.FILE_CREATE)
 
+    def encrypt(self, number: int, folder: str = "") -> None:
+        """A copy of this document is written, under a name that has nothing to do with it."""
+        content = random.Random(number).randbytes(3000)
+        self.monitor.submit(
+            self.write(f"{folder}{number:04d}", content), BehaviorKind.FILE_CREATE
+        )
+
+    def delete(self, number: int) -> None:
+        os.remove(self.documents[number])
+        self.monitor.submit(self.documents[number], BehaviorKind.FILE_DELETE)
+
+    def go_on(self) -> None:
+        """Until everything has been looked at, or nothing moves any more."""
+        for _ in range(100):
+            self.monitor.drain_once()
+            status = self.monitor.status()
+            if not status["pending"] and not status["catching_up"]:
+                return
+        raise AssertionError(f"utknęło: {status}")
+
     def ruin(self, paths) -> None:
         for number, path in enumerate(paths):
             with open(path, "wb") as handle:
@@ -1141,6 +1161,102 @@ def test_nor_is_there_too_little_room_for_it(config, bus):
                 queue.monitor.submit(changed, kind)
         queue.monitor.drain_once()
         assert queue.lost[0] == 10
+    finally:
+        queue.stop()
+
+
+@pytest.mark.parametrize("folder", ["", "skrytka/"])
+def test_what_may_be_left_of_a_document_is_looked_at_together_with_its_end(config, bus, folder):
+    """There was no room for the copies, so the documents were found to be gone long before
+    anybody looked at the noise in their place - and nobody saw what the one had to do with
+    the other.  All of them were lost without a word."""
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(600)
+        for number in range(10):
+            queue.unpack(3, f"dalej{number}")
+            queue.encrypt(number, folder)
+            queue.delete(number)
+        queue.monitor.drain_once()
+        soon = next(seen for seen, lost in zip(queue.examined, queue.lost) if lost == 10)
+        assert soon <= 200, "a nie dopiero po wszystkich nowych plikach"
+        queue.go_on()
+        assert queue.lost[-1] == 10
+    finally:
+        queue.stop()
+
+
+@pytest.mark.parametrize("folder", ["", "skrytka/"])
+def test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_seen(
+    config, bus, folder
+):
+    """Some encrypt everything first, and delete the originals in the end."""
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=10)
+    try:
+        queue.unpack(100)
+        for number in range(10):
+            queue.encrypt(number, folder)
+        queue.unpack(600, "dalej")
+        for number in range(10):
+            queue.delete(number)
+        queue.go_on()
+        assert queue.lost[-1] == 10
+    finally:
+        queue.stop()
+
+
+def test_nothing_is_held_up_by_deleting_a_lot_meanwhile(config, bus):
+    """Not even if that is more than there is room for."""
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=300)
+    try:
+        queue.unpack(200)
+        for number in range(300):
+            queue.delete(number)
+        queue.unpack(200, "dalej")
+        queue.go_on()
+        assert queue.lost[-1] == 0
+        assert queue.monitor.status()["deleted"] == 300
+    finally:
+        queue.stop()
+
+
+def test_nobody_stands_still_until_it_is_clear_what_became_of_a_document(config, bus):
+    """A program on trial is let go of once everything that happened meanwhile has been
+    looked at.  That something is gone is no reason to wait for tens of thousands of files."""
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=1)
+    try:
+        queue.unpack(600)
+        queue.delete(0)
+        moment, known = time.time(), []
+        time.sleep(0.1)
+        queue.monitor._backend = "watchdog"                          # noqa: SLF001
+        queue.monitor._check_process_threats = (                     # noqa: SLF001
+            lambda: known.append(queue.monitor._known_until())       # noqa: SLF001
+        )
+        queue.monitor.drain_once()
+        assert queue.monitor.status()["deleted"] == 0, "czeka, co z niego zostało"
+        assert max(known) > moment
+    finally:
+        queue.stop()
+
+
+def test_a_document_written_anew_while_it_is_missed(config, bus):
+    config.realtime_queue_size = 20
+    queue = Queue(config, bus, documents=2)
+    try:
+        queue.unpack(600)
+        for number, content in enumerate((TEXT + b"poprawka", random.Random(1).randbytes(3000))):
+            queue.delete(number)
+            path = queue.write(os.path.basename(queue.documents[number]), content)
+            queue.monitor.submit(path, BehaviorKind.FILE_CREATE)
+        queue.monitor.drain_once()
+        assert queue.behavior.lost_files(None) == [queue.documents[1]]
+        queue.go_on()
+        assert queue.behavior.lost_files(None) == [queue.documents[1]]
     finally:
         queue.stop()
 

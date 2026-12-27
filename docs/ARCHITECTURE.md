@@ -173,7 +173,7 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   chwilę i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż
   dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`).
   Kto w tych kilku sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach,
-  ten zdąży.
+  ten zdąży, a Aegis dopiero potem powie, co przepadło.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
@@ -188,7 +188,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   dokądkolwiek, także z powrotem do góry.
 * **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
   rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
-  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego.
+  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego. Kopia może
+  się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
+  Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
+  szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
+  zniknięcie nic nie znaczą.
   Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
   dokumentów jest w niej osobne miejsce.
 * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
