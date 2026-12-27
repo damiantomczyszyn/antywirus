@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -715,6 +716,135 @@ def test_late_news_are_not_waited_for(notified):
             said.setdefault(kind, []).extend(names)
         notified.clock.go_on(notified.rounds.pause)
     assert said == {"new": ["x/nowy.txt", "y/nowy.txt"], "gone": ["b.txt"]}
+
+
+FOLDERS, FILES, QUESTION = 100, 40, 0.0001
+
+
+@pytest.fixture()
+def costly(monkeypatch):
+    """Makes a tree with many files, where it is the questions that take time: so much for each,
+    whether somebody asks for one file or goes through a whole folder."""
+    monkeypatch.setattr(module, "_AT_A_GLANCE", 100)
+    real = os.stat
+
+    def grow(tree: Tree) -> list[str]:
+        names = tree.many(FOLDERS, FILES)
+        tree.slowness = FILES * QUESTION
+        if isinstance(tree, Notified):
+            tree.looked_at |= set(names)
+            tree.go_on(2)
+            tree.looked_at.clear()
+        return names
+
+    def paid(clock: Clock) -> None:
+        def stat(path, *args, **kwargs):
+            clock.go_on(QUESTION)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(module.os, "stat", stat)
+
+    grow.paid = paid
+    return grow
+
+
+def met_after(tree: Tree, look, pause) -> tuple[float, set[str]]:
+    """How long until somebody has noticed?  And what is it that he says?"""
+    started = tree.clock.steady
+    while tree.clock.steady - started < 60:
+        tree.clock.go_on(max(0.001, pause()))
+        if said := look():
+            return tree.clock.steady - started, set(said)
+    raise AssertionError("nie zauważono")
+
+
+def ruined(tree: Tree, folder: int, content: str) -> set[str]:
+    """Whoever is at work there is through with one folder, and about to go on with the next."""
+    names = {f"f{folder:03d}/d{file}.txt" for file in range(FILES)}
+    tree.fill(*names, content=content)
+    return names
+
+
+def test_whoever_ruins_files_is_met_long_before_all_of_them_have_been_looked_at(
+    notified, costly
+):
+    """The news are late, and to go through 60,000 files takes nine seconds then."""
+    costly(notified)
+    costly.paid(notified.clock)
+    waited = []
+    for number in range(20):
+        names = ruined(notified, number * 37 % FOLDERS, f"szum {number}")
+        seconds, changed = met_after(
+            notified, lambda: notified.plain(notified.rounds.look_ahead(0.02)).get("changed"),
+            lambda: notified.rounds.pause_ahead,
+        )
+        waited.append(seconds)
+        assert changed == names, "a wtedy już wszystkie naraz"
+    everything = 2 * FOLDERS * FILES * QUESTION              # as much rest as work
+    assert max(waited) < everything / 5
+
+
+def test_copies_and_deletions_are_met_even_sooner(notified, costly):
+    """The date of the folder gives them away."""
+    costly(notified)
+    costly.paid(notified.clock)
+    for number in range(5):
+        lost = notified.top / f"f{number * 17:03d}" / "d7.txt"
+        lost.unlink()
+        os.utime(lost.parent)
+        seconds, _missing = met_after(
+            notified, lambda: {str(lost)} & notified.rounds.look_ahead(0.02).missing.keys(),
+            lambda: notified.rounds.pause_ahead,
+        )
+        assert seconds < 2 * FOLDERS * FILES * QUESTION / 5
+
+
+def test_every_file_is_asked_for_all_the_same(notified, costly):
+    """One that is changed all by itself is not met by chance, but in the end."""
+    names = costly(notified)
+    changed = names[:: len(names) // 25]
+    notified.fill(*changed, content="zmieniony")
+    assert notified.plain(notified.rounds.look_ahead()) == {"changed": sorted(changed)}
+
+
+def test_not_everything_can_be_told_from_a_list(notified, costly, monkeypatch):
+    """Windows only tells the number of a file, and how many names it has, when asked for it."""
+    costly(notified)
+    real = os.stat
+
+    def asked(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        if stat.S_ISDIR(info.st_mode):
+            return info
+        return os.stat_result(
+            (info.st_mode, info.st_ino + 1, info.st_dev, info.st_nlink + 1, *info[4:10]),
+            {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns},
+        )
+
+    monkeypatch.setattr(module.os, "stat", asked)
+    notified.read.clear()
+    assert notified.plain(notified.rounds.look_ahead()) == {}
+    assert notified.read == [], "nic się nie zmieniło, więc nie ma czego porównywać"
+
+
+def test_without_any_news_he_is_met_just_as_soon(tree, costly):
+    """There is a tenth of one core for that, and to go through everything takes seconds."""
+    costly(tree)
+    tree.look()
+    costly.paid(tree.clock)
+    waited = []
+    for number in range(20):
+        started = tree.clock.steady
+        while tree.clock.steady - started < 30 + number / 7:         # it is no busy folder any more
+            tree.clock.go_on(max(0.001, tree.rounds.pause))
+            assert tree.look(0.1) == {}
+        names = ruined(tree, number * 37 % FOLDERS, f"szum {number}")
+        seconds, changed = met_after(
+            tree, lambda: tree.look(0.1).get("changed"), lambda: tree.rounds.pause
+        )
+        waited.append(seconds)
+        assert changed == names
+    assert tree.rounds.in_parts and max(waited) < tree.rounds.took * 10 / 3
 
 
 def test_it_may_take_more_while_somebody_is_waiting_for_it(tree):

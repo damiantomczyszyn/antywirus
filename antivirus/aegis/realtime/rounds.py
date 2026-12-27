@@ -11,7 +11,8 @@ then, a few at a time: whoever goes through them as well will soon have been whe
 Besides
 
 * the folders are asked whether a file has been added to them, renamed or taken away, which
-  goes twenty times as fast;
+  goes twenty times as fast, and with that for a few of their files, others each time: whoever
+  ruins one after the other is come across long before all of them have been compared;
 * those in which something has just happened are looked at again and again, together with the
   ones next to them: whoever has changed one document will go on with the next;
 * protected folders with few files in them do not have to wait for those with many.
@@ -77,6 +78,9 @@ _GRAIN_SEC, _COARSE_GRAIN_SEC = 0.02, 2.0
 
 #: Listing a folder takes about as long as asking for so many files.
 _AS_MANY_FILES = 8
+#: Asking for so many files is a matter of a moment.  A few from every folder say more than all
+#: of those in a few folders: what is ruined is ruined one folder after the other.
+_AT_A_GLANCE = 2000
 
 #: The news from the kernel take their time, and so does looking into what they are about.
 _TOLD_SEC = 2.0
@@ -129,12 +133,18 @@ class News:
     missing: dict[str, Stamp] = field(default_factory=dict)
 
 
-def _scattered(items: Sequence[str]) -> Iterator[str]:
-    """All of them, every further one from the middle of what has been left out so far."""
-    count = len(items)
+def _stride(count: int) -> int:
+    """Whoever goes on by so many each time, round and round, comes by all of them - and every
+    further one is from the middle of what has been left out so far."""
     step = max(1, round(count * 0.618))
     while math.gcd(step, count) > 1:
         step += 1
+    return step
+
+
+def _scattered(items: Sequence[str]) -> Iterator[str]:
+    """All of them, taken from all over the place."""
+    count, step = len(items), _stride(len(items))
     return (items[number * step % count] for number in range(count))
 
 
@@ -256,6 +266,7 @@ class Rounds:
         self._asking = _Duty(_ASKING_REST)
         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
         self._looking_again = _Duty(_BUSY_REST)
+        self._glances = 0                    # goes on each time, as it is other files then
         self._ahead = False                  # of the news from the kernel, right now
         self._rest_of_it: Iterator[str] | None = None    # going through what we know then
         self._looking_ahead = _Duty(_AHEAD_REST)
@@ -433,14 +444,15 @@ class Rounds:
         elif self.pause_ahead:
             return news
         if self._rest_of_it is None:
-            self._rest_of_it = _scattered(
-                [folder for folder, listing in self._seen.items() if listing.since < before]
-            )
+            self._rest_of_it = self._glance_at([
+                folder for folder, listing in self._seen.items()
+                if listing.since < before and not self._far(listing.itself[0])
+            ])
         self._news, self._ahead = news, True
         below: list[tuple[str, int]] = []
         try:
             for folder in self._rest_of_it:
-                if folder in self._seen and not self._far(self._seen[folder].itself[0]):
+                if folder:
                     self._look(folder, NEW, below)
                 if time.monotonic() - started >= seconds:
                     break
@@ -454,6 +466,19 @@ class Rounds:
             self._looking_ahead.done(time.monotonic() - started)
         news.missing = {path: stamp for path, (stamp, _since) in self._gone.items()}
         return news
+
+    def _glance_at(self, folders: list[str]) -> Iterator[str]:
+        """Until each file in there has been asked for.  Yields a folder if it has to be compared,
+        and nothing but "" where there is no need to."""
+        files = sum(len(self._seen[folder]) for folder in folders)
+        parts = max(1, files // max(_AT_A_GLANCE, len(folders)))
+        for _ in range(parts):
+            self._glances += _stride(parts)
+            for number, folder in enumerate(_scattered(folders), self._glances):
+                different = folder in self._seen and (
+                    parts == 1 or self._is_different(folder, number, parts)
+                )
+                yield folder if different else ""
 
     def _do(self, duty: _Duty, step: Callable[[], bool]) -> bool:
         """If it is time for it.  Has everything been done then?"""
@@ -570,14 +595,12 @@ class Rounds:
             self._forget(folder)
 
     def _ask_all(self) -> bool:
-        different = []
-        for folder, listing in self._seen.items():
-            try:
-                info = os.stat(folder)
-            except (OSError, ValueError):
-                continue                     # what became of it is seen in the one above
-            if (info.st_dev, info.st_ino, info.st_mtime_ns) != listing.itself:
-                different.append(folder)
+        parts = max(1, self._files // _AT_A_GLANCE)
+        self._glances += _stride(parts)
+        different = [
+            folder for number, folder in enumerate(self._seen, self._glances)
+            if self._is_different(folder, number, parts)
+        ]
         started = time.monotonic()
         complete = self._look_at(different)
         self._took_for_news = time.monotonic() - started - self._took_for_big
@@ -626,6 +649,33 @@ class Rounds:
     # ------------------------------------------------------------------
     # one folder
     # ------------------------------------------------------------------
+    def _is_different(self, folder: str, number: int, parts: int) -> bool:
+        """As far as can be told from its date and one in so many *parts* of its files.
+
+        Which of these that is depends on the *number*: after as many in a row it was all."""
+        listing = self._seen[folder]
+        try:
+            info = os.stat(folder)
+        except (OSError, ValueError):
+            return False                     # what became of it is seen in the one above
+        if (info.st_dev, info.st_ino, info.st_mtime_ns) != listing.itself:
+            return True
+        asked = range(number % parts, len(listing), parts)
+        if not asked:
+            return False
+        names, inside = listing.names.split("\0"), os.path.join(folder, "")
+        for at in asked:
+            try:
+                info = os.stat(inside + names[at], follow_symlinks=self._follow)
+            except FileNotFoundError:
+                return True
+            except (OSError, ValueError):
+                continue                     # nobody can tell what has become of it
+            # Size and dates have to do: a list says less about the rest on some systems.
+            if stamp_of(info)[:3] != tuple(listing.stamps[at * _PARTS : at * _PARTS + 3]):
+                return True
+        return False
+
     def _look(
         self, folder: str, kind: int, todo: list[tuple[str, int]], which: int = _NEW_ONES
     ) -> int:

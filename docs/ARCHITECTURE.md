@@ -159,9 +159,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
   trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
   wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
-  dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
-  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery
-  nie czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
+  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o kilka plików z każdego
+  folderu, za każdym razem innych: kto niszczy je po kolei, na tego trafi się, zanim
+  porównane będą wszystkie. Tam, gdzie coś się właśnie działo, i w folderach obok
+  zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
+  czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
   w przerwach. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
   pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
   pulpit i `aegis realtime`.
@@ -173,11 +175,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
   inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
   30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
-  kilku sekundach. Na ten czas Aegis porównuje znane mu pliki co chwilę i nie czeka,
-  aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje się od jądra,
-  chyba że nowy nazywa się od dokumentu (`umowa.txt.locked`). Kto w tych kilku
-  sekundach zastępuje dokumenty kopiami o zupełnie innych nazwach, ten zdąży, a Aegis
-  dopiero potem powie, co przepadło.
+  kilku sekundach. Na ten czas Aegis co chwilę pyta o kilka plików z każdego folderu,
+  który już zna, i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych
+  wciąż dowiaduje się od jądra, chyba że nowy nazywa się od dokumentu
+  (`umowa.txt.locked`). Kto w tych kilku sekundach zastępuje dokumenty kopiami
+  o zupełnie innych nazwach, ten zdąży, a Aegis dopiero potem powie, co przepadło.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
