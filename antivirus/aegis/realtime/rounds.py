@@ -197,7 +197,7 @@ class Rounds:
     and then in this case, and that is all.
 
     What lies on a drive that is *far* away is not news just because the drive is: to look into
-    all of it means to fetch it first.
+    all of it means to fetch it first.  Nor is what a *view* shows of other folders.
     """
 
     def __init__(
@@ -208,13 +208,14 @@ class Rounds:
         follow: bool = False,
         known: Callable[[str, Stamp], bool | None] | None = None,
         far: Callable[[int], bool] = lambda device: False,
+        view: Callable[[int], bool] = lambda device: False,
         limit: int = MOST_FILES,
     ) -> None:
         self._read = read
         self._since = since * 1e9
         self._follow = follow
         self._known = known
-        self._far = far
+        self._far, self._view = far, view
         self._limit = limit
         #: Every so many seconds, unless that would take too much: more than this *share* of
         #: one core.  If somebody stands still until everything has been compared, it may be more.
@@ -651,7 +652,7 @@ class Rounds:
             kind = FOUND if kind == NEW else kind
         if before is not None and before.itself[0] != itself[0]:
             self._forget(folder)             # a drive has been plugged in here, or taken away
-            before, kind = None, FOUND
+            before, kind = None, THERE_BEFORE if self._view(itself[0]) else FOUND
         grain = _GRAIN_SEC if info.st_mtime_ns % 1_000_000_000 else _COARSE_GRAIN_SEC
         if abs(began - info.st_mtime) < grain:
             itself = (*itself[:2], 0)        # it does not tell yet
@@ -673,7 +674,7 @@ class Rounds:
         if before is None and kind == NEW:
             above = self._seen.get(os.path.dirname(folder))
             if above is not None and above.itself[0] != itself[0]:
-                kind = FOUND
+                kind = THERE_BEFORE if self._view(itself[0]) else FOUND
             elif (before := self._former(folder, now)) is not None:
                 # Nobody would come by those in it this time.
                 todo += [(path, NEW) for path in reversed(self._below(folder)[1:])]

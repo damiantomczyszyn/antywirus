@@ -280,6 +280,22 @@ def test_what_is_on_a_network_drive_is_not_fetched(tree, monkeypatch):
     assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}
 
 
+def test_what_can_be_seen_in_other_folders_as_well_is_no_news(tree, monkeypatch):
+    """Docker shows each container's files in a folder, put together from others."""
+    tree.fill("a.txt")
+    (tree.top / "dysk").mkdir()
+    tree.look()
+    view = plug_in(monkeypatch, tree.top)
+    monkeypatch.setattr(tree.rounds, "_view", lambda device: device == view, raising=False)
+    tree.fill("dysk/b.odt", "dysk/x/c.odt", "nowy dysk/d.odt")
+    news = tree.rounds.look()
+    assert tree.plain(news) == {}
+    assert sorted(names for _folder, names in news.listed) == [["b.odt"], ["c.odt"], ["d.odt"]]
+    tree.fill("dysk/x/c.odt", content="a to już tak")
+    (tree.top / "dysk" / "b.odt").unlink()
+    assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}
+
+
 def test_a_folder_that_was_out_of_reach_is_found_again(tree):
     tree.fill("a.txt", "x/b.txt", "y/c.txt")
     tree.look()

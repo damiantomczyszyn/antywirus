@@ -2232,7 +2232,7 @@ class RealtimeMonitor:
         return Rounds(
             self._read_and_watch if beside else self._read_folder, since=time.time(),
             follow=bool(self._config.follow_symlinks), known=self._is_known if beside else None,
-            far=self._mounts.is_far, limit=MOST_FILES,
+            far=self._mounts.is_far, view=self._mounts.is_view, limit=MOST_FILES,
         )
 
     def _look_around(self, seconds: float, *, ahead: bool = False) -> None:

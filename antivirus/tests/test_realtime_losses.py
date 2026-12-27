@@ -507,9 +507,20 @@ def test_protection_does_not_wait_for_the_list_of_documents(config, bus, monkeyp
 
 
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
-def test_what_the_kernel_does_not_report_is_noticed_all_the_same(config, bus, monkeypatch):
+@pytest.mark.parametrize("system", ["ext4", "overlay"])
+def test_what_the_kernel_does_not_report_is_noticed_all_the_same(
+    config, bus, monkeypatch, tmp_path, system
+):
     """A hard link lies outside the protected folder.  The kernel only reports a change to
-    the folder through which the file was opened, so nobody hears of it."""
+    the folder through which the file was opened, so nobody hears of it.
+
+    In a container everything is on an overlay.  It was taken for a drive far away, whose files
+    are only to be looked at when there is news about them."""
+    if hasattr(os, "major"):
+        device, table = tmp_path.stat().st_dev, tmp_path / "mountinfo"
+        where = f"{os.major(device)}:{os.minor(device)}"
+        table.write_text(f"28 1 {where} / / rw - {system} {system} rw\n")
+        monkeypatch.setattr("aegis.realtime.mounts._TABLE", str(table), raising=False)
     monkeypatch.setattr("aegis.realtime.rounds._TOLD_SEC", 0.1, raising=False)
     monkeypatch.setattr("aegis.realtime.patrol._PACE_SEC", 0.2, raising=False)
     config.realtime_debounce_ms = 20
