@@ -887,14 +887,14 @@ def test_two_may_come_across_them_at_the_same_time(config, bus, monkeypatch):
         touched = [(str(path), rounds.stamp_of(path.stat())) for path in some]
         monitor._take_in(rounds.News(touched=touched), secret=True)       # noqa: SLF001
 
-    real = monitor._is_ruined                                             # noqa: SLF001
+    real = monitor._read_prefix                                           # noqa: SLF001
 
-    def look(*args) -> bool:
+    def read(*args):
         if others:                                   # this very moment
             take_in(others.pop())
         return real(*args)
 
-    monkeypatch.setattr(monitor, "_is_ruined", look)
+    monkeypatch.setattr(monitor, "_read_prefix", read)
     take_in(others.pop(0))
     assert monitor.status()["pending"] == len(paths)
     monitor.stop()
