@@ -53,6 +53,18 @@ def test_some_of_them_are_somewhere_else(table):
     )] == [True, True, False, False, False, False, False]
 
 
+def test_not_everywhere_is_there_a_record_of_changes(table):
+    """On a USB stick whoever puts the date of a file back has never been there."""
+    table.write_text(ROOT + STICK + SHARE + CLOUD + SAFE + NTFS)
+    mounts = Mounts()
+    assert [mounts.keeps_track(os.makedev(*which)) for which in (
+        (254, 0), (8, 17), (0, 55), (0, 56), (0, 57), (8, 33), (0, 99),
+    )] == [True, False, True, False, True, False, True]
+    table.write_text(ROOT + STICK.replace("vfat", "btrfs"))
+    mounts.changes()
+    assert mounts.keeps_track(os.makedev(8, 17)), "to już inny pendrive"
+
+
 def test_a_drive_is_known_as_soon_as_somebody_comes_across_it(table):
     """Whoever goes through the folders may get there before we have looked again."""
     mounts = Mounts()

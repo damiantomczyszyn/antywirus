@@ -164,7 +164,9 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   porównane będą wszystkie. Tam, gdzie coś się właśnie działo, i w folderach obok
   zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
   czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
-  w przerwach. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
+  w przerwach. Jeśli ktoś zapisze w pliku coś równie długiego i cofnie jego datę, Aegis
+  zauważy najwyżej, że dokument został zniszczony; wirusa w takim pliku znajdzie dopiero
+  skanowanie. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
   pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
   pulpit i `aegis realtime`.
 * **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
@@ -203,10 +205,10 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
 * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
   Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
   programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
-  Pojedynczy przemianowany plik też nie jest sprawdzany drugi raz, chyba że coś się
-  w nim zmieniło, nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie więcej
-  niż wtedy. Bez zawiadomień z jądra nikt nie powie, że w pliku coś zapisano i cofnięto
-  jego datę, więc mały plik Aegis poznaje wtedy po treści, a duży sprawdza jeszcze raz.
+  Pojedynczy przemianowany plik do 64 KB też nie jest sprawdzany drugi raz, jeśli ma tę
+  samą treść, chyba że nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie
+  więcej niż wtedy. Większy jest: ten sam rozmiar i ta sama data nie dowodzą, że nikt
+  nic w nim nie zapisał, bo datę może cofnąć każdy program.
 
 ### Zachowanie (`behavior.py`)
 

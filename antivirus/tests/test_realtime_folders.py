@@ -255,20 +255,95 @@ def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, b
     assert scanned() == 13
 
 
+class OnAStick:
+    """What is said about a file on most USB sticks.  FAT keeps no record of when something was
+    done to a file, so for ctime it gives the date as well."""
+
+    def __init__(self, info: os.stat_result) -> None:
+        self._info = info
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._info, name.replace("ctime", "mtime"))
+
+    def __getitem__(self, at: int | slice) -> object:
+        return self._info[at]
+
+
+@pytest.fixture()
+def stick(monkeypatch, tmp_path):
+    """All of this lies on one."""
+    device, table, stat = os.stat(tmp_path).st_dev, tmp_path / "mountinfo", os.stat
+    table.write_text(f"28 1 {os.major(device)}:{os.minor(device)} / / rw - vfat /dev/sdb1 rw\n")
+    monkeypatch.setattr("aegis.realtime.mounts._TABLE", str(table))
+    monkeypatch.setattr(os, "stat", lambda path, **how: OnAStick(stat(path, **how)))
+
+
 @pytest.mark.parametrize("backend", BOTH)
 @pytest.mark.parametrize("size", [68, 300_000], ids=["maly", "duzy"])
-def test_what_only_seems_to_have_another_name_is_checked(guard, size, backend):
+@pytest.mark.parametrize("where", ["dysk", pytest.param("pendrive", marks=pytest.mark.skipif(
+    not hasattr(os, "major"), reason="w Windows nie ma listy dysków"))])
+def test_what_only_seems_to_have_another_name_is_checked(guard, request, size, backend, where):
     """Somebody has written something else into it and put the date back before renaming it.
     Without the kernel nobody tells us about that."""
-    monitor = guard(backend)
+    if where == "pendrive":
+        request.getfixturevalue("stick")
+    monitor = guard(backend, background=False)
+
+    def scanned() -> int:
+        monitor.drain_once()
+        return monitor.status()["scanned"]
+
     old, new = guard.folder / "lista.txt", guard.folder / "zakupy.txt"
     old.write_bytes(b"x" * size)
-    assert wait(lambda: monitor.status()["scanned"] == 1 and quiet(monitor))
+    assert wait(lambda: scanned() == 1)
     before = old.stat()
     old.write_bytes(b"y" * size)
     os.utime(old, ns=(before.st_atime_ns, before.st_mtime_ns))
     old.rename(new)
-    assert wait(lambda: monitor.status()["scanned"] >= 2, 5)
+    assert wait(lambda: scanned() >= 2, 3)
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_what_got_another_name_before_it_was_checked_is_checked_under_that(
+    guard, monkeypatch, backend,
+):
+    """Somebody had been told that it was written to.  When its turn came it was not there any
+    more, and what is there now has the size and the date of what was harmless."""
+    monitor = guard(backend, background=False)
+    scanner, checked, long_ago = monitor._scanner, [], (10**18, 10**18)  # noqa: SLF001
+    scan = scanner.scan_file
+    old, new = guard.folder / "lista.txt", guard.folder / "zakupy.txt"
+
+    def rename_and_scan(path, **options):
+        if checked and old.exists():
+            os.utime(old, ns=long_ago)
+            old.rename(new)
+        if os.path.exists(path):
+            checked.append(path)
+        return scan(path, **options)
+
+    monkeypatch.setattr(scanner, "scan_file", rename_and_scan)
+    old.write_bytes(b"x" * 300_000)          # too big to keep in mind what was in it
+    os.utime(old, ns=long_ago)
+    assert wait(lambda: monitor.drain_once() >= 0 and checked == [str(old)])
+    old.write_bytes(b"y" * 300_000)
+    assert wait(lambda: monitor.drain_once() >= 0 and checked == [str(old), str(new)], 3)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="nie widać tam, czy ktoś cofnął datę")
+@pytest.mark.parametrize("backend", BOTH)
+def test_not_even_big_files_are_checked_again_because_of_their_folder(
+    guard, eicar_bytes, backend,
+):
+    old, new = guard.folder / "Pobrane z poczty", guard.folder / "Faktury"
+    monitor = guard(backend, background=False)
+    old.mkdir()
+    (old / "umowa.txt").write_text("Strony zawierają umowę. " * 20_000)
+    assert wait(lambda: monitor.drain_once() >= 0 and monitor.status()["scanned"] == 1)
+    old.rename(new)
+    (new / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: monitor.drain_once() >= 0 and not (new / "w.com").exists())
+    assert wait(lambda: monitor.drain_once() == 0) and monitor.status()["scanned"] == 2
 
 
 @pytest.mark.parametrize("backend", BOTH)

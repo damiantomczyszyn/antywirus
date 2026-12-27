@@ -333,19 +333,20 @@ def _state(path: str, stamp: Sequence[int]) -> int:
     return hash((os.path.basename(path), *stamp[:3]))
 
 
-def _marks(path: str, stat: os.stat_result, data: bytes | None) -> tuple[int, int]:
-    """Stand for this content under such a name, whichever folder it lies in.
+def _marks(path: str, stat: os.stat_result, data: bytes | None, on_record: bool) -> list[int]:
+    """Stand for this content under such a name, whichever folder it lies in.  The best first.
 
-    The first one is only the same if nothing has been done to the file.  The other one is as
-    well if it was renamed - or if somebody has written to it and put the date back.  With the
-    *data* of a small file that makes a difference.  For a big one it is good for nothing,
-    unless we know that nobody has.
+    Size and date do not.  Anybody can write something else into a file, put its date back and
+    rename it, and nobody may have told us about the first two, or not in time.  So it takes
+    the *data* themselves: those of a small file have been read in any case.  Or the time that
+    nobody can set, if there is one *on record*.  With only the folder renamed, that is the same.
     """
     name = os.path.basename(path)
     if name.count(".") == 1 and name.isprintable() and not looks_runnable(name, b""):
         name = name[name.index(".") :].lower()       # nobody asks for the rest of it
     what = name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-    return hash((*what, stat.st_ctime_ns)), hash((*what, data))
+    proofs = [data, stat.st_ctime_ns if on_record else None]
+    return [hash((*what, proof)) for proof in proofs if proof is not None]
 
 
 def _touched(stat: os.stat_result) -> float:
@@ -1557,23 +1558,18 @@ class RealtimeMonitor:
                 del self._vanished[next(iter(self._vanished))]
 
     def _is_checked(self, finding: _Finding) -> bool:
-        """Has this file been checked already, and only its path is new?"""
+        """Has this very content been checked already, and only its path is new?"""
         item = finding.item
         if item.old_path and item.old_path in self._checks:
             return False                     # not yet, and there it will not be found any more
-        if item.wrote and os.name != "posix":
-            return False                     # nothing there tells that a date was put back
         try:
             stat = os.stat(item.path, follow_symlinks=bool(self._config.follow_symlinks))
         except (OSError, ValueError):
             return False
-        # Would we have been told if somebody had written to it?
-        told = self._patrol is not None and not (item.secret or self._is_polled(item.path))
-        same, renamed = _marks(item.path, stat, finding.data)
+        on_record = self._mounts.keeps_track(stat.st_dev)
+        marks = _marks(item.path, stat, finding.data, on_record)
         for harmless in self._harmless:
-            then = harmless.get(same)
-            if then is None and not item.wrote and (told or finding.data is not None):
-                then = harmless.get(renamed)
+            then = next((harmless[mark] for mark in marks if mark in harmless), None)
             if then is not None:
                 return then == self._database_state()
         return False
@@ -1585,9 +1581,10 @@ class RealtimeMonitor:
         except (OSError, ValueError):
             return
         if _stamp(stat)[:3] == check.stamp:
-            marks = _marks(check.path, stat, check.data)
-            self._harmless[0].update(dict.fromkeys(marks, database))
-            if len(self._harmless[0]) > 2 * _MOST_HARMLESS:
+            on_record = self._mounts.keeps_track(stat.st_dev)
+            for mark in _marks(check.path, stat, check.data, on_record)[:1]:
+                self._harmless[0][mark] = database
+            if len(self._harmless[0]) > _MOST_HARMLESS:
                 self._harmless = {}, self._harmless[0]
 
     def _database_state(self) -> int:
