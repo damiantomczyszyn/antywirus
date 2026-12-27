@@ -441,6 +441,7 @@ class RealtimeMonitor:
             self._backend = "watchdog" if HAVE_WATCHDOG else "polling"
         if self._backend == "watchdog" and not HAVE_WATCHDOG:
             self._backend = "polling"
+        self._ask_the_kernel = self._backend == "watchdog"       # whenever it is switched on
 
         # Let the responder verify files after it stops a process, without
         # requiring the GUI controller to wire it up by hand.
@@ -676,8 +677,8 @@ class RealtimeMonitor:
         self._tracker.watch(root.path for root in roots)
         self._tracker.look()
 
-        if self._backend == "watchdog" and not self._start_watching():
-            self._backend = "polling"
+        if self._ask_the_kernel:
+            self._backend = "watchdog" if self._start_watching() else "polling"
         # What is there already is no news, but it has to be known: only so a lost document
         # can be told from a new file.
         rounds = self._rounds if self._backend == "polling" else self._new_rounds(beside=True)

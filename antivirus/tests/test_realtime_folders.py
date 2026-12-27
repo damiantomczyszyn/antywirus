@@ -462,6 +462,17 @@ def test_without_any_room_all_folders_are_gone_through(guard, eicar_bytes, kerne
     assert said(bus, "fs.inotify.max_user_watches") == 1
 
 
+def test_the_kernel_is_asked_again_when_protection_is_switched_on_again(guard, kernel):
+    """The limit has been raised, as the log said.  But until the program was started anew it
+    did without the kernel, and nobody was told."""
+    kernel.room = 0
+    monitor = guard("watchdog")
+    monitor.stop()
+    kernel.room = math.inf
+    monitor.start([str(guard.folder)])
+    assert monitor.backend == "watchdog" and kernel.watched == {str(guard.folder)}
+
+
 def test_a_folder_that_vanishes_during_the_start_does_not_matter(guard, eicar_bytes, kernel):
     """Under "/" there is always one that does.  "No such file or directory" was reason enough
     to do without the kernel until the next start."""
