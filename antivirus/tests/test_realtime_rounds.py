@@ -291,7 +291,8 @@ def test_what_can_be_seen_in_other_folders_as_well_is_no_news(tree, monkeypatch)
     tree.fill("dysk/b.odt", "dysk/x/c.odt", "nowy dysk/d.odt")
     news = tree.rounds.look()
     assert tree.plain(news) == {}
-    assert sorted(names for _folder, names in news.listed) == [["b.odt"], ["c.odt"], ["d.odt"]]
+    listed = sorted(list(files) for _folder, files in news.listed)
+    assert listed == [["b.odt"], ["c.odt"], ["d.odt"]]
     tree.fill("dysk/x/c.odt", content="a to już tak")
     (tree.top / "dysk" / "b.odt").unlink()
     assert tree.look() == {"changed": ["dysk/x/c.odt"], "gone": ["dysk/b.odt"]}

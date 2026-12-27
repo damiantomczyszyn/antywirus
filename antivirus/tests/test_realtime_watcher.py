@@ -844,6 +844,58 @@ def test_and_not_about_the_moment_there_was_room_for_it(config, bus, monkeypatch
     assert all(began - 1 < change.end < real() + 1 for change in tracker.asked)
 
 
+def test_nor_about_the_moment_it_got_another_name(config, bus, monkeypatch):
+    """It has been renamed before there was any room for it, and there still is none."""
+    config.realtime_queue_size = 2
+    queue = Queue(config, bus, documents=1, tracker=(tracker := Listening()))
+    real = time.time
+    began = real()
+    try:
+        queue.unpack(6)
+        path, renamed = (os.path.join(queue.watched, name) for name in ("nowe/plik5.txt", "a.txt"))
+        monkeypatch.setattr(time, "time", lambda: real() + 60)
+        os.rename(path, renamed)
+        queue.monitor.submit(renamed, BehaviorKind.FILE_RENAME, old_path=path)
+        assert queue.monitor.status()["catching_up"] == 4
+        queue.go_on()
+        assert len(tracker.asked) == 6
+        assert all(began - 1 < change.end < real() + 1 for change in tracker.asked)
+        assert {change.written for change in tracker.asked} == {len(TEXT)}
+    finally:
+        queue.stop()
+
+
+def test_another_name_does_not_hide_that_there_is_something_else_in_it(config, bus):
+    """Somebody has written to a file and put its date back.  There was no room for that, and
+    when there is, the file is called something else, as if that were all."""
+    config.realtime_queue_size = 1
+    queue = Queue(config, bus, documents=8, tracker=(tracker := Listening()))
+    monitor = queue.monitor
+    try:
+        path = queue.write("notatka.txt", b"x" * len(EICAR))
+        monitor.submit(path, BehaviorKind.FILE_CREATE)
+        queue.go_on()
+        assert monitor.status()["scanned"] == 1
+        for other in queue.documents:
+            monitor.submit(other, BehaviorKind.FILE_MODIFY)
+        before = os.stat(path)
+        queue.write("notatka.txt", EICAR)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        monitor.submit(path, BehaviorKind.FILE_MODIFY)
+        monitor.drain_once()
+        renamed = os.path.join(queue.watched, "lista.txt")
+        os.rename(path, renamed)
+        tracker.asked.clear()
+        assert monitor.submit(renamed, BehaviorKind.FILE_RENAME, old_path=path), "jest miejsce"
+        queue.go_on()
+        assert monitor.status()["threats"] == 1
+        assert not os.path.exists(renamed)
+        [written] = [change.written for change in tracker.asked if change.path == renamed]
+        assert written == len(EICAR)
+    finally:
+        queue.stop()
+
+
 @pytest.mark.skipif(not HAVE_WATCHDOG, reason="brak pakietu watchdog")
 def test_quiet_means_little_while_the_kernel_leaves_something_out(config, bus, monkeypatch):
     """Whoever is suspended when documents stop being destroyed is held to be the culprit.
@@ -1022,8 +1074,8 @@ def test_nobody_claims_to_have_checked_what_was_too_much(config, bus, monkeypatc
 class Queue(Harness):
     """A monitor that is told about everything by hand, and notes what it has done when."""
 
-    def __init__(self, config, bus, documents: int) -> None:
-        super().__init__(config, bus, "polling")
+    def __init__(self, config, bus, documents: int, **kwargs) -> None:
+        super().__init__(config, bus, "polling", **kwargs)
         self.documents = [self.write(f"umowa{number}.txt", TEXT) for number in range(documents)]
         self.monitor.start(background=False)
         self.monitor._poll_filesystem = lambda *_: 0                 # noqa: SLF001

@@ -1139,8 +1139,11 @@ class RealtimeMonitor:
                 self._lately.append(path)
             if kind is BehaviorKind.FILE_RENAME and old_path:
                 # What was waiting under the old name now lives under the new one.
-                earlier = self._pending.pop(old_path, None) or self._vanished.pop(old_path, None)
-                self._take_up(old_path)
+                put_off = self._take_up(old_path)
+                earlier = (
+                    self._pending.pop(old_path, None) or self._vanished.pop(old_path, None)
+                    or put_off
+                )
             if earlier is not None:
                 wrote = wrote or earlier.wrote
                 document = document or earlier.document
@@ -1175,7 +1178,8 @@ class RealtimeMonitor:
                     if not document:
                         return False
                     found = None                     # it will not be, and that is the news
-                return self._put_it_off(path, document or copy, found, now)
+                when = earlier.first_ts if earlier else now
+                return self._put_it_off(path, document or copy, found, when)
             self._pending[path] = _Pending(
                 path=path,
                 kind=kind,
@@ -1259,10 +1263,15 @@ class RealtimeMonitor:
             self._checks.given_up += 1
         return False
 
-    def _take_up(self, path: str) -> bool:
-        """Has it been put off?  Not any more."""
+    def _take_up(self, path: str) -> _Pending | None:
+        """Has it been put off?  Not any more.  When that was is all we know, and that somebody
+        had written to it, or may have."""
         documents, others = self._put_off
-        return (documents.pop(path, None) is not None) | (others.pop(path, None) is not None)
+        document, other = documents.pop(path, None), others.pop(path, None)
+        if document is None and other is None:
+            return None
+        when = (document or other)[0]
+        return _Pending(path, BehaviorKind.FILE_CREATE, when, when, wrote=True)
 
     def _is_full(self, document: bool) -> bool:
         """No more room for this change?  Those of documents have some of their own, or an
