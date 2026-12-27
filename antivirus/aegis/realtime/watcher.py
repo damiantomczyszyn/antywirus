@@ -371,6 +371,10 @@ if HAVE_WATCHDOG:  # pragma: no cover - thin adapter, exercised by the live demo
             super().__init__()
             self._monitor = monitor
 
+        def dispatch(self, event: Any) -> None:
+            # Whatever goes wrong with one of them: whoever brings the others must not give up.
+            self._monitor._survive(super().dispatch, event)
+
         def on_created(self, event: Any) -> None:
             if not event.is_directory:
                 self._monitor.submit(event.src_path, BehaviorKind.FILE_CREATE)

@@ -556,6 +556,17 @@ def test_if_nobody_listens_any_more_somebody_else_does(guard, eicar_bytes, kerne
     assert wait(lambda: not list(guard.folder.rglob("w.com")), 3)
 
 
+def test_a_mistake_about_one_change_does_not_cost_the_rest(guard, eicar_bytes, kernel, monkeypatch):
+    """Not even if it is ours.  They all come through the same thread, and it would just end."""
+    monitor = guard("watchdog")
+    monkeypatch.setattr(monitor, "directory_created", lambda path: 1 / 0)
+    (guard.folder / "nowy").mkdir()
+    time.sleep(0.3)
+    (guard.folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "w.com").exists(), 3)
+    assert monitor.status()["errors"] == 1
+
+
 def test_links_are_watched_if_they_are_to_be_followed(guard, eicar_bytes, kernel, tmp_path):
     outside = tmp_path / "zewnatrz" / "glebiej"
     outside.mkdir(parents=True)
