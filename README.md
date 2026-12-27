@@ -287,11 +287,12 @@ pomijane.
 
 * **Reaguje po fakcie.** Nie ma sterownika w jądrze, więc nie zablokuje pliku
   przed otwarciem. Zanim atak zostanie rozpoznany i zatrzymany, część plików
-  przepada: w naszych próbach zwykle 15–45, a w najgorszych ponad 100 — gdy pliki
-  niszczyło sześć procesów naraz, a brakowało paczki `watchdog`, albo gdy obok
-  rozpakowywało się archiwum z tysiącami plików. Kto skończy wcześniej, tego Aegis
-  już tylko nazwie, wymieni straty i zapyta, co zrobić z jego plikiem. Kopii
-  zapasowej nic nie zastąpi.
+  przepada: w naszych próbach zwykle 15–45, a w najgorszych około 110, gdy pliki
+  niszczyło sześć procesów naraz, a brakowało paczki `watchdog`. Gdy obok
+  rozpakowuje się archiwum z tysiącami plików, trwa to sekundę do trzech, a przez
+  ten czas może ich przepaść i 300. Kto skończy wcześniej, tego Aegis już tylko
+  nazwie, wymieni straty i zapyta, co zrobić z jego plikiem. Kopii zapasowej nic nie
+  zastąpi.
 * **Pilnuje, dopóki działa.** Wstrzymany program, którego nikt nie dogląda, może
   zostać obudzony, choćby przez zamknięcie terminala. Decyzję lepiej podjąć od
   razu.

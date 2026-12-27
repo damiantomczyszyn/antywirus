@@ -843,6 +843,93 @@ def test_nobody_searches_everything_for_it(notified, monkeypatch):
     assert len(notified.read) == 50
 
 
+@pytest.mark.parametrize("seconds", [0.02, 0.0], ids=["in-time", "too-late-already"])
+@pytest.mark.parametrize("rush", [False, True], ids=["", "unpacking"])
+def test_a_search_does_not_take_longer_where_there_are_many_folders(
+    notified, costly, monkeypatch, seconds, rush
+):
+    """Whoever puts something away does not go far, as a rule.  So that is where it begins,
+    however late it is and whatever else is new."""
+    monkeypatch.setattr(module, "_SEARCH_SEC", seconds)
+    notified.fill("dom/umowy/a.txt", "dom/umowy/b.txt", "dom/kopie/c.txt")
+    notified.changed("dom/umowy/a.txt", "dom/kopie/c.txt", *(names := costly(notified, 400, 1)))
+    notified.clock.go_on(5)
+    notified.rounds.look()
+    costly.paid(notified.clock)
+    notified.clock.go_on(5)
+    notified.move("dom/umowy/a.txt", "dom/kopie/a.txt")
+    (notified.top / "dom/umowy/b.txt").unlink()
+    notified.changed("dom/umowy/b.txt")
+    paths = [str(notified.top / name) for name in ("dom/umowy/a.txt", "dom/umowy/b.txt")]
+    assert sorted(notified.rounds.look_ahead().missing) == paths
+    if rush:
+        notified.clock.go_on(0.5)
+        notified.changed(*names)
+    started = notified.clock.steady
+    assert notified.rounds.gone_for_good(paths) == paths[1:]
+    assert notified.clock.steady - started < 0.03, "żeby o wszystkie zapytać, trzeba 0,04 s"
+
+
+def test_whoever_puts_files_away_has_one_place_for_them(notified, costly):
+    """And that may be anywhere, among thousands of folders that have been there for ages."""
+    names = [f"dom/{number}.txt" for number in range(9)]
+    notified.fill(*names)
+    notified.changed(*names, *costly(notified, 2000, 1))
+    notified.clock.go_on(5)
+    notified.rounds.look()
+    costly.paid(notified.clock)
+
+    def put_away(name: str, place: str) -> float:
+        """How long does it take to find it there?"""
+        notified.clock.go_on(5)
+        notified.move(name, place)
+        missing = str(notified.top / name)
+        assert missing in notified.rounds.look_ahead().missing
+        started = notified.clock.steady
+        assert notified.rounds.gone_for_good([missing]) == []
+        return notified.clock.steady - started
+
+    assert put_away(names[0], "f1234/sejf/0.txt") > 0.1, "trzeba zapytać o wszystkie foldery"
+    assert put_away(names[1], "f1234/sejf/1.txt") < 0.01, "a teraz już wiadomo, gdzie szukać"
+    assert put_away(names[2], "f0777/2.txt") > 0.1
+    for number in range(3, 9):
+        place = "f0777" if number % 2 else "f1234/sejf"
+        assert put_away(names[number], f"{place}/{number}.txt") < 0.01
+
+
+def test_where_several_are_nowhere_nobody_searches_everywhere_for_the_next_ones(notified, costly):
+    """Somebody is deleting files this very moment, and more is lost while one searches."""
+    files = [f"{folder}/{number}.txt" for folder in "yz" for number in range(9)]
+    notified.fill(*files)
+    notified.changed(*files, *costly(notified, 400, 1))
+    notified.clock.go_on(5)
+    notified.rounds.look()
+    costly.paid(notified.clock)
+
+    def missed(*names: str) -> bool:
+        """They are gone.  Has everybody been asked for them?"""
+        paths = [str(notified.top / name) for name in names]
+        for path in paths:
+            os.remove(path)
+        notified.changed(*names)
+        notified.clock.go_on(0.1)
+        notified.rounds.look_ahead()
+        started = notified.clock.steady
+        assert notified.rounds.gone_for_good(paths) == paths
+        return notified.clock.steady - started > 0.04
+
+    assert missed("y/0.txt", "y/1.txt"), "te dwa jeszcze nic nie znaczą"
+    assert missed("y/2.txt", "y/3.txt", "z/4.txt")
+    assert not missed("y/5.txt", "z/6.txt")
+    # It is still worth while to have a look next door,
+    notified.move("y/7.txt", "sejf/7.txt")
+    notified.rounds.look_ahead()
+    assert notified.rounds.gone_for_good([str(notified.top / "y/7.txt")]) == []
+    # and after a while everywhere.
+    notified.clock.go_on(5)
+    assert missed("y/8.txt")
+
+
 @pytest.mark.parametrize("with_a_key", [
     lambda length: length + 28, lambda length: 16 + (length // 16 + 1) * 16,
 ], ids=["so-much-longer", "full-blocks"])
@@ -923,9 +1010,9 @@ def costly(monkeypatch):
     monkeypatch.setattr(module, "_AT_A_GLANCE", 100)
     real = os.stat
 
-    def grow(tree: Tree) -> list[str]:
-        names = tree.many(FOLDERS, FILES)
-        tree.slowness = FILES * QUESTION
+    def grow(tree: Tree, folders: int = FOLDERS, files: int = FILES) -> list[str]:
+        names = tree.many(folders, files)
+        tree.slowness = max(files, 8) * QUESTION         # even if there is only one file in it
         if isinstance(tree, Notified):
             tree.looked_at |= set(names)
             tree.go_on(2)
@@ -977,6 +1064,26 @@ def test_whoever_ruins_files_is_met_long_before_all_of_them_have_been_looked_at(
         assert changed == names, "a wtedy już wszystkie naraz"
     everything = 2 * FOLDERS * FILES * QUESTION              # as much rest as work
     assert max(waited) < everything / 5
+
+
+def test_nor_does_it_help_him_that_there_are_many_folders(notified, costly):
+    """In a project they are thousands, with a file or two in each.  To go through all of them
+    takes much longer than to ask for a few files from all over the place."""
+    documents = {f"umowy/umowa{number}.txt" for number in range(40)}
+    notified.fill(*documents)
+    costly(notified, folders := 400, 1)
+    costly.paid(notified.clock)
+    waited = []
+    for number in range(20):
+        notified.fill(*documents, content=f"szum {number}")
+        seconds, changed = met_after(
+            notified, lambda: notified.plain(notified.rounds.look_ahead(0.02)).get("changed"),
+            lambda: notified.rounds.pause_ahead,
+        )
+        waited.append(seconds)
+        assert changed == documents
+    everything = 2 * folders * 8 * QUESTION
+    assert max(waited) < module._PACE_AHEAD + everything / 5
 
 
 def test_copies_and_deletions_are_met_even_sooner(notified, costly):
@@ -1042,6 +1149,40 @@ def test_without_any_news_he_is_met_just_as_soon(tree, costly):
     assert tree.rounds.in_parts and max(waited) < tree.rounds.took * 10 / 3
 
 
+@pytest.mark.parametrize("deletes", [False, True], ids=["in-place", "deleted"])
+def test_nor_can_he_hide_among_thousands_of_folders(tree, costly, deletes):
+    """It takes so long to ask all of them that it cannot be done often."""
+    others = costly(tree, 3000, 2)
+    names, a_second = [f"dom/{number // 50}/d{number}.txt" for number in range(300)], 100
+    tree.fill(*names)
+    if deletes:                              # one from each folder
+        names, a_second = others[::2], 10
+    tree.look()
+    costly.paid(tree.clock)
+    waited = []
+    for attack in range(12):
+        began, rested, done, news = tree.clock.steady, 0.0, 0, News()
+        while (passed := tree.clock.steady - began) < 40 + attack / 3:       # not busy any more
+            rest = max(0.001, tree.rounds.pause)
+            tree.clock.go_on(rest)
+            tree.look(0.1)
+            rested += rest
+        assert attack or rested > 0.9 * passed, "na to jest dziesiąta część rdzenia"
+        began = tree.clock.steady
+        while not (news.changed or news.missing or news.gone):
+            tree.clock.go_on(max(0.001, tree.rounds.pause))
+            while done < min((tree.clock.steady - began) * a_second, len(names)):
+                if deletes:
+                    (tree.top / (name := names.pop())).unlink()
+                    tree.changed(name)
+                else:
+                    tree.fill(names[done], content=f"szum {attack}")
+                done += 1
+            news = tree.rounds.look(0.1)
+        waited.append(tree.clock.steady - began)
+    assert sum(waited) / len(waited) < 3.5, waited
+
+
 def test_it_may_take_more_while_somebody_is_waiting_for_it(tree):
     """A program on trial stands still until everything has been compared, and it may well be
     innocent.  With 200,000 files that was more than a minute."""
@@ -1102,12 +1243,10 @@ def test_nor_is_a_folder_forgotten_that_there_was_no_room_to_watch(notified):
     assert notified.clock.steady - began < 6, "a nie dopiero, gdy przyjdzie na niego kolej"
 
 
-def test_nor_does_that_take_all_of_the_time(notified):
+def test_nor_does_that_take_all_of_the_time(notified, costly):
     """Whoever takes down the news needs it just as much."""
-    names = notified.many(500, files=1)
-    notified.slowness = 0.001
-    notified.looked_at |= set(names)
-    notified.go_on()
+    names = costly(notified)
+    costly.paid(notified.clock)
     began, at_once, spent = notified.clock.steady, 0.0, 0.0
     longest, changed, noticed = 0.0, notified.clock.steady, True
     for _ in range(300):

@@ -159,9 +159,11 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
   trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
   wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
-  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o kilka plików z każdego
-  folderu, za każdym razem innych: kto niszczy je po kolei, na tego trafi się, zanim
-  porównane będą wszystkie. Tam, gdzie coś się właśnie działo, i w folderach obok
+  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o część plików z różnych
+  folderów, za każdym razem inną: kto niszczy je po kolei, na tego trafi się, zanim
+  porównane będą wszystkie. Gdy folderów są dziesiątki tysięcy, nawet na pytanie
+  o wszystkie daty trzeba czekać, więc w przerwach Aegis pyta o niektóre foldery
+  i pliki z całego drzewa. Tam, gdzie coś się właśnie działo, i w folderach obok
   zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
   czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
   w przerwach. Jeśli ktoś zapisze w pliku coś równie długiego i cofnie jego datę, Aegis
@@ -177,15 +179,17 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
   inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
   30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
-  kilku sekundach. Na ten czas Aegis co chwilę pyta o kilka plików z każdego folderu,
-  który już zna, i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych
-  wciąż dowiaduje się od jądra, chyba że jeden jest zaszyfrowaną kopią drugiego.
-  Zdradza to nazwa (`umowa.txt.locked`) albo długość: szyfrowanie wydłuża każdy plik
-  o tyle samo. Kto w tych kilku sekundach odkłada kopie do innego folderu pod obcymi
-  nazwami albo wydłuża każdą inaczej, ten zdąży, a Aegis dopiero potem powie, co
-  przepadło. Zanim jednak uzna dokument za usunięty, szuka go w folderach, w których
-  coś się ostatnio zmieniło: kto sam szyfruje swoje pliki, ten często odkłada
-  oryginały gdzie indziej.
+  kilku sekundach. Na ten czas Aegis co chwilę pyta o część plików, które już zna,
+  i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje
+  się od jądra, chyba że jeden jest zaszyfrowaną kopią drugiego. Zdradza to nazwa
+  (`umowa.txt.locked`) albo długość: szyfrowanie wydłuża każdy plik o tyle samo. Kto
+  w tych kilku sekundach odkłada kopie do innego folderu pod obcymi nazwami albo
+  wydłuża każdą inaczej, ten zdąży, a Aegis dopiero potem powie, co przepadło. Zanim
+  jednak uzna dokument za usunięty, szuka go w folderach, w których coś się ostatnio
+  zmieniło, najpierw w najbliższych i tam, gdzie znalazły się poprzednie: kto sam
+  szyfruje swoje pliki, ten często odkłada oryginały gdzie indziej. Ma na to dwie
+  sekundy, więc wśród dziesiątek tysięcy folderów może nie trafić na te odłożone
+  daleko.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit

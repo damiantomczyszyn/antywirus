@@ -36,7 +36,8 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from heapq import heapify, heappop, heappush, nlargest
+from heapq import heappop, heappush, nlargest
+from itertools import accumulate, chain, islice
 from typing import Any
 
 __all__ = [
@@ -65,6 +66,9 @@ _NEXT_TO_NOTHING = 0.05
 #: rest that is so many times as long as each of these has taken.  Whatever share is left goes
 #: to everything.
 _ASKING_REST, _BUSY_REST, _SMALL_REST = 39, 65, 65
+#: It takes many seconds until it is time to ask all of them again if there are thousands.  So
+#: a few of these are asked in between.
+_ASKING_SOME_REST = 79
 #: While we are ahead of the news from the kernel, there is nobody else to see in time what
 #: happens to the files.  So for these few seconds half of the time is ours.
 _PACE_AHEAD, _AHEAD_REST = 0.25, 1
@@ -82,9 +86,12 @@ _GRAIN_SEC, _COARSE_GRAIN_SEC = 0.02, 2.0
 
 #: Listing a folder takes about as long as asking for so many files.
 _AS_MANY_FILES = 8
-#: Asking for so many files is a matter of a moment.  A few from every folder say more than all
-#: of those in a few folders: what is ruined is ruined one folder after the other.
+#: Asking for so many files is a matter of a moment.  Some from all over the place say more than
+#: all of those in a few folders: what is ruined is ruined one folder after the other.  And for
+#: as many folders, to see from their dates whether something is new in there, or gone.
 _AT_A_GLANCE = 2000
+#: To ask all folders is as good as that unless there are many more of them.
+_MANY_GLANCES = 4
 
 #: The news from the kernel take their time, and so does looking into what they are about.
 _TOLD_SEC = 2.0
@@ -94,9 +101,16 @@ _TOLD_SEC = 2.0
 _SOON_SEC, _SOON_LONGEST = 2.5, 20.0
 _MOST_SOON = 256
 
-#: So many folders at most are searched for a file that is not where it was, the last ones to
-#: change first.  While a big archive is being unpacked there are thousands of new ones.
+#: So many folders at most are searched for a file that is not where it was.  While a big archive
+#: is being unpacked there are thousands of new ones.
 _MOST_SEARCHED = 256
+#: To find out which ones have changed, all of them have to be asked.  While somebody is waiting
+#: that must not take longer than this, and one search will do where several files are nowhere.
+_SEARCH_SEC, _NOT_AGAIN_SEC = 2.0, 3.0
+#: But so many are asked, and searched, however late it is.
+_LEAST_ASKED, _LEAST_SEARCHED = 64, 8
+#: Whoever puts files away has one place for them, or a few.
+_MOST_PLACES = 4
 #: Encrypting adds as much to one file as to the next, and never more than that.  It may have to
 #: fill up the last block first.
 _MOST_ADDED, _BLOCK = 4096, 16
@@ -192,6 +206,15 @@ def _stride(count: int) -> int:
     while math.gcd(step, count) > 1:
         step += 1
     return step
+
+
+def _last_changed(folder: str) -> float:
+    """When was something put in there, or taken away?"""
+    try:
+        info = os.stat(folder)
+    except (OSError, ValueError):
+        return -math.inf
+    return max(info.st_mtime, info.st_ctime)
 
 
 def _scattered(items: Sequence[str]) -> Iterator[str]:
@@ -329,6 +352,8 @@ class Rounds:
         self._gone_folders: dict[str, float] = {}
         # The last of them from each folder, noted while we are ahead of the news.
         self._just_gone: dict[str, dict[str, Stamp]] = {}
+        self._searched_until = 0.0           # see gone_for_good()
+        self._turned_up: list[str] = []      # and in which folders they were in the end
 
         self._news = News()
         self._been_everywhere = False        # at least once
@@ -338,10 +363,11 @@ class Rounds:
         self._took_so_far = 0.0              # and this time
         self._took_for_news = self._took_for_big = 0.0
         self._everything = _Duty(1 / SHARE - 1)
-        self._asking = _Duty(_ASKING_REST)
+        self._asking, self._asking_some = _Duty(_ASKING_REST), _Duty(_ASKING_SOME_REST)
         self._visiting_busy, self._visiting_small = _Duty(_BUSY_REST), _Duty(_SMALL_REST)
         self._looking_again = _Duty(_BUSY_REST)
-        self._glances = 0                    # goes on each time, as it is other files then
+        self._glances = self._last_glance = 0            # go on, as it is other files each time
+        self._in_between: Iterator[str] | None = None    # those that are asked then
         self._ahead = False                  # of the news from the kernel, right now
         self._rest_of_it: Iterator[str] | None = None    # going through what we know then
         self._looking_ahead = _Duty(_AHEAD_REST)
@@ -426,7 +452,12 @@ class Rounds:
 
     @property
     def _parts(self) -> tuple[_Duty, ...]:
-        return self._visiting_busy, self._visiting_small, self._asking
+        parts = self._visiting_busy, self._visiting_small, self._asking
+        return (*parts, self._asking_some) if self._has_many_folders else parts
+
+    @property
+    def _has_many_folders(self) -> bool:
+        return len(self._seen) > _MANY_GLANCES * _AT_A_GLANCE
 
     @property
     def _next(self) -> float:
@@ -455,6 +486,8 @@ class Rounds:
             self._do(self._visiting_busy, self._look_at_the_busy)
             self._do(self._visiting_small, self._look_at_the_small)
             all_asked = self._do(self._asking, self._ask_all)
+            if self._has_many_folders:
+                self._do(self._asking_some, self._ask_some)
             left = self.share - sum(duty.share(self.pace) for duty in self._parts)
             self._everything.rest = 1 / left - 1
             seconds = max(_SHORTEST_SEC, self.pace / self._everything.rest)
@@ -476,6 +509,8 @@ class Rounds:
             self._tell_what_is_gone(time.monotonic() - wait, compared)
             self._just_gone.clear()
             self.known_until = compared - wait
+        elif self._known is None:            # and who knows when all have been asked
+            news.missing = {path: file.stamp for path, file in self._gone.items()}
         self._news = News()                  # that one can be big
         return news
 
@@ -553,15 +588,26 @@ class Rounds:
     def _glance_at(self, folders: list[str]) -> Iterator[str]:
         """Until each file in there has been asked for.  Yields a folder if it has to be compared,
         and nothing but "" where there is no need to."""
-        files = sum(len(self._seen[folder]) for folder in folders)
-        parts = max(1, files // max(_AT_A_GLANCE, len(folders)))
-        for _ in range(parts):
-            self._glances += _stride(parts)
-            for number, folder in enumerate(_scattered(folders), self._glances):
-                different = folder in self._seen and (
-                    parts == 1 or self._is_different(folder, number, parts)
-                )
-                yield folder if different else ""
+        folders = list(_scattered(folders))
+        starts = [0, *accumulate(len(self._seen[folder]) for folder in folders)]
+        files = starts[-1]
+        if files + _AS_MANY_FILES * len(folders) <= _AT_A_GLANCE:
+            yield from (folder if folder in self._seen else "" for folder in folders)
+            return
+        # There may be thousands of folders with hardly anything in them.  So it is not from each
+        # of them that a file is asked for, but every so many files, wherever these are.
+        parts, turns = (max(1, math.ceil(n / _AT_A_GLANCE * 2)) for n in (files, len(folders)))
+        next_one = self._last_glance + 1
+        for glance in range(next_one, next_one + max(parts, turns)):
+            self._last_glance = glance       # (somebody else may be at it in between)
+            for folder in folders[glance * _stride(turns) % turns :: turns]:
+                yield folder if self._has_another_date(folder) else ""
+            at = glance * _stride(parts) % parts
+            while at < files:
+                number = bisect_right(starts, at) - 1
+                folder, first = folders[number], at - starts[number]
+                yield folder if self._is_different(folder, first, parts) else ""
+                at += math.ceil((starts[number + 1] - at) / parts) * parts
 
     def _do(self, duty: _Duty, step: Callable[[], bool]) -> bool:
         """If it is time for it.  Has everything been done then?"""
@@ -682,10 +728,23 @@ class Rounds:
         self._glances += _stride(parts)
         different = [
             folder for number, folder in enumerate(self._seen, self._glances)
-            if self._is_different(folder, number, parts)
+            if self._has_another_date(folder) or self._is_different(folder, number % parts, parts)
         ]
         started = time.monotonic()
         complete = self._look_at(different)
+        self._took_for_news = time.monotonic() - started - self._took_for_big
+        return complete
+
+    def _ask_some(self) -> bool:
+        """The protected folders themselves, and some folders and files from all over the place."""
+        if self._in_between is None:
+            self._in_between = self._glance_at(list(self._seen))
+        asked = [*islice(self._in_between, _AT_A_GLANCE)]
+        if len(asked) < _AT_A_GLANCE:
+            self._in_between = None
+        different = {folder for folder in self._roots if self._has_another_date(folder)}
+        started = time.monotonic()
+        complete = self._look_at(different.union(asked) - {""})
         self._took_for_news = time.monotonic() - started - self._took_for_big
         return complete
 
@@ -732,19 +791,21 @@ class Rounds:
     # ------------------------------------------------------------------
     # one folder
     # ------------------------------------------------------------------
-    def _is_different(self, folder: str, number: int, parts: int) -> bool:
-        """As far as can be told from its date and one in so many *parts* of its files.
-
-        Which of these that is depends on the *number*: after as many in a row it was all."""
-        listing = self._seen[folder]
+    def _has_another_date(self, folder: str) -> bool:
+        """Then something has been put in there, or is gone, or has another name."""
+        listing = self._seen.get(folder)
         try:
             info = os.stat(folder)
         except (OSError, ValueError):
             return False                     # what became of it is seen in the one above
-        if (info.st_dev, info.st_ino, info.st_mtime_ns) != listing.itself:
-            return True
-        asked = range(number % parts, len(listing), parts)
-        if not asked:
+        itself = info.st_dev, info.st_ino, info.st_mtime_ns
+        return listing is not None and itself != listing.itself
+
+    def _is_different(self, folder: str, first: int, parts: int) -> bool:
+        """As far as can be told from the *first* of its files and one in so many after it."""
+        listing = self._seen.get(folder)
+        asked = range(first, len(listing) if listing is not None else 0, parts)
+        if listing is None or not asked:
             return False
         names, inside = listing.names.split("\0"), os.path.join(folder, "")
         for at in asked:
@@ -1058,46 +1119,59 @@ class Rounds:
         a while until the kernel says so.  Those that have been found once are left out.
         """
         paths = [path for path in missing if self._gone[path].elsewhere == math.inf]
-        found = self._find(paths)
+        in_a_hurry = time.monotonic() < self._searched_until
+        found = self._find(paths, 0.0 if in_a_hurry else _SEARCH_SEC)
         for path in found:
             self._gone[path].elsewhere = time.time()
+        if not in_a_hurry and len(paths) - len(found) >= _AGREE:
+            # Somebody is deleting files this very moment.
+            self._searched_until = time.monotonic() + _NOT_AGAIN_SEC
         return [path for path in paths if path not in found]
 
-    def _find(self, paths: list[str]) -> dict[str, tuple[str, Stamp]]:
+    def _around(self, paths: Iterable[str]) -> dict[str, float]:
+        """The folders above these files and those next to them, and how many steps away."""
+        above: dict[str, float] = {}
+        for path in paths:
+            folder, steps = os.path.dirname(path), 0
+            while folder in self._seen and steps < above.get(folder, steps + 1):
+                above[folder] = steps
+                folder, steps = os.path.dirname(folder), steps + 1
+        next_to_them = {
+            os.path.join(folder, name): steps + 1
+            for folder, steps in above.items() for name in self._seen[folder].below()
+        }
+        return {**next_to_them, **above}
+
+    def _find(
+        self, paths: list[str], seconds: float = math.inf
+    ) -> dict[str, tuple[str, Stamp]]:
         """Where are they now?  In a folder that is new, or has changed since they were last
-        seen, if they are anywhere at all."""
+        seen, if they are anywhere at all.
+
+        Most likely it is where others have turned up.  Else to look for them takes so many
+        *seconds* at most, and half of that to find out which folders have changed.  Whoever
+        puts something away does not go far, as a rule, and has only just done it: so the
+        nearest and the last to change take turns.
+        """
         if not paths:
             return {}
-
-        def age(folder: str) -> float:
-            """How long ago has something been put in there, or taken away?"""
-            try:
-                info = os.stat(folder)
-            except (OSError, ValueError):
-                return math.inf
-            return now - max(info.st_mtime, info.st_ctime)
 
         def itself(name: str, stamp: Stamp) -> tuple[Any, int, int]:
             # A list on Windows has no numbers.  But there it says when the file was made.
             return stamp[4] or (name, stamp[2]), stamp[0], stamp[1]
 
-        now, wanted, signs = time.time(), {}, set()
-        found: dict[str, tuple[str, Stamp]] = {}
+        began, wanted, signs = time.monotonic(), {}, set()
         for path in paths:
             name, stamp = os.path.basename(path), self._gone[path].stamp
             wanted[itself(name, stamp)] = path
             signs |= {name, stamp[4]}
-        longest = now - min(self._gone[path].seen for path in paths) + _COARSE_GRAIN_SEC
-        todo = [
-            (age(folder), folder) for folder, listing in self._seen.items()
-            if not self._far(listing.itself[0])
-        ]
-        todo = [(its_age, folder) for its_age, folder in todo if its_age <= longest]
-        heapify(todo)
-        for _ in range(_MOST_SEARCHED):
-            if not todo or not wanted:
-                break
-            _age, folder = heappop(todo)
+        since = min(self._gone[path].seen for path in paths) - _COARSE_GRAIN_SEC
+        found: dict[str, tuple[str, Stamp]] = {}
+        searched: set[str] = set()
+
+        def look_into(folder: str) -> list[str]:
+            """Is any of them in there?  And which folders are?"""
+            searched.add(folder)
             try:
                 files, below = self._read(folder)
                 for entry in files:
@@ -1105,12 +1179,48 @@ class Rounds:
                         stamp = stamp_of(entry.stat(follow_symlinks=self._follow))
                         if (path := wanted.pop(itself(entry.name, stamp), "")):
                             found[path] = entry.path, stamp
+                            others = [place for place in self._turned_up if place != folder]
+                            self._turned_up = [folder, *others[: _MOST_PLACES - 1]]
             except (OSError, ValueError):
+                return []
+            return below
+
+        for folder in self._turned_up:
+            if wanted and _last_changed(folder) >= since:
+                look_into(folder)
+        if not wanted:
+            return found
+
+        away = self._around(paths)
+        nearest: list[tuple[float, float, str]] = []
+        latest: list[tuple[float, float, str]] = []
+
+        def note(folder: str) -> None:
+            steps, changed = away.get(folder, math.inf), _last_changed(folder)
+            if changed >= since or folder not in self._seen:
+                heappush(nearest, (steps, -changed, folder))
+                heappush(latest, (-changed, steps, folder))
+
+        far_away = (folder for folder in _scattered([*self._seen]) if folder not in away)
+        for number, folder in enumerate(chain(sorted(away, key=away.__getitem__), far_away)):
+            if number % _LEAST_ASKED == 0 < number and time.monotonic() - began > seconds / 2:
+                break
+            listing = self._seen.get(folder)
+            if listing is not None and not self._far(listing.itself[0]):
+                note(folder)
+        while wanted and (todo := latest if len(searched) % 2 else nearest):
+            if len(searched) >= _MOST_SEARCHED or (
+                len(searched) >= _LEAST_SEARCHED and time.monotonic() - began > seconds
+            ):
+                break
+            *_order, folder = heappop(todo)
+            if folder in searched:
                 continue
-            for name in below:
+            for name in look_into(folder):
                 path = os.path.join(folder, name)
-                if path not in self._seen:
-                    heappush(todo, (age(path), path))
+                if path not in self._seen:       # nobody has asked for that one yet
+                    away[path] = away.get(folder, math.inf) + 1
+                    note(path)
         return found
 
     def _empty_gone_folders(self) -> None:
