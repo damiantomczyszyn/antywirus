@@ -867,7 +867,9 @@ def test_copies_are_told_by_their_length_while_the_news_are_late(notified, with_
     def told() -> tuple[dict[str, list], list[str]]:
         notified.clock.go_on(0.5)
         news = notified.rounds.look_ahead()
-        assert news.replaced <= news.missing.keys()
+        assert news.replaced.keys() <= news.missing.keys()
+        for path, copy in news.replaced.items():
+            assert os.path.getsize(copy) == with_a_key(lengths[os.path.relpath(path, top)])
         return notified.plain(news), sorted(os.path.relpath(path, top) for path in news.replaced)
 
     lost = [replace("a")]

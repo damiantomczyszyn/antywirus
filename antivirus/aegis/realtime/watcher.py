@@ -56,6 +56,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
@@ -1105,12 +1106,13 @@ class RealtimeMonitor:
     # Event intake
     # ------------------------------------------------------------------
     def submit(
-        self, path: str, kind: BehaviorKind, *, old_path: str | None = None,
+        self, path: str, kind: BehaviorKind, *, old_path: str | None = None, copy: bool = False,
         changed: float | None = None, quiet: bool = False, vague: bool = False,
         found: bool = False, secret: bool = False,
     ) -> bool:
         """Queue one filesystem change.  Thread-safe; called by both backends.
 
+        A *copy* is known to be all that is left of a document, whatever it is called.
         *changed* says when it happened, if that was not just now.  A *quiet* or a *vague*
         one may turn out to be none.  A file that was *found* need not have been changed
         lately: it is on a drive that has just been plugged in, say.  A *secret* change is
@@ -1149,7 +1151,8 @@ class RealtimeMonitor:
         wrote = kind in (BehaviorKind.FILE_CREATE, BehaviorKind.FILE_MODIFY)
         with self._lock:
             self._counters["events"] += 1
-            copy, earlier, missing = self._is_about_a_copy(path, kind), None, False
+            copy = self._is_about_a_copy(path, kind) or copy
+            earlier, missing = None, False
             if kind is BehaviorKind.FILE_DELETE:
                 missing = document and not copy and self._bring_along(path)
             elif not document:
@@ -1177,6 +1180,8 @@ class RealtimeMonitor:
                 item.last_ts = now
                 item.hits += 1
                 item.quiet, item.vague = item.quiet and quiet, item.vague and vague
+                if copy and not item.copy:
+                    self._urgent.set()
                 item.document, item.copy = item.document or document, item.copy or copy
                 item.missing = missing
                 item.secret, item.silent = item.secret or secret, item.silent and secret
@@ -1718,6 +1723,7 @@ class RealtimeMonitor:
         order it happened: that a document is gone only means something if a copy full of
         noise was there first.  And if some of those that came before have been put off?  Then
         it waits until noise has turned up, or everything older than that has been looked at.
+        From then on it takes turns with further copies, or these would take up all the places.
 
         What else has come in since we have *begun*, or was looked at then, is for the next
         time.  Otherwise somebody who never stops writing would keep us here.
@@ -1747,7 +1753,9 @@ class RealtimeMonitor:
                     others.append(item)
             enough = max(self._spare, len(missing) - self._max_pending)
             clear = [item for n, item in enumerate(missing) if n < enough or item.last_ts < oldest]
-            documents += copies + clear
+            documents += [
+                item for both in zip_longest(clear, copies) for item in both if item is not None
+            ]
             self._absent = len(missing) - len(clear)
             if not others and not any(item.first_ts <= begun for item in documents):
                 return []
@@ -2395,11 +2403,15 @@ class RealtimeMonitor:
             self._follow(old, path)
         for path, _stamp_then in news.found:
             self.submit(path, BehaviorKind.FILE_CREATE, found=True, secret=secret)
+        copies = set(news.replaced.values())
         for path, stamp in news.new:
             original = os.path.splitext(path)[0]
             before = news.missing.get(original)
             if before is None or not stamp[4] or before[4] != stamp[4]:
-                self.submit(path, BehaviorKind.FILE_CREATE, changed=when(stamp), secret=secret)
+                self.submit(
+                    path, BehaviorKind.FILE_CREATE, changed=when(stamp), secret=secret,
+                    copy=path in copies,
+                )
                 continue
             # The very same file, only that its name goes on.
             if before[:2] != stamp[:2]:              # and that it has been written to as well

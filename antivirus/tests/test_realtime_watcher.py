@@ -43,6 +43,7 @@ from aegis.realtime.attribution import (
 )
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
+from aegis.realtime.rounds import News, stamp_of
 from aegis.realtime.watcher import (
     _BATCH,
     ENTROPY_PREFIX_BYTES,
@@ -1365,6 +1366,54 @@ def test_a_document_that_is_gone_is_not_forgotten_until_all_that_came_before_is_
         for number in range(10):
             queue.delete(number)
         queue.go_on()
+        assert queue.lost[-1] == 10
+    finally:
+        queue.stop()
+
+
+def test_nor_does_its_end_wait_behind_more_and_more_copies(config, bus):
+    """Neither means anything without the other, and whoever is at it goes on making copies.
+    They took up all the places, and that the documents were gone was the last thing to be
+    looked at."""
+    queue = Queue(config, bus, documents=4 * _BATCH)
+    try:
+        queue.unpack(300)
+        for number in range(4 * _BATCH):
+            queue.encrypt(number)
+            queue.delete(number)
+        queue.monitor.drain_once()
+        assert queue.lost[0] == 0, "szum w ich miejscu dopiero co się znalazł"
+        assert queue.lost[1] >= 10 and queue.lost[-1] == 4 * _BATCH
+    finally:
+        queue.stop()
+
+
+def test_a_copy_that_was_recognised_does_not_wait_for_a_search(config, bus, monkeypatch):
+    """The document itself may only have been put away, and it takes a while to find out."""
+    queue, news, seen = Queue(config, bus, documents=10), News(), []
+    real = queue.monitor._examine                                    # noqa: SLF001
+    monkeypatch.setattr(
+        queue.monitor, "_examine", lambda item, *args: seen.append(item.path) or real(item, *args)
+    )
+
+    def search(paths: list[str]) -> list[str]:
+        """Somebody else goes on meanwhile."""
+        queue.monitor.drain_once()
+        assert set(news.replaced.values()) <= set(seen[:_BATCH]), "a nie po wszystkich nowych"
+        return paths
+
+    try:
+        queue.unpack(300)
+        for number, path in enumerate(queue.documents):
+            stamp, copy = stamp_of(os.stat(path)), queue.write(
+                f"{number:04d}", random.Random(number).randbytes(len(TEXT) + 28)
+            )
+            os.remove(path)
+            news.missing[path], news.replaced[path] = stamp, copy
+            news.new.append((copy, stamp_of(os.stat(copy))))
+        queue.monitor.submit(news.new[0][0], BehaviorKind.FILE_CREATE)       # among the others
+        queue.monitor._take_in(news, SimpleNamespace(gone_for_good=search))  # noqa: SLF001
+        queue.monitor.drain_once()
         assert queue.lost[-1] == 10
     finally:
         queue.stop()

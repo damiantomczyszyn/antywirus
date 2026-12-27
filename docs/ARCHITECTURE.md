@@ -204,8 +204,9 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
   Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
   szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
-  zniknięcie nic nie znaczą. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane
-  później; dla zmian dokumentów jest w niej osobne miejsce.
+  zniknięcie nic nie znaczą. Gdy szum się znajdzie, dalsze kopie i zniknięcia idą na
+  zmianę. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+  dokumentów jest w niej osobne miejsce.
 * **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
   Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
   programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.

@@ -181,8 +181,8 @@ class News:
     #: These are not where they were, but may only have been moved: that remains to be seen.
     #: Nobody asks unless we are ahead of the news from the kernel.
     missing: dict[str, Stamp] = field(default_factory=dict)
-    #: Those of them that only a copy is left of.
-    replaced: set[str] = field(default_factory=set)
+    #: Those of them that only a copy is left of, and which one that is.
+    replaced: dict[str, str] = field(default_factory=dict)
 
 
 def _stride(count: int) -> int:
@@ -945,7 +945,7 @@ class Rounds:
         latest = nlargest(_LATEST * len(gone), dates, key=dates.__getitem__)
         young = {name: there[name] for name in latest if dates[name] > long_ago}
         for name, copy in copies(gone, young).items():
-            self._news.replaced.add(inside + name)
+            self._news.replaced[inside + name] = inside + copy
             if copy not in files:
                 files[copy] = there[copy]
                 self._news.new.append((inside + copy, there[copy]))
