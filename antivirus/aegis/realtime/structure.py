@@ -346,11 +346,20 @@ def _film_parts_fall_apart(file: _File) -> bool:
 _OBJECT = re.compile(rb"\s*\d+\s+\d+\s+obj\b")
 _STREAM = re.compile(rb"\s*\d+\s+\d+\s+obj\s*<<(.*?)>>\s*stream\r?\n", re.DOTALL)
 _LIST = re.compile(rb"(?<!start)xref\b|/XRef\b")
+_BEGIN = re.compile(rb"(?<!\d)\d{1,10}\s+\d{1,5}\s+obj\b")
+
+#: So far around a place in a PDF something is looked for that should be right there.
+_NEARBY = 4096
 
 
 def _objects_are_broken(file: _File) -> bool:
-    """Are the objects of a PDF where the list at its end says, and can they be read?"""
-    tail = file.at(max(0, file.size - _END), _END)
+    """Are the objects of a PDF where the list at its end says, and can they be read?
+
+    Not every program takes care of that list, and those that read a PDF make a new one if
+    it is wrong.  So nothing follows from it unless it was right once.
+    """
+    behind = max(0, file.size - _END)
+    tail = file.at(behind, _END)
     found = re.findall(rb"startxref\s+(\d{1,10})\s", tail[-2048:])
     begins: set[int] = set()
     locked, at = False, int(found[-1]) if found else 0
@@ -363,7 +372,9 @@ def _objects_are_broken(file: _File) -> bool:
             about = stream[1]
             begins.update(_listed_in_stream(about, listed[stream.end() :]))
         else:                                # destroyed, unless it never was in the right place
-            if _is_binary(listed[:256]) and not _LIST.search(tail) and file.is_filled(at, at + 256):
+            if _is_binary(listed[:256]) and file.is_filled(at, at + 256) and not any(
+                map(_LIST.search, (tail, _around(file, at)[1]))
+            ):
                 return True
             break
         locked = locked or not about or b"/Encrypt" in about      # or too long to tell
@@ -373,20 +384,40 @@ def _objects_are_broken(file: _File) -> bool:
     chosen = dict.fromkeys(
         bisect_right(places, place) - 1 for place in file.places(places[0], file.size)
     ) if len(places) > 1 else ()
-    right, wrong = [], 0
+    right, wrong = [], []
     for number in chosen:
         head = file.at(places[number], 1024)
         if _OBJECT.match(head):
             end = (*places[number + 1 : number + 2], file.size)[0]
             right.append((end - places[number], places[number], head))
         elif _is_binary(head[:64]) and file.is_filled(places[number], places[number] + 64):
-            wrong += 1
-    if wrong:
-        return bool(right)                   # or the list has never been right
+            wrong.append(places[number])
+    if wrong and at > 0:                     # there are older versions of the list
+        return bool(right)
+    if wrong:                                # an object it does not know means that it is wrong
+        return all(
+            _are_listed(piece, begin, places) for begin, piece in (
+                (0, file.data), (behind, tail), *(_around(file, place) for place in wrong)
+            )
+        )
     right.sort()
     return not locked and any(
         _stream_is_broken(file, *one, len(right) - number) for number, one in enumerate(right)
     )
+
+
+def _around(file: _File, place: int) -> tuple[int, bytes]:
+    begin = max(0, place - _NEARBY)
+    return begin, file.at(begin, place + _NEARBY - begin)
+
+
+def _are_listed(piece: bytes, at: int, places: list[int]) -> bool:
+    """Is every object known that begins in this *piece* of a PDF, which is found *at* there?"""
+    for found in _BEGIN.finditer(piece):
+        nearest = places[bisect_right(places, at + found.start()) - 1] - at
+        if nearest > found.start() or piece[max(0, nearest) : found.start()].strip():
+            return False                     # the list may point to the space in front of it
+    return True
 
 
 def _listed_in_stream(about: bytes, content: bytes) -> Iterator[int]:

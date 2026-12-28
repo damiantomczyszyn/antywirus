@@ -17,6 +17,7 @@ import mmap
 import os
 import shutil
 import struct
+import tarfile
 import threading
 import time
 import zipfile
@@ -355,6 +356,34 @@ def test_only_a_copy_under_a_random_name_is_left(folder, attack):
     folder.look()
     assert sorted(folder.lost) == sorted(NAMES)
     assert folder.alarm.startswith("10 dokumentów zamienionych w szum")
+
+
+@pytest.mark.parametrize("more", [0, 400_000], ids=["tylko-one", "nie-tylko-one"])
+def test_everything_in_one_archive(folder, bus, monkeypatch, more):
+    """A backup that holds something else as well was made before they were deleted, too."""
+    monkeypatch.setattr("aegis.realtime.behavior.ALL_GONE", 60)
+    names = [f"{word}{number}.{ext}" for number in range(4) for word, ext in (
+        ("umowa", "docx"), ("faktura", "pdf"), ("zdjecie", "jpg"),
+    )]
+    for path in folder.fill(names):
+        path.write_bytes(long_document(path.name))
+        os.utime(path, (1e9, 1e9))
+    told: list[str] = []
+    bus.subscribe(lambda event: told.append(event.message) if event.level == "warning" else None)
+    folder.monitor.start(background=False)
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as archive:
+        archive.add(folder.path / "rok", "rok")
+    (folder.path / "wszystko.enc").write_bytes(noise(len(packed.getvalue()) + 32 + more))
+    shutil.rmtree(folder.path / "rok")
+    folder.look()
+    assert told == [], "może to jeszcze nie koniec"
+    monkeypatch.setattr("aegis.realtime.behavior.ALL_GONE", 0)
+    wait_for(lambda: folder.monitor.drain_once() == 0 and folder.behavior._deleting is None)    # noqa: SLF001
+    assert [("wszystko.enc" in message, "12 dokumentów" in message) for message in told] == (
+        [(True, True)] if not more else []
+    )
+    assert folder.lost == [], "każdy z nich da się odzyskać tylko z tego pliku"
 
 
 def test_types_that_are_not_so_common(folder):
@@ -782,6 +811,24 @@ def photos_from_a_phone(folder: Folder) -> None:
         path.with_name(name + "_exiftool_tmp").replace(path)
 
 
+def invoices_put_back_from_a_backup(folder: Folder) -> None:
+    """Whatever made them adds a line in front of an object, and does not correct the list of
+    where each begins.  Nobody notices, as programs that show a PDF do without it if need be."""
+    invoices = {}
+    for number in range(9):
+        sound = long_document(f"faktura{number}.pdf")
+        at, end = sound.index(b"3 0 obj"), sound.rindex(b"startxref\n") + 10
+        line = b"% Program do faktur\n" * 30
+        invoices[folder.path / f"faktura_2024{number}.pdf"] = (
+            sound[:at] + line + sound[at:end]
+            + b"%d\n%%%%EOF\n" % (int(sound[end:].split()[0]) + len(line))
+        )
+    for _time in range(2):
+        for path, content in invoices.items():
+            path.write_bytes(content)
+        folder.look()
+
+
 INTACT = {
     "kopie-z-serwera": backups_from_a_server, "powolne-pobieranie": a_slow_download,
     "torrent": pieces_in_any_order, "co-noc-ta-sama-kopia": the_same_backup_every_night,
@@ -795,6 +842,7 @@ INTACT = {
     "z-szablonu": from_a_template, "inne-nazwy": only_other_names,
     "strona-jako-arkusz": never_what_the_name_says,
     "nowe-wersje-dlugich": new_editions_of_long_documents, "zdjecia-z-telefonu": photos_from_a_phone,
+    "faktury-z-kopii": invoices_put_back_from_a_backup,
 }
 
 

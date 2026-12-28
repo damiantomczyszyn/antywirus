@@ -6,12 +6,15 @@ lengths are drawn from what ordinary folders hold, and the same ones every time.
 
 from __future__ import annotations
 
+import io
+import os
 import random
+import tarfile
 import time
 
 import pytest
 
-from aegis.realtime.swaps import Swaps
+from aegis.realtime.swaps import Swaps, that_holds_all
 
 #: How long the encrypted copy of a file of that length is.
 CIPHERS = {
@@ -301,6 +304,70 @@ def test_any_order_of_events():
             for one, (there, missing) in both.items():
                 assert {path for path in (f"/k/{n}" for n in range(8)) if path in one} == there
                 assert set(one.lost()) <= missing and len(one.lost()) <= len(there)
+
+
+# --------------------------------------------------------------------------
+# One archive for everything
+# --------------------------------------------------------------------------
+def folder(count: int, seed: int = 0, usual: int = 60_000) -> dict[str, int]:
+    return {
+        f"/home/jan/Dokumenty/Różne sprawy/{number // 8}/zażalenie na bezczynność urzędu {number}.pdf": length
+        for number, length in enumerate(lengths(count, seed, usual))
+    }
+
+
+def tar(documents: dict[str, int], kind: int, below: str = "/home/jan/") -> int:
+    """How long an archive of them is."""
+    target, folders = io.BytesIO(), set()
+    with tarfile.open(fileobj=target, mode="w", format=kind) as archive:
+        for path, length in documents.items():
+            entry = tarfile.TarInfo(os.path.dirname(path).removeprefix(below))
+            if entry.name not in folders:
+                folders.add(entry.name)
+                entry.type, entry.mtime = tarfile.DIRTYPE, 1.7e9 + 0.25
+                archive.addfile(entry)
+            entry = tarfile.TarInfo(path.removeprefix(below))
+            entry.size, entry.mtime = length, 1.7e9 + 0.25
+            archive.addfile(entry, io.BytesIO(bytes(length)))
+    return len(target.getvalue())
+
+
+@pytest.mark.parametrize("packed", [
+    lambda documents: tar(documents, tarfile.GNU_FORMAT),
+    lambda documents: tar(documents, tarfile.PAX_FORMAT),
+    lambda documents: tar(documents, tarfile.GNU_FORMAT, below="/home/jan/Dokumenty/Różne sprawy/"),
+    lambda documents: tar(documents, tarfile.PAX_FORMAT, below="/"),
+    lambda documents: sum(documents.values()),
+], ids=["gnu", "pax", "gnu-z-folderu", "pax-od-gory", "jeden-za-drugim"])
+@pytest.mark.parametrize("count, usual", [(12, 300_000), (60, 60_000), (400, 10_000)])
+def test_an_archive_of_everything(packed, count, usual):
+    documents = folder(count, usual=usual)
+    files = {"wszystko": packed(documents) + 32, "klucz": 512, "film": 900_000_000}
+    assert that_holds_all(files, documents) == "wszystko"
+
+
+def test_a_backup_of_something_else():
+    """It may be just as long as what somebody deletes afterwards, but that is very rare."""
+    draw, found = random.Random(3), 0
+    for seed in range(600):
+        documents = folder(draw.randint(10, 60), seed, draw.choice([8_000, 60_000, 500_000]))
+        backups = {
+            str(number): int(sum(documents.values()) * 10 ** draw.uniform(-1, 1))
+            for number in range(draw.choice([1, 3, 40]))
+        }
+        found += that_holds_all(backups, documents) is not None
+    assert found <= 6
+
+
+def test_what_is_too_little_to_go_by():
+    few, short, enough = folder(9, usual=300_000), folder(50, usual=400), folder(12, usual=300_000)
+    for documents, sure in ((few, False), (short, False), (enough, True)):
+        archive = tar(documents, tarfile.GNU_FORMAT)
+        assert (that_holds_all({"wszystko": archive}, documents) is not None) is sure
+        assert that_holds_all({"polowa": archive // 2}, documents) is None
+        many = {str(number): archive + number * 997 for number in range(100)}
+        assert that_holds_all(many, documents) is None, "tyle naraz to raczej kopia zapasowa"
+    assert that_holds_all({}, enough) is None
 
 
 def test_a_thousand_files_at_once():

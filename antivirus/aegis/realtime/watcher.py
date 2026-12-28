@@ -1988,7 +1988,10 @@ class RealtimeMonitor:
     # ------------------------------------------------------------------
     def _check_process_threats(self) -> None:
         """Hand escalated behavioural verdicts to the responder, once each."""
-        if self._behavior is None or self._responder is None:
+        if self._behavior is None:
+            return
+        self._behavior.look_back(self._known_until())
+        if self._responder is None:
             return
         self._note_results(self._responder.enforce())
         now = time.time()

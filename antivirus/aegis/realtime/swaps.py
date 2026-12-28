@@ -16,17 +16,21 @@ Backup programs that encrypt make copies like that as well, and somebody may del
 of the files that are in the backup.  But then most copies still have their originals,
 while an attack leaves none.  The other way round, if most of the documents that have
 disappeared have no copy, those that seem to have one are an accident after all.
+
+If everything went into one archive there is a single file for all of them, and only its
+length to go by.  So this takes many documents, and few files that could be the one.
 """
 
 from __future__ import annotations
 
 import math
+import os
 from bisect import bisect_left, insort
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from typing import NamedTuple
 
-__all__ = ["JUST_MADE", "Swaps"]
+__all__ = ["JUST_MADE", "Swaps", "that_holds_all"]
 
 #: This many documents have to agree on how much longer their copies are,
 ENOUGH = 3
@@ -52,6 +56,10 @@ _BEHIND = 2.0
 _AROUND = 32
 #: Copies that one document is compared with, and documents that are compared anew.
 _MOST_COMPARED = 512
+#: So many documents, or more, may have gone into one file,
+_ALL_IN_ONE = 10
+#: if a file that has nothing to do with them would be as long in one case of so many.
+_CHANCE = 30
 
 
 class _Copy(NamedTuple):
@@ -213,6 +221,20 @@ class Swaps:
     # ------------------------------------------------------------------
     # what to make of it
     # ------------------------------------------------------------------
+    def unexplained(self) -> dict[str, int]:
+        """The files of noise that are no copy of anything, and how long they are."""
+        return {
+            path: copy.length for path, copy in self._copies.items()
+            if path not in self._original
+        }
+
+    def without_a_copy(self, since: float) -> dict[str, int]:
+        """What has been deleted since then without a copy, and how long it was."""
+        return {
+            path: gone.length for path, gone in self._gone.items()
+            if gone.noted >= since and path not in self._copy_of
+        }
+
     def lost(self) -> Collection[str]:
         """Documents that only an encrypted copy is left of."""
         return self._copy_of.keys() if self._is_an_attack() else ()
@@ -383,6 +405,38 @@ class Swaps:
         copy = self._copy_of.pop(document, None) if document is not None else None
         if copy is not None:
             del self._original[copy]
+
+
+def that_holds_all(files: Mapping[str, int], documents: Mapping[str, int]) -> str | None:
+    """Which of these *files* may be an archive of all the *documents*, going by its length?"""
+    if len(documents) < _ALL_IN_ONE:
+        return None
+    lengths = _of_an_archive(documents)
+    least, most = min(lengths)[0], max(lengths)[1]
+    rivals = {path: length for path, length in files.items() if least / 4 < length < 4 * most}
+    if sum(end - start for start, end in lengths) * len(rivals) * _CHANCE > least:
+        return None
+    return next(
+        (path for path, length in rivals.items() if any(a <= length <= b for a, b in lengths)), None
+    )
+
+
+def _of_an_archive(documents: Mapping[str, int]) -> list[tuple[int, int]]:
+    """How long it is, from and to, for each of the usual ways to put files into one."""
+    count, plain = len(documents), sum(documents.values())
+    # A tape archive has one block of 512 bytes in front of each file and fills up the last.
+    # Two more are needed for each name that is too long for it, counted from the folder that
+    # was packed or from the very top, and by some programs for the exact date of each file.
+    blocks = sum(512 + -(-length // 512) * 512 for length in documents.values())
+    folders = {os.path.dirname(path) for path in documents}
+    above = len(os.fsencode(os.path.commonprefix(list(folders))))
+    names = [len(os.fsencode(path)) for path in documents]
+    longer = {count, *(sum(name - less > 100 for name in names) for less in (0, above))}
+    more = 16 * 1024 + 2048 * len(folders)               # for those, and to end it with
+    return [
+        (plain, plain + 64 * count + 4096),
+        *((blocks + 1024 * each, blocks + 1024 * each + more) for each in longer),
+    ]
 
 
 def _chance_of(times: int, of: int, share: float) -> float:

@@ -284,7 +284,9 @@ w każdym folderze. Co już wtedy było szumem, tego nie można stracić. Każdy
 tylko za siebie, a zmienionych po włączeniu ochrony to nie dotyczy: gdy połowa folderu
 została właśnie zaszyfrowana, druga połowa nadal jest do stracenia. Kto zapisze co
 najmniej trzy takie pliki w pierwszych sekundach, zanim ktoś do nich zajrzy, wywoła
-fałszywy alarm.
+fałszywy alarm. Podobnie ten, kto zapisze na nowo co najmniej trzy długie zdjęcia od dawna
+uszkodzone w środku, na przykład przez zepsutą kartę pamięci, bo ten przegląd czyta tylko
+początek i koniec każdego pliku.
 
 ### Kopia pod inną nazwą (`swaps.py`)
 
@@ -301,6 +303,12 @@ swoje oryginały: dopóki większość z nich jest na miejscu, nic nie zginęło
 najpierw kopiuje wszystko, a potem kasuje, zdradza się dlatego dopiero po mniej więcej
 dwóch piątych plików.
 
+Kto spakuje wszystko do jednego zaszyfrowanego pliku, zostawia mniej śladów: tylko plik tak
+długi jak wszystkie usunięte dokumenty razem. Aegis porównuje to dwie sekundy po ostatnim
+usunięciu i tylko wtedy, gdy dokumentów jest co najmniej dziesięć i na tyle dużych, że trudno
+o przypadek. Tak samo postępuje jednak ktoś, kto odkłada stare sprawy do zaszyfrowanego
+archiwum, więc kończy się na ostrzeżeniu i nikt nie zostaje zatrzymany.
+
 Tak nie da się zauważyć:
 
 * zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
@@ -308,11 +316,13 @@ Tak nie da się zauważyć:
 * szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi albo Aegis jej nie
   sprawdza: w filmach, muzyce i bazach danych, w obrazach GIF, TIFF i WebP oraz w zdjęciach
   HEIC i RAW. W dawnych plikach Office'a (`.doc`, `.xls`, `.ppt`) sprawdzany jest tylko
-  szkielet;
+  szkielet, a plik PDF wcale, jeśli jego spis części od początku był błędny. Niejeden program
+  taki zapisuje, a przeglądarki to znoszą, więc nic z niego nie wynika;
 * małego zniszczonego kawałka długiego dokumentu, jeśli leży między sprawdzanymi miejscami,
   oraz szumu w środku pliku, który i tak jest zaszyfrowany, bo chroni go hasło;
 * kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
-  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim;
+  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim, jeśli
+  jest skompresowane albo to zwykły ZIP, 7z czy RAR z hasłem;
 * tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych
   tekstów jednego albo dwóch typów, które zastąpiono jednym i tym samym;
 * archiwum 7z albo RAR z hasłem w miejscu dokumentu, bo wygląda jak każde inne;
