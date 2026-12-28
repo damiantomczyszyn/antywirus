@@ -10,6 +10,7 @@ import ctypes
 import errno
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from aegis.core.quarantine import Quarantine
 from aegis.core.scanner import Scanner
 from aegis.core.signatures import SignatureDB
 from aegis.intel.baseline import ensure_baseline
+from aegis.models import Indicator, IndicatorKind
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
 from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
@@ -190,6 +192,245 @@ def test_starting_and_stopping_leaves_no_threads_behind(guard):
 
 
 # --------------------------------------------------------------------------
+# Files that only have a new path
+# --------------------------------------------------------------------------
+def quiet(monitor: RealtimeMonitor) -> bool:
+    """Nothing is waiting any more, and nobody is in the middle of something, either."""
+    with monitor._in_hand:  # noqa: SLF001
+        status = monitor.status()
+        busy = any(monitor._checks._under_way)  # noqa: SLF001
+    return not (busy or status["pending"] or status["catching_up"] or status["unchecked"])
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_renaming_a_folder_is_no_reason_to_check_all_of_it(guard, eicar_bytes, backend):
+    """Nothing in it has changed, and with a thousand Word files that took minutes."""
+    old, new = guard.folder / "Praca", guard.folder / "Praca 2025"
+    for number in range(30):
+        (old / f"{number % 3}").mkdir(parents=True, exist_ok=True)
+        (old / f"{number % 3}" / f"{number}.txt").write_text(f"Notatka numer {number}. " * 20)
+    monitor = guard(backend)
+    assert wait(lambda: len(monitor._documents) == 30)  # noqa: SLF001
+    old.rename(new)
+    assert wait(lambda: str(new / "2" / "2.txt") in monitor._documents)  # noqa: SLF001
+    (new / "2" / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (new / "2" / "w.com").exists())
+    assert wait(lambda: quiet(monitor)) and monitor.status()["scanned"] == 1
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_what_has_been_checked_is_not_checked_again_because_of_its_path(guard, backend):
+    old, new = guard.folder / "Pobrane z poczty", guard.folder / "Faktury"
+    monitor = guard(backend)
+    old.mkdir()
+    for number in range(5):
+        (old / f"{number}.txt").write_text(f"Faktura numer {number}. " * 20)
+
+    def scanned() -> int:
+        """Nothing is under way any more, not even what happened a moment ago."""
+        before = monitor.status()["scanned"]
+        last = guard.folder.with_name("koniec.txt")
+        last.write_text(f"{time.time()}")
+        last.replace(guard.folder / last.name)       # at once: nobody can come across half of it
+        assert wait(lambda: monitor.status()["scanned"] > before)
+        time.sleep(0.2)
+        assert wait(lambda: quiet(monitor))
+        return monitor.status()["scanned"]
+
+    assert wait(lambda: monitor.status()["scanned"] == 5 and quiet(monitor))
+    old.rename(new)
+    assert scanned() == 6
+    (new / "0.txt").rename(new / "zero.txt")
+    assert scanned() == 7
+    # But what it is called may tell something about it, and so does what is in it now.
+    (new / "1.txt").rename(new / "1.txt.bat")
+    assert scanned() == 9
+    (new / "2.txt").write_text("Coś zupełnie innego. " * 20)
+    (new / "2.txt").rename(new / "dwa.txt")
+    assert scanned() == 11
+    # Nor is it an answer for ever: today more is known than yesterday.
+    news = Indicator(IndicatorKind.SHA256, "ab" * 32, name="Wirus.Dzisiejszy")
+    assert monitor._scanner.db.add(news)  # noqa: SLF001
+    (new / "3.txt").rename(new / "trzy.txt")
+    assert scanned() == 13
+
+
+class OnAStick:
+    """What is said about a file on most USB sticks.  FAT keeps no record of when something was
+    done to a file, so for ctime it gives the date as well."""
+
+    def __init__(self, info: os.stat_result) -> None:
+        self._info = info
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._info, name.replace("ctime", "mtime"))
+
+    def __getitem__(self, at: int | slice) -> object:
+        return self._info[at]
+
+
+@pytest.fixture()
+def stick(monkeypatch, tmp_path):
+    """All of this lies on one."""
+    device, table, stat = os.stat(tmp_path).st_dev, tmp_path / "mountinfo", os.stat
+    table.write_text(f"28 1 {os.major(device)}:{os.minor(device)} / / rw - vfat /dev/sdb1 rw\n")
+    monkeypatch.setattr("aegis.realtime.mounts._TABLE", str(table))
+    monkeypatch.setattr(os, "stat", lambda path, **how: OnAStick(stat(path, **how)))
+
+
+@pytest.mark.parametrize("backend", BOTH)
+@pytest.mark.parametrize("size", [68, 300_000], ids=["maly", "duzy"])
+@pytest.mark.parametrize("where", ["dysk", pytest.param("pendrive", marks=pytest.mark.skipif(
+    not hasattr(os, "major"), reason="w Windows nie ma listy dysków"))])
+def test_what_only_seems_to_have_another_name_is_checked(guard, request, size, backend, where):
+    """Somebody has written something else into it and put the date back before renaming it.
+    Without the kernel nobody tells us about that."""
+    if where == "pendrive":
+        request.getfixturevalue("stick")
+    monitor = guard(backend, background=False)
+
+    def scanned() -> int:
+        monitor.drain_once()
+        return monitor.status()["scanned"]
+
+    old, new = guard.folder / "lista.txt", guard.folder / "zakupy.txt"
+    old.write_bytes(b"x" * size)
+    assert wait(lambda: scanned() == 1)
+    before = old.stat()
+    old.write_bytes(b"y" * size)
+    os.utime(old, ns=(before.st_atime_ns, before.st_mtime_ns))
+    old.rename(new)
+    assert wait(lambda: scanned() >= 2, 3)
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_what_got_another_name_before_it_was_checked_is_checked_under_that(
+    guard, monkeypatch, backend,
+):
+    """Somebody had been told that it was written to.  When its turn came it was not there any
+    more, and what is there now has the size and the date of what was harmless."""
+    monitor = guard(backend, background=False)
+    scanner, checked, long_ago = monitor._scanner, [], (10**18, 10**18)  # noqa: SLF001
+    scan = scanner.scan_file
+    old, new = guard.folder / "lista.txt", guard.folder / "zakupy.txt"
+
+    def rename_and_scan(path, **options):
+        if checked and old.exists():
+            os.utime(old, ns=long_ago)
+            old.rename(new)
+        if os.path.exists(path):
+            checked.append(path)
+        return scan(path, **options)
+
+    monkeypatch.setattr(scanner, "scan_file", rename_and_scan)
+    old.write_bytes(b"x" * 300_000)          # too big to keep in mind what was in it
+    os.utime(old, ns=long_ago)
+    assert wait(lambda: monitor.drain_once() >= 0 and checked == [str(old)])
+    old.write_bytes(b"y" * 300_000)
+    assert wait(lambda: monitor.drain_once() >= 0 and checked == [str(old), str(new)], 3)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="nie widać tam, czy ktoś cofnął datę")
+@pytest.mark.parametrize("backend", BOTH)
+def test_not_even_big_files_are_checked_again_because_of_their_folder(
+    guard, eicar_bytes, backend,
+):
+    old, new = guard.folder / "Pobrane z poczty", guard.folder / "Faktury"
+    monitor = guard(backend, background=False)
+    old.mkdir()
+    (old / "umowa.txt").write_text("Strony zawierają umowę. " * 20_000)
+    assert wait(lambda: monitor.drain_once() >= 0 and monitor.status()["scanned"] == 1)
+    old.rename(new)
+    (new / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: monitor.drain_once() >= 0 and not (new / "w.com").exists())
+    assert wait(lambda: monitor.drain_once() == 0) and monitor.status()["scanned"] == 2
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_folder_that_gets_its_name_in_the_end_is_checked(guard, eicar_bytes, backend):
+    """That is how archives are unpacked.  What was in it may still be waiting then."""
+    old, new = guard.folder / ".rozpakowywane", guard.folder / "Paczka"
+    monitor = guard(backend, background=False, realtime_debounce_ms=60_000)
+    old.mkdir()
+    (old / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: monitor.drain_once(force=False) or monitor.status()["pending"])
+    old.rename(new)
+    assert wait(lambda: monitor.drain_once() or not (new / "w.com").exists())
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_also_if_it_gets_it_while_somebody_is_looking(guard, eicar_bytes, monkeypatch, backend):
+    """The file is not waiting any more then, and has not been looked at, either."""
+    old, new = guard.folder / ".rozpakowywane", guard.folder / "Paczka"
+    monitor = guard(backend, background=False)
+    look = monitor._tracker.look  # noqa: SLF001
+
+    def rename_and_look() -> None:
+        if old.exists():
+            old.rename(new)
+            time.sleep(0.3)                  # and somebody has already been told
+        look()
+
+    old.mkdir()
+    (old / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: monitor.drain_once(force=False) or monitor.status()["pending"])
+    monkeypatch.setattr(monitor._tracker, "look", rename_and_look)  # noqa: SLF001
+    assert wait(lambda: monitor.drain_once() or not (new / "w.com").exists())
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_or_while_it_is_being_checked(guard, eicar_bytes, monkeypatch, backend):
+    """The virus was found then, but not where it had been a moment before."""
+    old, new = guard.folder / ".rozpakowywane", guard.folder / "Paczka"
+    monitor = guard(backend)
+    scanner, begun, go_on = monitor._scanner, threading.Event(), threading.Event()  # noqa: SLF001
+    scan = scanner.scan_file
+
+    def slowly(path, **options):
+        begun.set()
+        go_on.wait(5)
+        return scan(path, **options)
+
+    monkeypatch.setattr(scanner, "scan_file", slowly)
+    old.mkdir()
+    for name in ("w.com", "w2.com"):         # one of them is waiting for the other
+        (old / name).write_bytes(eicar_bytes)
+    assert wait(lambda: begun.is_set() and monitor.status()["unchecked"] == 1)
+    old.rename(new)
+    time.sleep(0.3)
+    go_on.set()
+    assert wait(lambda: not list(new.iterdir()))
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_a_folder_that_was_left_out_so_far_is_checked(guard, eicar_bytes, backend):
+    old, new = guard.folder / "pomijany", guard.folder / "zwykły"
+    old.mkdir()
+    (old / "w.com").write_bytes(eicar_bytes)
+    guard(backend, excluded_names=["pomijany"])
+    old.rename(new)
+    assert wait(lambda: not (new / "w.com").exists())
+
+
+@pytest.mark.parametrize("backend", BOTH)
+def test_what_is_known_about_a_file_goes_along_with_it(guard, backend):
+    """The name of these says nothing.  Only who knows what was in them can tell the loss."""
+    old, new = guard.folder / "Pomiary", guard.folder / "Pomiary z maja"
+    monitor = guard(backend, background=False)
+    old.mkdir()
+    names = [f"{number}.xyz" for number in range(6)]
+    for name in names:
+        (old / name).write_text("Napięcie 230 V, prąd 5 A, temperatura 21 stopni. " * 80)
+    assert wait(lambda: monitor.drain_once() >= 0 and monitor.status()["processed"] >= 6)
+    old.rename(new)
+    register = monitor._documents  # noqa: SLF001
+    assert wait(lambda: monitor.drain_once() >= 0 and str(new / "0.xyz") in register)
+    for number, name in enumerate(names):    # (random noise can look like the start of a song)
+        (new / name).write_bytes(random.Random(number).randbytes((new / name).stat().st_size))
+    assert wait(lambda: monitor.drain_once() >= 0 and "encrypt_in_place" in rules(monitor))
+
+
+# --------------------------------------------------------------------------
 # What the kernel has an eye on
 # --------------------------------------------------------------------------
 class Kernel:
@@ -312,6 +553,17 @@ def test_without_any_room_all_folders_are_gone_through(guard, eicar_bytes, kerne
     assert said(bus, "fs.inotify.max_user_watches") == 1
 
 
+def test_the_kernel_is_asked_again_when_protection_is_switched_on_again(guard, kernel):
+    """The limit has been raised, as the log said.  But until the program was started anew it
+    did without the kernel, and nobody was told."""
+    kernel.room = 0
+    monitor = guard("watchdog")
+    monitor.stop()
+    kernel.room = math.inf
+    monitor.start([str(guard.folder)])
+    assert monitor.backend == "watchdog" and kernel.watched == {str(guard.folder)}
+
+
 def test_a_folder_that_vanishes_during_the_start_does_not_matter(guard, eicar_bytes, kernel):
     """Under "/" there is always one that does.  "No such file or directory" was reason enough
     to do without the kernel until the next start."""
@@ -348,6 +600,19 @@ def test_a_folder_moved_in_is_watched_from_then_on(guard, eicar_bytes, kernel, t
     assert wait(lambda: not list(inside.rglob("*.com")))
 
 
+def test_a_folder_that_is_new_and_already_called_something_else(
+    guard, eicar_bytes, kernel, tmp_path
+):
+    """So quickly that nobody has heard of the file in it, only of the folder."""
+    outside, old, new = tmp_path / "a", guard.folder / "a", guard.folder / "b"
+    outside.mkdir()
+    (outside / "w.com").write_bytes(eicar_bytes)
+    guard("watchdog")
+    kernel.before["a"] = lambda: old.rename(new)
+    outside.rename(old)
+    assert wait(lambda: new.exists() and not (new / "w.com").exists())
+
+
 def test_one_folder_that_cannot_be_watched_is_no_reason_to_stop_listening(
     guard, eicar_bytes, kernel
 ):
@@ -380,6 +645,17 @@ def test_if_nobody_listens_any_more_somebody_else_does(guard, eicar_bytes, kerne
     for folder in (guard.folder, guard.folder / "w-srodku"):
         (folder / "w.com").write_bytes(eicar_bytes)
     assert wait(lambda: not list(guard.folder.rglob("w.com")), 3)
+
+
+def test_a_mistake_about_one_change_does_not_cost_the_rest(guard, eicar_bytes, kernel, monkeypatch):
+    """Not even if it is ours.  They all come through the same thread, and it would just end."""
+    monitor = guard("watchdog")
+    monkeypatch.setattr(monitor, "directory_created", lambda path: 1 / 0)
+    (guard.folder / "nowy").mkdir()
+    time.sleep(0.3)
+    (guard.folder / "w.com").write_bytes(eicar_bytes)
+    assert wait(lambda: not (guard.folder / "w.com").exists(), 3)
+    assert monitor.status()["errors"] == 1
 
 
 def test_links_are_watched_if_they_are_to_be_followed(guard, eicar_bytes, kernel, tmp_path):

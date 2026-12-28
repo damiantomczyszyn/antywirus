@@ -314,7 +314,8 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
 
     assert caught is not None, f"nie zatrzymany; najgorszy werdykt: {stack.worst}"
-    assert Path(caught.program).name.startswith("pobrane.py")
+    # (Some remove their own file when they are done, and are caught right after that.)
+    assert Path(caught.program or caught.name).name.startswith("pobrane.py")
     time.sleep(0.2)
     assert {process_state(pid) for pid in running_in(tmp_path)} == {"T"}, "ktoś działa dalej"
     survived = len(contents(stack.folder).keys() & before.keys())

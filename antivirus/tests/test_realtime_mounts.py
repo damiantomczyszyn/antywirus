@@ -8,6 +8,8 @@ import pytest
 
 from aegis.realtime.mounts import Mounts
 
+pytestmark = pytest.mark.skipif(not hasattr(os, "makedev"), reason="w Windows nie ma takiej listy")
+
 ROOT = "28 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw\n"
 STICK = "90 28 8:17 / /media/jan/Nowy\\040dysk rw,nosuid shared:44 - vfat /dev/sdb1 rw\n"
 SHARE = "91 28 0:55 / /home/jan/NAS rw,relatime - cifs //nas/dom rw,vers=3.1.1\n"
@@ -51,6 +53,18 @@ def test_some_of_them_are_somewhere_else(table):
     )] == [True, True, False, False, False, False, False]
 
 
+def test_not_everywhere_is_there_a_record_of_changes(table):
+    """On a USB stick whoever puts the date of a file back has never been there."""
+    table.write_text(ROOT + STICK + SHARE + CLOUD + SAFE + NTFS)
+    mounts = Mounts()
+    assert [mounts.keeps_track(os.makedev(*which)) for which in (
+        (254, 0), (8, 17), (0, 55), (0, 56), (0, 57), (8, 33), (0, 99),
+    )] == [True, False, True, False, True, False, True]
+    table.write_text(ROOT + STICK.replace("vfat", "btrfs"))
+    mounts.changes()
+    assert mounts.keeps_track(os.makedev(8, 17)), "to już inny pendrive"
+
+
 def test_a_drive_is_known_as_soon_as_somebody_comes_across_it(table):
     """Whoever goes through the folders may get there before we have looked again."""
     mounts = Mounts()
@@ -61,14 +75,26 @@ def test_a_drive_is_known_as_soon_as_somebody_comes_across_it(table):
 
 
 def test_not_everything_in_the_list_is_a_drive(table):
-    """One of these only waits for somebody to ask, the other shows what is somewhere else."""
+    """One of these only waits for somebody to ask, the other shows what is in other folders."""
     table.write_text(
         ROOT + "95 28 0:60 / /home/jan/praca rw - autofs /etc/auto.praca rw\n"
         "96 28 0:61 / /var/lib/docker/overlay2/ab/merged rw - overlay overlay rw\nbzdury\n"
     )
     mounts = Mounts()
     assert places(mounts) == (["/"], [])
-    assert mounts.is_far(os.makedev(0, 60)) and mounts.is_far(os.makedev(0, 61))
+    assert [mounts.is_view(os.makedev(*which)) for which in ((0, 60), (0, 61), (254, 0))] == [
+        False, True, False,
+    ]
+    assert mounts.is_far(os.makedev(0, 60))
+
+
+@pytest.mark.parametrize("kind", ["overlay", "fuse.fuse-overlayfs"])
+def test_a_container_is_not_far_away(table, kind):
+    """All of its files are on one of these, and so are those of a system started from a stick."""
+    table.write_text(f"86 83 0:43 / / rw,relatime - {kind} overlay rw,lowerdir=/a,upperdir=/b\n")
+    mounts = Mounts()
+    assert mounts.is_view(os.makedev(0, 43)) and not mounts.is_far(os.makedev(0, 43))
+    assert places(mounts) == ([], []) and mounts.far_places() == []
 
 
 def test_without_such_a_list_nothing_is_said(tmp_path, monkeypatch):

@@ -186,17 +186,39 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
 
 * **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
   dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
-  trwa przez to jakieś 20 sekund. Szybciej widać to, co zdradza data folderu — pliki
-  dodane, usunięte i przemianowane — a tam, gdzie coś się właśnie działo, i w folderach
-  obok Aegis zagląda co chwilę. Mały pilnowany folder nie czeka na duży. Pamiętany jest
-  najwyżej milion plików; gdy jest ich więcej, każdy pilnowany folder ma swój przydział,
-  a te, w których coś zostało pominięte, wymieniają pulpit i `aegis realtime`.
+  trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
+  wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
+  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o część plików z różnych
+  folderów, za każdym razem inną: kto niszczy je po kolei, na tego trafi się, zanim
+  porównane będą wszystkie. Gdy folderów są dziesiątki tysięcy, nawet na pytanie
+  o wszystkie daty trzeba czekać, więc w przerwach Aegis pyta o niektóre foldery
+  i pliki z całego drzewa. Tam, gdzie coś się właśnie działo, i w folderach obok
+  zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
+  czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
+  w przerwach. Jeśli ktoś zapisze w pliku coś równie długiego i cofnie jego datę, Aegis
+  zauważy najwyżej, że dokument został zniszczony; wirusa w takim pliku znajdzie dopiero
+  skanowanie. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
+  pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
+  pulpit i `aegis realtime`.
 * **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
   (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
   naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
   i daty (`patrol.py`), tylko powoli: przy kilku tysiącach plików co 5 sekund, przy
-  stu tysiącach mniej więcej co minutę. To, czego nikt jeszcze nie oglądał, idzie tą
-  samą drogą co każda inna zmiana.
+  stu tysiącach mniej więcej co minutę, a gdy giną dokumenty i jądro o tym milczy,
+  co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
+  inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
+  30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
+  kilku sekundach. Na ten czas Aegis co chwilę pyta o część plików, które już zna,
+  i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje
+  się od jądra, chyba że jeden jest zaszyfrowaną kopią drugiego. Zdradza to nazwa
+  (`umowa.txt.locked`) albo długość: szyfrowanie wydłuża każdy plik o tyle samo. Kto
+  w tych kilku sekundach odkłada kopie do innego folderu pod obcymi nazwami albo
+  wydłuża każdą inaczej, ten zdąży, a Aegis dopiero potem powie, co przepadło. Zanim
+  jednak uzna dokument za usunięty, szuka go w folderach, w których coś się ostatnio
+  zmieniło, najpierw w najbliższych i tam, gdzie znalazły się poprzednie: kto sam
+  szyfruje swoje pliki, ten często odkłada oryginały gdzie indziej. Ma na to dwie
+  sekundy, więc wśród dziesiątek tysięcy folderów może nie trafić na te odłożone
+  daleko i głęboko.
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
@@ -211,8 +233,20 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
   dokądkolwiek, także z powrotem do góry.
 * **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
   rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
-  Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego. Kopia może
+  się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
+  Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
+  szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
+  zniknięcie nic nie znaczą. Gdy szum się znajdzie, dalsze kopie i zniknięcia idą na
+  zmianę. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
   dokumentów jest w niej osobne miejsce.
+* **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
+  Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
+  programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
+  Pojedynczy przemianowany plik do 64 KB też nie jest sprawdzany drugi raz, jeśli ma tę
+  samą treść, chyba że nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie
+  więcej niż wtedy. Większy jest: ten sam rozmiar i ta sama data nie dowodzą, że nikt
+  nic w nim nie zapisał, bo datę może cofnąć każdy program.
 
 ### Zachowanie (`behavior.py`)
 

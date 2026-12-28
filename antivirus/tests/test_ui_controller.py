@@ -709,13 +709,14 @@ def test_protection_that_cannot_run_does_not_pretend_to(ctrl, config, folders):
 def test_a_folder_that_is_not_guarded_completely_is_mentioned(ctrl, config, monkeypatch):
     """Without watchdog there is a limit.  It was reached in silence, and the window said that
     all modules were working properly."""
-    monkeypatch.setattr(ctrl.monitor, "_backend", "polling")
+    monkeypatch.setattr(ctrl.monitor, "_start_watching", lambda: False)
     monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 5)
     folder = Path(config.realtime_paths[0])
     for number in range(20):
         (folder / f"{number}").mkdir()
         (folder / f"{number}" / "umowa.txt").write_text("treść")
     ctrl.set_realtime(True)
+    assert ctrl.monitor.status()["backend"] == "polling"
     board = ctrl.dashboard()
     assert board["status"] == "warning"
     assert [line for line in board["status_reasons"] if str(folder) in line]

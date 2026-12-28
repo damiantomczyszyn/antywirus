@@ -13,11 +13,12 @@ longer the more there is to read.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 __all__ = ["Check", "Checks"]
 
@@ -43,6 +44,8 @@ class Check:
     path: str
     size: int = 0
     data: bytes | None = None
+    #: Its size and dates, which tell afterwards whether it is still the same.
+    stamp: tuple[int, ...] = ()
     #: Can it do anything by itself?
     program: bool = False
     #: Who wants to know.  Nobody in particular: whether it is harmful.
@@ -73,6 +76,7 @@ class Checks:
         self._lanes: tuple[_Lane, ...] = tuple(
             tuple(OrderedDict() for _rank in range(4)) for _speed in range(2)
         )
+        self._under_way: list[Check | None] = [None] * len(self._lanes)
         self._resting: dict[str, float] = {}      # path -> not before
         self._held = 0                            # bytes of content in the lanes
         self._threads: list[threading.Thread] = []
@@ -99,8 +103,8 @@ class Checks:
         self._stop = stop = threading.Event()
         self.given_up = 0
         self._threads = [
-            threading.Thread(target=self._go_on, args=(lane, stop), name=name, daemon=True)
-            for lane, name in zip(self._lanes, ("aegis-check", "aegis-check-big"))
+            threading.Thread(target=self._go_on, args=(speed, stop), name=name, daemon=True)
+            for speed, name in enumerate(("aegis-check", "aegis-check-big"))
         ]
         for thread in self._threads:
             thread.start()
@@ -144,8 +148,38 @@ class Checks:
             self._lanes[slow or check.size > QUICK_SIZE][check.rank][check.path] = check
             self._news.notify_all()
 
-    def _next(self, lane: _Lane, stop: threading.Event) -> Check | None:
+    def __contains__(self, path: str) -> bool:
+        """Is this file waiting, or being checked right now?"""
+        with self._news:
+            return any(path in files for lane in self._lanes for files in lane) or any(
+                check is not None and check.path == path for check in self._under_way
+            )
+
+    def folder_moved(self, old: str, new: str) -> None:
+        """The files in there are called something else now."""
+        inside = os.path.join(old, "")
+        with self._news:
+            moved = [
+                (speed, files[path]) for speed, lane in enumerate(self._lanes) for files in lane
+                for path in files if path.startswith(inside)
+            ]
+            for speed, check in moved:
+                self._take_out(speed, check)
+            moved += [                            # these may not have been found any more
+                (speed, replace(check, data=None)) for speed, check in enumerate(self._under_way)
+                if check is not None and check.path.startswith(inside)
+            ]
+            for speed, check in moved:
+                path = os.path.join(new, check.path[len(inside) :])
+                self.put(replace(check, path=path), slow=bool(speed))
+
+    def _take_out(self, speed: int, check: Check) -> None:
+        del self._lanes[speed][check.rank][check.path]
+        self._held -= len(check.data or b"")
+
+    def _next(self, speed: int, stop: threading.Event) -> Check | None:
         """Wait for one whose time has come.  ``None``: that was all."""
+        lane = self._lanes[speed]
         with self._news:
             while not stop.is_set():
                 now, soon = time.monotonic(), 60.0
@@ -162,17 +196,19 @@ class Checks:
                     check = min(ready, key=lambda one: one.since)
                     if now - check.since < _LONG_ENOUGH:
                         check = ready[0]
-                    del lane[check.rank][check.path]
-                    self._held -= len(check.data or b"")
+                    self._take_out(speed, check)
+                    self._under_way[speed] = check
                     return check
                 self._news.wait(soon)
             return None
 
-    def _go_on(self, lane: _Lane, stop: threading.Event) -> None:
-        while (check := self._next(lane, stop)) is not None:
+    def _go_on(self, speed: int, stop: threading.Event) -> None:
+        while (check := self._next(speed, stop)) is not None:
             began = time.monotonic()
             self._work(check, stop.is_set)
             took = time.monotonic() - began
-            if took >= _WORTH_A_REST:
-                with self._news:
+            with self._news:
+                if self._under_way[speed] is check:       # else that was before a new start
+                    self._under_way[speed] = None
+                if took >= _WORTH_A_REST:
                     self._resting[check.path] = time.monotonic() + took * _REST
