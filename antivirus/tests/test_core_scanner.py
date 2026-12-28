@@ -686,6 +686,32 @@ def test_resetting_the_modification_time_does_not_fool_the_cache(
     assert scanner.scan_file(target).is_threat
 
 
+def test_where_changes_leave_no_trace_nothing_is_taken_for_granted(
+    db, config, tmp_path, eicar_bytes, monkeypatch
+) -> None:
+    """On a USB stick ``ctime`` is the date of the file, and any program can put that back."""
+    class OnAStick:
+        def __init__(self, info):
+            self._info = info
+
+        def __getattr__(self, name):
+            if name in ("st_mtime_ns", "st_ctime_ns"):         # to two seconds, both of them
+                return self._info.st_mtime_ns // 2_000_000_000 * 2_000_000_000
+            return getattr(self._info, name)
+
+    real = os.stat
+    monkeypatch.setattr(os, "stat", lambda *args, **how: OnAStick(real(*args, **how)))
+    config.use_scan_cache = True
+    target = tmp_path / "program.exe"
+    target.write_bytes(b"A" * len(eicar_bytes))
+    before = real(target)
+    scanner = Scanner(db, config)
+    assert not scanner.scan_file(target).is_threat
+    target.write_bytes(eicar_bytes)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert scanner.scan_file(target).is_threat
+
+
 def test_cache_does_not_grow_without_limit(db, config, tmp_path, monkeypatch) -> None:
     """Realtime protection adds an entry per file for as long as it runs."""
     from aegis.core import scanner as module

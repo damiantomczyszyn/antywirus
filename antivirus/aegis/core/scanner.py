@@ -983,7 +983,7 @@ class Scanner:
         return entries
 
     def _cache_get(self, path: str, stat_result: os.stat_result | None) -> FileVerdict | None:
-        if not self._cache_enabled() or stat_result is None:
+        if not self._cache_enabled() or stat_result is None or not _would_show(stat_result):
             return None
         with self._cache_lock:
             record = self._cache_entries().get(path)
@@ -997,7 +997,7 @@ class Scanner:
     def _cache_put(
         self, path: str, stat_result: os.stat_result, verdict: FileVerdict, stamp: str
     ) -> None:
-        if not self._cache_enabled() or not verdict.was_checked:
+        if not self._cache_enabled() or not verdict.was_checked or not _would_show(stat_result):
             return
         with self._cache_lock:
             entries = self._cache_entries()
@@ -1165,6 +1165,17 @@ def _fingerprint(stat_result: os.stat_result) -> list[int]:
     return [
         stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_ino
     ]
+
+
+def _would_show(stat_result: os.stat_result) -> bool:
+    """Would ``stat`` tell if somebody had changed the file and put its date back?
+
+    FAT, and with it most USB sticks, has no room for ``ctime``.  What is given out as that is
+    the date of the file, which any program can set.  Such dates are round, and those on other
+    drives hardly ever are.  To look at a file once more than necessary does no harm.
+    """
+    changed = stat_result.st_ctime_ns
+    return changed != stat_result.st_mtime_ns or changed % 1_000_000 != 0
 
 
 def _verdict_from_cache(path: str, record: dict[str, Any]) -> FileVerdict:
