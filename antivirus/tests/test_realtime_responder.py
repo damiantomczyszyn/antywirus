@@ -872,7 +872,7 @@ def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
     known = [crew[0].pid, crew[1].pid]
     responder.set_members(lambda pid: list(known) if pid in known else [pid])
     responder.handle_process_threat(process_threat(crew[0].pid))
-    assert settled(crew[0].pid, "T") and settled(crew[1].pid, "T") and state(crew[2].pid) == "S"
+    assert settled(crew[0].pid, "T") and settled(crew[1].pid, "T") and settled(crew[2].pid, "S")
     first = responder.suspended()[0].since
 
     known.append(crew[2].pid)
