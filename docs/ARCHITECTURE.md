@@ -222,7 +222,8 @@ jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds
 * **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
   pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
   zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
-  podnieść. To, co pomijane, na przykład `/proc`, miejsca nie zajmuje (`watches.py`).
+  podnieść. Dokument przeniesiony z takiego folderu do pilnowanego przez jądro uchodzi
+  wtedy za usunięty. To, co pomijane, na przykład `/proc`, miejsca nie zajmuje (`watches.py`).
 * **Dyski.** O pendrivie podłączonym w pilnowanym folderze jądro nie zawiadamia, więc
   Aegis co dwie sekundy zagląda do listy dysków (`mounts.py`). Nowy jest odtąd
   pilnowany, a pliki na nim sprawdzane. Dysku sieciowego Aegis tylko pilnuje: zajrzeć
@@ -360,7 +361,10 @@ Tak nie da się zauważyć:
 * tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych
   tekstów jednego albo dwóch typów, które zastąpiono jednym i tym samym;
 * archiwum 7z albo RAR z hasłem w miejscu dokumentu, bo wygląda jak każde inne;
-* samego kasowania, bo niczym nie różni się od porządków.
+* mniej więcej co setnego zdjęcia JPEG z szumem za nietkniętym początkiem, bo szum potrafi
+  przypadkiem zawierać znacznik końca zdjęcia;
+* samego kasowania, bo niczym nie różni się od porządków. Za to samo uchodzi opróżnienie
+  pliku oraz zamazanie go tuż przed usunięciem (`shred -u`).
 
 ### Kto to robi? (`attribution.py`)
 
@@ -514,7 +518,9 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   samej treści: te, z których był uruchamiany, i te, które leżą obok, oraz jego własne
   narzędzia, na przykład `szyfruj.py`, którego używał w pętli. Skrypt jest szukany tam,
   gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma albo nie
-  wiadomo, który to, bo program nie pozwala do siebie zajrzeć, Aegis o tym mówi.
+  wiadomo, który to, bo program nie pozwala do siebie zajrzeć, Aegis o tym mówi. Kto pisze
+  sobie następców, ten mógł zapisać jeszcze jednego i nie zdążyć go uruchomić. Taka kopia
+  czasem zostaje na dysku.
 * **AppImage trafia tam w całości**: jako pobrany plik, a nie program wewnątrz niego.
   Taki plik po uruchomieniu udaje dysk z własną zawartością, więc z tego dysku nie da się
   niczego usunąć, a chwilę później już go nie ma.
@@ -560,6 +566,9 @@ Nazwa w poleceniu i połączenie z numerem z listy to razem nadal jedna poszlaka
 najpewniej chodzi o to samo miejsce, a kto kliknął zły link, nie może stracić całej
 przeglądarki. Programy, które tylko przeszukują albo pokazują tekst, jak `grep`, są
 pomijane, a te, które skończą się między dwoma porównaniami listy, mogą umknąć.
+
+Ostrzeżenie o programie uruchomionym z katalogu tymczasowego dotyczy też programów innych
+użytkowników, choć bez praw administratora nic się z nimi nie da zrobić.
 
 ## Kilka procesów Aegis naraz
 
