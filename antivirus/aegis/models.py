@@ -369,7 +369,8 @@ class FileVerdict:
 
     @property
     def threat_name(self) -> str:
-        if not self.detections:
+        """Empty for a clean file.  A hint or two may speak even against that."""
+        if not self.is_threat or not self.detections:
             return ""
         worst = max(self.detections, key=lambda d: d.weighted)
         return worst.threat_name
@@ -581,7 +582,9 @@ class ActionResult:
         """One sentence for the log, in the user's language."""
         subject = self.target
         if subject.startswith("pid:"):
-            subject = "Program" if subject == "pid:?" else f"PID {subject[4:]}"
+            subject = {"pid:?": "Program", "pid:0": "Nieznany program"}.get(
+                subject, f"PID {subject[4:]}"
+            )
         name = f" ({threat_name})" if threat_name else ""
         done = {
             ActionKind.QUARANTINE: f"Przeniesiono do kwarantanny: {subject}{name}",
@@ -651,7 +654,7 @@ class FeedResult:
 
     feed_id: str
     ok: bool
-    indicators: list[Indicator] = field(default_factory=list)
+    count: int = 0                  # indicators on its list; the list itself may be huge
     added: int = 0
     updated: int = 0
     removed: int = 0                # withdrawn by the publisher
@@ -664,7 +667,7 @@ class FeedResult:
         return {
             "feed_id": self.feed_id,
             "ok": self.ok,
-            "count": len(self.indicators),
+            "count": self.count,
             "added": self.added,
             "updated": self.updated,
             "removed": self.removed,

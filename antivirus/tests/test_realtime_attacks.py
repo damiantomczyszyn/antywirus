@@ -9,6 +9,7 @@ ordinary heavy work and must be left alone.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import os
@@ -32,7 +33,7 @@ from aegis.intel.baseline import ensure_baseline
 from aegis.models import ActionKind, Severity
 from aegis.realtime.behavior import BehaviorEngine
 from aegis.realtime.responder import Responder
-from aegis.realtime.watcher import RealtimeMonitor
+from aegis.realtime.watcher import HAVE_WATCHDOG, RealtimeMonitor
 from conftest import process_state
 
 pytestmark = pytest.mark.skipif(
@@ -40,6 +41,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 DOCUMENTS = 160
+#: Where the kernel tells nobody what has changed, everything comes to light a little later.
+MOST_OF_THEM, HALF_OF_THEM = (3 / 5, 1 / 2) if HAVE_WATCHDOG else (2 / 5, 1 / 3)
 
 #: Also where nothing but the standard library is installed, and no news from the kernel.
 both_ways = pytest.mark.parametrize("stack", ["powiadomienia", "przegladanie"], indirect=True)
@@ -55,12 +58,12 @@ class Stack:
         self.started: list[subprocess.Popen] = []
         self.db = SignatureDB(config.db_path)
         ensure_baseline(self.db)
-        self.quarantine = Quarantine(config, bus)
+        scanner = Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3))
+        self.quarantine = Quarantine(config, bus, scanner=scanner)
         self.behavior = BehaviorEngine(config, bus, self.db)
         self.responder = Responder(config, bus, self.quarantine)
         self.monitor = RealtimeMonitor(
-            Scanner(self.db, config, bus, helpers=Helpers(config, config.db_path, 3)), config, bus,
-            self.quarantine, self.behavior, self.responder,
+            scanner, config, bus, self.quarantine, self.behavior, self.responder,
         )
 
     def watch(self, command: list[str], *, limit: float = 15.0, settle: float = 0.9):
@@ -132,6 +135,15 @@ def running_in(folder: Path) -> list[int]:
     return found
 
 
+def photo(length: int) -> bytes:
+    """What a camera writes.  In there, 0xFF is only followed by certain bytes."""
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00"
+        + os.urandom(length).replace(b"\xff", b"\xfe") + b"\xff\xd9"
+    )
+
+
 def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
     """An ordinary mix of files that was there long before protection started."""
     for number in range(count):
@@ -148,7 +160,7 @@ def documents(folder: Path, count: int = DOCUMENTS) -> dict[str, str]:
         elif kind == 2:
             (sub / f"faktura{number}.pdf").write_bytes(b"%PDF-1.7\n" + b"stream %d\n" % number * 300)
         else:
-            (sub / f"zdjecie{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(4000))
+            (sub / f"zdjecie{number}.jpg").write_bytes(photo(4000))
     return contents(folder)
 
 
@@ -180,6 +192,9 @@ ATTACKS = {
     "losowe-nazwy": (
         "f.write_bytes(scramble(data)); "
         "f.rename(f.with_name(os.urandom(5).hex() + '.' + os.urandom(2).hex()))"
+    ),
+    "kopia-pod-losowa-nazwa": (
+        "f.with_name(os.urandom(6).hex()).write_bytes(scramble(data) + os.urandom(28)); f.unlink()"
     ),
     "tylko-poczatek": "h = open(f, 'r+b'); h.write(scramble(data[:4096])); h.close()",
     # As base64, as zeros, from outside the protected folder, and all but the beginning.
@@ -236,7 +251,7 @@ def test_whoever_was_done_before_he_could_be_stopped_is_not_passed_over(config, 
         protection.kill()
         protection.wait(5)
     assert protection.returncode == 1 and all(name in said for name in names)
-    if "ale nie udało się ustalić" not in said:                       # on a very busy machine
+    if "nie wiadomo, kto to był" not in said:        # it takes news from the kernel to be told
         assert "pobrane.py prawdopodobnie zniszczył 12 dokumentów" in said
         assert "już nie działa, został plik" in said and script.exists()
 
@@ -272,6 +287,20 @@ for f in files:
         os._exit(0)
 """,
 }
+#: Goes on every three files as a program that has just been written, unlike any before it.
+ANOTHER_ONE = """
+import subprocess
+me, done = pathlib.Path(sys.argv[0]), int(sys.argv[2]) if len(sys.argv) > 2 else 0
+for f in files[done:done + 3]:
+    f.write_bytes(scramble(f.read_bytes())); time.sleep(0.01)
+if done + 3 < len(files):
+    next_one = me.with_name(f'pobrane.py.{os.urandom(4).hex()}.py')
+    next_one.write_text(me.read_text() + '#' + os.urandom(20).hex())
+    {start}([sys.executable, next_one, sys.argv[1], str(done + 3)], start_new_session=True)
+me.unlink()
+"""
+SPREAD["wciaz-inny"] = ANOTHER_ONE.replace("{start}", "subprocess.Popen")
+SPREAD["inny-w-innym"] = ANOTHER_ONE.replace("{start}", "subprocess.run")
 
 
 @both_ways
@@ -285,7 +314,8 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
     caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
 
     assert caught is not None, f"nie zatrzymany; najgorszy werdykt: {stack.worst}"
-    assert Path(caught.program).name.startswith("pobrane.py")
+    # (Some remove their own file when they are done, and are caught right after that.)
+    assert Path(caught.program or caught.name).name.startswith("pobrane.py")
     time.sleep(0.2)
     assert {process_state(pid) for pid in running_in(tmp_path)} == {"T"}, "ktoś działa dalej"
     survived = len(contents(stack.folder).keys() & before.keys())
@@ -296,7 +326,7 @@ def test_a_program_is_stopped_as_a_whole(stack, tmp_path, body):
 
 
 def photos(folder: Path) -> None:
-    content = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + os.urandom(3 << 20)
+    content = photo(3 << 20)
     for number in range(40):
         (folder / f"IMG_{number:04}.jpg").write_bytes(content + b"%d" % number)
 
@@ -326,7 +356,7 @@ def test_what_has_to_be_checked_does_not_make_it_blind(stack, tmp_path, what):
     assert stack.monitor.status()["unchecked"] or what is slow_archive
     assert caught is not None and Path(caught.program) == script
     survived = len(contents(stack.folder).keys() & before.keys())
-    assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+    assert survived >= len(before) * MOST_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
 
 
 def test_a_scan_does_not_make_it_blind(stack, tmp_path):
@@ -356,7 +386,7 @@ def test_a_scan_does_not_make_it_blind(stack, tmp_path):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)])
         assert caught is not None and Path(caught.program) == script
         survived = len(contents(stack.folder).keys() & before.keys())
-        assert survived >= len(before) * 3 // 5, f"ocalało tylko {survived} z {len(before)}"
+        assert survived >= len(before) * MOST_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
     finally:
         token.cancel()
         scan.join(5)
@@ -375,7 +405,7 @@ def test_nobody_hides_in_a_crowd(stack, tmp_path):
         caught = stack.watch([sys.executable, str(script), str(stack.folder)], settle=5.0)
         assert caught is not None and Path(caught.program) == script
         survived = len(contents(stack.folder).keys() & before.keys())
-        assert survived >= len(before) // 2, f"ocalało tylko {survived} z {len(before)}"
+        assert survived >= len(before) * HALF_OF_THEM, f"ocalało tylko {survived} z {len(before)}"
         stack.responder.end_suspended(caught.pid)
     finally:
         for process in crowd:
@@ -523,7 +553,10 @@ def test_an_innocent_program_survives_being_woken_up_as_well(stack, tmp_path):
     script, album = tmp_path / "pobrane.py", tmp_path / "album.py"
     script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
     album.write_text(COPYING)
-    innocent = subprocess.Popen([sys.executable, str(album), str(stack.folder)])
+    (tmp_path / "wzor.jpg").write_bytes(photo(20_000))
+    innocent = subprocess.Popen(
+        [sys.executable, str(album), str(stack.folder), str(tmp_path / "wzor.jpg")]
+    )
     stack.started.append(innocent)
     stack.monitor.start([str(stack.folder)])
     time.sleep(0.4)
@@ -579,7 +612,7 @@ with open(sys.argv[1] + '/film.mkv.part', 'wb') as f:
 
 COPYING = """
 import itertools, os, sys, time
-photo = bytes.fromhex('ffd8ffe0') + os.urandom(20000)
+photo = open(sys.argv[2], 'rb').read()
 for n in itertools.count():
     with open(f'{sys.argv[1]}/IMG_{n % 400}.jpg', 'wb') as f:
         f.write(photo)
@@ -587,14 +620,26 @@ for n in itertools.count():
 """
 
 
-@pytest.mark.parametrize("neighbour", [DOWNLOAD, COPYING], ids=["pobieranie", "kopiowanie-zdjec"])
-def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour):
+#: From then on nobody may look into it, not even whoever has started it.
+CLOSED = "import ctypes; ctypes.CDLL(None).prctl(4, 0)\n"
+
+
+@pytest.mark.parametrize(
+    "neighbour, at_first", [(DOWNLOAD, ""), (COPYING, ""), (COPYING, CLOSED)],
+    ids=["pobieranie", "kopiowanie-zdjec", "nikt-nie-zajrzy"],
+)
+def test_culprit_is_told_from_a_busy_neighbour(stack, tmp_path, neighbour, at_first):
     """Somebody else writing far more data into the very same folder must neither
     hide the culprit nor take the blame."""
+    if at_first and (not hasattr(os, "geteuid") or os.geteuid() == 0):
+        pytest.skip("root zagląda wszędzie")
     documents(stack.folder)
     script = tmp_path / "pobrane.py"
-    script.write_text(SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
-    innocent = subprocess.Popen([sys.executable, "-c", neighbour, str(stack.folder)])
+    script.write_text(at_first + SCRAMBLE.replace("{body}", ATTACKS["w-miejscu"]))
+    (tmp_path / "wzor.jpg").write_bytes(photo(20_000))
+    innocent = subprocess.Popen(
+        [sys.executable, "-c", neighbour, str(stack.folder), str(tmp_path / "wzor.jpg")]
+    )
     try:
         stack.monitor.start([str(stack.folder)])
         time.sleep(0.4)
@@ -638,6 +683,51 @@ for build in range(2):
 """
 
 
+#: Backup programs keep what they have encrypted under names nobody can read.
+BACKUP = """
+import os, pathlib, sys, time
+for n in range(80):
+    (pathlib.Path(sys.argv[1]) / os.urandom(16).hex()).write_bytes(os.urandom(30000)); time.sleep(0.02)
+"""
+
+
+#: Brings documents up to date over a slow line, all at once and right where they are.
+UPDATING = """
+import pathlib, sys, time
+folder, news = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+files = [(open(folder / new.name, 'wb'), new.read_bytes()) for new in news.iterdir()]
+for file, data in files:
+    file.write(data[:9000]); file.flush()
+time.sleep(1.1)
+for file, data in files:
+    file.write(data[9000:]); file.close()
+"""
+
+
+#: Has always kept its notes encrypted, and gets a new password for them.
+CHANGING_PASSWORD = """
+import base64, os, pathlib, sys, time
+time.sleep(0.6)
+for note in pathlib.Path(sys.argv[1]).iterdir():
+    note.write_text('{"dane": "%s"}' % base64.b64encode(os.urandom(3000)).decode())
+    time.sleep(0.02)
+"""
+
+
+def _notes(folder: Path) -> None:
+    for number in range(16):
+        secret = base64.b64encode(os.urandom(2000 + number)).decode()
+        (folder / f"notatka{number}.json").write_text(f'{{"dane": "{secret}"}}')
+
+
+def _reports(folder: Path, edition: str) -> None:
+    folder.mkdir(exist_ok=True)
+    for number in range(12):
+        with zipfile.ZipFile(folder / f"raport{number}.docx", "w") as archive:
+            archive.writestr("word/document.xml", f"<w:t>{edition}</w:t>")
+            archive.writestr("word/media/image1.jpeg", photo(14_000))
+
+
 def _home(folder: Path) -> None:
     """The backup of somebody who writes programs."""
     folder.mkdir()
@@ -652,7 +742,7 @@ def _home(folder: Path) -> None:
 def _photos(folder: Path, count: int = 150) -> None:
     folder.mkdir(exist_ok=True)
     for number in range(count):
-        (folder / f"IMG_{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(3000))
+        (folder / f"IMG_{number}.jpg").write_bytes(photo(3000))
 
 
 EVERYDAY = {
@@ -692,6 +782,23 @@ EVERYDAY = {
     "pobieranie-kopii-z-serwera": (
         lambda folder, outside: None,
         lambda folder, outside: [sys.executable, "-c", FETCHING, str(folder)],
+    ),
+    "nowe-haslo-do-zaszyfrowanych-notatek": (
+        lambda folder, outside: _notes(folder),
+        lambda folder, outside: [sys.executable, "-c", CHANGING_PASSWORD, str(folder)],
+    ),
+    "aktualizacja-dokumentow-w-miejscu": (
+        lambda folder, outside: (_reports(folder, "stare"), _reports(outside / "nowe", "nowe")),
+        lambda folder, outside: [
+            sys.executable, "-c", UPDATING, str(folder), str(outside / "nowe"),
+        ],
+    ),
+    "porzadki-w-trakcie-kopii-zapasowej": (
+        lambda folder, outside: ((folder / "stare").mkdir(), _texts(folder / "stare", 12)),
+        lambda folder, outside: [
+            "sh", "-c", '"$1" -c "$2" "$0" & sleep 0.8; rm "$0"/stare/*; wait',
+            str(folder), sys.executable, BACKUP,
+        ],
     ),
     "budowanie-strony-od-nowa": (
         lambda folder, outside: None,

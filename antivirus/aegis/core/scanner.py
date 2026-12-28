@@ -42,7 +42,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, is_own_program
-from ..engine.verdict import SEVERITY_LABELS_PL, apply_to_file_verdict, fuse
+from ..engine.verdict import (
+    SEVERITY_LABELS_PL, apply_to_file_verdict, count_pl, fuse, reason_pl,
+)
 from ..events import EventBus, EventType
 from ..models import (
     SCORE_PATTERN_MATCH,
@@ -73,7 +75,7 @@ CACHE_MAX_ENTRIES = 20_000
 
 #: Part of the cache key.  Raise it whenever a change to the engine could turn
 #: a stored "clean" into something else.
-CACHE_REVISION = 5
+CACHE_REVISION = 6
 
 # Reasons stored in ``FileVerdict.skipped``.  They are shown verbatim in the
 # GUI and the CLI report, hence Polish.
@@ -147,6 +149,11 @@ class ScanResult:
     def left_out(self) -> list[FileVerdict]:
         """What nobody has looked at because the settings say so."""
         return [v for v in self.verdicts if v.skipped in (_SKIP_EXCLUDED, _SKIP_FOLDER)]
+
+    @property
+    def too_big(self) -> list[FileVerdict]:
+        """What nobody has looked at because of its size."""
+        return [v for v in self.verdicts if v.skipped == _SKIP_TOO_BIG]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -228,7 +235,8 @@ class Scanner:
             self._last_progress = now
         self._publish(
             EventType.SCAN_PROGRESS,
-            f"Przeskanowano {stats.files_scanned} plików, zagrożeń: {stats.threats_found}",
+            f"Przeskanowano {count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
+            f"zagrożeń: {stats.threats_found}",
             current=current,
             files_scanned=stats.files_scanned,
             files_skipped=stats.files_skipped,
@@ -324,7 +332,7 @@ class Scanner:
             try:
                 data, hashes = self._read_and_hash(path, stat_result)
             except OSError as exc:
-                verdict.error = f"Nie można odczytać pliku: {exc.strerror or exc}"
+                verdict.error = f"Nie można odczytać pliku: {reason_pl(exc)}"
                 verdict.skipped = _SKIP_ERROR
                 return verdict
             if hashes.size > len(data):
@@ -346,8 +354,13 @@ class Scanner:
         verdict.let_through = bool(let_through)
         return verdict
 
-    def scan_bytes(self, data: bytes, name: str = "<memory>") -> FileVerdict:
-        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests)."""
+    def scan_bytes(
+        self, data: bytes, name: str = "<memory>", *, announce: bool = True
+    ) -> FileVerdict:
+        """Analyse an in-memory blob (realtime hooks, archive re-checks, tests).
+
+        Without *announce* if there is no file to be found under that *name*.
+        """
         started = time.perf_counter()
         payload = bytes(data)
         hashes = hash_bytes(payload)
@@ -356,7 +369,8 @@ class Scanner:
         )
         self._analyse(verdict, data=payload, hashes=hashes)
         verdict.duration_ms = (time.perf_counter() - started) * 1000
-        self._announce(verdict)
+        if announce:
+            self._announce(verdict)
         return verdict
 
     def _vouched_for_since(self, cached: FileVerdict) -> bool:
@@ -391,6 +405,8 @@ class Scanner:
             severity=verdict.severity.value,
             score=verdict.score,
             threat_name=verdict.threat_name,
+            # What was not enough to call it a threat.  Nobody else hears of that.
+            hints=[] if verdict.is_threat else [d.to_dict() for d in verdict.detections],
             incomplete=verdict.incomplete,
             trusted=verdict.trusted,
             size=verdict.size,
@@ -421,7 +437,7 @@ class Scanner:
             return _Walked(
                 path,
                 skipped=_SKIP_ERROR,
-                error=f"Nie można odczytać metadanych: {exc.strerror or exc}",
+                error=f"Nie można odczytać metadanych: {reason_pl(exc)}",
             )
 
         if stat_module.S_ISLNK(lstat.st_mode):
@@ -433,7 +449,7 @@ class Scanner:
                 return _Walked(
                     path,
                     skipped=_SKIP_ERROR,
-                    error=f"Zepsuty link symboliczny: {exc.strerror or exc}",
+                    error=f"Zepsuty link symboliczny: {reason_pl(exc)}",
                 )
 
         if lstat.st_dev in _kernel_devices():
@@ -752,7 +768,7 @@ class Scanner:
 
     def _unopened(self, folder: Path, exc: OSError) -> FileVerdict:
         """Nobody knows what is in there, which is not the same as nothing."""
-        error = f"Nie można otworzyć katalogu: {exc.strerror or exc}"
+        error = f"Nie można otworzyć katalogu: {reason_pl(exc)}"
         self._publish(
             EventType.LOG, f"Pomijam {folder}: {error}", level="warning", path=str(folder)
         )
@@ -851,14 +867,16 @@ class Scanner:
             if cancelled:
                 self._publish(
                     EventType.SCAN_CANCELLED,
-                    f"Skanowanie przerwane po {stats.files_scanned} plikach.",
+                    "Skanowanie przerwane po "
+                    f"{count_pl(stats.files_scanned, 'pliku', 'plikach', 'plikach')}.",
                     level="warning",
                     **stats.to_dict(),
                 )
             else:
                 self._publish(
                     EventType.SCAN_FINISHED,
-                    f"Skanowanie zakończone: {stats.files_scanned} plików, "
+                    "Skanowanie zakończone: "
+                    f"{count_pl(stats.files_scanned, 'plik', 'pliki', 'plików')}, "
                     f"znalezisk: {stats.threats_found}, czas: {stats.duration:.1f} s",
                     level="warning" if stats.threats_found else "success",
                     **stats.to_dict(),
@@ -965,7 +983,7 @@ class Scanner:
         return entries
 
     def _cache_get(self, path: str, stat_result: os.stat_result | None) -> FileVerdict | None:
-        if not self._cache_enabled() or stat_result is None:
+        if not self._cache_enabled() or stat_result is None or not _would_show(stat_result):
             return None
         with self._cache_lock:
             record = self._cache_entries().get(path)
@@ -979,7 +997,7 @@ class Scanner:
     def _cache_put(
         self, path: str, stat_result: os.stat_result, verdict: FileVerdict, stamp: str
     ) -> None:
-        if not self._cache_enabled() or not verdict.was_checked:
+        if not self._cache_enabled() or not verdict.was_checked or not _would_show(stat_result):
             return
         with self._cache_lock:
             entries = self._cache_entries()
@@ -1043,13 +1061,17 @@ class Scanner:
 
 #: First bytes of programs for Windows, Linux and macOS, and of scripts.
 _PROGRAM_BEGINS = (
-    b"MZ", b"#!", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
+    b"MZ", b"#!", b"<?php", b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"
 )
 
-#: Names under which a text is run as it is.
+#: Names under which a file is run although its first bytes do not say so: by a double click,
+#: by its interpreter, while a package is being installed, or by every terminal that opens.
 _SCRIPT_NAMES = (
-    ".bat", ".cmd", ".hta", ".js", ".jse", ".lnk", ".msi", ".ps1", ".psm1", ".sh", ".vbe",
-    ".vbs", ".wsf", ".wsh",
+    ".bat", ".cmd", ".hta", ".lnk", ".msi", ".ps1", ".psm1", ".vbe", ".vbs", ".wsf", ".wsh",
+    ".js", ".jse", ".cjs", ".mjs", ".php", ".phtml", ".pl", ".pm", ".rb", "rakefile",
+    ".py", ".pyc", ".pyw", ".pth", ".sh", ".bash", ".zsh", ".command", ".desktop", ".service",
+    ".mk", "makefile", "pkgbuild",
+    ".bashrc", ".bash_profile", ".profile", ".xprofile", ".zshenv", ".zprofile", ".zshrc",
 )
 
 
@@ -1143,6 +1165,17 @@ def _fingerprint(stat_result: os.stat_result) -> list[int]:
     return [
         stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_ino
     ]
+
+
+def _would_show(stat_result: os.stat_result) -> bool:
+    """Would ``stat`` tell if somebody had changed the file and put its date back?
+
+    FAT, and with it most USB sticks, has no room for ``ctime``.  What is given out as that is
+    the date of the file, which any program can set.  Such dates are round, and those on other
+    drives hardly ever are.  To look at a file once more than necessary does no harm.
+    """
+    changed = stat_result.st_ctime_ns
+    return changed != stat_result.st_mtime_ns or changed % 1_000_000 != 0
 
 
 def _verdict_from_cache(path: str, record: dict[str, Any]) -> FileVerdict:

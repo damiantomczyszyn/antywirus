@@ -25,7 +25,8 @@ import subprocess
 import time
 from collections.abc import Collection, Iterable
 
-from .attribution import describe_process
+from ..core import helpers
+from .attribution import describe_process, is_closed
 from .programs import could_ruin_files
 
 __all__ = ["Grip", "find_waker"]
@@ -41,8 +42,10 @@ _HOLD = 'n=0; while [ $n -lt 5000000 ] && kill -0 $PPID && kill -STOP "$@"; do n
 #: holding it down will do, and there would be too little to go by.
 _WATCH_SEC = 0.05
 _OFTEN = 5
-#: Each candidate stands still for as long as it usually takes to be woken up this often.
+#: Each candidate stands still for as long as it usually takes to be woken up this often, and
+#: at least for this long: on a busy machine the waker may be waiting for its own turn.
 _ENOUGH = 8
+_AT_LEAST_SEC = 0.015
 _MOST_CANDIDATES = 8
 
 
@@ -70,11 +73,6 @@ class Grip:
             return frozenset()               # it also ends when one of them has
         return self._held
 
-    @property
-    def workers(self) -> frozenset[int]:
-        """Our own helpers, busy as nobody else and not to be suspected of anything."""
-        return frozenset() if self._holder is None else frozenset({self._holder.pid})
-
     def hold(self, pids: Collection[int]) -> frozenset[int]:
         """Hold down exactly these.  Returns those who were until now and are no longer."""
         wanted, before, holder = frozenset(pids), self._held, self._holder
@@ -87,12 +85,13 @@ class Grip:
                     ["/bin/sh", "-c", _HOLD, "aegis", *map(str, sorted(wanted))],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
+                helpers.adopt(self._holder)  # busy as nobody else
                 self._held = wanted
             except OSError:
                 pass
         if holder is not None:
             holder.kill()
-            holder.wait()
+            helpers.part_with(holder)
         self._seen = {pid: turns for pid, turns in self._seen.items() if pid in self._held}
         return before - self._held
 
@@ -128,9 +127,10 @@ def find_waker(pid: int, leave_alone: Collection[int]) -> int | None:
         more = (_turns(other) or 0) - (turns or 0)
         if more * 2 >= woken or _is_running(other):
             info = describe_process(other)
-            if info is not None and could_ruin_files(info) and os.access(f"/proc/{other}/io", os.R_OK):
+            ours = os.access(f"/proc/{other}/io", os.R_OK) or is_closed(other)
+            if ours and info is not None and could_ruin_files(info):
                 candidates.append((-more, other))
-    long_enough = _WATCH_SEC * _ENOUGH / woken
+    long_enough = max(_WATCH_SEC * _ENOUGH / woken, _AT_LEAST_SEC)
     for _, other in sorted(candidates)[:_MOST_CANDIDATES]:
         if _is_the_waker(other, pid, long_enough):
             return other
@@ -138,7 +138,10 @@ def find_waker(pid: int, leave_alone: Collection[int]) -> int | None:
 
 
 def _wakings(pid: int, seconds: float, *, any_will_do: bool = False) -> int:
-    """How many times it is woken up, if it is stopped again every time."""
+    """How many times it is woken up, if it is stopped again every time.
+
+    Each time it may take several turns until it stands still, so those say little.
+    """
     before, end = _turns(pid), time.monotonic() + seconds
     count = 0
     while time.monotonic() < end and not (any_will_do and count):
@@ -148,7 +151,8 @@ def _wakings(pid: int, seconds: float, *, any_will_do: bool = False) -> int:
             return 0
         time.sleep(0.0005)
         now = _turns(pid)
-        count = now - before if now is not None and before is not None else 0
+        count += now is not None and before is not None and now > before
+        before = now
     return count
 
 
@@ -160,13 +164,22 @@ def _is_running(pid: int) -> bool:
         return False
 
 
+def _wait_until_still(pid: int) -> None:
+    """Stop it, and see that it does so: it needs a turn for that, too."""
+    end, still = time.monotonic() + _AT_LEAST_SEC, 0
+    while still < 3 and time.monotonic() < end:
+        os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.0005)
+        still = 0 if _is_running(pid) else still + 1
+
+
 def _is_the_waker(suspect: int, pid: int, seconds: float) -> bool:
     """Peace while it stands still, and none when it does not, twice in a row."""
     for _ in range(2):
         try:
             os.kill(suspect, signal.SIGSTOP)
             try:
-                _wakings(pid, 0.002)         # what is still on its way
+                _wait_until_still(pid)       # what has been sent before may still be on its way
                 if _wakings(pid, seconds, any_will_do=True):
                     return False
             finally:

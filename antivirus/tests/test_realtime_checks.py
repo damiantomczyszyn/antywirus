@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -154,6 +155,25 @@ def test_switching_off_leaves_the_rest(desk):
     desk.checks.put(Check("znowu"))
     desk.wait_for("znowu")
     assert desk.done == ["znowu"]
+
+
+def test_what_is_waiting_goes_along_with_its_folder(desk):
+    """Also what is being checked at that moment: it may not have been found any more."""
+    stary, nowy = os.path.join("Pobrane", "tmp"), os.path.join("Pobrane", "Paczka")
+    first, second = os.path.join(stary, "pierwszy"), os.path.join(stary, "w", "drugi.exe")
+    desk.checks.put(Check(first, 10, b"x" * 10))
+    desk.wait_for(first, at=desk.begun)
+    desk.checks.put(Check(second, 7, b"y" * 7, program=True))
+    desk.checks.put(Check(stary + "-inny"))
+    assert first in desk.checks and second in desk.checks and nowy not in desk.checks
+    desk.checks.folder_moved(stary, nowy)
+    assert desk.checks.waiting == 3 and second not in desk.checks
+    desk.door.set()
+    again = os.path.join(nowy, "pierwszy")
+    desk.wait_for(again, stary + "-inny")
+    assert desk.done == [first, os.path.join(nowy, "w", "drugi.exe"), stary + "-inny", again]
+    assert first not in desk.checks and again not in desk.checks
+    assert desk.checks._held == 0  # noqa: SLF001
 
 
 def test_there_is_a_limit_to_everything(desk, monkeypatch):

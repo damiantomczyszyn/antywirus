@@ -35,12 +35,23 @@ class GuessingTracker:
         self.only_started: set[int] = set()  # what wrote the files, and ended since
         self.written: dict[int, int] = {}    # pid -> bytes
         self.was_there: set[int] = set()     # who had written something before, too
+        self.ended: dict[int, float] = {}    # pid -> when
+        self.server = None                   # writes it for others, and cannot be stopped
 
     def suspects(self, exclude=(), topic=""):
         return [who for who in self.order if who.pid not in set(exclude)][: self.alike]
 
+    def rivals(self, pid, topic=""):
+        return [who for who in self.order[: self.alike] if who.pid != pid]
+
+    def when_ended(self, pid):
+        return (self.ended[pid] - 0.1, self.ended[pid]) if pid in self.ended else None
+
     def likelihood(self, topic=""):
         return [who.pid for who in self.order]
+
+    def go_between(self, topic=""):
+        return self.server
 
     def merely_started_it(self, pid, begin, end):
         return pid in self.only_started
@@ -72,7 +83,7 @@ def court(config, bus, programs):
     class Court:
         def __init__(self) -> None:
             self.engine, self.responder, self.trial, self.tracker = engine, responder, trial, tracker
-            self.lost = 0
+            self.bus, self.lost = bus, 0
 
         def documents_lost(
             self, count: int, when: float | None = None, by=None, seen: bool = False
@@ -191,6 +202,93 @@ def test_numbers_alone_do_not_hold_once_the_attack_is_over(court, programs):
     court.responder.handle_process_threat(verdict)
     court.trial.review(time.time() + 2.5)
     assert court.waiting() == {} and court.stopped() == [False, False, False]
+
+
+# --------------------------------------------------------------------------
+# Whoever has ended by himself
+# --------------------------------------------------------------------------
+def test_nobody_is_troubled_if_the_likeliest_has_ended(court, programs):
+    """Thirty documents were gone in less than a second, and so was the program.  The next
+    likeliest used to be stopped, and as it was quiet from then on, found guilty."""
+    first, second, _ = programs
+    over = court.attack()
+    court.tracker.ended[first.pid] = over
+    assert court.trial.accuse_next(time.time()) == []
+    assert court.trial.explained(time.time()) and court.stopped() == [False] * 3
+    # It is put down to him, for the user to know.
+    assert court.engine.verdict_for(first.pid).severity is Severity.HIGH
+    assert len(court.engine.lost_files(first.pid)) == 12
+    assert court.trial.review(time.time() + 30.0) == []
+
+    # A document or two may still have been on the way.  But now it goes on without him.
+    court.documents_lost(2)
+    court.trial.review(time.time())
+    assert court.trial.explained(time.time())
+    court.documents_lost(1)
+    court.trial.review(time.time())
+    assert not court.trial.explained(time.time())
+    assert court.engine.verdict_for(first.pid).detections == []
+    court.trial.accuse_next(time.time())
+    assert court.waiting() == {second.pid: True}, "kto skończył się wcześniej, tego nie szukamy"
+
+
+def test_all_that_he_had_done_is_put_down_to_him(court, programs):
+    """Three hundred documents in a tenth of a second.  The first ones that were looked at
+    counted against him, and all the others against somebody unknown who "may still run"."""
+    first, *_ = programs
+    over = court.attack()
+    court.tracker.ended[first.pid] = over
+    court.trial.accuse_next(time.time())
+    court.documents_lost(20, over - 0.1)
+    assert court.trial.explained(time.time())
+    court.trial.review(time.time())
+    assert len(court.engine.lost_files(first.pid)) == 32
+    assert court.engine.lost_files(None) == [] and court.stopped() == [False] * 3
+    # What is lost an hour later has nothing to do with him.
+    later = over + 3600.0
+    court.documents_lost(1, later)
+    court.trial.review(later)
+    assert len(court.engine.lost_files(first.pid)) == 32
+
+
+@pytest.mark.parametrize("when, guilty", [(0.0, False), (0.1, False), (-1.0, True), (1.0, True)])
+def test_who_was_stopped_when_somebody_else_ended(court, programs, when, guilty):
+    """It became quiet at that very moment, and it would have anyway."""
+    first, second, _ = programs
+    court.tracker.alike = 2
+    court.attack()
+    court.tracker.suspects = lambda exclude=(), topic="": [first] if not exclude else []
+    court.trial.accuse_next(time.time())
+    assert court.waiting() == {first.pid: True}
+    court.tracker.ended[second.pid] = time.time() + when
+    later = time.time() + 2.5
+    results = court.trial.review(later)
+    if guilty:
+        assert court.waiting() == {first.pid: False}
+        return
+    assert [r.kind for r in results] == [ActionKind.RESUME_PROCESS]
+    assert "z innego powodu" in results[0].detail and court.stopped() == [False] * 3
+    assert len(court.engine.lost_files(second.pid)) == 12
+    # Unless it comes back as soon as he is let go.  Then it was him after all.
+    court.documents_lost(3, later + 0.05)
+    court.trial.review(later + 0.06)
+    assert court.waiting() == {first.pid: False}
+    assert len(court.engine.lost_files(second.pid)) == 0
+
+
+def test_it_was_us_who_put_an_end_to_that(court, programs):
+    """One that nobody may look into counts as done when it falls silent.  So it does when
+    it is suspended, and that is no excuse for the one that was stopped along with it."""
+    first, second, _ = programs
+    court.tracker.alike = 2
+    court.attack()
+    court.trial.accuse_next(time.time())
+    assert court.stopped() == [True, True, False]
+    court.trial.review(time.time() + 0.6)
+    assert court.stopped() == [True, False, False]
+    court.tracker.ended[second.pid] = time.time()
+    court.trial.review(time.time() + 3.5)
+    assert court.waiting() == {first.pid: False}
 
 
 # --------------------------------------------------------------------------
@@ -446,23 +544,91 @@ def test_another_aegis_has_cases_of_its_own(court, config, bus, programs, switch
     assert court.waiting() == {} and court.stopped()[0] is False
 
 
-def test_two_that_see_the_same_do_not_convict_two(court, config, bus, programs):
-    """They guard the same folder.  It becomes quiet, and each has a suspect of its own."""
-    culprit, bystander, terminal = programs
+def another_aegis(court, config, bus, programs, *order) -> Trial:
+    """The one we have been talking about so far runs in a terminal.  This is the window."""
+    terminal = programs[2]
     court.responder._me = (terminal.pid, terminal.created)           # noqa: SLF001
-    now = court.attack()
-    court.trial.accuse_next(now)
-    tracker = GuessingTracker(bystander, culprit)
-    window = Trial(
-        tracker, BehaviorEngine(config, bus), Responder(config, bus, None),
+    return Trial(
+        GuessingTracker(*order), BehaviorEngine(config, bus), Responder(config, bus, None),
         known_until=lambda: float("inf"),
     )
-    for number in range(12):
-        window.harm(f"/dom/{number}", now - 0.6 + number * 0.05)
-    tracker.order = [culprit, bystander]
-    assert window.review(now + 0.5) == [], "za wcześnie"
+
+
+def sees_it_too(window: Trial, now: float, count: int = 12) -> None:
+    for number in range(count):
+        window.harm(f"/dom/{number}", now - 0.05 * (count - 1 - number))
+        window._behavior.observe(                                    # noqa: SLF001
+            BehaviorEvent(
+                kind=BehaviorKind.FILE_MODIFY, path=f"/dom/{number}", size=5000, entropy=7.95,
+                timestamp=now - 0.05 * (count - 1 - number), extra={"fits_name": False},
+            )
+        )
+
+
+def test_two_that_see_the_same_do_not_convict_two(court, config, bus, programs):
+    """They guard the same folder.  It becomes quiet, and each used to have a suspect of its
+    own.  Only one of them holds court: whoever has suspended somebody first."""
+    culprit, bystander, _ = programs
+    window = another_aegis(court, config, bus, programs, bystander)
+    now = court.attack()
+    sees_it_too(window, now)
+    court.trial.accuse_next(now)
+    assert window.explained(time.time()) and window.accuse_next(time.time()) == []
+    assert window.review(now + 3.0) == [], "to nie jego sprawa"
+    assert court.waiting() == {culprit.pid: True} and not window.in_progress
+    court.trial.review(now + 3.0)
+    assert window.review(now + 3.1) == [] and court.waiting() == {culprit.pid: False}
+
+
+@pytest.fixture()
+def two_courts(court, config, bus, programs, monkeypatch):
+    """The first one has suspended somebody, and where the second one is looking it goes on.
+    So it may be looking somewhere else, and that one turns on somebody as well."""
+    monkeypatch.setattr("aegis.realtime.responder._JUST_NOW", 0.1)
+    monkeypatch.setattr(module, "LEAVE_IT_SEC", 0.3)
+    suspect, culprit, _ = programs
+    window = another_aegis(court, config, bus, programs, culprit)
+    court.trial.accuse_next(court.attack())
+    time.sleep(module.GRACE + 0.05)
+    sees_it_too(window, time.time(), count=5)
+    sees_it_too(window, time.time(), count=12)
+    assert window.accuse_next(time.time()) == [], "tamten może właśnie coś z tym robić"
+    time.sleep(0.35)
+    sees_it_too(window, time.time(), count=14)
+    assert window.accuse_next(time.time())
+    assert court.waiting() == {suspect.pid: True, culprit.pid: True}
+    return window, suspect, culprit
+
+
+def test_each_decides_about_those_it_has_suspended(court, two_courts):
+    window, suspect, culprit = two_courts
+    now = time.time()
     window.review(now + 3.0)
-    assert court.waiting() == {culprit.pid: False}
+    assert court.waiting() == {suspect.pid: True, culprit.pid: False}
+    # So the first one knows that it was somebody else.
+    court.trial.review(now + 3.1)
+    assert court.waiting() == {culprit.pid: False} and court.stopped()[0] is False
+
+
+def test_who_is_let_go_elsewhere_was_not_the_culprit(court, two_courts):
+    """He has disappeared from the list.  That used to be taken for the end of him, and of
+    the matter, so everybody else was let go as well: the real culprit, for one."""
+    window, suspect, culprit = two_courts
+    court.responder.release(suspect.pid, "to nie on")
+    assert window.review(time.time() + 0.3) == []
+    assert court.waiting() == {culprit.pid: True} and window.in_progress
+
+
+def test_two_begin_at_the_very_same_moment(court, config, bus, programs):
+    """Each has looked at the list, found it empty and picked somebody."""
+    first, second, _ = programs
+    window = another_aegis(court, config, bus, programs, second)
+    now = court.attack()
+    sees_it_too(window, now)
+    window.explained = lambda now: False                 # as it was a moment ago
+    court.trial.accuse_next(now)
+    assert window.accuse_next(now) == []
+    assert court.waiting() == {first.pid: True} and court.stopped() == [True, False, False]
 
 
 def test_vouching_for_one_says_nothing_about_the_others(court, programs):
@@ -857,6 +1023,45 @@ def test_untouchable_suspects_are_skipped(court, programs):
     court.attack()
     assert court.trial.accuse_next(time.time())
     assert court.waiting() == {programs[0].pid: True}
+
+
+def test_the_one_who_cannot_be_tried_is_pointed_out_at_last(court, programs, monkeypatch):
+    """Whoever serves a drive writes what others have him write, so the others come first.
+    But if nobody turns up, it may well be his own work, and only the user can end it."""
+    clock, ahead = time.time, 0.0
+    monkeypatch.setattr(module.time, "time", lambda: clock() + ahead)
+    server, neighbour = programs[0], programs[1]
+    court.tracker.order, court.tracker.server = [neighbour], server
+    court.attack()
+    assert court.trial.accuse_next(time.time())
+    court.documents_lost(3)
+    court.trial.review(time.time())
+    assert court.stopped() == [False] * 3, "to nie sąsiad"
+    assert not court.trial.accuse_next(time.time())
+    assert not court.engine.suspected_of_ruin(), "ktoś może się jeszcze znaleźć"
+    # The next attack is another matter, for which there may be somebody.
+    court.tracker.order.clear()
+    ahead += 30.0
+    court.documents_lost(3)
+    assert not court.trial.accuse_next(time.time()) and not court.engine.suspected_of_ruin()
+    ahead += module.STILL_NOBODY / 2
+    assert not court.trial.accuse_next(time.time()) and not court.engine.suspected_of_ruin()
+    ahead += module.STILL_NOBODY / 2
+    assert not court.trial.accuse_next(time.time())
+    assert court.engine.suspected_of_ruin() == [server.pid] and court.stopped() == [False] * 3
+
+
+def test_nor_is_he_tried_if_it_is_found_out_only_now(court, programs, monkeypatch):
+    """He lets nobody look into him.  So he is among the suspects until he is to be stopped."""
+    server, culprit, _ = programs
+    monkeypatch.setattr(court.responder, "serves_a_drive", lambda pid: pid == server.pid)
+    said = []
+    court.bus.subscribe(said.append)
+    court.tracker.alike = 2                  # as likely as the culprit
+    court.attack()
+    assert court.trial.accuse_next(time.time())
+    assert court.stopped() == [False, True, False] and court.waiting() == {culprit.pid: True}
+    assert not any("obsługuje" in event.message for event in said), "są jeszcze inni"
 
 
 # --------------------------------------------------------------------------

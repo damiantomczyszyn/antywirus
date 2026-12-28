@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import pty
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +28,10 @@ from aegis.models import (
     Severity,
 )
 from aegis.engine.verdict import apply_to_file_verdict, apply_to_process_verdict
+from aegis.core import helpers
+from aegis.realtime import drives
 from aegis.realtime.attribution import boot_id, describe_process, is_kernel_thread
+from aegis.realtime.programs import file_of
 from aegis.realtime.responder import HAVE_PSUTIL, Responder
 from conftest import process_state
 
@@ -866,7 +872,7 @@ def test_everybody_who_belongs_to_a_program_is_stopped(config, bus, spawn):
     known = [crew[0].pid, crew[1].pid]
     responder.set_members(lambda pid: list(known) if pid in known else [pid])
     responder.handle_process_threat(process_threat(crew[0].pid))
-    assert settled(crew[0].pid, "T") and settled(crew[1].pid, "T") and state(crew[2].pid) == "S"
+    assert settled(crew[0].pid, "T") and settled(crew[1].pid, "T") and settled(crew[2].pid, "S")
     first = responder.suspended()[0].since
 
     known.append(crew[2].pid)
@@ -985,6 +991,220 @@ def test_every_copy_of_the_program_is_put_away(config, bus, spawn, tmp_path):
     assert [r.kind for r in results][0] is ActionKind.KILL_PROCESS and all(r.ok for r in results)
     assert sorted(path for path, _threat in vault.calls) == [str(copy), str(launcher)]
     assert other.exists()
+
+
+def eventually(what, within: float = 5.0) -> None:
+    end = time.monotonic() + within
+    while not what():
+        assert time.monotonic() < end, "nie doczekano się"
+        time.sleep(0.01)
+
+
+@pytest.fixture()
+def terminal(tmp_path):
+    """An interactive shell in a terminal of its own, and somebody typing."""
+    pid, screen = pty.fork()
+    if pid == 0:
+        os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+    shown = []
+
+    def read_along() -> None:
+        with contextlib.suppress(OSError):
+            while data := os.read(screen, 4096):
+                shown.append(data)
+
+    threading.Thread(target=read_along, daemon=True).start()
+
+    class Terminal:
+        shell = pid
+
+        @staticmethod
+        def types(line: str) -> None:
+            os.write(screen, line.encode() + b"\n")
+
+        @staticmethod
+        def job(word: str) -> int:
+            """The number of the one that was started with that."""
+            found: list[int] = []
+
+            def there() -> bool:
+                found[:] = [
+                    other for other in _children_of(pid)
+                    if (who := describe_process(other)) and word in who.argv
+                ]
+                return bool(found)
+
+            eventually(there)
+            return found[0]
+
+        @staticmethod
+        def foreground() -> int:
+            return os.tcgetpgrp(screen)
+
+        @staticmethod
+        def text() -> str:
+            return b"".join(shown).decode(errors="replace")
+
+    yield Terminal()
+    for other in [*(_children_of(pid) if process_state(pid) not in ("", "Z") else ()), pid]:
+        with contextlib.suppress(OSError):
+            os.kill(other, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):         # ending it has collected it as well
+        os.waitpid(pid, 0)
+    os.close(screen)
+
+
+def presumably(pid: int) -> ProcessVerdict:
+    verdict = process_threat(pid)
+    verdict.circumstantial = True
+    return verdict
+
+
+@needs_proc
+@pytest.mark.parametrize("found", ["w śledztwie", "na gorącym uczynku"])
+def test_ending_a_terminal_leaves_the_other_jobs_alone(config, bus, terminal, found):
+    """Something bad was pasted into it.  The editor started from there was ended along
+    with it, although it had been cleared by name."""
+    terminal.types("sleep 91 &")
+    editor = terminal.job("91")
+    responder = Responder(config, bus, FakeQuarantine(config))
+    if found == "w śledztwie":
+        responder.handle_process_threat(presumably(terminal.shell))
+        assert {record.pid for record in responder.suspended()} == {terminal.shell, editor}
+        responder.release(editor, "sam niczego nie zapisał")
+        responder.confirm(terminal.shell)
+    else:
+        responder.handle_process_threat(process_threat(terminal.shell))
+    assert [record.pid for record in responder.suspended()] == [terminal.shell]
+    eventually(lambda: state(editor) == "S")
+    # Decided in the window or in another terminal, all the same.
+    kill, *_ = Responder(config, bus, FakeQuarantine(config)).end_suspended(terminal.shell)
+    assert kill.ok and process_state(terminal.shell) in ("", "Z")
+    assert process_state(editor) == "S"
+    os.kill(editor, signal.SIGKILL)
+
+
+@needs_proc
+def test_whoever_stood_still_before_does_so_afterwards(config, bus, terminal):
+    """Ctrl+Z was the user's decision, and has nothing to do with any of this."""
+    terminal.types("sleep 92 &")
+    paused = terminal.job("92")
+    os.kill(paused, signal.SIGSTOP)
+    eventually(lambda: state(paused) == "T")
+    terminal.types("sleep 93 &")
+    working = terminal.job("93")
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(presumably(terminal.shell))
+    for pid in (paused, working, terminal.shell):
+        assert responder.release(pid, "to nie on").ok
+    eventually(lambda: state(working) == "S" and state(terminal.shell) == "S")
+    assert state(paused) == "T"
+
+
+@needs_proc
+@pytest.mark.parametrize("guilty", [False, True], ids=["niewinny", "winny"])
+def test_the_shell_does_not_notice_that_its_job_stands_still(config, bus, terminal, guilty):
+    """It takes the terminal back at once, and waking the job does not undo that.  The next
+    time it wants to ask the user something, it stops by itself, and nobody knows why."""
+    terminal.types("sleep 94")
+    job = terminal.job("94")
+    eventually(lambda: terminal.foreground() == job)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(presumably(job))
+    assert [record.pid for record in responder.suspended()] == [job]
+    eventually(lambda: state(job) == "T" and state(terminal.shell) == "T")
+    time.sleep(0.1)
+    if guilty:
+        responder.confirm(job, beyond_doubt=False)
+        # Now it may know, and the user can go on working there.
+        eventually(lambda: terminal.foreground() == terminal.shell and "Stopped" in terminal.text())
+        assert state(job) == "T"
+    else:
+        # Somebody else may have to clean up, should we be ended in the middle of this.
+        assert Responder(config, bus, FakeQuarantine(config)).release(job, "to nie on").ok
+        eventually(lambda: state(job) == "S" and state(terminal.shell) == "S")
+        time.sleep(0.1)
+        assert terminal.foreground() == job and "Stopped" not in terminal.text()
+
+
+@needs_proc
+def test_typing_fg_ends_nobody(config, bus, spawn, monkeypatch):
+    """In the default mode the user is asked first.  Five times ``fg`` for a program of
+    one's own, and it was gone, and its file as well."""
+    monkeypatch.setattr("aegis.realtime.responder._FASTER_THAN_TYPED", 0.02)
+    process = spawn(("sleep", "60"))
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(process.pid))
+    time.sleep(0.05)
+    for _ in range(7):
+        os.kill(process.pid, signal.SIGCONT)
+        time.sleep(0.03)
+        assert responder.enforce() == []
+    assert state(process.pid) == "T" and responder.suspended()[0].woken >= 5
+    said = [e.message for e in bus.history(types={EventType.LOG}) if "wciąż wznawia" in e.message]
+    assert len(said) == 1 and "zdecyduj w Aegis" in said[0]
+    # Who wants dangerous programs ended without being asked gets just that.
+    config.behavior_action = ActionKind.KILL_PROCESS.value
+    results = responder.enforce()
+    assert [r.kind for r in results][:1] == [ActionKind.KILL_PROCESS]
+
+
+@needs_proc
+def test_the_tools_of_a_culprit_go_along_with_it(config, bus, spawn, tmp_path):
+    """The loop was put away, and what had encrypted the files stayed where it was."""
+    loop, tool, editor = tmp_path / "petla.sh", tmp_path / "szyfruj.py", tmp_path / "edytor.py"
+    for path in (tool, editor):
+        path.write_text(f"# {path.name}\nimport time; time.sleep(60)\n")
+    loop.write_text(f"{sys.executable} {editor} &\n{sys.executable} {tool}\nsleep 1\n")
+    process = spawn(("sh", str(loop)))
+    end = time.monotonic() + 5
+    while len(children := _children_of(process.pid)) < 2:
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.set_members(lambda pid: [process.pid] if pid == process.pid else [pid])
+    responder.set_tools(lambda pid: [str(tool)] if pid == process.pid else [])
+    verdict = process_threat(process.pid)
+    verdict.program = str(loop)
+    responder.handle_process_threat(verdict)
+    [record] = responder.suspended()
+    assert set(record.tools) == {str(tool)} and set(record.tree) >= {process.pid, *children}
+    # Decided in the terminal, where nobody has been watching.
+    Responder(config, bus, vault).end_suspended(process.pid)
+    assert sorted(path for path, _threat in vault.calls) == [str(loop), str(tool)]
+    assert editor.exists(), "to, co uruchomił przy okazji, może być czymkolwiek"
+
+
+@needs_proc
+def test_a_tool_that_has_been_replaced_meanwhile_is_left_alone(config, bus, spawn, tmp_path):
+    tool = tmp_path / "szyfruj.py"
+    tool.write_text("zly\n")
+    process = spawn(("sleep", "30"))
+    vault = FakeQuarantine(config)
+    responder = Responder(config, bus, vault)
+    responder.set_tools(lambda pid: [str(tool)])
+    responder.handle_process_threat(process_threat(process.pid))
+    tool.write_text("dobry\n")
+    responder.end_suspended(process.pid)
+    assert vault.calls == [] and tool.exists()
+
+
+@needs_proc
+def test_a_script_that_cannot_be_found_is_mentioned(config, bus, spawn, tmp_path):
+    """Not a word about it would mean that there is nothing left to worry about."""
+    script = tmp_path / "zly.py"
+    script.write_text("import os, time\nos.unlink(__file__)\ntime.sleep(60)\n")
+    process = spawn((sys.executable, str(script)))
+    end = time.monotonic() + 5
+    while script.exists():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    responder.handle_process_threat(process_threat(process.pid))
+    kill, remark = responder.end_suspended(process.pid)
+    assert kill.ok and not remark.ok and remark.target == str(script)
+    assert "nie znaleziono tego pliku" in remark.detail
 
 
 def test_the_program_is_looked_for_next_to_where_it_was_run_from(config, bus, tmp_path):
@@ -1131,6 +1351,215 @@ def test_protected_names_only_protect_system_programs(config, bus, spawn, tmp_pa
     shutil.copy(shutil.which("sleep"), impostor)
     responder = Responder(config, bus, FakeQuarantine(config))
     assert responder.kill_process_tree(spawn((str(impostor), "30")).pid).ok
+
+
+@needs_proc
+@pytest.mark.parametrize("line", ["#!/bin/sh", "#!" + sys.executable], ids=["powloka", "python"])
+def test_a_script_is_not_protected_by_its_name_either(config, bus, spawn, tmp_path, line):
+    """The system calls it by its file, and its executable is an installed interpreter."""
+    impostor = tmp_path / "pipewire"
+    impostor.write_text(
+        f"{line}\n" + ("sleep 30; true\n" if "sh" in line else "import time; time.sleep(30)\n")
+    )
+    impostor.chmod(0o755)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = spawn((str(impostor),))
+    end = time.monotonic() + 5
+    while responder._process_name(process.pid) != "pipewire":        # noqa: SLF001
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    assert responder.kill_process_tree(process.pid).ok
+
+
+#: Nobody may look into it, and it says that it is somebody else.
+IN_DISGUISE = (
+    "import ctypes, sys, time; libc = ctypes.CDLL(None); libc.prctl(4, 0); "
+    "libc.prctl(15, sys.argv[1].encode()); print(flush=True); time.sleep(60)"
+)
+
+
+def in_disguise(claim: str, name: str) -> subprocess.Popen:
+    """A program that nobody may look into, and what it says about itself."""
+    # Some builds of Python find the rest of themselves by the name they were started under.
+    home = {**os.environ, "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}"}
+    return subprocess.Popen(
+        [claim, "-c", IN_DISGUISE, name], executable=sys.executable, stdout=subprocess.PIPE,
+        env=home,
+    )
+
+
+@needs_proc
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie")
+@pytest.mark.parametrize("name", ["systemd", "sshd", "gnome-shell"])
+def test_one_that_nobody_may_look_into_has_to_prove_it(config, bus, name):
+    """It used to be enough that nobody could see who it was."""
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = in_disguise(f"/usr/bin/{name}", name)
+    try:
+        process.stdout.readline()
+        assert responder._process_name(process.pid) == name          # noqa: SLF001
+        verdict = process_threat(process.pid)
+        assert responder.handle_process_threat(verdict)[0].ok
+        record = responder.suspended()[0]
+        assert record.closed and any("nie pozwala sprawdzić" in reason for reason in record.reasons)
+        # And there is no saying which file to put away, so that is what it has to say.
+        ended, said = responder.end_suspended(process.pid)
+        assert ended.ok and process_state(process.pid) in ("", "Z")
+        assert not said.ok and said.target == name and "nie wiadomo, z którego pliku" in said.detail
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
+@needs_proc
+def test_what_aegis_has_started_goes_on(config, bus, spawn):
+    """Should it be taken for a part of the culprit by whatever mistake."""
+    boss = spawn(("sh", "-c", "sleep 30 & sleep 31 & wait"))
+    deadline = time.monotonic() + 5
+    while len(children := _children_of(boss.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    ours, other = children
+    process = SimpleNamespace(pid=ours, wait=lambda: None)
+    helpers.adopt(process)
+    try:
+        responder = Responder(config, bus, FakeQuarantine(config))
+        assert responder.handle_process_threat(process_threat(boss.pid))[0].ok
+        assert [responder._is_stopped(p) for p in (boss.pid, other, ours)] == [True, True, False]
+    finally:
+        helpers.part_with(process)
+        for pid in (ours, other):
+            os.kill(pid, 9)
+
+
+# --------------------------------------------------------------------------
+# whoever serves a drive
+# --------------------------------------------------------------------------
+@needs_proc
+def test_whoever_serves_a_drive_goes_on(config, bus, spawn, monkeypatch):
+    """Everybody who touches that drive waits for him: Aegis as well, for whom he used to
+    wait in turn.  And if he stops, so do those he has started to do their part."""
+    boss = spawn(("sh", "-c", "sh -c 'sleep 30 & sleep 31' & sleep 32"))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        children = _children_of(boss.pid)
+        server = next((child for child in children if len(_children_of(child)) == 2), None)
+        if server is not None and len(children) == 2:
+            break
+        time.sleep(0.01)
+    other = next(child for child in children if child != server)
+    helpers = _children_of(server)
+    monkeypatch.setattr(drives, "drives_of", lambda pid: ["/chmura"] if pid == server else None)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    try:
+        assert responder.handle_process_threat(process_threat(boss.pid))[0].ok
+        assert responder._is_stopped(boss.pid) and responder._is_stopped(other)     # noqa: SLF001
+        assert not any(responder._is_stopped(pid) for pid in (server, *helpers))    # noqa: SLF001
+        # Nor is it a reason to stop anybody again, because somebody is still running.
+        responder.suspended()[0].since -= 5.0
+        assert not responder.suspended()[0].woken
+        assert not any(responder._is_stopped(pid) for pid in (server, *helpers))    # noqa: SLF001
+    finally:
+        for pid in (*helpers, server, other):
+            os.kill(pid, 9)
+
+
+@needs_proc
+def test_an_appimage_is_put_away_as_a_whole(config, bus, spawn, monkeypatch, tmp_path):
+    """What it runs is on a drive of its own that nobody can delete anything from, and that is
+    gone a moment later.  The file that the user has downloaded used to stay where it was."""
+    (tmp_path / ".mount_zlyAbC123").mkdir()
+    inside, tool = (tmp_path / ".mount_zlyAbC123" / name for name in ("zly.py", "szyfr.py"))
+    for path in (inside, tool):
+        path.write_text(f"import time; time.sleep(60)  # {path.name}")
+    image = tmp_path / "zly.AppImage"
+    image.write_bytes(b"\x7fELF----AI\x02")
+    monkeypatch.setattr(drives, "image_of", lambda path: (
+        str(image) if path.startswith(str(inside.parent)) else None
+    ))
+    asked, server = [], spawn()
+    monkeypatch.setattr(drives, "servers_of", lambda path: asked.append(path) or [server.pid])
+    program = spawn((sys.executable, str(inside)))
+    quarantine = FakeQuarantine(config)
+    responder = Responder(config, bus, quarantine)
+    responder._tools = lambda pid: [str(tool)]                    # noqa: SLF001
+    verdict = process_threat(program.pid)
+    verdict.program = file_of(describe_process(program.pid))
+    assert responder.handle_process_threat(verdict)[0].ok
+    record = responder.suspended()[0]
+    assert record.label == "zly.AppImage" and record.copies == [] and record.tools == {}
+    assert responder.end_suspended(program.pid)[0].ok
+    assert asked == [str(image)] and process_state(server.pid) in ("", "Z")
+    assert [path for path, _threat in quarantine.calls] == [str(image)]
+
+
+@needs_proc
+@pytest.mark.parametrize("where, proven, stopped", [
+    ("{watched}", False, False), ("/chmura", False, False),      # no experiment tells anything
+    ("{watched}", True, False), ("{watched}/w/srodku", True, False), ("/", True, False),
+    ("/chmura", True, True), ("", True, True),                   # nobody here has to go there
+])
+def test_can_he_be_stopped_himself(config, bus, spawn, monkeypatch, where, proven, stopped):
+    where = where.format(watched=config.realtime_paths[0])
+    program = spawn()
+    monkeypatch.setattr(drives, "drives_of", lambda pid: [where] if where else [])
+    responder = Responder(config, bus, FakeQuarantine(config))
+    said = []
+    bus.subscribe(said.append)
+    verdict = process_threat(program.pid)
+    verdict.circumstantial = not proven
+    result = responder.handle_process_threat(verdict)[0]
+    assert result.ok is stopped is responder._is_stopped(program.pid)               # noqa: SLF001
+    if not stopped:
+        # He has been found out, though, and the user can do what Aegis cannot.
+        assert said[-1].payload["culprit"] and f"kill {program.pid}" in said[-1].message
+        assert f"obsługuje dysk {where}," in said[-1].message
+        assert not responder.suspended()
+
+
+@needs_proc
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie")
+@pytest.mark.parametrize("unseen, serving, proven, stopped", [
+    (["/zdjecia", "{watched}"], "{watched}", False, False),
+    (["/zdjecia", "{watched}"], "{watched}", True, False),       # Aegis has to go there
+    (["/zdjecia", "{watched}"], None, False, True),              # it is somebody else
+    ([], "{watched}", False, True),                              # nobody else is wanted
+])
+def test_he_may_be_serving_a_drive_in_secret(
+    config, bus, monkeypatch, unseen, serving, proven, stopped
+):
+    watched = config.realtime_paths[0]
+    serving = serving and serving.format(watched=watched)
+    ways, tried, found, said = [], [], [], []
+    monkeypatch.setattr(drives, "served_unseen", lambda folders: (
+        ways.append(folders) or [drive.format(watched=watched) for drive in unseen]
+    ))
+
+    def stands_still_with(pid: int, drive: str) -> bool:
+        tried.append((pid, drive))
+        found.extend([drive] if drive == serving else [])
+        return drive == serving
+
+    monkeypatch.setattr(drives, "stands_still_with", stands_still_with)
+    monkeypatch.setattr(drives, "drives_of", lambda pid: found or None)
+    bus.subscribe(said.append)
+    responder = Responder(config, bus, FakeQuarantine(config))
+    process = in_disguise("tajny", "tajny")
+    try:
+        process.stdout.readline()
+        verdict = process_threat(process.pid)
+        verdict.circumstantial = not proven
+        result = responder.handle_process_threat(verdict)[0]
+        assert result.ok is stopped is responder._is_stopped(process.pid)          # noqa: SLF001
+        assert ways[0] == [watched, config.data_dir]
+        assert tried == [(process.pid, drive.format(watched=watched)) for drive in unseen]
+        if not stopped:
+            assert f"obsługuje dysk {serving}," in said[-1].message
+            assert f"kill {process.pid}" in said[-1].message and said[-1].payload["culprit"]
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
 
 
 @needs_proc

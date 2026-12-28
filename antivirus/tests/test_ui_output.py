@@ -6,6 +6,7 @@ processes: what is under test here is just what the usual capturing would hide.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.engine.verdict import reason_pl, trouble_pl
 from aegis.events import EventType
 from aegis.gui.controller import AegisController
 
@@ -139,6 +141,41 @@ def test_the_vault_can_be_listed(aegis, tmp_path, terminal):
     said = json.loads(text(out, terminal))
     assert (code, err, said) == (cli.EXIT_CLEAN, "", [{**described, "detections": [],
                                                        "original_mode": None}])
+
+
+def refusal(number: int, text: str = "", **more) -> OSError:
+    """What Python raises if the system refuses something."""
+    exc = OSError(number, text or os.strerror(number), more.pop("path", None))
+    for name, value in more.items():
+        setattr(exc, name, value)
+    return exc
+
+
+@pytest.mark.parametrize(
+    "trouble, reason",
+    [
+        (refusal(errno.EACCES), "brak uprawnień"),
+        (refusal(errno.ENOSPC), "brak miejsca na dysku"),
+        (refusal(errno.ENOENT, path="/dom/a"), "nie ma takiego pliku ani katalogu"),
+        # Windows, which says it in the language of the system and has more reasons.
+        (refusal(errno.EACCES, "Odmowa dostępu", winerror=5), "brak uprawnień"),
+        (refusal(errno.EACCES, "The process cannot...", winerror=32), "używa go inny program"),
+        # Said by Aegis itself, or by nobody else.
+        (refusal(errno.EACCES, "Nie ruszam tego pliku."), "Nie ruszam tego pliku"),
+        (refusal(errno.ENOTTY), os.strerror(errno.ENOTTY)),
+        (OSError("bez numeru"), "bez numeru"),
+        (ValueError("To nie jest lista."), "To nie jest lista"),
+    ],
+)
+def test_the_reason_for_a_failure_is_in_polish(trouble, reason):
+    assert reason_pl(trouble) == reason
+
+
+def test_a_failure_nobody_was_prepared_for_says_where_it_was():
+    assert trouble_pl(refusal(errno.EACCES, path="/dom/a.txt")) == "brak uprawnień: /dom/a.txt"
+    assert trouble_pl(refusal(errno.EIO)) == "błąd odczytu lub zapisu na dysku"
+    assert trouble_pl(refusal(errno.EBADF, path=7)) == os.strerror(errno.EBADF)
+    assert trouble_pl(KeyError("x")) == "KeyError: 'x'", "samo 'x' nic nie mówi"
 
 
 @pytest.mark.parametrize("command", ["status", "--help"])

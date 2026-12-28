@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import io
 import itertools
 import os
 import random
 import signal
+import struct
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 
-from aegis.realtime import attribution as module
+from aegis.core import helpers
+from aegis.core.helpers import LAUNCHER
+from aegis.realtime import attribution as module, drives
 from aegis.realtime.attribution import (
     Change,
     ProcessInfo,
@@ -22,11 +28,13 @@ from aegis.realtime.attribution import (
     _Sighting,
     _Total,
     describe_process,
+    is_closed,
     is_kernel_thread,
     wall_clock,
 )
 from aegis.realtime.programs import (
-    could_ruin_files, identity_of, is_system_file, name_of, program_of,
+    could_ruin_files, identity_of, is_installed, is_interpreter, is_system_file, is_terminal,
+    name_of, program_of, script_not_found,
 )
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="wymaga /proc/<pid>/io")
@@ -368,14 +376,25 @@ class Machine:
         self.parent: dict[int, int] = {}
         self.written: dict[int, int] = {}
         self.inherited: dict[int, int] = {}
+        self.ran: dict[int, list[int]] = {}
+        self.image: dict[int, int] = {}
         self.tracker = WriterTracker(backend="procfs")
         monkeypatch.setattr(self.tracker, "_read_totals", self._totals)
         monkeypatch.setattr(self.tracker, "_files_written_by", lambda pid: [])
         monkeypatch.setattr(self.tracker, "_notice_changes", lambda: None)
         monkeypatch.setattr(self.tracker, "_ended_just_now", lambda pid: False)
-        monkeypatch.setattr(module, "describe_process", self.running.get)
+        monkeypatch.setattr(module, "describe_process", lambda pid, **_: self.running.get(pid))
         monkeypatch.setattr(module, "_their_clock", lambda: self.now)
         self.look()
+
+    def start_closed(self, pid: int, name: str, threads: int = 1, parent: int = 1) -> int:
+        """One that nobody may look into."""
+        self.running[pid] = ProcessInfo(pid, name, "", (name,), "", self.now, str(self.folder))
+        self.parent[pid], self.written[pid], self.ran[pid] = parent, 0, [10**6] * threads
+        return pid
+
+    def run(self, pid: int, milliseconds: float, thread: int = 0) -> None:
+        self.ran[pid][thread] += int(milliseconds * 1e6)
 
     def start(self, pid: int, *argv: str, parent: int = 1) -> int:
         for word in argv[1:]:
@@ -417,6 +436,9 @@ class Machine:
             pid: _Total(
                 info.created, self.parent[pid], self.written[pid], self.written[pid], info.name,
                 inherited=(self.inherited.get(pid, 0),) * 2,
+                # In hundredths of a second as well, which says little about most of them.
+                ran=(sum(ran), sum(ran) // 10**7 * 10**7) if (ran := self.ran.get(pid)) else None,
+                image=self.image.get(pid, pid),
             )
             for pid, info in self.running.items()
         }
@@ -519,6 +541,151 @@ def test_one_that_keeps_changing_is_found_by_the_time_somebody_asks(tmp_path, mo
                 time.sleep(0.01)
 
 
+def test_whoever_goes_on_as_another_program_is_still_the_same(machine):
+    """After a few files it writes a program that looks nothing like it, starts that and
+    ends.  They are all orphans by the time anybody looks, and none did much by itself."""
+    machine.start(9, SHELL)
+    for pid in range(40, 46):
+        machine.start(pid, PYTHON, f"a{pid}.py", parent=9 if pid == 40 else 1)
+        machine.write(pid)
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+        assert (machine.account(pid) > 5000) is (pid >= 42), "dwa razy z rzędu to nie przypadek"
+    assert machine.account(45) == 30_000 and machine.tracker.members(40) == [45]
+    assert machine.tracker.tools_of(45) == [
+        str(machine.folder / f"a{pid}.py") for pid in range(40, 46)
+    ]
+    # Each of its processes is gone before it can be measured, so numbers mean nothing.
+    lost = [Change("/dom/list.txt", machine.now, machine.now, 90_000)]
+    assert machine.tracker.authors(lost, "ruined") == {}
+    assert [info.pid for info in machine.tracker.suspects(topic="ruined")] == [45]
+
+
+def test_so_is_one_that_waits_for_whom_it_has_made_up(machine):
+    """They are all there until the end, each with a few files on its account."""
+    for pid in range(40, 60):
+        machine.start(pid, PYTHON, "-c", f"kod {pid}", parent=pid - 1 if pid > 40 else 1)
+        machine.write(pid)
+        machine.look()
+    assert machine.account(40) == 100_000 and machine.tracker.members(59) == [*range(40, 60)]
+
+
+@pytest.mark.parametrize("name", ["installed", "old", "slow", "together"])
+def test_not_everybody_who_starts_another_one_has_made_it_up(machine, monkeypatch, name):
+    programs = ["zbierz", "przelicz", "wyslij", "posprzataj"]
+    for program in programs:
+        (machine.folder / program).write_text(program)
+    if name == "old":                        # they have been there for longer than that
+        time.sleep(0.05)
+    if name == "installed":
+        monkeypatch.setattr("aegis.realtime.programs.is_system_file", lambda path: True)
+    after = {"old": 0.001, "slow": 2.0}.get(name, 0.1)
+    for pid, program in enumerate(programs, start=40):
+        machine.start(pid, PYTHON, program, parent=1 if name == "together" else pid - 1)
+        machine.write(pid)
+        machine.look(after)
+    assert [machine.account(pid) for pid in range(40, 44)] == [5000] * 4
+
+
+def test_what_is_installed_has_nothing_to_do_with_who_was_there_before(machine, monkeypatch):
+    """Parts of a desktop are written in Python as well, and started by somebody who ends."""
+    monkeypatch.setattr("aegis.realtime.programs.is_system_file", lambda path: "applet" in path)
+    for pid, program in enumerate(("moj", "drugi", "applet"), start=40):
+        machine.start(pid, PYTHON, program + ".py")
+        machine.write(pid)
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+    assert [machine.account(pid) for pid in range(40, 43)] == [5000] * 3
+
+
+def test_nor_is_it_the_work_of_the_culprit_if_aegis_starts_somebody(machine):
+    """He ends at that very moment, and it is code on the command line, never seen before."""
+    for pid in range(40, 44):
+        machine.start(pid, PYTHON, f"a{pid}.py")
+        if pid > 40:
+            machine.end(pid - 1)
+        machine.look()
+    machine.end(43)
+    machine.start(44, "/bin/sh", "-c", "while read -r who; do :; done", parent=os.getpid())
+    machine.start(45, PYTHON, "a45.py")
+    machine.look()
+    assert machine.tracker.members(45) == [45] and machine.tracker.members(44) == [44]
+
+
+@needs_proc
+def test_nobody_keeps_a_record_of_what_aegis_has_started():
+    tracker = WriterTracker()
+    with running("sleep", "30") as ours, running("sleep", "31") as other:
+        helpers.adopt(ours)
+        try:
+            for _ in range(2):
+                tracker.look()
+                assert other.pid in tracker._totals and ours.pid not in tracker._totals
+        finally:
+            ours.kill()
+            helpers.part_with(ours)
+    assert not helpers.is_helper(ours.pid)
+
+
+def test_a_process_is_somebody_else_once_it_runs_its_own_program(machine):
+    """It is a copy of whoever has started it for a moment, down to the command line."""
+    boss = machine.start(30, PYTHON, "edytor.py")
+    machine.start(31, PYTHON, "edytor.py", parent=boss)
+    machine.image[31] = machine.image[30] = 30
+    machine.write(31)
+    assert machine.look() == {30: 5000}
+    machine.start(31, PYTHON, "zly.py", parent=boss)
+    machine.running[31] = replace(machine.running[31], created=machine.tracker._people[31].created)
+    machine.image[31] = 31
+    machine.write(31, size=10_000)
+    machine.look()
+    assert machine.tracker.info(31).argv == (PYTHON, "zly.py")
+    assert machine.tracker.members(31) == [31]
+
+
+@needs_proc
+def test_a_program_is_known_from_its_first_moment():
+    """The kernel shows it before it has got its command line.  One process in seven looked like
+    a terminal in which Python is waiting for somebody to type, and there was no script."""
+    command = (sys.executable, "-c", "import time; time.sleep(60)")
+    for _ in range(60):
+        with running(*command) as process:
+            info = describe_process(process.pid)
+            assert info.argv == command and not is_terminal(info)
+
+
+@pytest.mark.parametrize("before", ["wczytywany", "inny"])
+def test_whoever_was_seen_too_early_is_looked_at_again(machine, before):
+    """While it was being loaded, or as another script that has had itself replaced by this one.
+    Neither the name nor the number of the process gives that away."""
+    machine.start(40, PYTHON, *(["start.py"] if before == "inny" else []))
+    if before == "wczytywany":
+        machine.running[40] = replace(machine.running[40], argv=())
+        machine.image[40] = 0
+    machine.write(40)
+    machine.look()
+    created = machine.running[40].created
+    machine.start(40, PYTHON, "zly.py")
+    machine.running[40] = replace(machine.running[40], created=created)
+    machine.image[40] = 41
+    machine.write(40, size=10_000)
+    assert machine.look() == {40: 5000} and machine.account(40) == 10_000
+    assert machine.tracker.info(40).argv == (PYTHON, "zly.py")
+
+
+def test_nobody_relies_on_a_command_line_that_was_not_there_yet(machine):
+    machine.start(40, PYTHON, "zly.py")
+    whole = machine.running[40]
+    machine.running[40] = replace(whole, argv=())
+    machine.look()
+    machine.running[40] = whole
+    assert machine.tracker.info(40) == whole
+    del machine.running[40]
+    assert machine.tracker.info(40).name == "python3", "to jedyne, co o nim wiadomo"
+
+
 @pytest.mark.parametrize("topic, closely", [("", False), ("ruined", True)])
 def test_a_closer_look_is_for_when_it_matters(machine, monkeypatch, topic, closely):
     """Another user, a container or a network drive writes to the folder: nobody who can be
@@ -558,21 +725,88 @@ def test_whoever_uses_a_tool_again_and_again_answers_for_it(machine):
 
 
 @pytest.mark.parametrize(
-    "boss, together", [((SHELL, "serwery.sh"), True), (("/usr/bin/plasmashell",), False)],
+    "boss, started, together",
+    [((SHELL, "serwery.sh"), "/usr/bin/nginx", True), (("/usr/bin/plasmashell",), OPENSSL, False)],
     ids=["obok siebie", "z pulpitu"],
 )
-def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, together):
+def test_not_everything_somebody_starts_is_a_tool(machine, monkeypatch, boss, started, together):
     """Several side by side are programs of their own, and so is what the user starts."""
     monkeypatch.setattr(os.path, "isfile", lambda path: True)
     monkeypatch.setattr("aegis.realtime.programs.fingerprint", lambda path: path)
     boss = machine.start(70, *boss)
     for pid in range(71, 75):
-        machine.start(pid, OPENSSL, "enc", parent=boss)
+        machine.start(pid, started, "enc", parent=boss)
         machine.write(pid)
         machine.look()
         if not together:
             machine.end(pid)
     assert [machine.account(pid) for pid in range(70, 75)] == [0, 5000, 5000, 5000, 5000]
+
+
+def test_what_a_script_tells_a_tool_to_do_is_its_own_doing(machine, monkeypatch):
+    """``find ... -exec openssl`` in a script: the user would have read that find is to blame,
+    and the script would have stayed where it was."""
+    monkeypatch.setattr(os.path, "isfile", lambda path: not path.endswith("bash"))
+    script = machine.start(90, SHELL, "aktualizacja.sh")
+    machine.start(91, "/usr/bin/find", "/dom", "-exec", "openssl", parent=script)
+    machine.start(92, OPENSSL, "enc", parent=91)
+    machine.write(91, 92)
+    assert machine.look() == {script: 10_000}
+    assert machine.tracker.members(script) == [90, 91, 92]
+    # But nobody but the tool can be named if the command was typed.
+    terminal = machine.start(95, "/bin/bash")
+    machine.start(96, "/usr/bin/find", "/dom", parent=terminal)
+    machine.write(96)
+    assert machine.look() == {96: 5000}
+
+
+def test_the_tools_of_a_program_are_remembered(machine):
+    """It does its work with them, and without them it would be back in no time."""
+    script = machine.start(60, SHELL, "petla.sh")
+    for pid in range(61, 66):
+        machine.start(pid, PYTHON, "szyfruj.py", str(pid), parent=script)
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+    machine.look()
+    assert machine.tracker.tools_of(script) == [str(machine.folder / "szyfruj.py")]
+    assert machine.tracker.files_of(script) == [str(machine.folder / "petla.sh")]
+
+
+@needs_proc
+@pytest.mark.parametrize("command", [
+    [sys.executable, "skrypt.py"], ["bash", "skrypt.sh"], ["sh", "skrypt.sh"], ["./skrypt.sh"],
+], ids=["python", "bash", "sh", "wprost"])
+def test_a_script_is_found_where_it_was_started(tmp_path, command):
+    """It goes somewhere else first of all, and what the user typed was only its name.  So
+    it could not be put away, and any other of that name was taken for the same program."""
+    began, elsewhere = tmp_path / "Pobrane", tmp_path / "gdzie indziej"
+    began.mkdir()
+    elsewhere.mkdir()
+    (began / "skrypt.py").write_text(f"import os, time\nos.chdir({str(elsewhere)!r})\ntime.sleep(30)\n")
+    (began / "skrypt.sh").write_text(f"#!/bin/bash\ncd '{elsewhere}'\nsleep 30\nsleep 1\n")
+    (began / "skrypt.sh").chmod(0o755)
+    process = subprocess.Popen(
+        command, cwd=began, env={**os.environ, "PWD": str(began)}, start_new_session=True
+    )
+    try:
+        end = time.monotonic() + 5
+        while (who := describe_process(process.pid)) is None or who.cwd != str(elsewhere):
+            assert time.monotonic() < end, who
+            time.sleep(0.01)
+        name = "skrypt.py" if "skrypt.py" in command else "skrypt.sh"
+        assert program_of(who) == str(began / name)
+        # Without the variable a shell still has its script open.
+        if name.endswith(".sh"):
+            assert program_of(replace(who, began="")) == str(began / name)
+        assert identity_of(who) != identity_of(replace(who, began=str(tmp_path), script=""))
+        assert script_not_found(who) == ""
+        lost = replace(who, began=str(tmp_path), cwd=str(tmp_path), script="")
+        assert script_not_found(lost) == os.path.join(tmp_path, command[-1])
+        assert script_not_found(replace(who, argv=("python3", "-c", "print(1)"), script="")) == ""
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(5)
 
 
 def test_who_merely_started_the_author_is_told_apart(machine):
@@ -681,6 +915,38 @@ def test_what_children_leave_behind_is_measured(tmp_path):
 
 
 @needs_proc
+def test_what_a_program_has_written_long_ago_does_not_hide_its_children(tmp_path):
+    """An editor writes a lot.  When something that he had started encrypted documents and was
+    gone at once, as much of that as he had ever written himself was put down to him."""
+    write = "import sys; open(sys.argv[1], 'wb').write(bytes(int(sys.argv[2])))"
+    script = (
+        "import subprocess, sys\n"
+        "def child(name, size): subprocess.run([sys.executable, '-c', sys.argv[1], name, size])\n"
+        "open('sam', 'wb').write(bytes(200_000)); child('przedtem', '50000')\n"
+        "print('czeka', flush=True); input(); child('teraz', '80000'); print('gotowe', flush=True)\n"
+        "input()"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, write], cwd=tmp_path,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline() == "czeka\n"
+        tracker = WriterTracker()
+        tracker.look()
+        process.stdin.write("dalej\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == "gotowe\n"
+        now = time.time()
+        tracker.look()
+        assert 80_000 <= tracker._looks[-1].by_children[process.pid] < 110_000
+        assert tracker.merely_started_it(process.pid, now - 1.0, now)
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@needs_proc
 def test_a_child_answers_for_itself_even_if_it_is_collected_late(tmp_path):
     """Its writes reach its parent's account only then.  Until that moment nothing can be
     read about it any more, but it was seen at work before."""
@@ -732,6 +998,383 @@ def test_one_that_has_ended_but_was_not_collected_is_gone(tmp_path):
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)        # still on the list
     assert tracker.members(process.pid) == []
     process.wait(5)
+
+
+# --------------------------------------------------------------------------
+# programs that nobody may look into
+# --------------------------------------------------------------------------
+def ruined(tracker, *moments, size=5000):
+    """What the numbers say about those files: who is suspected, likeliest first."""
+    tracker.authors([
+        Change(f"/d/{moment}.docx", moment - 0.02, moment, size) for moment in moments
+    ], "ruined")
+    return [suspect.pid for suspect in tracker.suspects((), "ruined")]
+
+
+def test_one_that_nobody_may_look_into_is_a_suspect(machine):
+    """All it takes is a file that can be run but not read, and an attacker used to be
+    nowhere to be seen - while an innocent program next to it was found guilty."""
+    busy, idle, culprit = (
+        machine.start_closed(pid, name) for pid, name in ((20, "karta"), (21, "agent"), (22, "zly"))
+    )
+    for _ in range(20):                      # one that is always up to something
+        machine.run(busy, 2.0)
+        machine.look()
+    moments = []
+    for _ in range(6):
+        machine.run(culprit, 0.4)
+        machine.run(busy, 2.0)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments) == [culprit]
+    assert [who.pid for who in machine.tracker.suspects({culprit}, "ruined")] == [busy]
+    assert machine.tracker.suspects({culprit, busy}, "ruined") == [], "ten cały czas spał"
+    # There is no telling how much it has written.
+    assert machine.tracker.written_by(culprit, moments[0]) == float("inf")
+    assert machine.tracker.written_by(idle, moments[0]) == 0
+
+
+def test_numbers_that_fit_say_more_than_having_been_busy(machine):
+    """The more so as a machine is full of programs that nobody may look into."""
+    closed, open_one = machine.start_closed(20, "karta"), machine.start(21, "/dom/zly")
+    machine.look()
+    moments = []
+    for _ in range(6):
+        machine.run(closed, 1.0)
+        machine.write(open_one)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments)[0] == open_one
+    assert closed in [who.pid for who in machine.tracker.suspects({open_one}, "ruined")]
+
+
+@pytest.mark.parametrize("threads", [2, 100])
+def test_every_thread_counts(machine, threads):
+    """The first one may be waiting for the others all the time.  And if there are too many
+    of them to look at, it takes a while longer: until it has added up to something."""
+    closed = machine.start_closed(20, "zly", threads=2)
+    if threads > 2:
+        exact = machine._totals
+        machine.tracker._read_totals = lambda: {
+            pid: replace(total, ran=(0, total.ran[1])) for pid, total in exact().items()
+        }
+    machine.look()
+    moments = []
+    for _ in range(12):
+        machine.run(closed, 2.0, thread=1)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    assert ruined(machine.tracker, *moments) == [closed]
+
+
+def test_a_thread_that_has_ended_was_running(machine):
+    before, now = (
+        {7: _Total(1.0, 1, 0, 0, ran=ran)} for ran in ((9_000_000, 10_000_000), (4_000_000, 10_000_000))
+    )
+    assert WriterTracker._running(before, now, 10.0) == {7: 0}
+    assert WriterTracker._running(now, now, 10.0) == {}
+    # Merely seen for the first time, just started, closed itself up, and suspended.
+    assert WriterTracker._running({}, now, 10.0) == {}
+    assert WriterTracker._running({}, {7: replace(now[7], created=9.9)}, 10.0) == {7: 10_000_000}
+    assert WriterTracker._running({7: replace(now[7], ran=None)}, now, 10.0) == {7: 10_000_000}
+    assert WriterTracker._running(before, {7: replace(now[7], stopped=True)}, 10.0) == {}
+
+
+def test_when_it_ended(machine):
+    """The likeliest author of what was lost may be gone by the time somebody is to be
+    stopped for it.  With one that nobody may look into, silence is as good as that."""
+    plain, closed = machine.start(20, "/dom/zly"), machine.start_closed(21, "karta")
+    for _ in range(3):
+        machine.write(plain)
+        machine.run(closed, 1.0)
+        machine.look()
+    ended = machine.now
+    assert machine.tracker.when_ended(plain) is machine.tracker.when_ended(closed) is None
+    machine.end(plain)
+    for _ in range(3):
+        machine.look()
+    assert machine.tracker.when_ended(plain) == pytest.approx((ended, ended + 0.1))
+    assert machine.tracker.when_ended(closed) is None, "za krótko, żeby coś znaczyło"
+    for _ in range(3):
+        machine.look()
+    assert machine.tracker.when_ended(closed) == pytest.approx((ended - 0.1, ended))
+    machine.run(closed, 1.0)
+    machine.look()
+    assert machine.tracker.when_ended(closed) is None
+
+
+def test_who_is_somebody_else_each_time_has_not_ended(machine, monkeypatch):
+    """By the time everybody has been asked it is another process again.  It used to be
+    taken for one that has ended, and went on with nobody pursuing it."""
+    def attempts(*found: list[int]) -> list[int]:
+        """Those that are left when *found* are the members it has, each time it is asked."""
+        left = [*found]
+        monkeypatch.setattr(
+            machine.tracker, "members", lambda _pid: left.pop(0) if left else []
+        )
+        return left
+
+    plain = machine.start(10, "/dom/zwykly")
+    machine.look()
+    machine.end(plain)
+    machine.look()
+    left = attempts([], [plain])
+    assert machine.tracker.when_ended(plain) is not None and left == [[plain]], "raz wystarczy"
+
+    first = 20
+    for pid in range(first, first + 5):
+        machine.start(pid, PYTHON, "robak.py")
+        machine.write(pid)
+        machine.look()
+        machine.end(pid)
+    last = machine.start(pid + 1, PYTHON, "robak.py")
+    machine.write(last)
+    machine.look()
+    attempts([], [], [last])
+    assert machine.tracker.when_ended(first) is None
+    machine.end(last)
+    machine.look()
+    attempts()
+    assert machine.tracker.when_ended(first) is not None, "nikogo nie widać, choć pytam i pytam"
+
+
+def test_a_program_met_while_being_loaded_is_looked_at_again(machine):
+    """It had a name already, but not what it was started with, and stayed like that: an
+    interpreter that nobody has given any script."""
+    pid = machine.start(20, PYTHON, "robak.py")
+    whole = machine.running[pid]
+    machine.running[pid] = replace(whole, argv=())
+    machine.look()
+    assert machine.tracker._person(pid).argv == ()
+    machine.running[pid] = whole
+    assert machine.tracker._person(pid) == whole
+    # Some have been started with nothing at all.  No need to ask them for ever.
+    empty = machine.start(21, PYTHON)
+    machine.running[empty] = replace(machine.running[empty], argv=())
+    machine.look()
+    machine.look(5.0)
+    before = machine.tracker._person(empty)
+    machine.running[empty] = replace(before, exe="/usr/bin/cos-innego")
+    assert machine.tracker._person(empty) is before
+
+
+def test_who_else_it_may_have_been(machine):
+    """Including one that has ended since."""
+    one, other, far_off = (machine.start(pid, f"/dom/p{pid}") for pid in (20, 21, 22))
+    moments = []
+    for _ in range(6):
+        machine.write(one, size=5100)
+        machine.write(other, size=5200)
+        machine.write(far_off, size=60_000)
+        moments.append(machine.now + 0.05)
+        machine.look()
+    machine.end(other)
+    machine.look()
+    ruined(machine.tracker, *moments)
+    assert [who.pid for who in machine.tracker.rivals(one, "ruined")] == [other]
+    assert {who.pid for who in machine.tracker.rivals(far_off, "ruined")} == {one, other}
+
+
+#: Says that nobody may look into it, then waits.
+CLOSED = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); print(flush=True); time.sleep(30)"
+as_a_user = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root zagląda wszędzie"
+)
+
+
+def wait(condition, limit: float = 5.0) -> bool:
+    end = time.monotonic() + limit
+    while not condition():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@contextlib.contextmanager
+def running(*argv, **options):
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, **options)
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait(5)
+        process.stdout.close()
+
+
+@needs_proc
+@as_a_user
+def test_a_program_file_that_may_not_be_read(tmp_path):
+    own = tmp_path / "zly"
+    own.write_bytes(open("/bin/sleep", "rb").read())
+    own.chmod(0o111)
+    def under_way(process) -> bool:
+        """It begins as a copy of ours."""
+        return is_closed(process.pid) and describe_process(process.pid).name == "zly"
+
+    with running("./zly", "30", cwd=tmp_path) as process:
+        assert wait(lambda: under_way(process)), "da się do niego zajrzeć"
+        who = describe_process(process.pid)
+        # It was started from the folder of these tests, so that is where to look for it.
+        assert who.exe == "" and who.name == "zly" and could_ruin_files(who)
+    with running(str(own), "30") as process:
+        assert wait(lambda: under_way(process))
+        assert describe_process(process.pid).exe == str(own)
+        tracker = WriterTracker()
+        tracker.look()
+        assert tracker._totals[process.pid].ran is not None
+
+
+@needs_proc
+@as_a_user
+@pytest.mark.parametrize("claim, believed", [
+    ("/usr/bin/env", False), ("systemd", False), ("sshd", False), ("", False), ("own", True),
+])
+def test_what_a_closed_program_says_about_itself(tmp_path, claim, believed):
+    """Being part of the system is worth a lie: those are above suspicion.  A name of its own
+    is not, and as a rule that is the file to put away."""
+    own = tmp_path / "program"
+    own.write_text("#!/bin/sh\n")
+    own.chmod(0o755)
+    claim = str(own) if claim == "own" else claim
+    # Some builds of Python find the rest of themselves by the name they were started under.
+    home = {**os.environ, "PYTHONHOME": f"{sys.base_prefix}:{sys.base_exec_prefix}"}
+    with running(claim, "-c", CLOSED, executable=sys.executable, env=home) as process:
+        process.stdout.readline()
+        assert is_closed(process.pid) and not is_closed(os.getpid())
+        who = describe_process(process.pid)
+        assert who.exe == (claim if believed else ""), who
+        assert could_ruin_files(who) and not is_installed(who)
+
+
+def test_a_closed_program_cannot_talk_itself_out_of_it(tmp_path):
+    """Nobody knows whether it really is the interpreter running that script."""
+    for argv in (
+        ("python3", "/usr/bin/pip3", "install", "x"), ("/usr/lib/firefox/firefox",),
+        ("sh", "/usr/bin/ldd"), ("python3", str(LAUNCHER)),
+    ):
+        who = ProcessInfo(7, os.path.basename(argv[0]), "", argv, "", 1.0, str(tmp_path))
+        assert could_ruin_files(who) and not is_installed(who), argv
+
+
+@needs_proc
+@pytest.mark.parametrize("mode, given, powers, world, believed", [
+    (0o4755, 0, 0, b"0 0 1", True),          # like sudo
+    (0o755, 1 << 23, 1 << 23, b"0 0 1", True),                  # like the desktop itself
+    (0o755, 1 << 23, 1 << 13, b"0 0 1", False),                 # its rights are others
+    (0o755, 1 << 23, (1 << 40) - 1, b"0 1000 1", False),        # anybody can, in its own world
+    (0o755, 0, 1 << 23, b"0 0 1", False),
+])
+def test_rights_that_only_a_file_can_give(monkeypatch, mode, given, powers, world, believed):
+    """That one is a part of the system then, although nobody may look into it."""
+    users = "1000 0 0 0" if mode & 0o4000 else "1000 1000 1000 1000"
+
+    def status(powers, users):
+        return f"CapPrm:\t{powers:x}\nUid:\t{users}\nGid:\t1000 1000 1000 1000\n".encode()
+
+    files = {
+        "/proc/7/uid_map": world, "/proc/self/uid_map": b"0 0 1",
+        "/proc/7/status": status(powers, users),
+        "/proc/self/status": status(0, "1000 1000 1000 1000"),
+    }
+    monkeypatch.setattr(module, "open", lambda path, _mode: io.BytesIO(files[path]), raising=False)
+    monkeypatch.setattr(module.os, "stat", lambda _path: os.stat_result([mode, *[0] * 9]))
+
+    def rights(_path, _name):
+        if not given:
+            raise OSError(errno.ENODATA, "nie ma")
+        return struct.pack("<5I", 0x02000001, given & 0xFFFFFFFF, 0, given >> 32, 0)
+
+    monkeypatch.setattr(module.os, "getxattr", rights, raising=False)
+    assert module._has_rights_from("/usr/bin/x", 7) is believed
+
+
+# --------------------------------------------------------------------------
+# whoever serves a drive
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("both", [True, False])
+def test_whoever_serves_a_drive_writes_for_others(machine, both):
+    """`rclone mount` writes what the culprit has it write: as much, at the same moment.  It
+    was stopped along with him, and then Aegis waited for it to let it look at a file."""
+    drive = machine.start(50, "/usr/bin/rclone", "mount", "chmura:", "/d")
+    culprit = machine.start(51, PYTHON, "zly.py")
+    machine.look()
+    machine.tracker._serving[drive] = machine.running[drive].created
+    machine.write(drive, *([culprit] if both else []))
+    machine.look()
+    changes = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+    named = machine.tracker.authors(changes, "ruined")
+    assert [who.pid for who in named.values()] == ([culprit] if both else [])
+    suspects = [who.pid for who in machine.tracker.suspects((), "ruined")]
+    assert suspects == ([culprit] if both else []) and machine.tracker.likelihood("ruined") == suspects
+    # Should nobody else turn up, there is somebody to point out all the same.
+    assert machine.tracker.go_between("ruined").pid == drive
+    assert machine.tracker.go_between("copied") is None
+    for _ in range(2):
+        machine.look(after=4.0)
+    assert machine.tracker.go_between("ruined") is None                 # long over
+
+
+def test_nor_is_he_suspected_if_he_had_to_be_found_out(machine, monkeypatch):
+    """Nobody may look into him, but somebody has seen the drive fall silent with him."""
+    found_out = set()
+    monkeypatch.setattr(drives, "found_out", lambda: found_out)
+    machine.start_closed(60, "sejf")
+    machine.look()
+
+    def attack() -> list[str]:
+        machine.run(60, 50)
+        machine.look()
+        lost = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+        assert machine.tracker.authors(lost, "ruined") == {}
+        return [who.name for who in machine.tracker.suspects(topic="ruined")]
+
+    assert attack() == ["sejf"] and machine.tracker.go_between("ruined") is None
+    found_out.add(60)
+    assert attack() == [] and machine.tracker.go_between("ruined").name == "sejf"
+
+
+def test_seen_with_the_file_he_writes_for_somebody_else(machine):
+    """What lies on the drive may be kept in another guarded folder, as `bindfs` does."""
+    drive = machine.start(50, PYTHON, "lustro.py")
+    machine.look()
+    machine.tracker._serving[drive] = machine.running[drive].created
+    machine.write(drive, size=100)           # the rest is still to come
+    machine.look()
+    machine.tracker._open["/d/a.docx"] = _Sighting(drive, machine.now - 0.1, machine.now)
+    changes = [Change("/d/a.docx", machine.now - 0.05, machine.now, 5000)]
+    assert machine.tracker.authors(changes, "ruined") == {}
+    assert machine.tracker.go_between("ruined").pid == drive
+    del machine.tracker._serving[drive]
+    assert [w.pid for w in machine.tracker.authors(changes, "ruined").values()] == [drive]
+
+
+@needs_proc
+def test_one_that_has_the_device_open_is_noticed(tmp_path, monkeypatch):
+    """At the very look that finds out how much it has written."""
+    device = tmp_path / "fuse"
+    device.write_text("")
+    monkeypatch.setattr(drives, "DEVICE", str(device))
+    serving = []
+    monkeypatch.setattr(drives, "serves_a_drive", lambda pid: serving.append(pid) or True)
+    busy = "import sys, time; f = open(sys.argv[2], 'w'); sys.argv[1] and open(sys.argv[1])" \
+        "; h = open(sys.argv[1]) if sys.argv[1] else None\n" \
+        "while f.write('x' * 5000) and not f.flush(): time.sleep(0.01)"
+    tracker = WriterTracker()
+    tracker.watch([str(tmp_path / "pilnowany")])
+    with running(sys.executable, "-c", busy, str(device), str(tmp_path / "1")) as one, \
+            running(sys.executable, "-c", busy + "  # inny", "", str(tmp_path / "2")) as other:
+        tracker.look()
+
+        def found() -> bool:
+            tracker.look()
+            return one.pid in tracker._serving
+
+        assert wait(found)
+        assert set(serving) == {one.pid} and other.pid not in tracker._serving
+        assert tracker._servants() == {one.pid}
+        monkeypatch.setattr(drives, "serves_a_drive", lambda pid: False)
+        assert wait(lambda: not found())                  # nobody uses that drive any more
 
 
 # --------------------------------------------------------------------------
@@ -880,6 +1523,31 @@ def test_who_could_be_ruining_files(tmp_path):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(os.path, "isfile", lambda path: True)
             assert not could_ruin_files(info(tmp_path, *argv)), argv
+
+
+def test_installed_scripts_run_what_others_have_written(tmp_path, monkeypatch):
+    """A package that encrypts everything while it is being installed was above suspicion,
+    because ``pip`` is installed.  The trial is there to clear those that are innocent."""
+    monkeypatch.setattr(os.path, "isfile", lambda path: True)
+    for argv in (
+        ("/usr/bin/python3", "/usr/bin/pip", "install", "x"), ("/usr/bin/node", "/usr/bin/npm"),
+        ("/usr/bin/python3", "/usr/bin/pytest"),
+    ):
+        assert could_ruin_files(info(tmp_path, *argv)), argv
+        assert is_installed(info(tmp_path, *argv)), argv
+
+
+def test_what_a_program_is_called_says_nothing(tmp_path):
+    """It is the name of the file, and with a script the executable is the interpreter."""
+    script = tmp_path / "systemd"
+    script.write_text("#!/bin/sh\n")
+    assert not is_installed(info(tmp_path, "/bin/sh", str(script)))
+    assert not is_installed(info(tmp_path, "/bin/sh", "-c", "echo"))
+    assert not is_installed(info(tmp_path, str(script)))
+    assert is_interpreter("/usr/bin/python3.12") and not is_interpreter("/usr/bin/pipewire")
+    # Replaced by an update while it was running.
+    gone = replace(info(tmp_path, "/usr/bin/pipewire"), exe="/usr/bin/pipewire-nie-ma (deleted)")
+    assert is_installed(gone)
 
 
 def test_installed_programs_are_above_suspicion(tracker, monkeypatch):

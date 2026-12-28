@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -254,6 +256,22 @@ def test_a_damaged_database_is_not_for_a_helper_to_replace(config, tmp_path):
     assert config.db_path.read_bytes().startswith(b"to nie jest baza")
     assert not list(config.db_path.parent.glob("*uszkodzona*"))
     helpers.close()
+
+
+def test_nor_does_a_helper_take_over_what_is_left_in_one(config, tmp_path):
+    """Whoever has put it aside is at it.  Four of them doing the same would take all day."""
+    aside = config.db_path.with_name("signatures.uszkodzona.db")
+    with SignatureDB(aside) as former, SignatureDB(config.db_path) as db:
+        former.add(Indicator(IndicatorKind.SHA256, "a" * 64, source="import"))
+        db._note("rescue", "1")                                      # noqa: SLF001
+    helpers = Helpers(config, config.db_path)
+    (tmp_path / "a.txt").write_bytes(b"x")
+    assert helpers.look_into(str(tmp_path / "a.txt")).was_checked
+    helpers.close()
+    with contextlib.closing(sqlite3.connect(config.db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM indicators").fetchone() == (0,)
+    with SignatureDB(config.db_path) as db:
+        assert len(db) == 1
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs SIGKILL")

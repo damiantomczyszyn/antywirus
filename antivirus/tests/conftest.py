@@ -40,6 +40,14 @@ def process_state(pid: int) -> str:
         return ""
 
 
+@pytest.fixture(autouse=True)
+def without_a_key(monkeypatch) -> None:
+    """Whoever runs these tests may have one in the environment, where the README says it may be."""
+    for name in list(os.environ):
+        if name.startswith("AEGIS_") and name.endswith("_KEY"):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture()
 def bus() -> EventBus:
     return EventBus()

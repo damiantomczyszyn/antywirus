@@ -28,12 +28,21 @@ well and becomes a suspect himself, but as long as the other one is to stand sti
 has to, too.  If he has been writing, it takes letting that one go to tell which of
 them it is.  Whoever helped the culprit shares its fate.
 
+There may be several Aegis at work, and only one of them holds court at a time: with two
+that suspend and release as they see fit, neither could tell what follows from what.  It
+is whoever has suspended somebody first.  The others do not even begin, unless documents
+go on being lost where they are looking and nothing is done about it.
+
 Quiet by itself proves little: an attack may have come to its end, for want of
 anything left to destroy, or merely pause.  So it has to have come together with the
 suspension, and the one suspended must have done the writing itself: whoever started
-a program that has ended since is no culprit.  Whoever that cannot be shown of is let
+a program that has ended since is no culprit.  Nor does it prove anything if somebody just
+as likely has ended at that very moment.  Whoever that cannot be shown of is let
 go, and watched: see step 4.  And even then the verdict can be revised for a while,
 which is why nothing irreversible is based on quiet alone.
+
+If the likeliest has ended before anybody was suspended, it may well be over.  So nobody
+else is troubled, unless it goes on.
 
 For a bystander this means standing still for a fraction of a second, or for some
 seconds if the attack makes long pauses, which harms nobody and is what makes the
@@ -98,6 +107,9 @@ REOPEN_SEC = 60.0
 #: is let go.
 STILL_NOBODY = 1.0
 
+#: Another Aegis that sees the same as we do has done something about it by then.
+LEAVE_IT_SEC = 1.0
+
 #: The clock that files are stamped with is up to so much behind.
 _TICK = 0.01
 
@@ -137,6 +149,7 @@ class Trial:
         self._found_at = 0.0                  # when somebody was last found guilty
         self._guilty: dict[Who, float] = {}   # everybody who was, and when
         self._seen: dict[Who, bool] = {}      # who stood still last time, and on trial?
+        self._elsewhere: set[Who] = set()     # those among them whom another Aegis examines
         self._charges: dict[Who, ProcessVerdict] = {}
         self._alibi: set[Who] = set()         # stood still while it went on
         self._harmless: set[Who] = set()      # let go by itself, and nothing happened
@@ -151,6 +164,10 @@ class Trial:
         self._convicted: dict[Who, float] = {}          # because it became quiet
         # But then it started again without them: when they were convicted, and since when.
         self._doubted: dict[Who, tuple[float, float]] = {}
+        # Whoever is held to be behind it although he had ended by himself, and when that was.
+        self._over: tuple[ProcessInfo, float] | None = None
+        # Since when there has been nobody left to accuse, and when that was last so.
+        self._nobody: tuple[float, float] | None = None
 
     # ------------------------------------------------------------------
     # what is known
@@ -192,13 +209,16 @@ class Trial:
         for known in (self._convicted, self._guilty):
             for who in known:
                 known[who] -= seconds
+        if self._over is not None:
+            self._over = self._over[0], self._over[1] - seconds
+        self._nobody = None
         self._cleared = {who: (t - seconds, span) for who, (t, span) in self._cleared.items()}
         self._doubted = {w: (t - seconds, d - seconds) for w, (t, d) in self._doubted.items()}
         self._came_back = {who: (t - seconds, gap) for who, (t, gap) in self._came_back.items()}
 
     @property
     def in_progress(self) -> bool:
-        """Is somebody suspended without being found guilty yet?"""
+        """Have we suspended somebody without finding him guilty yet?"""
         return bool(self._on_trial())
 
     def _on_trial(self) -> list[SuspendedProcess]:
@@ -207,6 +227,7 @@ class Trial:
         return [
             record for record in self._responder.suspended()
             if record.presumed and _who(record) not in self._doubted
+            and not self._responder.is_examined_elsewhere(record)
         ]
 
     def should_join(self, pid: int) -> bool:
@@ -277,7 +298,7 @@ class Trial:
         return (
             bool(self._last_stop)
             and self._harm_since(self._last_stop + GRACE, now) < ENOUGH_HARM
-        )
+        ) or bool(self._elsewhere) and now - self._last_change < LEAVE_IT_SEC
 
     def _standing_still(self) -> list[SuspendedProcess]:
         """Everybody suspended, while keeping track of when somebody was last stopped.
@@ -296,16 +317,22 @@ class Trial:
             if self._first_stop - max(self._last_stop, self._releases[-1]) > REOPEN_SEC:
                 self._start_afresh()
         gone = self._seen.keys() - here.keys()
-        if any(self._responder.is_let_go(*who) for who in gone):
+        # Another Aegis knows what it is doing.  If one it had suspended has gone, that one
+        # was let go, as a rule: whoever is found guilty stays.
+        gone_elsewhere, gone = gone & self._elsewhere, gone - self._elsewhere
+        self._elsewhere = {
+            _who(record) for record in records
+            if record.presumed and self._responder.is_examined_elsewhere(record)
+        }
+        if gone_elsewhere or any(self._responder.is_let_go(*who) for who in gone):
             self._releases.append(time.time())
         elif gone:
             self._last_stop = self._found_at = max(self._last_stop, time.time())
             self._guilty.update(dict.fromkeys(gone, self._found_at))
-        elif any(on_trial and not here[who] for who, on_trial in self._seen.items()):
-            self._found_at = time.time()
+        # Also one who never was on trial: caught in the act, or by another Aegis.
         for who, on_trial in here.items():
             if not on_trial and self._seen.get(who, True):
-                self._guilty[who] = time.time()
+                self._guilty[who] = self._found_at = time.time()
         self._seen = here
         for record in records:
             # Again and again, if somebody keeps waking it up.
@@ -388,13 +415,15 @@ class Trial:
         now = time.time()
         times = self._times(until=now)
         times = times[bisect_right(times, now - QUIET_LONGEST) :]
-        return max(
-            (
-                after - max([before, *(r for r in self._releases if before < r <= after)])
-                for before, after in zip(times, times[1:])
-            ),
-            default=0.0,
-        )
+        releases = sorted(self._releases)
+        longest = 0.0
+        for before, after in zip(times, times[1:]):
+            if after - before > longest:      # or it does not matter what happened in between
+                last = bisect_right(releases, after)
+                longest = max(
+                    longest, after - (max(before, releases[last - 1]) if last else before)
+                )
+        return longest
 
     def _quiet_for(self, now: float) -> float:
         """Not a single document lost for this long, with the same ones standing still."""
@@ -425,6 +454,16 @@ class Trial:
         results = self._after_a_while(everybody, now)
         if results:
             return results
+        if self._over is not None:
+            late, when = self._over
+            if self._harm_since(when + GRACE, now) >= ENOUGH_HARM:
+                self._over = None
+                if now - when < REOPEN_SEC:                  # so it was not him
+                    self._guilty.pop((late.pid, late.created), None)
+                    self._behavior.disown(late.pid)
+            elif min(now, self._known_until()) - when < REOPEN_SEC:
+                # Most of what is done in no time comes to light only after he has been named.
+                self._behavior.adopt(late)
         if self._last_stop > self._releases[-1] or self._parole in self._seen:
             self._parole = None               # somebody has been stopped since then
         goes_on = self._harm_since(self._last_change, now) >= ENOUGH_HARM
@@ -441,8 +480,6 @@ class Trial:
             if self._quiet_for(now) >= self._quiet_needed(PAROLE_SEC):
                 self._parole = None
             return self._settle_doubts(everybody, goes_on, now)
-        if self._is_not_our_case(held):
-            return []
         if self._found_at > max(record.since for record in held):
             # One that kept being woken up, for instance.  If these had a hand in it as
             # well, it will not take long to find out.
@@ -471,15 +508,6 @@ class Trial:
         if self._quiet_for(now) < self._quiet_needed(QUIET_SEC, _who(suspect)):
             return []
         return self._conclude(suspect, now)
-
-    def _is_not_our_case(self, held: Iterable[SuspendedProcess]) -> bool:
-        """Another Aegis is examining them for what happened where we are not looking.
-
-        Seen from here it is quiet, with or without them.  That is no reason to let them go.
-        """
-        return not self._harm_since(self._first_stop - QUIET_LONGEST, time.time()) and all(
-            self._responder.is_examined_elsewhere(record) for record in held
-        )
 
     def _excuse_the_idle(
         self, held: Iterable[SuspendedProcess], now: float
@@ -556,9 +584,12 @@ class Trial:
         """It has been quiet for long enough with only this one standing still."""
         if not self._became_quiet_with(record):
             self._patience = min(self._patience * 2, 16.0)
-            return self._let_go(
+            results = self._let_go(
                 [record], "niszczenie plików ustało z innego powodu niż jego wstrzymanie", now
             )
+            if (rival := self._ended_just_then(record)) is not None:
+                self._put_down_to_the_late(rival, record.since)
+            return results
         self._convicted[_who(record)] = now
         return self._found(record, beyond_doubt=False)
 
@@ -588,12 +619,43 @@ class Trial:
             return True                       # caught in the act in any case
         return bool(before) and self._explains(
             before[-1], (when for stopped, when in self._stops if stopped == who)
-        )
+        ) and self._ended_just_then(record) is None
 
-    def _explains(self, last: float, stops: Iterable[float]) -> bool:
-        """Is one of these why no document was lost any more after the *last* one?"""
+    def _explains(self, last: float, stops: Iterable[float], *, within: float = 0.0) -> bool:
+        """Is one of these why no document was lost any more after the *last* one?
+
+        Or may it be, if they are only known to within that many seconds?
+        """
         soon = max(CAUSED_WITHIN, self._pace() * 5)
-        return any(last - GRACE <= stop <= last + soon for stop in stops)
+        return any(last - GRACE <= stop <= last + soon + within for stop in stops)
+
+    def _ended_just_then(self, record: SuspendedProcess) -> ProcessInfo | None:
+        """Somebody just as likely to be behind it who has ended when it became quiet.
+
+        It would have, then, whoever was suspended.
+        """
+        before = self._times(until=record.since + GRACE)
+        if not before or self._seen_at_it(record.pid) >= ENOUGH_HARM:
+            return None
+        for rival in self._tracker.rivals(record.pid, RUINED):
+            who = rival.pid, rival.created
+            ended = self._tracker.when_ended(rival.pid)
+            if who in self._alibi or who in self._harmless or ended is None:
+                continue
+            if any(
+                stopped == who and ended[0] - GRACE <= when <= ended[1] + GRACE
+                for stopped, when in self._stops
+            ):
+                continue                      # it was us who put an end to what he was doing
+            if self._explains(before[-1], [ended[1]], within=ended[1] - ended[0]):
+                return rival
+        return None
+
+    def _put_down_to_the_late(self, who: ProcessInfo, when: float) -> None:
+        """He is held to be behind it unless it goes on, although he had ended by himself."""
+        self._behavior.adopt(who)
+        self._over = who, when
+        self._guilty[(who.pid, who.created)] = self._found_at = time.time()
 
     def _came_back_with_it(self) -> bool:
         """Did it start again as soon as one was let go, after a much longer quiet?"""
@@ -758,10 +820,7 @@ class Trial:
         for record in self._standing_still():
             if _who(record) in self._doubted:
                 results += self._guilty_all_the_same(record, ask=True)
-        held = [
-            record for record in self._on_trial()
-            if not self._responder.is_examined_elsewhere(record)
-        ]
+        held = self._on_trial()
         if not held:
             return results
         guilty = min(held, key=self._suspicion())
@@ -797,21 +856,51 @@ class Trial:
             suspects = [
                 suspect for suspect in everybody
                 if not self._responder.is_let_go(suspect.pid, suspect.created)
-            ][:room]
+            ]
             if not suspects:
                 return []                     # the user's own doing, so nobody else's
+            for suspect in suspects:
+                ended = self._tracker.when_ended(suspect.pid)
+                if ended is None:
+                    continue
+                if self._harm_since(ended[1] + GRACE, now) < ENOUGH_HARM:
+                    self._last_stop = max(self._last_stop, ended[1])
+                    self._put_down_to_the_late(suspect, ended[1])
+                    return []
+                passed_over.add(suspect.pid)
+            suspects = [suspect for suspect in suspects if suspect.pid not in passed_over][:room]
+            if not suspects:
+                continue
             passed_over |= {suspect.pid for suspect in suspects}
             results = self._suspend_all(suspects)
             if results:
                 self._standing_still()
                 return results
+        self._point_out_the_go_between(now)
         return []
+
+    def _point_out_the_go_between(self, now: float) -> None:
+        """Nobody is left who could be put to the test.  Is there somebody who cannot be?
+
+        Whoever serves a drive (:mod:`aegis.realtime.drives`) writes what others have him
+        write.  If none of those turns up for a while, it may be his own work after all, and
+        the user is the only one who can do anything about that.
+        """
+        since, last = self._nobody or (now, now)
+        if now - last > STILL_NOBODY:
+            since = now                       # that was another time
+        self._nobody = since, now
+        who = self._tracker.go_between(RUINED)
+        if who is not None and now - since >= STILL_NOBODY:
+            self._behavior.adopt(who)
 
     def _suspend_all(self, suspects: Iterable[ProcessInfo]) -> list[ActionResult]:
         """The same charges against each of them: it could be the work of any."""
         results: list[ActionResult] = []
         charges: ProcessVerdict | None = None
         for suspect in suspects:
+            if self._responder.serves_a_drive(suspect.pid):
+                continue                      # only found out now, see _point_out_the_go_between()
             if charges is None:
                 self._behavior.adopt(suspect)
                 seen = self._behavior.verdict_for(suspect.pid)

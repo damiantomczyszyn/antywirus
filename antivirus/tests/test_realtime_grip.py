@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from aegis.realtime.grip import Grip, find_waker
+from aegis.realtime.grip import Grip, _wakings, find_waker
 from conftest import process_state
 from test_realtime_responder import BUSY, WAKER
 
@@ -71,8 +71,10 @@ def test_who_is_held_down_gets_nothing_done(run, busy):
             time.sleep(0.1)
             held = min(held, progress(0.3))
             grip.has_stirred(grip.held)
-            time.sleep(0.05)
-            assert grip.has_stirred(grip.held), "widać, że ktoś próbuje"
+            deadline = time.monotonic() + 2.0            # the one who is held waits for his turn, too
+            while not (stirred := grip.has_stirred(grip.held)) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert stirred, "widać, że ktoś próbuje"
             assert grip.hold(()) == {process.pid} and grip.held == set()
             if held <= free / 3:
                 break
@@ -103,8 +105,8 @@ def test_nobody_is_held_for_good(run, busy, tmp_path):
     process, _progress = busy
     aegis = subprocess.Popen(
         [sys.executable, "-c",
-         "import sys, time; from aegis.realtime.grip import Grip; g = Grip()\n"
-         "g.hold({int(sys.argv[1])}); print(*g.workers, flush=True); time.sleep(60)",
+         "import sys, time; from aegis.core.helpers import ours; from aegis.realtime.grip import "
+         "Grip; Grip().hold({int(sys.argv[1])}); print(*ours(), flush=True); time.sleep(60)",
          str(process.pid)],
         stdout=subprocess.PIPE, text=True, cwd=ROOT,
     )
@@ -122,14 +124,17 @@ def test_nobody_is_held_for_good(run, busy, tmp_path):
     assert process_state(process.pid) != "T"
 
 
-@pytest.mark.parametrize("pause", [0, 0.002], ids=["bez przerwy", "co 2 ms"])
-def test_the_waker_is_found_among_others(run, busy, pause):
+@pytest.mark.parametrize("pause, before", [
+    (0, ""), (0.002, ""), (0.002, "import ctypes; ctypes.CDLL(None).prctl(4, 0)\n"),
+], ids=["bez przerwy", "co 2 ms", "nikt nie zajrzy"])
+def test_the_waker_is_found_among_others(run, busy, pause, before):
     """Some of them are just as busy.  They stand still for a moment, and that is all."""
     process, _progress = busy
     others = [run("while True: pass"), run("import time\nwhile True: time.sleep(0.001)")]
-    waker = run(WAKER, process.pid, pause)
-    time.sleep(0.2)
-    os.kill(process.pid, signal.SIGSTOP)
+    waker = run(before + WAKER, process.pid, pause)
+    deadline = time.monotonic() + 10
+    while not _wakings(process.pid, 0.01) and time.monotonic() < deadline:
+        pass                                 # it has not begun yet
     found = {find_waker(process.pid, {os.getpid()}) for _ in range(5)}
     assert found - {None} == {waker.pid}, f"inni: {[other.pid for other in others]}"
     assert "T" not in {process_state(other.pid) for other in (*others, waker)}

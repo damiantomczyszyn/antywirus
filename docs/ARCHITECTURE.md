@@ -72,7 +72,9 @@ otwierane z limitami głębokości, liczby plików i rozmiaru, żeby bomba dekom
 nie zapchała pamięci.
 
 * **Adresy z listy zagrożeń** są szukane tylko w tym, co da się uruchomić: w skryptach
-  i programach, także w archiwach. Liczy się dokładnie ten adres, a nie jego serwer,
+  i programach, także w archiwach. Zdradza to nazwa albo pierwsze bajty. Tekst bez
+  rozszerzenia i bez `#!` uchodzi za notatkę, bo tak wyglądają też skrzynka pocztowa
+  i historia przeglądarki. Liczy się dokładnie ten adres, a nie jego serwer,
   bo ten może należeć do szkoły, na której stronę ktoś się kiedyś włamał. Plik, który
   wymienia ponad 64 serwery, sam jest listą adresów i niczego z nich nie pobiera.
 * **Czego nie sprawdzono, o tym jest mowa.** Plik nieczytelny, za duży albo
@@ -97,7 +99,8 @@ nie zapchała pamięci.
 * **Zaufane pliki.** Plik przywrócony z kwarantanny jest zapamiętany po skrócie
   SHA-256, bo inaczej ochrona zabrałaby go sekundę później. Zmiana choćby
   jednego bajtu unieważnia zaufanie. Spakowany jest wciąż tym samym plikiem, więc
-  archiwum nie trafia przez niego do kwarantanny.
+  archiwum nie trafia przez niego do kwarantanny. Zaufanie dotyczy zawartości, a nie
+  zachowania: na program, który niszczy dokumenty, ochrona i tak zareaguje.
 * **Własny program zostaje w całości.** Pliki działającego Aegis są pełne tego, czego
   szuka, więc poszlaki w ich budowie się nie liczą; sygnatury tak. Do kwarantanny ani do
   usunięcia i tak nie trafią, bo bez nich nie byłoby czym ich przywrócić.
@@ -111,36 +114,62 @@ nie zapchała pamięci.
   z kopii zapasowej nie zniknie za to, co było w niej przedtem. Przywrócony plik
   wraca tam, skąd go zabrano. Jeśli ktoś inny podstawił po drodze dowiązanie, Aegis
   odmawia, bo jako root mógłby usunąć lub utworzyć plik w cudzym katalogu.
+  Niedokończone kopie po przerwanym programie znikają: ze skarbca po godzinie, a z folderu,
+  do którego wracał plik, przy następnym przywracaniu.
+* **Nikt nie dostaje przy okazji nowych praw.** Plik wraca z dawnym właścicielem
+  i prawami, a na Linuksie także z listą dostępu (ACL) i atrybutami. Folder, którego już
+  nie ma, powstaje z takimi prawami, jakie miał. Czego nie dało się odtworzyć, mówi
+  komunikat; prawa są wtedy węższe, nigdy szersze.
 
 ## Baza wirusów — `aegis/intel/`
 
-Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy,
-która jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej
-adres oddany komuś uczciwemu zgłaszałby się w nieskończoność. Sam wskaźnik zostaje,
-dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co innego, liczy się
-ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o tym, co jest
-w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, wielkie wspólne hosty,
-strony, które wymienia co drugi program, zbyt ogólne wzorce i skrót pustego pliku są
-odrzucane, skądkolwiek przyszły.
+Każde źródło ma w bazie własny wpis o każdym swoim wskaźniku. Po pobraniu listy, która
+jest pełnym obrazem stanu, wpisy z niej wycofane znikają też u nas — inaczej adres
+oddany komuś uczciwemu zgłaszałby się w nieskończoność. Tylko lista całkiem pusta
+niczego nie wycofuje, bo częściej świadczy o kłopotach serwera niż o końcu zagrożeń. Sam
+wskaźnik zostaje, dopóki podaje go jeszcze ktoś inny. Jeśli źródła mówią o nim co
+innego, liczy się ocena najsurowsza, a z równie surowych ta, która zna nazwę rodziny; o
+tym, co jest w bazie wbudowanej, rozstrzyga zawsze ona. Prywatne adresy IP, publiczne
+serwery DNS, wielkie wspólne hosty, strony, które wymienia co drugi program, zbyt ogólne
+wzorce i skrót pustego pliku są odrzucane, skądkolwiek przyszły. Tak samo końcówki,
+które należą do wszystkich, jak `com.pl` czy `github.io`, bo domena na liście obejmuje
+wszystkie nazwy pod nią. Same te nazwy przechodzą: `zly.github.io` ma swojego
+właściciela.
 
 Zapis dużej listy trwa kilka sekund, ale nikt na niego nie czeka: każdy, kto o coś pyta
 — ochrona przy każdym pliku i połączeniu — ma własne połączenie z bazą i do końca zapisu
 widzi jej poprzedni stan.
 
+Każde źródło ma własną datę. To, że jedno odpowiada, nic nie mówi o pozostałych: mogą od
+miesiąca nie przyjmować klucza. Samoczynna aktualizacja pobiera więc te z włączonych,
+których ostatnie udane pobranie jest starsze niż ustawiony odstęp, a te, z którymi się nie
+udało, próbuje pobrać ponownie po godzinie. *Pulpit* wymienia z nazwy źródła
+przestarzałe i nigdy niepobrane i mówi dlaczego. Jeśli serwer zawiódł dopiero dziś, a lista
+z wczoraj nadal działa, jest to uwaga, a nie ostrzeżenie.
+
+Źródła, które wymagają klucza, są wyłączone, dopóki go nie ma. Wpisanie go w oknie włącza
+je i pobiera, z wyjątkiem tych, które użytkownik wyłączył mimo klucza (`feeds_declined`).
+
 Wyłączenie źródła usuwa jego wpisy, bo nikt by ich już nie odświeżał. Skróty
 z MalwareBazaar i ClamAV zbierają się z dnia na dzień i nie da się ich pobrać drugi
 raz, dlatego zostają. Usuwa je dopiero polecenie `aegis db remove`.
 
-Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db`, a nowa baza
-zaczyna od wskaźników wbudowanych; najbliższa aktualizacja pobiera całą resztę.
-Baza zajęta, niedostępna albo na pełnym dysku nie jest uszkodzona i zostaje na
-miejscu.
+Uszkodzony plik bazy jest odkładany jako `signatures.uszkodzona.db` i zaczyna się nowa
+baza. Przechodzi do niej wszystko, co da się jeszcze odczytać, bo skrótów z MalwareBazaar
+i ClamAV ani własnych list nikt nie pobierze drugi raz. Jedna zepsuta strona pliku
+kosztuje zwykle najwyżej kilkadziesiąt wskaźników. Tylko bez pierwszej, z opisem całego
+pliku, nie da się odczytać niczego. Listy z internetu pobiera od nowa najbliższa
+aktualizacja. Co się stało, mówi *Pulpit* i każde polecenie, dopóki ktoś tego nie
+przeczyta, bo pierwsze mogło się na to natknąć zadanie, którego wyniku nikt nie ogląda.
+Wyniki `scan --json` i `update --json` mają to w polu `notices`. Baza zajęta, niedostępna
+albo na pełnym dysku nie jest uszkodzona i zostaje na miejscu.
 
 To, co się zapisuje, jest przez chwilę na dysku dwa razy: w dzienniku i w bazie. Dlatego
 Aegis najpierw sprawdza, czy starczy miejsca, a jeśli nie, mówi o tym i zostawia listę,
 która jest. Na dysku pełnym do ostatniego bajtu nie da się bazy nawet otworzyć do
 odczytu, więc skanowanie i ochrona pracują wtedy na jej kopii w pamięci, dopóki nie
-zwolni się miejsce.
+zwolni się miejsce. Jeśli jest przy tym uszkodzona, zostają im do tego czasu tylko
+wskaźniki wbudowane.
 
 Pobieranie idzie tylko po HTTPS, również po przekierowaniu, z limitem rozmiaru
 (także po rozpakowaniu) i czasu. Lista urwana w połowie nie uchodzi za pełną:
@@ -150,16 +179,113 @@ błąd źródła, a nie aktualizacja. Klucz API jest wycinany z komunikatów o b
 
 ## Ochrona w czasie rzeczywistym — `aegis/realtime/`
 
+### Czego pilnuje? (`watcher.py`)
+
+O każdej zmianie w pilnowanych folderach i we wszystkim, co leży głębiej, zawiadamia
+jądro, przez paczkę `watchdog`. Bez niej Aegis przegląda foldery sam (`rounds.py`).
+
+* **Przeglądanie.** Porównuje rozmiary i daty wszystkich plików, na co wolno mu zużyć
+  dziesiątą część jednego rdzenia. Przy 200 000 plików (ok. 80 MB pamięci) pełny obieg
+  trwa przez to jakieś 20 sekund. Gdy giną dokumenty albo jakiś program stoi na próbie,
+  wolno mu zużyć połowę rdzenia. Szybciej widać to, co zdradza data folderu — pliki
+  dodane, usunięte i przemianowane. Razem z nią Aegis pyta o część plików z różnych
+  folderów, za każdym razem inną: kto niszczy je po kolei, na tego trafi się, zanim
+  porównane będą wszystkie. Gdy folderów są dziesiątki tysięcy, nawet na pytanie
+  o wszystkie daty trzeba czekać, więc w przerwach Aegis pyta o niektóre foldery
+  i pliki z całego drzewa. Tam, gdzie coś się właśnie działo, i w folderach obok
+  zagląda co chwilę. Mały pilnowany folder nie czeka na duży, a dawne foldery nie
+  czekają, aż obejrzane będą tysiące nowych plików z archiwum: Aegis zagląda do nich
+  w przerwach. Jeśli ktoś zapisze w pliku coś równie długiego i cofnie jego datę, Aegis
+  zauważy najwyżej, że dokument został zniszczony; wirusa w takim pliku znajdzie dopiero
+  skanowanie. Pamiętany jest najwyżej milion plików; gdy jest ich więcej, każdy
+  pilnowany folder ma swój przydział, a te, w których coś zostało pominięte, wymieniają
+  pulpit i `aegis realtime`.
+* **Obchód.** Jądro nie mówi wszystkiego. O pliku zapisanym przez inną jego nazwę
+  (twarde dowiązanie poza pilnowanym folderem) milczy, a gdy dzieje się zbyt wiele
+  naraz, część zawiadomień przepada. Dlatego obok nich Aegis też porównuje rozmiary
+  i daty (`patrol.py`), tylko powoli: przy kilku tysiącach plików co 5 sekund, przy
+  stu tysiącach mniej więcej co minutę, a gdy giną dokumenty i jądro o tym milczy,
+  co parę sekund. To, czego nikt jeszcze nie oglądał, idzie tą samą drogą co każda
+  inna zmiana. Bywa też, że zawiadomienia są, ale spóźnione: gdy rozpakowuje się
+  30 000 małych plików, te o dokumentach stoją w kolejce za nowymi i przychodzą po
+  kilku sekundach. Na ten czas Aegis co chwilę pyta o część plików, które już zna,
+  i nie czeka, aż jądro o nich powie. O nowych plikach i o usuniętych wciąż dowiaduje
+  się od jądra, chyba że jeden jest zaszyfrowaną kopią drugiego. Zdradza to nazwa
+  (`umowa.txt.locked`) albo długość: szyfrowanie wydłuża każdy plik o tyle samo. Kto
+  w tych kilku sekundach odkłada kopie do innego folderu pod obcymi nazwami albo
+  wydłuża każdą inaczej, ten zdąży, a Aegis dopiero potem powie, co przepadło. Zanim
+  jednak uzna dokument za usunięty, szuka go w folderach, w których coś się ostatnio
+  zmieniło, najpierw w najbliższych i tam, gdzie znalazły się poprzednie: kto sam
+  szyfruje swoje pliki, ten często odkłada oryginały gdzie indziej. Ma na to dwie
+  sekundy, więc wśród dziesiątek tysięcy folderów może nie trafić na te odłożone
+  daleko i głęboko.
+* **Limit.** Linux pilnuje każdego folderu z osobna, a miejsca na to ma tyle, ile
+  pozwala limit wspólny dla wszystkich programów użytkownika. Foldery, dla których go
+  zabrakło, Aegis przegląda sam, jak bez `watchdog`, i pisze w dzienniku, który limit
+  podnieść. Dokument przeniesiony z takiego folderu do pilnowanego przez jądro uchodzi
+  wtedy za usunięty. To, co pomijane, na przykład `/proc`, miejsca nie zajmuje (`watches.py`).
+* **Dyski.** O pendrivie podłączonym w pilnowanym folderze jądro nie zawiadamia, więc
+  Aegis co dwie sekundy zagląda do listy dysków (`mounts.py`). Nowy jest odtąd
+  pilnowany, a pliki na nim sprawdzane. Dysku sieciowego Aegis tylko pilnuje: zajrzeć
+  do wszystkich plików to pobrać je wszystkie. Zmian zrobionych na nim z innego
+  komputera jądro nie zgłasza, a obchód go omija, więc tych nie widać.
+* **Dowiązania.** Pilnowany folder może być dowiązaniem; liczy się miejsce, do którego
+  prowadzi. Za dowiązaniami napotkanymi po drodze Aegis nie idzie, bo mogą prowadzić
+  dokądkolwiek, także z powrotem do góry.
+* **Kolejność.** Zmianę dokumentu Aegis rozpatruje przed nowymi plikami, choćby
+  rozpakowywały się ich właśnie tysiące: kto niszczy dokumenty, ten nie poczeka.
+  Tak samo jest z kopią nazwaną od dokumentu i ze zniknięciem jego samego. Kopia może
+  się jednak nazywać dowolnie. Gdy więc dokument znika, a nowe pliki stoją w kolejce,
+  Aegis najpierw ogląda te, które przyszły tuż przed tym. Jeśli żaden z nich nie jest
+  szumem, usunięcie czeka, aż obejrzane będą wszystkie starsze: osobno ani kopia, ani
+  zniknięcie nic nie znaczą. Gdy szum się znajdzie, dalsze kopie i zniknięcia idą na
+  zmianę. Nowe pliki, które nie zmieściły się w kolejce, są sprawdzane później; dla zmian
+  dokumentów jest w niej osobne miejsce.
+* **Nowa ścieżka.** W folderze, który dostał inną nazwę, leżą te same pliki, więc
+  Aegis nie sprawdza ich od nowa. Wyjątkiem są te, które jeszcze na to czekały: wiele
+  programów rozpakowuje archiwum pod nazwą tymczasową, a właściwą nadaje na końcu.
+  Pojedynczy przemianowany plik do 64 KB też nie jest sprawdzany drugi raz, jeśli ma tę
+  samą treść, chyba że nazwa mówi teraz co innego (`faktura.txt.bat`) albo baza wie
+  więcej niż wtedy. Większy jest: ten sam rozmiar i ta sama data nie dowodzą, że nikt
+  nic w nim nie zapisał, bo datę może cofnąć każdy program.
+
 ### Zachowanie (`behavior.py`)
 
 Dwanaście reguł patrzy na zdarzenia każdego procesu osobno. Najważniejsza,
 `encrypt_in_place`, pyta, czy **dokument zamienił się w szum**: treść przestała
 pasować do rozszerzenia (`filetypes.py`), jej losowość gwałtownie wzrosła albo
 zostały same zera. Sama wysoka losowość niczego nie dowodzi — tak wyglądają zdjęcia,
-archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64)
-udaje tekst, a plik z nietkniętym początkiem zachowuje swoją sygnaturę. Dlatego
-dokument sprawdzany jest także dalej: czy tekst pozostaje tekstem, a kolejne części
-archiwum albo zdjęcia są tam, gdzie powinny.
+archiwa i pliki `.docx`. Niska też nie uspokaja: szum zapisany literami (base64,
+base85, szesnastkowo) udaje tekst, a plik z nietkniętym początkiem zachowuje swoją
+sygnaturę. Dlatego sygnatura liczy się tylko wtedy, gdy pasuje do niej to, co po niej
+następuje (`formats.py`).
+
+Nietknięte bywa nawet pierwsze 64 KB, bo tak szyfruje się szybciej, a pliku i tak nikt już
+nie otworzy. Większość formatów mówi jednak, co ma być dalej, więc długi dokument sprawdzany
+jest w kilkunastu miejscach (`structure.py`): czy tekst pozostaje tekstem, a wnętrze zdjęcia
+JPEG wnętrzem zdjęcia; czy części archiwum (jest nim też `.docx`, `.xlsx` i `.odt`) oraz
+pliku PDF są tam, gdzie mówi spis na końcu, i czy dają się rozpakować; czy zgadzają się
+długości i sumy kontrolne w PNG. Zmienić mogą się naraz tysiące plików, więc z jednego
+Aegis czyta najwyżej 1 MB, co trwa kilka milisekund. Same zera w środku to nie szkoda, tylko
+miejsce na część, która jeszcze nie dotarła.
+
+Zniszczyć dokument można też bez szumu. Stracony jest więc również ten,
+
+* w którym jest coś, czego nikt nie trzyma pod taką nazwą: zdjęcie w umowie, tekst
+  w zdjęciu. Zdjęcie w innym formacie albo strona skompresowana dla serwera to nie to,
+  podobnie jak `raport.xls`, który od początku był stroną internetową;
+* który stał się identyczny z co najmniej czterema innymi, choć dotąd miały różną
+  długość. Teksty muszą być do tego trzech różnych typów, bo krótkie bywają takie same;
+* którego nie da się już odczytać, bo ktoś go zapisał, a potem odebrał prawa do niego
+  albo do jego folderu;
+* po którym zostało tylko archiwum ZIP z hasłem, zrobione z niego jednego.
+
+Dokument uaktualniany powoli, na przykład przez słabe łącze, przez chwilę wygląda jak
+ucięty. Dopóki jakiś program ma go otwartego do zapisu, Aegis nie ocenia więc tego, czego
+w nim jeszcze brakuje (`unfinished.py`): czeka, aż plik zostanie zamknięty albo przez
+minutę nic w nim nie przybędzie. Szum liczy się od razu, a gdy takich plików jest naraz
+więcej niż 50, nikt na nie nie czeka. Kto ma otwarty plik, wiadomo tylko w Linuksie; gdzie
+indziej wystarczy 0,3 s bez zapisu.
 
 Reguły ilościowe (dużo zapisów, dużo usunięć) same nie wywołują alarmu, bo tyle
 samo robi rozpakowanie archiwum. Liczą się dopiero razem z czymś przekonującym;
@@ -171,8 +297,8 @@ Nowy plik pełen szumu nikomu nie szkodzi: tak wygląda zaszyfrowana kopia pobie
 z serwera. Ten sam szum w miejscu umowy to umowa stracona. Rejestr pamięta więc,
 które pliki są dokumentami:
 
-* **zastane przy włączeniu ochrony**, jeśli ich rozszerzenie coś obiecuje. Nikt do
-  nich nie zagląda, bo przy stu tysiącach plików trwałoby to za długo;
+* **zastane przy włączeniu ochrony**, jeśli ich rozszerzenie coś obiecuje. Ochrona nie
+  może czekać, aż ktoś zajrzy do stu tysięcy plików, więc na początku liczy się nazwa;
 * **nowsze**, gdy ich treść okazała się w porządku. Pobierany plik staje się
   dokumentem dopiero na końcu.
 
@@ -181,17 +307,64 @@ kopia obok oryginału liczy się dopiero wtedy, gdy oryginał zniknie, a przesta
 liczyć, gdy znika i ona, bo wtedy ktoś po prostu czyści folder. Dokument zabrany
 z folderu i oddany jako szum to także strata.
 
-Spis powstaje w tle i ochrona na niego nie czeka: sto tysięcy plików to poniżej
-sekundy i ok. 10 MB pamięci. Plik *utworzony*, zanim spis dotarł do jego folderu,
-uchodzi za nowy, a *zmieniony* za zastany.
+Spis powstaje w tle, przy pierwszym obchodzie, i ochrona na niego nie czeka: sto
+tysięcy plików to niecałe dwie sekundy i ok. 25 MB pamięci. Plik *utworzony*, zanim
+spis dotarł do jego folderu, uchodzi za nowy, a *zmieniony* za zastany.
+
+Nazwa potrafi jednak zwieść. Niektóre programy trzymają zaszyfrowane notatki w plikach
+`.json`, a `vim -x` zostawia szum w `.txt`, więc każdy zapis wyglądał jak kolejny
+zniszczony dokument. Gdy spis jest gotowy, Aegis przegląda więc bez pośpiechu to, co
+zastał (`before.py`): najwyżej 20 tysięcy plików, zaczynając od najświeższego każdego typu
+w każdym folderze. Co już wtedy było szumem, tego nie można stracić. Każdy plik odpowiada
+tylko za siebie, a zmienionych po włączeniu ochrony to nie dotyczy: gdy połowa folderu
+została właśnie zaszyfrowana, druga połowa nadal jest do stracenia. Kto zapisze co
+najmniej trzy takie pliki w pierwszych sekundach, zanim ktoś do nich zajrzy, wywoła
+fałszywy alarm. Podobnie ten, kto zapisze na nowo co najmniej trzy długie zdjęcia od dawna
+uszkodzone w środku, na przykład przez zepsutą kartę pamięci, bo ten przegląd czyta tylko
+początek i koniec każdego pliku.
+
+### Kopia pod inną nazwą (`swaps.py`)
+
+Wiele programów szyfrujących nie rusza oryginału, tylko zapisuje zaszyfrowaną kopię
+i dopiero potem go kasuje. `umowa.docx.locked` widać od razu, ale kopia pod losową
+nazwą wygląda tak samo jak kopia zapasowa pobrana z serwera. Dokumenty też kasuje się
+co dzień, więc jedno po drugim nadal niczego nie dowodzi.
+
+Zdradza ją długość. Szyfrowanie niczego nie pomija, a do każdego pliku dodaje tyle samo.
+Rejestr pamięta więc, ile bajtów miał każdy dokument. Jeśli co najmniej trzem usuniętym
+odpowiadają nowe pliki pełne szumu, wszystkie dłuższe dokładnie o tyle samo, i trudno
+uznać to za przypadek, to są ich zaszyfrowane kopie. Kopia zapasowa ma natomiast nadal
+swoje oryginały: dopóki większość z nich jest na miejscu, nic nie zginęło. Program, który
+najpierw kopiuje wszystko, a potem kasuje, zdradza się dlatego dopiero po mniej więcej
+dwóch piątych plików.
+
+Kto spakuje wszystko do jednego zaszyfrowanego pliku, zostawia mniej śladów: tylko plik tak
+długi jak wszystkie usunięte dokumenty razem. Aegis porównuje to dwie sekundy po ostatnim
+usunięciu i tylko wtedy, gdy dokumentów jest co najmniej dziesięć i na tyle dużych, że trudno
+o przypadek. Tak samo postępuje jednak ktoś, kto odkłada stare sprawy do zaszyfrowanego
+archiwum, więc kończy się na ostrzeżeniu i nikt nie zostaje zatrzymany.
 
 Tak nie da się zauważyć:
 
 * zniszczenia pliku bez rozszerzenia albo z nieznanym, którego nikt nie zmieniał,
   odkąd włączono ochronę — nie wiadomo, co w nim było;
-* szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi, na przykład
-  w filmach, muzyce i obrazach GIF;
-* samego kasowania, bo niczym nie różni się od porządków.
+* szumu za nietkniętym początkiem tam, gdzie budowa pliku nic nie mówi albo Aegis jej nie
+  sprawdza: w filmach, muzyce i bazach danych, w obrazach GIF, TIFF i WebP oraz w zdjęciach
+  HEIC i RAW. W dawnych plikach Office'a (`.doc`, `.xls`, `.ppt`) sprawdzany jest tylko
+  szkielet, a plik PDF wcale, jeśli jego spis części od początku był błędny. Niejeden program
+  taki zapisuje, a przeglądarki to znoszą, więc nic z niego nie wynika;
+* małego zniszczonego kawałka długiego dokumentu, jeśli leży między sprawdzanymi miejscami,
+  oraz szumu w środku pliku, który i tak jest zaszyfrowany, bo chroni go hasło;
+* kopii pod obcymi nazwami, jeśli każda jest dłuższa o co innego, bo dokumenty zostały
+  najpierw skompresowane albo dopełnione losowo, oraz jednego archiwum ze wszystkim, jeśli
+  jest skompresowane albo to zwykły ZIP, 7z czy RAR z hasłem;
+* tekstu, w którym litery zamieniono na inne litery, bo to nadal jest tekst, oraz samych
+  tekstów jednego albo dwóch typów, które zastąpiono jednym i tym samym;
+* archiwum 7z albo RAR z hasłem w miejscu dokumentu, bo wygląda jak każde inne;
+* mniej więcej co setnego zdjęcia JPEG z szumem za nietkniętym początkiem, bo szum potrafi
+  przypadkiem zawierać znacznik końca zdjęcia;
+* samego kasowania, bo niczym nie różni się od porządków. Za to samo uchodzi opróżnienie
+  pliku oraz zamazanie go tuż przed usunięciem (`shred -u`).
 
 ### Kto to robi? (`attribution.py`)
 
@@ -211,7 +384,11 @@ procesów. Za jeden program uchodzą:
 * kopie tego samego programu, choćby nie były spokrewnione, a ich pliki nazywały się
   różnie;
 * skrypt i narzędzie, którego używa raz za razem, jak `openssl` osobno dla każdego
-  pliku.
+  pliku. Za `find`, `xargs` i inne narzędzia systemowe skrypt odpowiada od pierwszego
+  razu, bo robią dokładnie to, co w nim napisano;
+* ktoś, kto co kilka plików pisze sobie następcę i od razu go uruchamia. Dwa takie
+  programy mogą nie mieć ze sobą nic wspólnego poza tym, że jeden zrobił drugiego. Gdy
+  zdarza się to drugi raz z rzędu, to już nie przypadek.
 
 Kto natomiast uruchomił coś *raz*, nie odpowiada za to, co ten program zrobił — choć
 system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.
@@ -219,13 +396,35 @@ system właśnie jemu dopisuje zapisy tych, którzy się zakończyli.
 Gdy liczby pasują do kilku programów, rozstrzyga ruch: szkodnik otwiera plik za
 plikiem, a pobieranie czy baza danych trzyma wciąż te same. Jeśli i to nie
 wystarczy, nikt nie zostaje wskazany. Zainstalowane programy, które nie mają
-powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem;
-`openssl` czy `7z` już nie.
+powodu niszczyć plików (przeglądarka, serwer ekranu), są poza podejrzeniem.
+Narzędzia w rodzaju `openssl` czy `7z` już nie, podobnie jak zainstalowane skrypty, bo
+`pip` albo `pytest` wykonują cudzy kod. Nazwa nie znaczy nic: system nazywa proces tak,
+jak nazywa się plik, więc każdy może uruchomić własny skrypt `pipewire` albo `make`.
 
 Gdy liczby nie pasują do nikogo, podejrzany jest program, który ciągle rodzi się na
 nowo. Kto po każdym pliku zmienia numer, znika, zanim uda się odczytać, ile zapisał —
 odczytanie kilkuset procesów trwa dłużej niż jego życie. Aegis patrzy więc przez ułamek
 sekundy tylko na to, kto się pojawia, a kto znika.
+
+**Do niektórych programów nikt nie ma wglądu**, nawet ten, kto je uruchomił: wystarczy
+plik, który wolno uruchomić, ale nie przeczytać (`chmod 111`), albo jedna linia kodu. Nie
+widać wtedy ani liczników, ani otwartych plików. Widać jednak, ile czasu program spędza na
+procesorze, i można go zatrzymać jak każdy inny. Podejrzany jest więc ten, kto pracował za
+każdym razem, gdy ginął dokument, a przedtem nie, choć ustępuje pierwszeństwa tym, do
+których pasują liczby. Rozstrzyga i tak próba. Co taki program mówi o sobie, nie ma
+znaczenia: za część systemu uchodzi tylko wtedy, gdy ma prawa, które mógł mu dać jedynie
+plik zainstalowany przez administratora (tak działa na przykład pulpit GNOME).
+
+**Kto obsługuje dysk, pisze za innych** (`drives.py`). `rclone mount`, sshfs, Cryptomator czy
+AppImage to zwykłe programy, które udają dysk. Cokolwiek ktoś na nim zapisze, zapisuje to
+za niego taki program: tyle samo i w tej samej chwili, więc wygląda jak sprawca. Próba
+niczego by nie rozstrzygnęła, bo razem z nim staje każdy, kto z tego dysku korzysta. Stanąłby
+sprawca, a cisza świadczyłaby przeciw niewłaściwemu, i stanąłby sam Aegis, czekając na kogoś,
+kogo sam zatrzymał. Podejrzani są więc ci, którzy z dysku korzystają. Jeśli nikogo takiego
+nie widać, a dokumenty giną dalej, Aegis wskazuje program obsługujący dysk i mówi, jak go
+zakończyć. Straty spisuje wtedy na konto nieznanego sprawcy. Taki, który nie pozwala do siebie zajrzeć, zdradza się w krótkiej próbie: Aegis
+zatrzymuje go na ułamek sekundy i sprawdza, czy dysk wtedy milknie. Gdyby przy tym stanął
+też cały Aegis, program wznowi osobny proces.
 
 ### Czy to na pewno on? (`trial.py`)
 
@@ -258,6 +457,10 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   liczona tylko do chwili, o której wszystko już wiadomo.
 * **Spóźnione wieści** o plikach zniszczonych tuż przed wstrzymaniem sprawcy nie
   obciążają nikogo innego.
+* **Ktoś inny właśnie się skończył.** Trzydzieści dokumentów można zniszczyć w pół sekundy.
+  Jeśli najbardziej podejrzany skończył się sam, a od tej pory nic nie ginie, nikt nie jest
+  zatrzymywany: strata idzie na jego konto. A gdy skończył się akurat w chwili wstrzymania
+  kogoś innego, cisza nie świadczy przeciw temu drugiemu.
 * **Niszczenie trwa mimo wstrzymania.** To alibi, chyba że wyraźnie zwolniło: wtedy
   sprawców jest kilku i brakuje jeszcze któregoś. Alibi dotyczy tylko tego jednego
   ataku; po minucie spokoju śledztwo zaczyna się z czystą kartą. Może też być pomyłką,
@@ -272,7 +475,9 @@ Najwięcej uwagi wymaga to, co *wygląda* na dowód, a nim nie jest:
   obudził, a na koniec dzieli los winnego.
 
 Na samej ciszy nie opiera się nic nieodwracalnego. Przez minutę wyrok można cofnąć,
-i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach.
+i dopiero potem program jest kończony — jeśli taką reakcję wybrano w ustawieniach. Okno
+i `aegis suspended list` mówią, o której to nastąpi, a w oknie można to jeszcze odłożyć.
+Bez takiej zapowiedzi nie jest kończony nikt, o kogo już zapytano.
 
 Każde śledztwo kończy się najwyżej jednym wyrokiem, a wszyscy pozostali od razu
 wracają do pracy. Jeśli sprawców było dwóch, drugi szybko sam się zdradzi. Niewinny
@@ -293,15 +498,34 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
 * Nie da się wstrzymać ani zakończyć PID 1, samego Aegis, jego przodków, wątków
   jądra ani programów, na których opiera się pulpit.
 * Numery procesów wracają do obiegu, więc każdy jest sprawdzany z czasem startu.
-* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią.
+* Staje cały program: ze wszystkim, co uruchomił, i z każdą działającą kopią. Działa dalej
+  tylko ten, kto obsługuje dysk: może na nim leżeć właśnie ten plik, który Aegis musi teraz
+  przeczytać (tak jest z każdym AppImage). Kogo śledztwo oczyściło, tego „Zakończ” już nie
+  rusza, choćby uruchomił go winny: edytor z tego samego terminala działa dalej. Co wstrzymał
+  sam użytkownik (Ctrl+Z), zostaje wstrzymane.
+* Gdy na próbę staje program z pierwszego planu terminala, na chwilę staje też jego
+  powłoka. Inaczej zabrałaby mu terminal, a po wznowieniu nie umiałby już o nic zapytać.
 * Kto zostanie obudzony przez kogoś innego (system robi to sam po zamknięciu
   terminala), jest zatrzymywany ponownie. Gdy ktoś budzi go uporczywie, Aegis
   przytrzymuje go siłą i doświadczeniem ustala, kto to: zatrzymuje na chwilę
   podejrzanych i patrzy, przy którym budzenie ustaje (`grip.py`). Pomocnik winnego
-  dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym.
+  dzieli jego los; pomocnik podejrzanego sam staje się podejrzanym. Bez pytania
+  kończony jest tylko taki winny, którego ktoś budzi szybciej, niż da się pisać na
+  klawiaturze: kilka razy wpisane `fg` to nie atak, tylko użytkownik, który jeszcze nie
+  zdecydował.
 * Do kwarantanny trafia **skrypt, a nie interpreter** (`programs.py`): przy
   `python3 zly.py` winny jest `zly.py`. Razem z nim trafiają tam jego kopie o tej
-  samej treści: te, z których był uruchamiany, i te, które leżą obok.
+  samej treści: te, z których był uruchamiany, i te, które leżą obok, oraz jego własne
+  narzędzia, na przykład `szyfruj.py`, którego używał w pętli. Skrypt jest szukany tam,
+  gdzie go uruchomiono, a nie tam, dokąd się potem przeniósł. Jeśli pliku nie ma albo nie
+  wiadomo, który to, bo program nie pozwala do siebie zajrzeć, Aegis o tym mówi. Kto pisze
+  sobie następców, ten mógł zapisać jeszcze jednego i nie zdążyć go uruchomić. Taka kopia
+  czasem zostaje na dysku.
+* **AppImage trafia tam w całości**: jako pobrany plik, a nie program wewnątrz niego.
+  Taki plik po uruchomieniu udaje dysk z własną zawartością, więc z tego dysku nie da się
+  niczego usunąć, a chwilę później już go nie ma.
+* Gdy ktoś zabije Aegisa w trakcie próby, podejrzani od razu działają dalej: pilnuje tego
+  osobny proces powłoki (`lifeline.py`), który czeka na koniec Aegisa. Skazani stoją nadal.
 * Winny, który skończył się przed decyzją (choćby przez wyłączenie komputera), zostaje
   na liście, dopóki jego plik jest na dysku: można go przecież uruchomić od nowa.
 * **Kto skończył, zanim dało się go wstrzymać**, też tam trafia. Kilkanaście dokumentów
@@ -311,6 +535,14 @@ użytkownik, w oknie albo poleceniem `aegis suspended`.
   o stracie trzeba się dowiedzieć. Nie ma tam programów zainstalowanych, które nie mają
   powodu niszczyć plików (sprawca jest wtedy nieznany), ani tych, za które użytkownik
   ręczył. Program uruchamiany wiele razy to jeden wpis, a gdy działa znowu, wpis to mówi.
+* **Kogo Aegis nie zatrzymał, choć go znalazł**, ten zostaje na liście z powodem i dopiskiem
+  „nadal działa”. Tak jest, gdy ustawienia każą tylko zgłaszać, gdy zabrakło uprawnień albo
+  gdy to powłoka, z której uruchomiono samego Aegisa. Użytkownik może go stąd zakończyć albo
+  zostawić, a wpis nie znika po 10 minutach, jak poszlaki.
+* **Gdy sprawcy nie udało się ustalić**, na liście zostaje „nieznany program” z numerem 0
+  i spisem zniszczonych dokumentów, aż użytkownik przyjmie to do wiadomości. Poszlaki
+  ważne są 10 minut, a strata nie mija. Jeśli winny znajdzie się później, jego dokumenty
+  znikają z tego wpisu.
 * **Zniszczone dokumenty są spisane.** Plik zaszyfrowany w miejscu zachowuje nazwę, więc
   bez listy nikt by nie wiedział, co odtworzyć z kopii. Wszystkie wymienia dziennik
   (`aegis.log`), gdy tylko zapadnie wyrok albo okaże się, że sprawcy nie widać. Pierwsze
@@ -335,20 +567,40 @@ najpewniej chodzi o to samo miejsce, a kto kliknął zły link, nie może straci
 przeglądarki. Programy, które tylko przeszukują albo pokazują tekst, jak `grep`, są
 pomijane, a te, które skończą się między dwoma porównaniami listy, mogą umknąć.
 
+Ostrzeżenie o programie uruchomionym z katalogu tymczasowego dotyczy też programów innych
+użytkowników, choć bez praw administratora nic się z nimi nie da zrobić.
+
 ## Kilka procesów Aegis naraz
 
 Okno, `aegis realtime` i ręczny skan mogą działać jednocześnie. Wspólny stan leży
 w katalogu danych (`~/.aegis`): baza w SQLite, kwarantanna bez wspólnego indeksu,
 decyzje o wstrzymanych programach w `suspended.json`, znaczniki działającej ochrony
 w `realtime-PID.json`, po jednym na proces. Program wstrzymany przez terminal można
-więc wznowić w oknie. Pliki, które ktoś czyta, zmienia i zapisuje z powrotem, są
-zmieniane na przemian (`locking.py`), żeby nikt nie cofnął decyzji podjętej w tej samej
-chwili gdzie indziej.
+więc wznowić w oknie. Zapisane jest też, jaka zapadła decyzja, dlatego pytanie, które
+wisi na ekranie, przestaje pytać i mówi, co się stało, ktokolwiek zdecydował. Pliki, które
+ktoś czyta, zmienia i zapisuje z powrotem, są zmieniane na przemian (`locking.py`), żeby
+nikt nie cofnął decyzji podjętej w tej samej chwili gdzie indziej.
+
+W znaczniku stoi, których folderów proces pilnuje, co dotąd znalazł i które pliki
+zostawił do decyzji. Ochrona jednego folderu w terminalu nie uchodzi więc za ochronę
+wszystkich: foldery z ustawień, których nie pilnuje nikt, okno i `aegis status`
+wymieniają po nazwie. Liczby i pliki w `aegis status` też są stamtąd, bo samo polecenie
+niczego nie skanuje.
+
+Śledztwo prowadzi zawsze jeden: ten, kto pierwszy kogoś wstrzymał. Gdyby każdy
+wstrzymywał i wypuszczał po swojemu, żaden nie wiedziałby, co z czego wynika. Drugi
+wkracza tylko wtedy, gdy u niego pliki giną dalej, bo tamten może patrzeć na inny folder.
 
 To samo dotyczy decyzji o plikach: zaufania (*Przywróć*) i wykluczeń (*Ignoruj*),
 które leżą w `config.json`. Każdy proces zagląda tam przed oceną kolejnego pliku,
 więc to, co przywrócono w terminalu, nie wróci do kwarantanny za sprawą okna.
 Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
+
+Od razu wszędzie obowiązują też ustawienia źródeł bazy wirusów: które są włączone, klucz
+i jak często aktualizować. Bazę odświeża bowiem ten proces, który pierwszy zauważy, że
+pora, a służy ona wszystkim. Listę usuwa tylko wtedy, gdy plik ustawień mówi wprost, że
+jej źródło jest wyłączone. Gdy pliku nie da się odczytać, obowiązują ustawienia domyślne,
+a te nic nie wiedzą o tym, co włączył użytkownik, więc nic nie jest kasowane.
 
 ## Okno — `aegis/gui/`
 
@@ -356,6 +608,14 @@ Zapisując ustawienia, proces dopisuje tylko to, co sam zmienił.
 ekranu. `app.py` tylko rysuje. Silnik pracuje na wątkach, a Tkinter wolno ruszać
 wyłącznie z głównego, więc wątki *publikują* zdarzenia na `EventBus`, a okno
 odbiera je z kolejki.
+
+Plik, w którym coś znaleziono, a nikt nic z nim nie zrobił, czeka na pulpicie pod
+nagłówkiem *Potrzebna Twoja decyzja*, obok wstrzymanych programów. Nieważne, czy
+znalazło go skanowanie, czy ochrona, także ta w terminalu. Znika stamtąd po decyzji,
+a także wtedy, gdy zniknie z dysku, zostanie wykluczony, trafi do zaufanych (choćby
+jako inna kopia) albo następne skanowanie sprawdzi go w całości i uzna za czysty. Każdy
+proces pamięta o swoich plikach do końca pracy, a `aegis realtime` wymienia je na
+pożegnanie.
 
 ## Fałszywe alarmy
 

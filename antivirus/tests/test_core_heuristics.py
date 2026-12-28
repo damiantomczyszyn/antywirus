@@ -693,6 +693,26 @@ def test_decompression_bomb_hint() -> None:
     assert ":1" in detection.detail
 
 
+MANY = [b"VirtualAllocEx", b"SetWindowsHookEx", b"CryptEncrypt", b"vssadmin delete shadows"]
+FROM_CODES = b"x = " + b"+".join([b"chr(65)"] * 12)
+ZEROS = bytes(12 << 20)
+
+
+@pytest.mark.parametrize("name, data, said", [
+    ("a.bin", bytes(50) + MANY[0] + bytes(50), "w 1 kategorii - "),
+    ("a.bin", bytes(50) + b"\0".join(MANY) + bytes(50), "w 4 kategoriach - "),
+    ("a.js", b"var a = 1;\n" * 9 + b"eval(atob(a));", "(1 przesłanka): "),
+    ("a.js", b"eval(atob(a));\n" * 9 + FROM_CODES, "(2 przesłanki): "),
+    ("a.txt", b"Raport. " * 5120 + os.urandom(4096), "zawiera 1 wysokoentropijny fragment, "),
+    ("a.txt", b"Raport. " * 5120 + os.urandom(8192), "zawiera 2 wysokoentropijne fragmenty, "),
+    ("a.zip", make_zip({"a": ZEROS}), "1 wpis rozpakuje się do 12.0 MiB "),
+    ("a.zip", make_zip({"a": ZEROS, "b": b""}), "2 wpisy rozpakują się do 12.0 MiB "),
+    ("a.zip", make_zip({"a": ZEROS, **{f"b{n}": b"" for n in range(4)}}), "5 wpisów rozpakuje się "),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_hints_are_told_in_correct_polish(name, data, said) -> None:
+    assert said in " ".join(detection.detail for detection in H.analyze(f"/t/{name}", data))
+
+
 def test_normal_archive_is_not_a_bomb() -> None:
     data = make_zip({f"plik{n}.txt": os.urandom(2000) for n in range(20)})
     assert "archive_bomb_hint" not in rules_of(H.analyze("/t/ok.zip", data))

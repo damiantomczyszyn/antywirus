@@ -11,7 +11,7 @@ w [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |---|---|
 | `aegis/models.py` | `Indicator` (wiersz bazy), `Detection` (jedna przesłanka jednej warstwy), `FileVerdict` i `ProcessVerdict` (wynik), `BehaviorEvent`, `ActionResult`, `QuarantineEntry`, `FeedResult`, stałe punktacji |
 | `aegis/events.py` | `EventBus` — silnik publikuje z dowolnego wątku, okno odbiera z kolejki |
-| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie |
+| `aegis/config.py` | `Config` — ustawienia i wszystkie ścieżki; `is_internal(path)` mówi, czego skaner ma nie ruszać, `is_own_program(path)`, co należy do działającego programu, a `is_trusted(sha256)` i `is_excluded(path)`, co postanowił użytkownik, także w innym procesie; `says(name)`, czy ustawienie naprawdę stoi w pliku, czy tylko zastępuje je wartość domyślna |
 | `aegis/engine/verdict.py` | `fuse(detections) -> (wynik, poziom)`, `explain(detections)`, polskie nazwy warstw i poziomów |
 
 ## `aegis/core/` — skanowanie
@@ -29,6 +29,7 @@ SignatureDB(path=None, bus=None)                       # None = baza w pamięci
     .lookup_hash(sha256=, sha1=, md5=) / .lookup_network(host=, url=, ip=)
     .match_bytes(data) / .match_stream(stream) -> [(wskaźnik, pozycja)]
     .listed_addresses(blocks, *, hosts=False) -> [(adres, wskaźnik)]    # w treści programu
+    .notice / .notice_seen()                           # co użytkownik ma wiedzieć o samym pliku
 
 heuristics.analyze(path, data, *, config=None) -> list[Detection]
 
@@ -56,7 +57,9 @@ Quarantine(config, bus=None, scanner=None)             # skaner: do plików zmie
 
 ```python
 IntelUpdater(db, config, bus=None)
-    .update(feed_ids=None, *, force=False) -> list[FeedResult]     # nigdy nie rzuca
+    .update(feed_ids=None, *, force=False, by_name=True) -> list[FeedResult]
+                                                                    # nigdy nie rzuca
+    .due() -> list[str]                                             # co pora pobrać
     .forget(feed_id) -> int                                         # wskaźniki źródła precz
     .available() -> list[dict]
 AVAILABLE_FEEDS: dict[str, FeedSpec]
@@ -74,7 +77,8 @@ a po wyłączeniu źródła znika wszystko, co podawało tylko ono.
 RealtimeMonitor(scanner, config, bus, quarantine, behavior, responder, *, backend=None)
     .start(paths=None, *, background=True) / .stop()
     .drain_once() -> int                   # jeden przebieg; tak działają testy bez wątków
-    .status() / .missing_paths
+    .status() / .missing_paths             # status()["uncovered"]: gdzie plików jest za dużo,
+                                           # ["unwatched"]: czego jądro nie ma jak pilnować
 
 ProcessMonitor(config, bus, behavior, db=None)
     .poll_once() / .poll_connections() -> list[BehaviorEvent]
@@ -85,11 +89,18 @@ BehaviorEngine(config, bus=None, db=None)
     .is_circumstantial(verdict)            # czy wina sprawcy jest tylko wywnioskowana
     .lost_files(pid)                       # dokumenty zniszczone przez ten program
     .encrypted_copy(path)                  # plik uznany za zaszyfrowaną kopię tego
+    .look_back(now)                        # raz po raz: czy wszystko, co właśnie usunięto, jest
+                                           # w jednym zaszyfrowanym pliku?
+    .losses() -> list[(path, when, pid, seen)]   # od ostatniego pytania: po których została
+                                           # już tylko zaszyfrowana kopia albo to samo
+                                           # zdjęcie co po wszystkich innych
 
 Documents()                                # co jest do stracenia? prowadzi go RealtimeMonitor
     .created(path) / .changed(path) / .deleted(path) / .moved(old, new) -> bool
                                            # True: przed tą zmianą był tu dokument
-    .seen(path, fine)                      # ktoś obejrzał treść
+    .seen(path, fine, length=0, odd=False) # ktoś obejrzał treść; odd: nie to, co mówi nazwa
+    .length(path) -> int                   # ile ma bajtów, także krótko po usunięciu; 0: nie wiadomo
+    .is_odd(path) -> bool                  # strona internetowa jako .xls, i to od początku
 
 WriterTracker()                            # kto zmienił te pliki?
     .authors(changes, topic="") -> dict[ścieżka, ProcessInfo]
@@ -107,8 +118,15 @@ Responder(config, bus, quarantine)
     .suspended() -> list[SuspendedProcess] # przy okazji zatrzymuje ponownie obudzonych
     .ended() -> list[(SuspendedProcess, list[int])]   # winni, którzy już nie działają: został
                                            # plik albo nikt nie zdążył ich zatrzymać (got_away),
-                                           # i procesy, jeśli ktoś uruchomił ich od nowa
+                                           # i procesy, jeśli ktoś uruchomił ich od nowa; także
+                                           # ci, którzy działają dalej, bo nikt ich nie zatrzymał
+                                           # (at_large mówi czemu)
     .end_suspended(pid) / .resume_process(pid)
+    .postpone(pid) -> str | None           # nie kończ sam, choć tak mówią ustawienia;
+                                           # napis mówi, czemu jest już na to za późno
+    .unsolved() -> SuspendedProcess | None # co zniszczył ktoś, kogo nie udało się ustalić
+                                           # (pid 0), dopóki użytkownik o tym nie wie
+    .take_note() -> ActionResult           # już wie
     .take_stock(verdicts, others)          # spisuje, co zniszczono i kto uciekł; woła
                                            # RealtimeMonitor, gdy już ucichnie
     .what_became_of(pid, created) -> Outcome | None          # jak się skończyło
@@ -136,6 +154,10 @@ trafia na `EventBus` i do dziennika. Długie operacje (`start_scan`,
 
 `apply_settings(values, shown=...)` stosuje tylko to, co różni się od `shown`, czyli
 od wartości, które formularz pokazał. Reszta mogła się w międzyczasie zmienić.
+
+Kto włączył ochronę, co chwilę woła `keep_mark()`: znacznik `realtime-PID.json` mówi innym
+procesom, których folderów ten pilnuje, co znalazł i których plików nikt nie ruszył.
+`guards()` czyta takie znaczniki.
 
 ## Zasady
 

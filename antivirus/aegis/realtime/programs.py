@@ -15,11 +15,13 @@ from functools import lru_cache
 from itertools import islice
 
 from ..core.helpers import LAUNCHER
+from . import drives
 from .attribution import ProcessInfo
 
 __all__ = [
-    "copies_in", "could_ruin_files", "fingerprint", "identity_of", "is_system_file", "name_of",
-    "program_of", "title_of",
+    "copies_in", "could_ruin_files", "file_of", "fingerprint", "identity_of", "is_installed",
+    "is_interpreter", "is_system_file", "is_terminal", "is_tool", "name_of", "program_of",
+    "script_not_found", "title_of",
 ]
 
 _INTERPRETER = re.compile(
@@ -83,27 +85,66 @@ def is_system_file(path: str) -> bool:
     return os.path.abspath(path).replace("\\", "/").lower().startswith(_SYSTEM)
 
 
+def is_interpreter(path: str) -> bool:
+    """Does it run whatever it is given?  Then what matters is that."""
+    name = os.path.basename(path.replace("\\", "/")).removesuffix(" (deleted)")
+    return _INTERPRETER.fullmatch(name) is not None
+
+
+def is_installed(info: ProcessInfo) -> bool:
+    """Has an administrator put there what this process is running?
+
+    With a script the question is not where its interpreter lies.  The system calls the
+    process by the name of the script, so anybody's own ``pipewire`` or ``make`` goes by
+    the same name as the real one, and by the same executable as every other script.
+    """
+    program = program_of(info) if info.exe else None       # anybody can say who he is
+    if program is None and not is_interpreter(info.exe):
+        program = info.exe.removesuffix(" (deleted)")      # an update has replaced it
+    return bool(program) and is_system_file(program)
+
+
+def is_tool(info: ProcessInfo) -> bool:
+    """One of those that ruin files if they are told to."""
+    program = program_of(info) or ""
+    return is_system_file(program) and _is_tool(program) if program else False
+
+
+def _is_tool(program: str) -> bool:
+    return _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
+
+
 def could_ruin_files(info: ProcessInfo) -> bool:
     """Is it conceivable that this process is destroying documents?
 
     Whatever somebody brought along, code handed to an interpreter, and tools that
-    do as they are told.  Not the rest of what is installed: a browser, a database
-    or the display server may well write as much as the culprit does, but blaming
-    one of those by mistake would do more damage than most malware.
+    do as they are told.  Installed scripts as well: ``pip`` and ``pytest`` are there to run
+    what others have written, within their own process.  Not the rest of what is installed:
+    a browser, a database or the display server may well write as much as the culprit
+    does, but blaming one of those by mistake would do more damage than most malware.
     """
+    if not info.exe:
+        return True                           # nobody knows what it is
     program = program_of(info)
     if program == str(LAUNCHER):
         return False                          # looks into files for us, or for another Aegis
     return (
         program is None
         or not is_system_file(program)
-        or _TOOLS.fullmatch(os.path.basename(program.replace("\\", "/"))) is not None
+        or is_interpreter(info.exe)
+        or _is_tool(program)
     )
 
 
 def program_of(info: ProcessInfo) -> str | None:
     """Path of the program or script behind a process, or ``None``."""
     return _file_or_code(info)[0]
+
+
+def file_of(info: ProcessInfo) -> str | None:
+    """What the user has to get rid of: that program, or the AppImage it is a part of."""
+    path = program_of(info)
+    return path and (drives.image_of(path) or path)
 
 
 def name_of(info: ProcessInfo) -> str:
@@ -120,6 +161,20 @@ def title_of(path: str) -> str:
     """What to call the program in that file.  With ``python3 -m`` its folder has the name."""
     folder, name = os.path.split(path)
     return os.path.basename(folder) or name if name == "__main__.py" else name
+
+
+def is_terminal(info: ProcessInfo) -> bool:
+    """An interpreter without a script or code: somebody is typing, or did so once."""
+    return is_interpreter(info.exe) and _file_or_code(info) == (None, "")
+
+
+def script_not_found(info: ProcessInfo) -> str:
+    """Where the script should be that this process was started with, but is not."""
+    path, code = _file_or_code(info)
+    if path is not None or not code:
+        return ""
+    folder = info.began or info.cwd or os.sep
+    return code if any(code == os.path.join(folder, word) for word in info.argv[1:]) else ""
 
 
 def identity_of(info: ProcessInfo) -> str | None:
@@ -187,6 +242,8 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
     """
     exe = info.exe.removesuffix(" (deleted)")
     name = os.path.basename(exe.replace("\\", "/")) or info.name
+    if not exe and info.argv and not is_interpreter(name):
+        name = os.path.basename(info.argv[0])               # a script goes by its own name
     if not _INTERPRETER.fullmatch(name):
         if exe and os.path.isfile(exe):
             return exe, ""
@@ -194,8 +251,14 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
 
     def existing(path: str) -> str | None:
         path = path.strip('"')
-        full = os.path.normpath(os.path.join(info.cwd or os.sep, path))
-        return full if path and os.path.isfile(full) else None
+        if info.script and os.path.basename(path) == os.path.basename(info.script):
+            return info.script
+        # A name refers to where it was started, wherever it has gone since.
+        for folder in dict.fromkeys((info.began, info.cwd or os.sep)):
+            full = os.path.normpath(os.path.join(folder, path)) if folder else ""
+            if path and full and os.path.isfile(full):
+                return full
+        return None
 
     interpreter = re.split(r"[\d.]", name.lower())[0]
     arguments = iter(info.argv[1:])
@@ -233,7 +296,7 @@ def _file_or_code(info: ProcessInfo) -> tuple[str | None, str]:
     for argument in arguments:
         if argument[:1] not in ("-", "+") or argument == "-":
             script = existing(argument)
-            return script, "" if script else os.path.join(info.cwd or os.sep, argument)
+            return script, "" if script else os.path.join(info.began or info.cwd or os.sep, argument)
         if argument.startswith("--"):
             if argument in _WORDS_CODE:
                 return None, next(arguments, "")

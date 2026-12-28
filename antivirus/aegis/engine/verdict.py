@@ -20,6 +20,8 @@ A single analysis layer is either blind or noisy:
 
 from __future__ import annotations
 
+import errno
+import os
 from collections.abc import Iterable, Sequence
 
 from ..models import (
@@ -33,6 +35,8 @@ from ..models import (
 
 __all__ = [
     "count_pl",
+    "reason_pl",
+    "trouble_pl",
     "LAYER_CAPS",
     "CORROBORATION_BONUS",
     "SECONDARY_WEIGHT",
@@ -60,7 +64,6 @@ SEVERITY_LABELS_PL: dict[Severity, str] = {
     Severity.CRITICAL: "krytyczny",
 }
 
-#: Highest score a single layer may contribute on its own.
 def count_pl(number: int, one: str, few: str, many: str) -> str:
     """*number* with the right one of three Polish forms: 1 plik, 3 pliki, 12 plików."""
     if number == 1:
@@ -72,6 +75,62 @@ def count_pl(number: int, one: str, few: str, many: str) -> str:
     return f"{number} {form}"
 
 
+#: Why the system refuses something.  It says so itself, but in its own language, and that
+#: would stand in the middle of a Polish sentence.  Not every name is known everywhere.
+_REASONS_PL = {
+    getattr(errno, name): reason
+    for name, reason in {
+        "EACCES": "brak uprawnień",
+        "EPERM": "system na to nie pozwala",
+        "EROFS": "ten dysk jest tylko do odczytu",
+        "ENOENT": "nie ma takiego pliku ani katalogu",
+        "EEXIST": "coś o tej nazwie już istnieje",
+        "EISDIR": "to katalog, a nie plik",
+        "ENOTDIR": "na tej ścieżce jest plik zamiast katalogu",
+        "ENOTEMPTY": "katalog nie jest pusty",
+        "ELOOP": "przeszkadza link symboliczny",
+        "ENAMETOOLONG": "za długa nazwa",
+        "EINVAL": "system nie przyjmuje takiej nazwy lub operacji",
+        "ENOSPC": "brak miejsca na dysku",
+        "EDQUOT": "przydzielone miejsce na dysku się skończyło",
+        "EFBIG": "plik jest za duży",
+        "EIO": "błąd odczytu lub zapisu na dysku",
+        "ENXIO": "urządzenie jest niedostępne",
+        "ENODEV": "urządzenie jest niedostępne",
+        "EBUSY": "coś go właśnie używa",
+        "ETXTBSY": "ten program właśnie działa",
+        "EMFILE": "za dużo otwartych plików",
+        "ENFILE": "za dużo otwartych plików",
+        "ENOMEM": "brak pamięci",
+        "ENOTCONN": "dysk sieciowy nie odpowiada",
+        "EHOSTDOWN": "dysk sieciowy nie odpowiada",
+        "ESTALE": "dysk sieciowy nie odpowiada",
+    }.items()
+    if hasattr(errno, name)
+}
+_USED_BY_ANOTHER = (32, 33)                          # by Windows, which calls it EACCES, too
+
+
+def reason_pl(exc: BaseException) -> str:
+    """Why something failed, to stand behind a colon after what it was that failed."""
+    number, said = getattr(exc, "errno", None), getattr(exc, "strerror", None)
+    windows = getattr(exc, "winerror", None)
+    if windows in _USED_BY_ANOTHER:
+        return "używa go inny program"
+    if number in _REASONS_PL and (windows or said == os.strerror(number)):
+        return _REASONS_PL[number]
+    return str(said or exc).rstrip(".")              # Aegis itself has said it, for example
+
+
+def trouble_pl(exc: BaseException) -> str:
+    """The same if nobody was prepared for it, so that nothing else says what it was about."""
+    if not isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc}"
+    where = exc.filename if isinstance(exc.filename, (str, bytes, os.PathLike)) else ""
+    return f"{reason_pl(exc)}: {os.fsdecode(where)}" if where else reason_pl(exc)
+
+
+#: Highest score a single layer may contribute on its own.
 LAYER_CAPS: dict[DetectionLayer, float] = {
     DetectionLayer.SIGNATURE: 100.0,
     DetectionLayer.INTEL: 80.0,

@@ -11,12 +11,15 @@ upstream shows up as a failing test rather than as silently empty updates.
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import hashlib
 import io
 import json
+import pickle
 import socket
 import sqlite3
+import ssl
 import tarfile
 import threading
 import time
@@ -907,8 +910,7 @@ def test_feed_max_indicators_truncates_with_a_warning(
 
     result = IntelUpdater(db, config, bus).update_feed("feodo_aggressive")
     assert result.ok is True
-    assert len(result.indicators) == 10, "must truncate, not fill the disk"
-    assert len(db.rows) == 10
+    assert result.count == len(db.rows) == 10, "must truncate, not fill the disk"
     warnings = [e for e in bus.history() if e.level == "warning"]
     assert any("limit" in e.message for e in warnings)
 
@@ -924,6 +926,28 @@ def test_budget_is_shared_across_feeds_in_one_update(
     assert sum(r.added + r.updated for r in results) <= 3
 
 
+def test_a_reason_with_an_odd_name_in_it_does_not_stop_the_update(monkeypatch, db, config) -> None:
+    """A home folder from a system without UTF-8, and the disk is full."""
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (FEODO_JSON, {"status": "200"}))
+
+    def full(*args: Any) -> None:
+        raise sqlite3.OperationalError("/home/ma\udcb3gosia/.aegis/signatures.db: disk is full")
+
+    monkeypatch.setattr(db, "sync_source", full)
+    [result] = IntelUpdater(db, config).update(["feodo_ipblocklist"])
+    row = next(row for row in IntelUpdater(db, config).available() if row["id"] == "feodo_ipblocklist")
+    assert not result.ok and "ma\udcb3gosia" in row["last_error"] == result.error
+
+
+def test_a_result_does_not_hold_on_to_the_list(monkeypatch, real_db, config) -> None:
+    """The window keeps the last results, and with them it kept some 200 MB."""
+    many = b"\n".join(f"45.10.{n >> 8}.{n & 255}".encode() for n in range(1, 2001))
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kw: (many, {"status": "200"}))
+    results = IntelUpdater(real_db, config).update(["feodo_aggressive", "builtin"])
+    assert [result.to_dict()["count"] for result in results] == [2000, len(baseline.builtin_indicators())]
+    assert len(pickle.dumps(results)) < 2000
+
+
 def test_unknown_feed_id_is_a_result_not_an_exception(db: FakeDB, config: Any) -> None:
     result = IntelUpdater(db, config).update_feed("does_not_exist")
     assert result.ok is False
@@ -934,8 +958,8 @@ def test_builtin_pseudo_feed_needs_no_network(db: FakeDB, config: Any, bus: Any)
     """``builtin`` is in the default config: it must work with no HTTP at all."""
     result = IntelUpdater(db, config, bus).update_feed("builtin")
     assert result.ok is True
-    assert result.added == len(baseline.builtin_indicators())
-    assert all(i.source == "builtin" for i in result.indicators)
+    assert result.added == result.count == len(baseline.builtin_indicators())
+    assert {i.source for i in db.rows.values()} == {"builtin"}
 
 
 def test_available_describes_feeds_for_the_gui(db: FakeDB, config: Any) -> None:
@@ -1096,6 +1120,25 @@ def test_one_bad_line_does_not_spoil_the_rest(feed_id, bad_line, good_line, expe
     assert expected in values(feed_id, bad_line + b"\n" + good_line + b"\n")
 
 
+@pytest.mark.parametrize(
+    "feed_id, odd",
+    [
+        ("feodo_ipblocklist", {"ip_address": "50.16.16.211", "country": "\ud800"}),
+        ("threatfox_recent", {"ioc_value": "x.example.org", "ioc_type": "domain", "threat_type": "\ud800"}),
+        ("threatfox_recent", {"ioc_value": "http://x.example.org/\ud800", "ioc_type": "url"}),
+        ("threatfox_recent", {"ioc_value": "a.example.org", "ioc_type": "domain", "confidence_level": 10**400}),
+    ],
+)
+def test_one_odd_entry_does_not_spoil_the_rest(real_db, config, publisher, feed_id, odd) -> None:
+    """JSON has escapes for halves of characters as well, and there is no way to store them."""
+    config.feed_api_keys = {"abuse.ch": "klucz"}
+    good = {"ip_address": "162.243.103.246", "ioc_value": "zly.example.org", "ioc_type": "domain"}
+    publisher.pages[feed_id] = json.dumps([good, odd]).encode()
+    [result] = IntelUpdater(real_db, config).update([feed_id])
+    assert result.ok, result.error
+    assert {good["ip_address"], good["ioc_value"]} & {i.value for i in real_db.iter_indicators()}
+
+
 def test_a_web_page_is_not_an_empty_list(
     monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
 ) -> None:
@@ -1123,7 +1166,6 @@ GOOD_LISTS = {
 def aged(config: Any, days: float) -> None:
     """As if everything the updater remembers had happened *days* ago."""
     state = json.loads(config.feed_state_path.read_text(encoding="utf-8"))
-    state["last_update"] -= days * 86400
     for entry in state["feeds"].values():
         entry["last_success"] -= days * 86400
     config.feed_state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -1143,6 +1185,7 @@ def test_an_answer_that_is_no_list_is_an_error(
 ) -> None:
     """A stale database passed for fresh, and the next update waited another day."""
     config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id]
     lists(monkeypatch, GOOD_LISTS[feed_id], answer)
     IntelUpdater(real_db, config).update([feed_id])
     before = real_db.stats()["by_source"]
@@ -1167,6 +1210,7 @@ def test_an_answer_that_is_no_list_is_an_error(
 @pytest.mark.parametrize("feed_id", GOOD_LISTS)
 def test_an_empty_list_is_fine(monkeypatch, real_db, config, feed_id: str, answer: bytes) -> None:
     config.abuse_ch_key = "k"
+    config.feeds_enabled = [feed_id]
     lists(monkeypatch, GOOD_LISTS[feed_id], answer)
     updater = IntelUpdater(real_db, config)
     updater.update([feed_id])
@@ -1458,6 +1502,112 @@ def test_an_update_by_another_process_is_noticed(
     assert row["last_count"] == 2
 
 
+def test_an_update_next_to_ours_is_not_forgotten(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    """Whoever was finished last wrote down only what it knew itself, so the other source
+    seemed never to have been fetched."""
+    window, cron = IntelUpdater(db, config), IntelUpdater(db, config)
+
+    def fetch(url: str, **kwargs: Any) -> tuple[bytes, dict[str, str]]:
+        if "aggressive" in url:
+            return FEODO_TXT, {"status": "200"}
+        cron.update(["feodo_aggressive"])                    # while the window is downloading
+        return FEODO_JSON, {"status": "200"}
+
+    monkeypatch.setattr(feeds, "fetch", fetch)
+    window.update(["feodo_ipblocklist"])
+    fetched = {row["id"] for row in IntelUpdater(db, config).available() if row["last_success"]}
+    assert fetched == {"feodo_ipblocklist", "feodo_aggressive"}
+
+
+@pytest.mark.parametrize("feed_id", ["urlhaus_online", "feodo_ipblocklist"])
+def test_the_key_is_only_blamed_where_one_is_needed(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, feed_id: str
+) -> None:
+    def refused(url: str, **kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(url, 403, "Forbidden", _Headers({}), None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(feeds, "fetch", refused)
+    config.abuse_ch_key = "k"
+    updater = IntelUpdater(db, config)
+    needed = feed_id == "urlhaus_online"
+    error = updater.update_feed(feed_id).error
+    assert "403" in error and ("klucz" in error) is needed
+    why = next(row["why"] for row in updater.available() if row["id"] == feed_id)
+    assert "403" in why and ("klucz" in why) is needed
+
+
+@pytest.mark.parametrize(
+    "trouble, said",
+    [
+        (urllib.error.HTTPError("u", 503, "x", None, None), "awaria serwera, HTTP 503"),  # type: ignore[arg-type]
+        (urllib.error.HTTPError("u", 410, "x", None, None), "nie ma listy"),  # type: ignore[arg-type]
+        (urllib.error.HTTPError("u", 429, "x", None, None), "zbyt wiele zapytań"),  # type: ignore[arg-type]
+        (urllib.error.URLError(socket.gaierror(-3, "Temporary failure")), "brak połączenia"),
+        (urllib.error.URLError(ssl.SSLCertVerificationError(1, "expired")), "certyfikat"),
+        (urllib.error.URLError(TimeoutError("timed out")), "nie odpowiada"),
+        (ConnectionResetError(104, "reset"), "brak połączenia"),
+        (feeds._CutOff(), "zanim przyszła cała lista"),
+        (ValueError("nieczytelny strumień gzip"), "nieczytelna odpowiedź"),
+    ],
+)
+def test_the_reason_for_a_failure_fits_into_a_few_words(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, trouble: Exception, said: str
+) -> None:
+    def failing(url: str, **kwargs: Any) -> Any:
+        raise trouble
+
+    monkeypatch.setattr(feeds, "fetch", failing)
+    updater = IntelUpdater(db, config)
+    assert not updater.update_feed("github_curated").ok
+    why = next(row["why"] for row in updater.available() if row["id"] == "github_curated")
+    assert said in why and len(why) < 60 and "http" not in why
+
+
+@pytest.mark.parametrize(
+    "trouble, said",
+    [
+        (urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable")),
+         "brak połączenia z serwerem (sieć jest nieosiągalna)"),
+        (urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")),
+         "brak połączenia z serwerem (odrzuca połączenie)"),
+        (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+         "brak połączenia z serwerem (nie udało się znaleźć jego adresu)"),
+        (urllib.error.URLError(TimeoutError("timed out")), "serwer nie odpowiada"),
+        (urllib.error.HTTPError("u", 404, "Not Found", None, None),  # type: ignore[arg-type]
+         "nie ma listy pod tym adresem, HTTP 404"),
+        (feeds._CutOff(), "połączenie zostało przerwane, zanim przyszła cała lista"),
+        # What only an expert has to do with stays as it is, so that he can look it up.
+        (urllib.error.URLError(OSError("Tunnel connection failed: 403 Forbidden")),
+         "brak połączenia z serwerem (Tunnel connection failed: 403 Forbidden)"),
+    ],
+)
+def test_the_log_says_what_exactly_went_wrong(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any, trouble: Exception, said: str
+) -> None:
+    """In the language of everything around it, that is: "<urlopen error [Errno 101] Network
+    is unreachable>" stood in the middle of a Polish table."""
+    def failing(url: str, **kwargs: Any) -> Any:
+        raise trouble
+
+    monkeypatch.setattr(feeds, "fetch", failing)
+    error = IntelUpdater(db, config).update_feed("github_curated").error
+    address = feeds.AVAILABLE_FEEDS["github_curated"].url
+    assert error == f"Nie udało się pobrać {address}: {said}"
+
+
+def test_a_list_that_cannot_be_read_is_described_in_a_few_words(
+    monkeypatch: pytest.MonkeyPatch, db: FakeDB, config: Any
+) -> None:
+    broken = b"ClamAV-VDB:" + b" " * 501 + b"to nie jest archiwum"
+    monkeypatch.setattr(feeds, "fetch", lambda url, **kwargs: (broken, {"status": "200"}))
+    updater = IntelUpdater(db, config)
+    assert "nieczytelny plik CVD: " in updater.update_feed("clamav_daily").error
+    why = next(row["why"] for row in updater.available() if row["id"] == "clamav_daily")
+    assert why == "nieczytelny plik CVD"
+
+
 def test_switching_every_source_off_is_respected(db: FakeDB, config: Any) -> None:
     config.feeds_enabled = []
     assert IntelUpdater(db, config).update() == []
@@ -1658,9 +1808,15 @@ def test_rows_that_went_missing_are_fetched_again(real_db, config, publisher) ->
     assert real_db.lookup_network(ip="45.99.0.1")
 
 
-@pytest.mark.parametrize("junk", ['{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7"])
+@pytest.mark.parametrize(
+    "junk",
+    [
+        '{"feeds": {"feodo_ipblocklist": 7}}', '{"feeds": [1]}', "[]", "7",
+        json.dumps({"database": "ours", "feeds": {"feodo_ipblocklist": {"last_success": 10**400}}}),
+    ],
+)
 def test_a_state_file_of_nonsense_is_no_obstacle(real_db, config, publisher, junk: str) -> None:
-    config.feed_state_path.write_text(junk, encoding="utf-8")
+    config.feed_state_path.write_text(junk.replace("ours", real_db.identity), encoding="utf-8")
     updater = IntelUpdater(real_db, config)
     assert updater.available() and updater.last_update() is None
     assert all(result.ok for result in updater.update(BOTH))

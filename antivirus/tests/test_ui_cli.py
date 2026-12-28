@@ -8,11 +8,14 @@ network either (the intel updater is monkeypatched).
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -24,9 +27,15 @@ import pytest
 
 from aegis import cli
 from aegis.config import Config
+from aegis.core.signatures import SignatureDB
+from aegis.events import EventBus, EventType
 from aegis.gui import controller as controller_mod
 from aegis.gui.controller import AegisController
-from aegis.models import FeedResult
+from aegis.models import FeedResult, Indicator, IndicatorKind
+from aegis.realtime.attribution import boot_id, describe_process
+from aegis.realtime.trial import Trial
+from conftest import EICAR
+from test_core_signatures import database, spoil_an_index_page, spoil_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,6 +93,76 @@ requires_scanner = pytest.mark.skipif(
 # --------------------------------------------------------------------------
 def test_exit_codes_are_the_documented_ones():
     assert (cli.EXIT_CLEAN, cli.EXIT_THREATS, cli.EXIT_ERROR) == (0, 1, 2)
+
+
+#: What Python and the system would say in the middle of a Polish sentence.
+ENGLISH = re.compile(
+    r"usage|error:|\bargument \S+:|positional|options:|show this|invalid|unrecognized|required"
+    r"|expected|choose from|not allowed|ambiguous|ignored|denied|no such|not a dir|is a dir|errno",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("scna", "nie ma czegoś takiego jak „scna”; do wyboru: scan, realtime, update"),
+        ("db usun", "nie ma czegoś takiego jak „usun”; do wyboru: stats, export, import, remove"),
+        ("scan /tmp --costam", "nieznane argumenty: --costam"),
+        ("scan /tmp --qu", "--qu pasuje do kilku opcji: --quick, --quarantine"),
+        ("scan --json=tak /tmp", "--json: nie przyjmuje wartości"),
+        ("scan --no-recursive --recursive /tmp", "--recursive: nie łączy się z --no-recursive"),
+        ("quarantine restore", "brakuje: ID"),
+        ("realtime --duration dlugo", "--duration: „dlugo” nie jest liczbą"),
+        ("suspended end abc", "PID: „abc” nie jest liczbą całkowitą"),
+        ("realtime --paths", "--paths: brakuje wartości"),
+        ("update --feed", "--feed: brakuje wartości"),
+        ("--data-dir", "--data-dir: brakuje wartości"),
+    ],
+)
+def test_a_mistake_in_the_command_is_explained_in_polish(capsys, command, reason):
+    with pytest.raises(SystemExit) as ended:
+        cli.main(command.split())
+    out, err = capsys.readouterr()
+    assert (ended.value.code, out) == (cli.EXIT_ERROR, "")
+    assert err.startswith("użycie: ") and reason in " ".join(err.split())
+    assert not ENGLISH.search(err), err
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", "scan", "realtime", "update", "db", "db import", "quarantine", "quarantine restore",
+     "suspended", "suspended end", "status", "gui"],
+)
+def test_the_help_is_all_in_polish(capsys, command):
+    with pytest.raises(SystemExit) as ended:
+        cli.main([*command.split(), "--help"])
+    said = capsys.readouterr().out
+    assert ended.value.code == 0 and "pokaż tę pomoc" in said
+    assert not ENGLISH.search(said), said
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("scan {}/nie-ma", "Nie można odczytać metadanych: nie ma takiego pliku ani katalogu"),
+        ("scan {}/plik.txt/nie-ma", "na tej ścieżce jest plik zamiast katalogu"),
+    ],
+)
+def test_a_refusal_of_the_system_is_explained_in_polish(run_cli, tmp_path, command, reason):
+    (tmp_path / "plik.txt").write_text("nic")
+    code, out, err = run_cli(*command.format(tmp_path).split())
+    assert code == cli.EXIT_ERROR and reason in out + err
+    assert not ENGLISH.search(out + err), out + err
+
+
+def test_what_is_missing_is_named_in_polish(tmp_path, capsys):
+    (tmp_path / "plik.txt").write_text("nic")
+    cli.main(["--data-dir", str(tmp_path / "plik.txt"), "scan", str(tmp_path)])
+    said = capsys.readouterr().err
+    assert "niedostępne moduły: baza sygnatur, skaner plików" in said
+    assert f": {tmp_path / 'plik.txt'})" in said, "o czym mowa"
+    assert not ENGLISH.search(said) and "Error" not in said, said
 
 
 def test_version_flag(capsys):
@@ -194,6 +273,92 @@ def test_status_json_output(run_cli):
     assert "counts" in data and "realtime" in data and "db_version" in data
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+def test_status_knows_what_running_protection_has_found(run_cli, tmp_path, eicar_bytes):
+    """It said 0 files, 0 threats and 0 alerts, whatever had been found: those were its own."""
+    watched = tmp_path / "pilnowane"
+    watched.mkdir()
+    code, out, _err = run_cli("status")
+    assert not any(word in out for word in ("przeskanowane", "wykryte", "alerty"))
+    protection = subprocess.Popen(
+        [sys.executable, "-m", "aegis", "--data-dir", str(run_cli.data_dir), "realtime",
+         "--paths", str(watched), "--duration", "60"],
+        cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    try:
+        assert any("Ctrl+C" in line for line in protection.stdout)
+        (watched / "wirus.com").write_bytes(eicar_bytes)
+        (watched / "notatka.txt").write_text("nic")
+        end = time.monotonic() + 10
+        while True:
+            guards = json.loads(run_cli("status", "--json")[1])["realtime"]["guards"]
+            if [(guard["scanned"], guard["threats"]) for guard in guards] == [(2, 1)]:
+                break
+            assert time.monotonic() < end, guards
+            time.sleep(0.1)
+        rows = run_cli("status")[1].splitlines()
+        for label, number in ("przeskanowane pliki", "2"), ("wykryte zagrożenia", "1"):
+            [row] = [row for row in rows if f"{label} (proces {protection.pid})" in row]
+            assert row.split()[-1] == number
+    finally:
+        protection.kill()
+        protection.wait(5)
+        protection.stdout.close()
+
+
+@pytest.fixture()
+def left_alone(tmp_path, eicar_bytes):
+    """A file with a virus in it, and what has been found out about it."""
+    virus = tmp_path / "wirus.com"
+    virus.write_bytes(eicar_bytes)
+    controller = AegisController(Config(data_dir=tmp_path / "gdzie-indziej"))
+    try:
+        return controller.scanner.scan_file(str(virus))
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="wymaga /proc")
+def test_status_names_the_files_nobody_has_dealt_with(run_cli, left_alone):
+    """It counted them - "wykryte zagrożenia: 1" - and said that all was well."""
+    run_cli("status")
+    parent = describe_process(os.getppid())
+    mark = run_cli.data_dir / f"realtime-{parent.pid}.json"
+    mark.write_text(json.dumps({
+        "pid": parent.pid, "created": parent.created, "boot": boot_id(), "threats": 1,
+        "unhandled": [{"found_at": time.time(), "verdict": left_alone.to_dict()}],
+    }))
+    code, out, _err = run_cli("status")
+    assert code == cli.EXIT_THREATS and "Nieobsłużone zagrożenia (1): wirus.com." in out
+    [row] = [row for row in out.splitlines() if left_alone.path in row]
+    assert left_alone.threat_name in row and "krytyczny" in row
+    # What it says is to be done about it does work.
+    [hint] = [row.split(cli.PROG)[1] for row in out.splitlines() if "--quarantine" in row]
+    code, out, _err = run_cli(*hint.replace("PLIK", left_alone.path).split())
+    assert "ok" in out and not os.path.exists(left_alone.path)
+    code, out, _err = run_cli("status")
+    assert code == cli.EXIT_CLEAN and "wirus.com" not in out
+
+
+def test_protection_ends_with_the_files_it_has_left_alone(run_cli, monkeypatch, left_alone):
+    """After some days the line in which they were reported is far away, if it is there."""
+    def look(controller: AegisController) -> None:
+        for event, more in (EventType.THREAT_FOUND, {"verdict": left_alone}), (
+            EventType.ACTION_TAKEN, {"kind": "report", "target": left_alone.path, "ok": True},
+        ):
+            controller.bus.publish(event, "", **more)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(AegisController, "keep_mark", look)
+    folder = str(run_cli.tmp)
+    code, out, _err = run_cli("realtime", "--paths", folder)
+    assert code == cli.EXIT_THREATS
+    summary = out.split("Zatrzymywanie ochrony...")[1]
+    assert "Pliki czekające na decyzję: 1" in summary and left_alone.path in summary
+    said = json.loads(run_cli("realtime", "--paths", folder, "--json")[1])
+    assert [row["path"] for row in said["unhandled"]] == [left_alone.path]
+
+
 def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
     """The defaults applied without a word: no trusted files, no exclusions, and other
     folders than the ones that were to be guarded."""
@@ -209,7 +374,14 @@ def test_the_user_hears_about_settings_that_cannot_be_read(run_cli, tmp_path):
     assert config.notice == "" and "ustawień" not in run_cli("status")[2]
 
 
-def test_status_tells_about_a_damaged_database_once(run_cli):
+@pytest.fixture()
+def terminal(monkeypatch):
+    """Somebody reads what the command writes, unlike the output of a job."""
+    genuine = cli._interactive                                       # noqa: SLF001
+    monkeypatch.setattr(cli, "_interactive", lambda *stream: bool(stream) or genuine())
+
+
+def test_status_tells_about_a_damaged_database_once(run_cli, terminal):
     run_cli("status")
     (run_cli.data_dir / "signatures.db").write_bytes(b"to nie jest baza" * 500)
     code, out, err = run_cli("status")
@@ -218,6 +390,45 @@ def test_status_tells_about_a_damaged_database_once(run_cli):
     assert str(aside) in err and str(aside) in out
     code, out, err = run_cli("status")
     assert (code, err) == (cli.EXIT_CLEAN, "") and str(aside) not in out
+
+
+@pytest.mark.parametrize("job", ["scan", "update"])
+def test_a_job_does_not_keep_to_itself_that_the_database_was_damaged(run_cli, terminal, clean_dir, job):
+    """Nobody read what it wrote, and from then on everybody else was silent about it."""
+    command = [job, str(clean_dir)] if job == "scan" else [job, "--feed", "builtin"]
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    aside = str(run_cli.data_dir / "signatures.uszkodzona.db")
+    for _night in range(2):
+        code, out, err = run_cli(*command, "--json")
+        [said] = json.loads(out)["notices"]
+        assert aside in said and "900 wskaźników" in said and (code, err) == (cli.EXIT_CLEAN, "")
+    code, out, err = run_cli("status")
+    assert said in err and said in out
+    assert not any(aside in text for text in run_cli("status")[1:])
+    assert json.loads(run_cli(*command, "--json")[1])["notices"] == []
+
+
+def test_what_ends_up_in_a_file_has_not_been_read(run_cli):
+    run_cli.data_dir.mkdir()
+    spoil_an_index_page(database(run_cli.data_dir / "signatures.db"))
+    first, second = run_cli("db", "stats")[2], run_cli("db", "stats")[2]
+    assert "signatures.uszkodzona.db" in first and second == first
+
+
+@requires_scanner
+def test_damage_that_a_command_comes_upon_is_told_at_its_end(run_cli, terminal, clean_dir):
+    """It shows when that very page is needed, which may be never."""
+    run_cli.data_dir.mkdir()
+    path = database(run_cli.data_dir / "signatures.db")
+    digest = hashlib.sha256((clean_dir / "notatka.txt").read_bytes()).hexdigest()
+    with SignatureDB(path) as db:
+        db.add(Indicator(IndicatorKind.SHA256, digest, source="import"))
+    spoil_pages(path, lambda page: page[0] == 0x0D and digest.encode() in page)
+    assert run_cli("status")[2] == ""
+    code, _out, err = run_cli("scan", str(clean_dir))
+    assert code == cli.EXIT_CLEAN and err.count("signatures.uszkodzona.db") == 1
+    assert "własne listy najlepiej zaimportować ponownie" in err and run_cli("status")[2] == ""
 
 
 @pytest.mark.parametrize("extra", [(), ("--json",)])
@@ -359,8 +570,65 @@ def test_what_was_not_examined_completely_is_named_with_the_reason(run_cli, clea
     code, out, _err = run_cli("scan", str(clean_dir))
     assert code == cli.EXIT_CLEAN
     assert "Sprawdzono tylko częściowo: 25" in out
-    assert "kopia00.7z" in out and "w formacie 7z" in out and "i jeszcze 5" in out
+    assert "w formacie 7z" in out and "i jeszcze 5" in out
     assert "Obiekty czyste" not in out
+    # Folders are read, and files done, in any order.  The list is to be the same every time.
+    assert re.findall(r"kopia(\d\d)\.7z", out) == [f"{number:02}" for number in range(20)]
+
+
+@pytest.fixture()
+def big(run_cli, clean_dir) -> Path:
+    """A downloaded installer above the limit, with a virus at the beginning."""
+    run_cli.data_dir.mkdir(parents=True)
+    (run_cli.data_dir / "config.json").write_text(json.dumps({"max_file_size": 2 * 1024 * 1024}))
+    installer = clean_dir / "instalator.exe"
+    installer.write_bytes(EICAR + bytes(3 * 1024 * 1024))
+    return installer
+
+
+@requires_scanner
+def test_a_file_that_is_too_big_to_be_checked_is_not_called_clean(run_cli, clean_dir, big):
+    """"Nie znaleziono zagrożeń. Obiekty czyste.", and only --json knew that it had not been
+    looked at.  Many installers are above the limit."""
+    code, out, _err = run_cli("scan", str(clean_dir))
+    assert "Nie sprawdzono, bo są za duże: 1" in out
+    [row] = [line for line in out.splitlines() if str(big) in line]
+    assert "3.0 MB" in row and "limit 2.0 MB" in row
+    assert "Obiekty czyste" not in out and "W sprawdzonych plikach nie znaleziono" in out
+    # Whoever has films in his home folder does not want to hear about them every night.
+    assert code == cli.EXIT_CLEAN
+
+
+@requires_scanner
+@pytest.mark.parametrize("what", ["za duży", "dowiązanie", "wykluczony"])
+def test_what_was_asked_for_and_not_checked_is_no_success(run_cli, big, tmp_path, what):
+    """``aegis scan PLIK && ./PLIK`` in a script: 0 means that it is clean."""
+    target, reason = big, "limit 2.0 MB"
+    if what == "dowiązanie":
+        target, reason = tmp_path / "skrot.exe", "link symboliczny"
+        target.symlink_to(big)
+    elif what == "wykluczony":
+        reason = "wykluczony ze skanowania"
+        (run_cli.data_dir / "config.json").write_text(json.dumps({"excluded_paths": [str(big)]}))
+    code, out, _err = run_cli("scan", str(target))
+    assert code == cli.EXIT_ERROR
+    assert "Nie sprawdzono żadnego pliku." in out
+    assert any(str(target) in line and reason in line for line in out.splitlines()), out
+    assert json.loads(run_cli("scan", str(target), "--json")[1])["exit_code"] == cli.EXIT_ERROR
+
+
+@requires_scanner
+def test_a_folder_the_user_has_excluded_does_not_spoil_every_quick_scan(run_cli, clean_dir):
+    """He has not asked for it by name, but has said that he does not want it checked."""
+    left_out = clean_dir / "maszyny"
+    left_out.mkdir()
+    run_cli.data_dir.mkdir(parents=True)
+    (run_cli.data_dir / "config.json").write_text(json.dumps({
+        "realtime_paths": [str(clean_dir), str(left_out)], "excluded_paths": [str(left_out)],
+    }))
+    code, out, _err = run_cli("scan", "--quick")
+    assert code == cli.EXIT_CLEAN
+    assert "Pominięto zgodnie z ustawieniami" in out and str(left_out) in out
 
 
 @requires_scanner
@@ -409,7 +677,8 @@ def interrupt(run_cli, monkeypatch):
         if cancelled.is_set():
             return wait(self, timeout)
         assert reached.wait(10)
-        raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)
+        return False
 
     def after(files: int) -> None:
         name, owner = ("_read_and_hash", Scanner) if files else ("_estimate_total", AegisController)
@@ -479,7 +748,7 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
 
     code, out, _err = run_cli("scan", str(folder), "--quarantine")
-    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 3" in out
+    assert code == cli.EXIT_THREATS and "Wykryte zagrożenia: 2" in out
     assert os.listdir(folder) == ["instalator.exe"]
     stored = json.loads(run_cli("quarantine", "list", "--json")[1])
     assert {os.path.basename(entry["original_path"]) for entry in stored} == set(harmful)
@@ -487,6 +756,36 @@ def test_quarantine_on_request_means_quarantine(run_cli, tmp_path, eicar_bytes, 
     done = {line.split()[1]: line for line in table if "/" in line}
     assert all(done[str(folder / name)].split()[0] == "kwarantanna" for name in harmful)
     assert "pozostaje na miejscu" in done[str(folder / "instalator.exe")]
+
+
+@requires_scanner
+@pytest.mark.parametrize("with_a_virus", [False, True])
+def test_the_terminal_and_the_window_count_alike(run_cli, tmp_path, eicar_bytes, with_a_virus):
+    """Weak hints are worth a look, not an alarm.  Here the same scan had found six threats
+    that the window and the log knew nothing about."""
+    folder = tmp_path / "pobrane"
+    folder.mkdir()
+    (folder / "instalator.exe").write_bytes(b"MZ" + random.Random(1).randbytes(200_000))
+    if with_a_virus:
+        (folder / "eicar.com").write_bytes(eicar_bytes)
+    code, out, _err = run_cli("scan", str(folder))
+    data = json.loads(run_cli("scan", str(folder), "--json")[1])
+    window = AegisController(Config(data_dir=tmp_path / "okno"))
+    try:
+        assert window.start_scan([str(folder)]) and window.wait_for_scan(20)
+        found = window.scan_progress()["threats"]
+        labels = {row["name"]: row["result"] for row in window.scan_rows()}
+    finally:
+        window.shutdown()
+    assert (found, labels["instalator.exe"]) == (int(with_a_virus), "podejrzany")
+    assert re.search(rf"wykryte zagrożenia +{found}$", out, re.M)
+    assert re.search(r"podejrzane pliki +1$", out, re.M)
+    assert len(data["threats"]) == found == data["stats"]["threats_found"]
+    assert [os.path.basename(one["path"]) for one in data["suspicious"]] == ["instalator.exe"]
+    assert code == data["exit_code"] == (cli.EXIT_THREATS if with_a_virus else cli.EXIT_CLEAN)
+    # It is named, with the reasons, and not called clean.
+    assert "Podejrzane pliki, poziom niski: 1" in out and "Obiekty czyste" not in out
+    assert f"=== {folder / 'instalator.exe'} ===" in out
 
 
 @requires_scanner
@@ -544,6 +843,18 @@ def test_quarantine_restore_of_unknown_id_fails(run_cli):
 
 
 @requires_scanner
+def test_what_could_not_be_deleted_from_quarantine_is_no_success(run_cli, eicar_dir, monkeypatch):
+    run_cli("scan", str(eicar_dir), "--quarantine")
+
+    def refused(self, entry_id):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr("aegis.core.quarantine.Quarantine._destroy", refused)
+    code, _out, err = run_cli("quarantine", "purge", "--yes")
+    assert code == cli.EXIT_ERROR and "Kwarantanna nie jest pusta" in err
+
+
+@requires_scanner
 def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     sample = eicar_dir / "eicar.com"
     run_cli("scan", str(eicar_dir), "--quarantine")
@@ -571,6 +882,18 @@ def test_quarantine_restore_and_purge_round_trip(run_cli, eicar_dir):
     assert "Usunięto wpisów: 1" in out
     code, out, _err = run_cli("quarantine", "list", "--json")
     assert json.loads(out) == []
+
+
+@requires_scanner
+def test_what_has_not_come_back_with_the_file_is_said(run_cli, eicar_dir, monkeypatch):
+    """It used to stand in the log alone."""
+    run_cli("scan", str(eicar_dir), "--quarantine")
+    entry_id = json.loads(run_cli("quarantine", "list", "--json")[1])[0]["entry_id"]
+    monkeypatch.setattr(
+        "aegis.core.quarantine._Rights.give_to", lambda *_: "Nie udało się odtworzyć: grupy."
+    )
+    code, out, _err = run_cli("quarantine", "restore", entry_id)
+    assert code == cli.EXIT_CLEAN and "Przywrócono" in out and "odtworzyć: grupy." in out
 
 
 class Keyboard(io.StringIO):
@@ -733,6 +1056,82 @@ def test_db_remove_says_what_it_cannot_do(run_cli, source, reason):
     assert code == cli.EXIT_ERROR and reason in json.loads(out)["error"]
 
 
+def sources(run_cli) -> dict[str, dict]:
+    code, out, _err = run_cli("db", "sources", "--json")
+    assert code == cli.EXIT_CLEAN
+    return {row["id"]: row for row in json.loads(out)}
+
+
+def test_sources_can_be_switched_in_the_terminal(run_cli, monkeypatch):
+    """There was no way short of editing config.json."""
+    code, out, _err = run_cli("db", "sources")
+    assert code == cli.EXIT_CLEAN and "urlhaus_online" in out and "wymaga klucza" in out
+    assert not sources(run_cli)["urlhaus_online"]["enabled"]
+
+    code, out, _err = run_cli("db", "enable", "urlhaus_online", "feodo_aggressive")
+    assert code == cli.EXIT_CLEAN and "URLhaus" in out
+    assert "aegis update" in out, "nic się jeszcze nie pobrało"
+    assert "auth.abuse.ch" in out, "bez klucza się nie pobierze"
+    rows = sources(run_cli)
+    assert rows["urlhaus_online"]["enabled"] and rows["feodo_aggressive"]["enabled"]
+    assert rows["github_curated"]["enabled"], "reszta zostaje, jaka była"
+
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    code, out, _err = run_cli("db", "enable", "urlhaus_online", "--json")
+    assert (code, json.loads(out)) == (
+        cli.EXIT_CLEAN, {"sources": ["urlhaus_online"], "enabled": True, "notes": []}
+    )
+    code, out, _err = run_cli("db", "disable", "urlhaus_online")
+    assert code == cli.EXIT_CLEAN and "URLhaus" in out and "aegis update" not in out
+    rows = sources(run_cli)
+    assert not rows["urlhaus_online"]["enabled"] and rows["feodo_aggressive"]["enabled"]
+
+
+def test_a_list_switched_off_in_the_terminal_is_gone_at_once(run_cli):
+    """The process is about to end, so nothing may be left to a thread of its own."""
+    from aegis.core.signatures import SignatureDB
+    from aegis.models import Indicator, IndicatorKind
+
+    run_cli("db", "enable", "feodo_aggressive", "malwarebazaar_recent")
+    with SignatureDB(run_cli.data_dir / "signatures.db") as db:
+        db.sync_source("feodo_aggressive", [Indicator(IndicatorKind.IPV4, "45.99.0.1", source="x")])
+        db.add_many([Indicator(IndicatorKind.SHA256, "ab" * 32, source="malwarebazaar_recent")])
+    code, out, _err = run_cli("db", "disable", "feodo_aggressive", "malwarebazaar_recent")
+    assert code == cli.EXIT_CLEAN
+    assert "nie podaje nikt inny: 1" in out and "db remove malwarebazaar_recent" in out
+    _code, out, _err = run_cli("db", "stats", "--json")
+    assert set(json.loads(out)["by_source"]) == {"builtin", "malwarebazaar_recent"}
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        (("enable", "urlhaus"), "urlhaus_online"),                    # that is what it is called
+        (("disable", "feodo_ipblocklist", "import"), "import"),       # then not the first either
+        (("disable", "builtin"), "częścią programu"),
+    ],
+)
+def test_sources_that_cannot_be_switched(run_cli, command, reason, extra):
+    before = sources(run_cli)
+    code, out, err = run_cli("db", *command, *extra)
+    assert code == cli.EXIT_ERROR and reason in err
+    assert out == "" if not extra else reason in json.loads(out)["error"]
+    assert sources(run_cli) == before
+
+
+def test_sources_are_not_switched_on_top_of_settings_nobody_can_read(run_cli):
+    """The settings would have been replaced by the defaults and this one source, and the next
+    update would have deleted the lists of all the others the user has switched on."""
+    run_cli("db", "enable", "feodo_aggressive")
+    settings = run_cli.data_dir / "config.json"
+    damaged = settings.read_text(encoding="utf-8")[:-1] + ",}"
+    settings.write_text(damaged, encoding="utf-8")
+    code, _out, err = run_cli("db", "enable", "sslbl_certs")
+    assert code == cli.EXIT_ERROR and str(settings) in err
+    assert settings.read_text(encoding="utf-8") == damaged
+
+
 def test_db_import_of_a_missing_file_fails(run_cli, tmp_path):
     code, _out, err = run_cli("db", "import", str(tmp_path / "nie-ma.json"))
     assert code == cli.EXIT_ERROR
@@ -751,7 +1150,7 @@ def fake_feeds(monkeypatch):
         pytest.skip("aegis.intel.feeds jest niedostępny")
 
     calls: list[dict[str, object]] = []
-    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, added=7, updated=2)]}
+    outcome = {"results": [FeedResult(feed_id="builtin", ok=True, count=18, added=7, updated=2)]}
 
     def fake_update(self, feed_ids=None, *, force=False):
         calls.append({"feed_ids": list(feed_ids) if feed_ids else None, "force": force})
@@ -766,7 +1165,8 @@ def test_update_all_feeds(run_cli, fake_feeds):
     code, out, _err = run_cli("update")
     assert code == cli.EXIT_CLEAN
     assert calls == [{"feed_ids": None, "force": False}]
-    assert "źródło" in out and "builtin" in out
+    assert re.search(r"^ *źródło +status +wskaźniki +nowe +zmienione ", out, re.MULTILINE)
+    assert re.search(r"^ *builtin +ok +18 +7 +2 ", out, re.MULTILINE)
     assert "Baza wirusów: wersja" in out
 
 
@@ -783,8 +1183,28 @@ def test_update_json_output(run_cli, fake_feeds):
     assert code == cli.EXIT_CLEAN
     data = json.loads(out)
     assert data["ok"] is True
-    assert data["feeds"][0]["added"] == 7
+    assert (data["feeds"][0]["count"], data["feeds"][0]["added"]) == (18, 7)
     assert "db" in data
+
+
+def test_update_tells_that_the_key_opens_nothing(run_cli, fake_feeds, monkeypatch):
+    """``AEGIS_ABUSE_CH_KEY=... aegis update``, as the README advises, updated the sources
+    that need no key, and did not mention the others."""
+    assert "db enable" not in run_cli("update")[1]
+    monkeypatch.setenv("AEGIS_ABUSE_CH_KEY", "k")
+    code, out, _err = run_cli("update")
+    [hint] = [line for line in out.splitlines() if "db enable" in line]
+    assert code == cli.EXIT_CLEAN and "MalwareBazaar, URLhaus, ThreatFox" in out
+    for quiet in (("--json",), ("--feed", "builtin")):
+        assert "db enable" not in "".join(run_cli("update", *quiet)[1:])
+
+    # The advice is meant to be copied.
+    code, _out, _err = run_cli(*hint.partition(f"{cli.PROG} ")[2].split())
+    assert code == cli.EXIT_CLEAN
+    assert "db enable" not in run_cli("update")[1]
+    for feed_id in ("malwarebazaar_recent", "urlhaus_online", "threatfox_recent"):
+        run_cli("db", "disable", feed_id)
+    assert "db enable" not in run_cli("update")[1], "sam je wyłączył, więc wie"
 
 
 def test_update_reports_a_failing_feed(run_cli, fake_feeds):
@@ -812,6 +1232,26 @@ def test_an_update_that_was_broken_off_is_no_success(run_cli, fake_feeds, monkey
     assert (json.loads(out)["ok"] is False) if options else ("Przerwano" in out)
 
 
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="wymaga sygnałów POSIX")
+def test_what_is_being_downloaded_is_waited_for(run_cli, fake_feeds, monkeypatch, handlers):
+    """So it said, but up to Python 3.12 a thread counts as ended once waiting for it has been
+    interrupted.  The table was empty, and the download was cut off by the end of the program."""
+    _calls, outcome = fake_feeds
+    done = []
+
+    def slow_update(self, feed_ids=None, *, force=False):
+        time.sleep(0.1)                                      # until it is being waited for
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        time.sleep(0.8)
+        done.append(True)
+        return outcome["results"]
+
+    monkeypatch.setattr("aegis.intel.feeds.IntelUpdater.update", slow_update)
+    code, out, _err = run_cli("update")
+    assert done and re.search(r"^ *builtin +ok +18 +7 +2 ", out, re.MULTILINE)
+    assert code == cli.EXIT_ERROR and "Przerwano" in out
+
+
 # --------------------------------------------------------------------------
 # realtime
 # --------------------------------------------------------------------------
@@ -834,6 +1274,20 @@ def test_realtime_waits_for_a_folder_and_says_so(run_cli, tmp_path):
     code, out, _err = run_cli("realtime", "--paths", str(later), "--duration", "0.1")
     assert code == cli.EXIT_CLEAN
     assert f"{later} (jeszcze nie istnieje)" in out and "nie wystartowała" not in out
+
+
+def test_realtime_says_what_it_cannot_guard(run_cli, tmp_path, monkeypatch):
+    monkeypatch.setattr("aegis.realtime.watcher.HAVE_WATCHDOG", False)
+    monkeypatch.setattr("aegis.realtime.watcher.MOST_FILES", 5)
+    for number in range(20):
+        (tmp_path / "zdjęcia" / f"{number}").mkdir(parents=True)
+        (tmp_path / "zdjęcia" / f"{number}" / "a.jpg").touch()
+    folder = str(tmp_path / "zdjęcia")
+    code, out, _err = run_cli("realtime", "--paths", folder, "--duration", "0.1")
+    assert code == cli.EXIT_CLEAN
+    assert f"{folder} (za dużo plików, żeby pilnować wszystkich)" in out
+    code, out, _err = run_cli("realtime", "--paths", folder, "--duration", "0.1", "--json")
+    assert json.loads(out)["uncovered"] == [folder]
 
 
 def test_realtime_that_cannot_run_is_an_error(run_cli):
@@ -908,6 +1362,107 @@ def test_protection_ends_tidily_when_told_to(run_cli, tmp_path, ignored, sent, e
         process.kill()
         process.wait(5)
         process.stdout.close()
+
+
+class _JustTaken:
+    """A lock, and a signal at the worst moment: it has been taken, and the ``with`` that
+    is going to give it back has not begun yet."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.acquire, self.release = self._lock.acquire, self._lock.release
+        self._calm, self.waited_in_vain = False, False
+
+    def __enter__(self) -> bool:
+        if not self._lock.acquire(timeout=0.5):
+            self.waited_in_vain = True
+            raise RuntimeError("tego zamka nikt już nie odda")
+        if not self._calm and threading.current_thread() is threading.main_thread():
+            self._calm = True
+            signal.raise_signal(signal.SIGTERM)
+        return True
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+
+@pytest.fixture()
+def handlers():
+    """``main`` is not going to end the process here, so somebody has to tidy up after it."""
+    numbers = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    before = {number: signal.getsignal(number) for number in numbers}
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    yield numbers
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+def test_protection_can_be_ended_at_any_moment(run_cli, clean_dir, monkeypatch, handlers):
+    """Once in a while it hung: the interruption had come while the main thread was taking
+    the next message, and nobody could deliver one any more, not even the last."""
+    lock, listen = _JustTaken(), EventBus.listen
+
+    def listening(self, *args):
+        token, events = listen(self, *args)
+        events.mutex = lock
+        events.not_empty, events.not_full = threading.Condition(lock), threading.Condition(lock)
+        return token, events
+
+    monkeypatch.setattr(EventBus, "listen", listening)
+    code, out, _err = run_cli("realtime", "--paths", str(clean_dir), "--duration", "20")
+    assert not lock.waited_in_vain
+    assert code == cli.EXIT_CLEAN and "Zatrzymywanie ochrony" in out and "alerty" in out
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="wymaga sygnałów POSIX")
+def test_a_closed_terminal_may_say_so_twice(run_cli, clean_dir, monkeypatch, handlers):
+    """The shell does, and so does the system.  The second time cut short the tidying up,
+    and programs that were only on trial were never let go."""
+    let_go, close = [], Trial.close
+
+    def closing(self, now):
+        signal.raise_signal(signal.SIGHUP)
+        let_go.append(close(self, now))
+        return let_go[-1]
+
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    monkeypatch.setattr(Trial, "close", closing)
+    monkeypatch.setattr(
+        AegisController, "keep_mark", lambda self: signal.raise_signal(signal.SIGHUP)
+    )
+    code, out, _err = run_cli("realtime", "--paths", str(clean_dir), "--duration", "20")
+    assert let_go == [[]]
+    assert code == cli.EXIT_CLEAN and "alerty behawioralne" in out and "Przerwano" not in out
+
+
+def test_a_second_ctrl_c_is_as_quiet_as_the_first(run_cli, monkeypatch, handlers):
+    """Many press it twice.  The second one comes when everything is being closed."""
+    shutdown, closed = AegisController.shutdown, []
+
+    def closing(self):
+        signal.raise_signal(signal.SIGINT)
+        shutdown(self)
+        closed.append(True)
+
+    monkeypatch.setattr(AegisController, "shutdown", closing)
+    try:
+        code, _out, _err = run_cli("status")
+    except KeyboardInterrupt:
+        pytest.fail("widać go na ekranie, razem z miejscem w programie")
+    assert (code, closed) == (cli.EXIT_CLEAN, [True])
+
+
+def test_whoever_is_tired_of_waiting_can_leave_at_once(monkeypatch, handlers):
+    with cli._InGoodTime() as interruption:
+        interruption.now()                             # nobody has said anything
+        for number in (signal.SIGINT, signal.SIGINT, signal.SIGTERM):
+            signal.raise_signal(number)                # noted, but not in the middle of things
+        with pytest.raises(KeyboardInterrupt):
+            interruption.now()
+        monkeypatch.setattr(cli, "_PATIENCE_SEC", -1.0)
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_unexpected_error_becomes_exit_code_two(run_cli, monkeypatch):
@@ -1096,6 +1651,7 @@ def test_waiting_programs_are_listed(run_cli, suspect):
 def test_ending_a_program_from_the_terminal(run_cli, suspect):
     code, out, _err = run_cli("suspended", "end", str(suspect.pid))
     assert code == cli.EXIT_CLEAN, out
+    assert "zakończono 1 z 1 procesu (" in out
     assert f"Przeniesiono do kwarantanny: {suspect.program}" in out
     assert suspect.wait(5) is not None
     assert not suspect.program.exists(), "plik programu trafia do kwarantanny"

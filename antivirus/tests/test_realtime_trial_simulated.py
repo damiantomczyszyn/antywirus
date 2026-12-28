@@ -54,6 +54,7 @@ class World:
         self.alike = False                   # everybody writes exactly like the culprit
         self.second_after = None             # one of two culprits is only started later on
         self.kills = False                   # the user wants dangerous programs ended
+        self.ends = False                    # a culprit ends as soon as nothing is left
         for name, value in given.items():
             assert hasattr(self, name), name
             setattr(self, name, value)
@@ -76,6 +77,7 @@ class World:
             self.likeness[6] = min(self.likeness.values()) - 0.1
         self.records: dict[int, SuspendedProcess] = {}
         self.ended: set[int] = set()
+        self.ended_at: dict[int, float] = {}                         # by themselves, that is
         self.on_the_way: list[tuple[float, str, float, int | None]] = []
         self.lost: list[tuple[float, int]] = []
         self.orders = 0
@@ -114,6 +116,11 @@ class World:
                     when, pid if self.dice.random() < self.named else None,
                 ))
         self.now = end
+        if self.ends and not self.left:
+            for pid in self.culprits - self.ended:
+                if self._is_running(pid):
+                    self.ended.add(pid)
+                    self.ended_at[pid] = end
         protected = [record for pid, record in self.records.items() if self._protected(pid)]
         for record in protected:
             if self._just_woken(record.pid):
@@ -169,6 +176,19 @@ class World:
         by_pid = {p.pid: p for p in self.people}
         return [by_pid[p] for p in left if self.likeness[p] < self.likeness[left[0]] + 1.0]
 
+    def rivals(self, pid: int, topic: str = "") -> list[ProcessInfo]:
+        return [
+            p for p in self.people if p.pid in self.likeness and p.pid != pid
+            and self.likeness[p.pid] < self.likeness.get(pid, 0.0) + 1.0
+        ]
+
+    def go_between(self, topic: str = "") -> None:
+        return None
+
+    def when_ended(self, pid: int) -> tuple[float, float] | None:
+        when = self.ended_at.get(pid)
+        return None if when is None else (when - STEP, when)
+
     def merely_started_it(self, pid: int, begin: float, end: float) -> bool:
         return False
 
@@ -209,6 +229,9 @@ class World:
         return False
 
     def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
+        return False
+
+    def serves_a_drive(self, pid: int) -> bool:
         return False
 
     def handle_process_threat(self, verdict: ProcessVerdict) -> list[ActionResult]:
@@ -303,6 +326,79 @@ def investigate(world: World, monkeypatch, seconds: float = 25.0) -> Trial:
     return trial
 
 
+class Office:
+    """One of several Aegis at work in the same world: the window, say, and a terminal.
+
+    The list of those suspended is shared.  What it knows and when, and what it makes of
+    that, is its own.
+    """
+
+    def __init__(self, world: World, number: int) -> None:
+        self.world, self.me = world, (number, 1.0)
+        self.charged: dict[int, int] = {}
+        self.unexplained = 0
+        self.heard = 0
+        self.on_the_way: list[tuple[float, str, float, int | None]] = []
+        self.delay = world.dice.choice([0.1, 0.2, 0.4])
+        self.trial = Trial(self, self, self, known_until=lambda: min(
+            [world.now, *(item[2] for item in self.on_the_way)]
+        ))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.world, name)
+
+    adopt, disown, suspected_of_ruin = World.adopt, World.disown, World.suspected_of_ruin
+
+    def handle_process_threat(self, verdict: ProcessVerdict) -> list[ActionResult]:
+        if any(
+            self.is_examined_elsewhere(record) and record.presumed
+            and self.world.now - record.since < 0.5 for record in self.world.records.values()
+        ):
+            return [ActionResult(ActionKind.REPORT, f"pid:{verdict.pid}", True)]
+        before = set(self.world.records)
+        results = self.world.handle_process_threat(verdict)
+        for pid in self.world.records.keys() - before:
+            self.world.records[pid].examiner = self.me
+        return results
+
+    def is_examined_elsewhere(self, record: SuspendedProcess) -> bool:
+        return record.examiner not in (None, self.me)
+
+    def goes_on(self) -> None:
+        """What the monitor does each time it comes round."""
+        world, dice = self.world, self.world.dice
+        for number, (when, pid) in enumerate(world.lost[self.heard :], start=self.heard):
+            self.on_the_way.append((
+                when + self.delay + dice.uniform(0.0, 0.1), f"/dom/{number}", when,
+                pid if dice.random() < world.named else None,
+            ))
+        self.heard = len(world.lost)
+        ready = sorted(item for item in self.on_the_way if item[0] <= world.now)
+        self.on_the_way = [item for item in self.on_the_way if item[0] > world.now]
+        for _then, path, when, by in ready:
+            self.trial.harm(path, when, by, seen=by is not None and dice.random() < 0.5)
+            if by is None or by in world.ended:
+                self.unexplained += 1
+            else:
+                self.charged[by] = self.charged.get(by, 0) + 1
+        self.trial.review(world.now)
+        for pid, count in list(self.charged.items()):
+            if count < ALARM or pid in world.records or pid in world.ended:
+                continue
+            if self.trial.in_progress:
+                if not self.trial.should_join(pid):
+                    continue
+            elif self.trial.explained(world.now):
+                continue
+            self.trial.charge(world.verdict_for(pid))
+            self.handle_process_threat(world.verdict_for(pid))
+        if (
+            self.unexplained >= ALARM and not self.trial.in_progress
+            and not self.trial.explained(world.now)
+        ):
+            self.trial.accuse_next(world.now)
+
+
 @pytest.fixture()
 def investigations(monkeypatch):
     """Runs one for every seed and hands over the worlds as they were in the end."""
@@ -361,6 +457,35 @@ def test_a_second_attacker_does_not_set_the_first_one_free(investigations):
     assert not [world.story for world in worlds if wronged(world)]
     assert sum(map(caught, worlds)) >= 0.99 * len(worlds)
     assert not [(world.story, world.relapses) for world in worlds if world.relapses]
+
+
+def test_two_aegis_are_no_worse_than_one(investigations, monkeypatch):
+    """The window and a terminal guard the same folder.  They used to undo what the other had
+    done, and let the culprit go up to four times."""
+    outcome = {}
+    for offices in (1, 2):
+        lost, wrong, free = [], [], []
+        for seed in range(250):
+            world = World(seed, culprits=1, left=100_000, woken="nobody", burst=None)
+            world.story = f"{offices} x Aegis, śledztwo {seed}: sprawca {world.culprits}"
+            monkeypatch.setattr(module.time, "time", lambda: world.now)
+            monkeypatch.setattr(
+                module, "describe_process",
+                lambda pid: next(p for p in world.people if p.pid == pid),
+            )
+            at_work = [Office(world, number) for number in range(offices)]
+            for _ in range(200):
+                world.pass_time(STEP)
+                for office in at_work:
+                    office.goes_on()
+            lost.append(len(world.lost))
+            wrong += [world.story] if wronged(world) else []
+            free += [] if caught(world) else [world.story]
+        outcome[offices] = sorted(lost)
+        assert not wrong and len(free) <= 2, (wrong, free)
+    one, two = outcome[1], outcome[2]
+    assert two[len(two) // 2] <= one[len(one) // 2] * 1.3 + 3
+    assert two[int(len(two) * 0.95)] <= one[int(len(one) * 0.95)] * 1.5 + 5
 
 
 def test_more_attackers_than_may_be_held_at_once(investigations):
@@ -478,6 +603,19 @@ def test_an_attack_that_is_over_is_not_put_down_to_anybody(investigations):
     )
     assert not any(world.left for world in worlds)
     assert sum(1 for w in worlds if w.convicted.keys() - w.culprits) <= 0.02 * len(worlds)
+
+
+@pytest.mark.parametrize("left, delay", [(30, 0.1), (30, 0.4), (45, 0.2), (60, 0.2), (90, 0.4)])
+def test_the_culprit_was_done_and_gone(investigations, left, delay):
+    """There was nothing left to destroy, so he ended.  In a small folder that happens before
+    anybody has been stopped for it, or just then - and everybody else is innocent."""
+    worlds = investigations(
+        range(120), seconds=12.0, culprits=1, left=left, pace=0.01, burst=None, named=0.0,
+        delay=delay, woken="nobody", ends=True,
+    )
+    for world in worlds:
+        assert not world.convicted.keys() - world.culprits, world.story
+        assert not world.records.keys() - world.culprits, world.story
 
 
 def test_nobody_is_left_standing(investigations):
