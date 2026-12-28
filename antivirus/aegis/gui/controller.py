@@ -1801,7 +1801,7 @@ class AegisController:
             known = [(row["found_at"], self._verdicts.get(row["path"])) for row in left]
         return {
             "paths": says.get("paths", []), "missing": says.get("missing", []),
-            "uncovered": says.get("uncovered", []),
+            "uncovered": says.get("uncovered", []), "backend": str(says.get("backend", "")),
             "unchecked": says.get("unchecked", 0), **self._found_so_far(),
             "unhandled": [
                 {"found_at": found_at, "verdict": verdict.to_dict()}
@@ -1844,6 +1844,7 @@ class AegisController:
                     "missing": [*map(str, missing)] if isinstance(missing, list) else [],
                     "uncovered": [*map(str, uncovered)] if isinstance(uncovered, list) else [],
                     "unhandled": left if isinstance(left, list) else [],
+                    "backend": str(said.get("backend") or ""),
                     **{
                         key: said[key] for key in ("unchecked", *self._found_so_far())
                         if isinstance(said.get(key), int)
@@ -1918,6 +1919,8 @@ class AegisController:
             theirs = {path for guard in others for path in guard[key]} - set(own)
             status[key] = own + [path for path in folders if path in theirs]
         status.setdefault("backend", getattr(monitor, "backend", "brak") if monitor else "brak")
+        if elsewhere is not None and others[0].get("backend"):
+            status["backend"] = others[0]["backend"]    # not what this process would make use of
         status.setdefault("paths", list(folders))
         status.update(
             {

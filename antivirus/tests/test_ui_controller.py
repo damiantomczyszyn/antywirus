@@ -1738,6 +1738,16 @@ def test_a_folder_too_big_for_somebody_else_is_named(ctrl, config, guard):
 
 
 @needs_proc
+def test_how_somebody_else_notices_changes_is_his_word(ctrl, config, guard):
+    """``aegis status`` spoke of watchdog while the running protection had none."""
+    ours = ctrl.realtime_status()["backend"]
+    guard(config.realtime_paths, backend="inny")
+    assert ctrl.realtime_status()["backend"] == "inny"
+    guard(config.realtime_paths)             # an older version, which does not say
+    assert ctrl.realtime_status()["backend"] == ours
+
+
+@needs_proc
 def test_what_protection_elsewhere_has_left_alone_is_shown_here(
     ctrl, config, keep_watch, eicar_bytes
 ):
